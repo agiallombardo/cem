@@ -72,7 +72,7 @@ FROM pg_class c WHERE c.oid IN ('core.alert_2026'::regclass, 'core.alert_2040'::
 SET LOCAL lock_timeout = '7s';
 SELECT core.ensure_year_partitions('core.alert'::regclass, 2045, 1);
 SELECT current_setting('lock_timeout') = '7s' AS ok_lock_timeout_not_leaked,
-       (SELECT proconfig FROM pg_proc WHERE oid = 'core.ensure_year_partitions(regclass,int,int)'::regprocedure) = ARRAY['lock_timeout=5s'] AS ok_function_level_setting;
+       (SELECT proconfig FROM pg_proc WHERE oid = 'core.ensure_year_partitions(regclass,int,int)'::regprocedure) = ARRAY['lock_timeout=5s', 'search_path=pg_catalog, pg_temp'] AS ok_function_level_setting;
 \echo 'EXPECT a refusal (not a partitioned table, asserted), then failing years are named in a WARNING and the years that could be created are kept (it no longer raises)'
 SELECT pg_temp.err($q$SELECT core.ensure_year_partitions('core.ticket'::regclass, 2030, 1)$q$) LIKE 'P0001 core.ticket is not a partitioned table%' AS ok_not_partitioned_refused;
 CREATE TABLE core.alert_overlap PARTITION OF core.alert FOR VALUES FROM ('2050-01-01 00:00:00+00') TO ('2052-01-01 00:00:00+00');

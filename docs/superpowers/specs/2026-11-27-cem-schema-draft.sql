@@ -1,10 +1,13 @@
--- CEM (Customer Enterprise Management) hub schema -- DRAFT target state, revision 7
+-- CEM (Customer Enterprise Management) hub schema -- DRAFT target state, revision 8
 -- Target: Azure Database for PostgreSQL flexible server, PostgreSQL 17+.
 -- Layers: landing (as-received changes) -> core (normalized) -> summary (rollups); fin (money).
 -- Philosophy: metadata + correlation + link back to the source. No ticket/alert/finding content,
 -- and no personal data of customers' staff.
 -- Access control (roles, grants, network) is set up by infrastructure outside this file. Money tables
 -- sit in their own schema so they can be restricted in one step. Nothing here is SECURITY DEFINER.
+-- Every plpgsql function pins its own search_path (pg_catalog, pg_temp) and names everything else with its schema,
+-- so a function planted in a schema on a caller's path cannot take the place of a built-in; the set-returning SQL
+-- functions that views inline carry no SET clause (it would stop the inlining) and qualify what they use.
 -- Everything is UTC: every instant is timestamptz, every "day" is a UTC day, and a guard trigger on
 -- every table and every partition refuses an insert, update or delete from a session whose time zone
 -- is not UTC or whose DateStyle is not exactly ISO, MDY (so a timestamp sent without an offset can never be read as
@@ -14,8 +17,11 @@
 
 BEGIN;
 
-CREATE EXTENSION IF NOT EXISTS pg_trgm;     -- name-similarity suggestions for the identity work queue
-CREATE EXTENSION IF NOT EXISTS btree_gist;  -- no-overlap constraints on dated links, mappings and rates
+-- Both extensions live in schema public (where a fresh database puts them); the schema is stated so that anything
+-- here that must name an extension function or operator qualifies it public.x / OPERATOR(public.x). No function in this
+-- file uses one: pg_trgm and btree_gist appear only as index operator classes.
+CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;     -- name-similarity suggestions for the identity work queue
+CREATE EXTENSION IF NOT EXISTS btree_gist WITH SCHEMA public;  -- no-overlap constraints on dated links, mappings and rates
 
 CREATE SCHEMA landing;
 CREATE SCHEMA core;
@@ -36,7 +42,9 @@ $$;
 -- A zone counts as UTC only if it is on the alias list below AND its offset right now is zero. A zone
 -- that merely has offset 0 today (Europe/London in winter) is refused.
 CREATE FUNCTION core.require_utc_session() RETURNS trigger
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
 BEGIN
   IF EXTRACT(timezone FROM now()) <> 0
      OR upper(current_setting('TimeZone')) NOT IN
@@ -58,13 +66,17 @@ END $$;
 -- Refuses TRUNCATE. Attached to the audit logs, the cost table, the identity links and the landing change
 -- history (parent and every partition), which are never emptied.
 CREATE FUNCTION core.refuse_truncate() RETURNS trigger
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
 BEGIN
   RAISE EXCEPTION '%.% is never truncated', TG_TABLE_SCHEMA, TG_TABLE_NAME;
 END $$;
 
 CREATE FUNCTION core.touch_updated_at() RETURNS trigger
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
 BEGIN
   NEW.updated_at := now();
   RETURN NEW;
@@ -73,7 +85,9 @@ END $$;
 -- Bumps updated_at only when something actually changed, so a re-pull of unchanged rows
 -- does not mark them "changed today".
 CREATE FUNCTION core.set_updated_at() RETURNS trigger
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
 BEGIN
   IF NEW IS DISTINCT FROM OLD THEN
     NEW.updated_at := now();
@@ -87,7 +101,9 @@ END $$;
 -- never pay for it. There is no INSERT trigger: keys are GENERATED ALWAYS, so no existing row can point at a
 -- row that is still being inserted, and a row pointing at itself is refused by a CHECK on each table.
 CREATE FUNCTION core.reject_cycle() RETURNS trigger
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
 DECLARE
   v_self  bigint := (to_jsonb(NEW) ->> TG_ARGV[0])::bigint;
   v_start bigint := (to_jsonb(NEW) ->> TG_ARGV[1])::bigint;
@@ -115,14 +131,17 @@ END $$;
 -- kept: a year that fails is named in a WARNING and the call still returns the count made, so one bad year
 -- never rolls back the others. The alarm is core.v_partition_horizon (below_minimum), not this call's status.
 -- Schedule it daily, one statement
--- per table, as the table owner. The lock timeout belongs to the function (SET clause below), so it never
+-- per table, as the table owner. The lock timeout and the search path belong to the function (SET clauses below), so it never
 -- leaks into the caller's transaction. Each new partition gets the UTC guard trigger (statement triggers
 -- on a parent do not reach its partitions), and each new landing.source_record partition also gets the
--- no-truncate trigger (the parent's trigger does not fire when a partition is truncated directly).
+-- no-truncate trigger (the parent's trigger does not fire when a partition is truncated directly), and each new
+-- core.alert partition also gets the two alert rebuild triggers (the parent's statement triggers do not fire for a
+-- write addressed to a partition).
 CREATE FUNCTION core.ensure_year_partitions(p_parent regclass, p_from_year int, p_years int)
 RETURNS int
 LANGUAGE plpgsql
 SET lock_timeout = '5s'
+SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
   v_nsp text; v_rel text; v_keytype text; v_part text;
@@ -155,6 +174,14 @@ BEGIN
         EXECUTE format('CREATE OR REPLACE TRIGGER no_truncate BEFORE TRUNCATE ON %I.%I '
                        'FOR EACH STATEMENT EXECUTE FUNCTION core.refuse_truncate()', v_nsp, v_part);
       END IF;
+      IF v_nsp = 'core' AND v_rel = 'alert' THEN   -- a write addressed to the partition queues the rollup rebuild too
+        EXECUTE format('CREATE OR REPLACE TRIGGER alert_rebuild_ins AFTER INSERT ON %I.%I '
+                       'REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION core.queue_alert_rebuild()',
+                       v_nsp, v_part);
+        EXECUTE format('CREATE OR REPLACE TRIGGER alert_rebuild_upd AFTER UPDATE ON %I.%I '
+                       'REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows '
+                       'FOR EACH STATEMENT EXECUTE FUNCTION core.queue_alert_rebuild()', v_nsp, v_part);
+      END IF;
       v_made := v_made + 1;
     EXCEPTION WHEN OTHERS THEN
       v_failed := v_failed || format(' %s (%s)', v_part, SQLERRM);
@@ -169,7 +196,9 @@ END $$;
 -- Autovacuum never analyzes a partitioned parent (only its partitions), so the planner has no statistics for
 -- queries that go through the parent. Schedule this nightly. Returns the number of parents analyzed.
 CREATE FUNCTION core.analyze_partitioned_parents() RETURNS int
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
 DECLARE r record; v_n int := 0;
 BEGIN
   FOR r IN
@@ -227,7 +256,9 @@ CREATE TRIGGER audit_log_no_truncate BEFORE TRUNCATE ON fin.audit_log
 
 -- Trigger args = the primary key column(s). Rows of fin tables are written to fin.audit_log.
 CREATE FUNCTION core.audit_row() RETURNS trigger
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
 DECLARE
   v_before jsonb; v_after jsonb; v_row jsonb; v_pk text := ''; v_col text;
   v_actor text := COALESCE(NULLIF(current_setting('cem.actor', true), ''), session_user);
@@ -784,7 +815,9 @@ CREATE TRIGGER identity_allocation_audit AFTER INSERT OR UPDATE OR DELETE ON cor
 -- Checked at commit: on every day an allocation of this identity starts within this row's dates (and on this
 -- row's own start), the shares in force add up to at most 1.
 CREATE FUNCTION core.identity_allocation_share_check() RETURNS trigger
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
 DECLARE v_day date; v_total numeric;
 BEGIN
   -- Serialize checks per identity: a concurrent transaction's commit-time check waits here, then sees our
@@ -1222,7 +1255,9 @@ CREATE TRIGGER ticket_updated BEFORE UPDATE ON core.ticket
 -- checks run. When a ticket's own root or depth changes, the AFTER trigger passes it down to its later hops
 -- (rare: only a re-linked chain). A chain deeper than 20 hops fails the CHECK on chain_depth.
 CREATE FUNCTION core.ticket_set_chain() RETURNS trigger
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
 DECLARE v_root bigint; v_depth int;
 BEGIN
   IF NEW.migrated_from_ticket_id IS NULL THEN
@@ -1953,8 +1988,8 @@ CREATE TABLE summary.day_state (
 
 -- Work for the rollup job, filled by triggers whenever something changes that past rollups depend on.
 -- A trigger fires only when a column that matters changes. A trigger never looks at another transaction's
--- rows: it skips a row only when the same transaction already queued the same scope and target (requested_at =
--- now(), and for a day-based scope an earlier or equal from_day), so a bulk load does not flood the queue and no
+-- rows: it skips a row only when the same transaction already queued the same scope and target (queued_xid =
+-- pg_current_xact_id(), and for a day-based scope an earlier or equal from_day), so a bulk load does not flood the queue and no
 -- change is ever lost to a row that belongs to someone else. The job calls summary.claim_rebuild(): ONE statement
 -- that marks every unprocessed row processed and returns them coalesced to one row per scope and target (the
 -- earliest from_day, the number of rows behind it). A row a writer has not yet committed is not claimed; it
@@ -1977,24 +2012,28 @@ CREATE TABLE summary.rebuild_queue (
   customer_id        bigint REFERENCES core.customer,
   from_day           date,
   reason             text NOT NULL,
-  requested_at       timestamptz NOT NULL DEFAULT now(),
+  requested_at       timestamptz NOT NULL DEFAULT now(),    -- for the monitor (oldest waiting); never a key
+  queued_xid         xid8 NOT NULL DEFAULT pg_current_xact_id(),   -- the writer's transaction: the de-duplication key
   processed_at       timestamptz
 );
 CREATE INDEX rebuild_queue_open_idx ON summary.rebuild_queue (requested_at) WHERE processed_at IS NULL;
--- The triggers' same-transaction probe (scope, requested_at = now(), from_day <= day) and the identity and
--- customer probes; partial on the unprocessed rows, which is all any probe and the monitor read.
-CREATE INDEX rebuild_queue_scope_day_idx ON summary.rebuild_queue (scope, requested_at, from_day)
+-- The triggers' same-transaction probe (scope, queued_xid = pg_current_xact_id(), from_day <= day) and the identity
+-- and customer probes; partial on the unprocessed rows, which is all any probe and the monitor read. The key is the
+-- transaction id, not now(): two transactions can share a transaction start time, one transaction cannot share an id.
+CREATE INDEX rebuild_queue_scope_day_idx ON summary.rebuild_queue (scope, queued_xid, from_day)
   WHERE processed_at IS NULL;
-CREATE INDEX rebuild_queue_identity_idx ON summary.rebuild_queue (source_identity_id, requested_at)
+CREATE INDEX rebuild_queue_identity_idx ON summary.rebuild_queue (source_identity_id, queued_xid)
   WHERE processed_at IS NULL AND source_identity_id IS NOT NULL;
-CREATE INDEX rebuild_queue_customer_idx ON summary.rebuild_queue (customer_id, requested_at)
+CREATE INDEX rebuild_queue_customer_idx ON summary.rebuild_queue (customer_id, queued_xid)
   WHERE processed_at IS NULL AND customer_id IS NOT NULL;
 
 -- The earliest open time in a ticket's whole migration chain (every hop, earlier and later). A change to any
 -- hop can alter the days from the start of the chain onward. Takes the chain root; the root row is read by
 -- its primary key and the later hops through ticket_chain_idx.
 CREATE FUNCTION core.ticket_chain_start(p_chain_root bigint) RETURNS timestamptz
-LANGUAGE sql STABLE AS $$
+LANGUAGE sql STABLE
+SET search_path = pg_catalog, pg_temp
+AS $$
   SELECT min(o) FROM (
     SELECT t.opened_at AS o FROM core.ticket t WHERE t.ticket_id = p_chain_root
     UNION ALL
@@ -2003,7 +2042,9 @@ LANGUAGE sql STABLE AS $$
 $$;
 
 CREATE FUNCTION core.queue_rebuild() RETURNS trigger
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
 DECLARE
   v_start timestamptz; v_day date; v_today date; v_deals bigint[];
   v_e text; v_scope text; v_table text; v_cut timestamptz;
@@ -2015,7 +2056,7 @@ BEGIN
       SELECT 'identity', NEW.source_identity_id, NEW.customer_id, 'identity link ' || lower(TG_OP)
       WHERE NOT EXISTS (SELECT 1 FROM summary.rebuild_queue q
                         WHERE q.source_identity_id = NEW.source_identity_id AND q.scope = 'identity'
-                          AND q.processed_at IS NULL AND q.requested_at = now());
+                          AND q.processed_at IS NULL AND q.queued_xid = pg_current_xact_id());
     END IF;
   ELSIF TG_TABLE_NAME = 'identity_allocation' THEN
     INSERT INTO summary.rebuild_queue (scope, source_identity_id, reason)
@@ -2026,7 +2067,7 @@ BEGIN
                                  ELSE ARRAY[NEW.source_identity_id, OLD.source_identity_id] END) AS i) x
     WHERE NOT EXISTS (SELECT 1 FROM summary.rebuild_queue q
                       WHERE q.source_identity_id = x.i AND q.scope = 'identity'
-                        AND q.processed_at IS NULL AND q.requested_at = now());
+                        AND q.processed_at IS NULL AND q.queued_xid = pg_current_xact_id());
   ELSIF TG_TABLE_NAME = 'source_cutover' THEN
     v_cut := CASE WHEN TG_OP = 'DELETE' THEN OLD.cutover_at ELSE NEW.cutover_at END;
     FOR v_e IN
@@ -2051,7 +2092,7 @@ BEGIN
       INSERT INTO summary.rebuild_queue (scope, from_day, reason)
       SELECT v_scope, v_day, 'source cut-over ' || lower(TG_OP) || ' (' || v_e || ')'
       WHERE NOT EXISTS (SELECT 1 FROM summary.rebuild_queue q
-                        WHERE q.scope = v_scope AND q.processed_at IS NULL AND q.requested_at = now()
+                        WHERE q.scope = v_scope AND q.processed_at IS NULL AND q.queued_xid = pg_current_xact_id()
                           AND q.from_day <= v_day);
     END LOOP;
   ELSIF TG_TABLE_NAME = 'customer' THEN
@@ -2061,7 +2102,7 @@ BEGIN
     WHERE c IS NOT NULL
       AND NOT EXISTS (SELECT 1 FROM summary.rebuild_queue q
                       WHERE q.customer_id = c AND q.scope = 'customer'
-                        AND q.processed_at IS NULL AND q.requested_at = now());
+                        AND q.processed_at IS NULL AND q.queued_xid = pg_current_xact_id());
   ELSIF TG_TABLE_NAME = 'ticket' THEN
     -- The first day whose rollup row this change can alter. A change to the chain, audit mode, deleted flag,
     -- identity, parent or open time reaches back to the start of the whole migration chain (old and new). A
@@ -2105,7 +2146,7 @@ BEGIN
     SELECT 'ticket_day', v_day, 'ticket ' || NEW.ticket_id || ' changed (' || lower(TG_OP) || ')'
     WHERE v_day IS NOT NULL
       AND NOT EXISTS (SELECT 1 FROM summary.rebuild_queue q
-                      WHERE q.scope = 'ticket_day' AND q.processed_at IS NULL AND q.requested_at = now()
+                      WHERE q.scope = 'ticket_day' AND q.processed_at IS NULL AND q.queued_xid = pg_current_xact_id()
                         AND q.from_day <= v_day);
   ELSIF TG_TABLE_NAME IN ('deal', 'sold_line') THEN
     IF TG_TABLE_NAME = 'deal' THEN
@@ -2115,7 +2156,7 @@ BEGIN
             WHERE i IS NOT NULL) x
       WHERE NOT EXISTS (SELECT 1 FROM summary.rebuild_queue q
                         WHERE q.source_identity_id = x.i AND q.scope = 'identity'
-                          AND q.processed_at IS NULL AND q.requested_at = now());
+                          AND q.processed_at IS NULL AND q.queued_xid = pg_current_xact_id());
     ELSE
       v_deals := CASE TG_OP WHEN 'INSERT' THEN ARRAY[NEW.deal_id]
                             WHEN 'DELETE' THEN ARRAY[OLD.deal_id]
@@ -2126,13 +2167,13 @@ BEGIN
       WHERE d.deal_id = ANY (v_deals)
         AND NOT EXISTS (SELECT 1 FROM summary.rebuild_queue q
                         WHERE q.source_identity_id = d.source_identity_id AND q.scope = 'identity'
-                          AND q.processed_at IS NULL AND q.requested_at = now());
+                          AND q.processed_at IS NULL AND q.queued_xid = pg_current_xact_id());
     END IF;
   ELSE
     INSERT INTO summary.rebuild_queue (scope, reason)
     SELECT 'all_sold', TG_TABLE_NAME || ' ' || lower(TG_OP)
     WHERE NOT EXISTS (SELECT 1 FROM summary.rebuild_queue q
-                      WHERE q.scope = 'all_sold' AND q.processed_at IS NULL AND q.requested_at = now());
+                      WHERE q.scope = 'all_sold' AND q.processed_at IS NULL AND q.queued_xid = pg_current_xact_id());
   END IF;
   RETURN NULL;
 END $$;
@@ -2213,10 +2254,13 @@ CREATE TRIGGER measure_definition_rebuild_upd AFTER UPDATE ON core.measure_defin
 -- Alerts: statement-level triggers with transition tables, so a bulk load queues once. They queue ONE alert_day
 -- row from the earliest received UTC day among the rows that rewrite a past day: inserted rows dated before the
 -- current UTC day (late or backfilled), or updated rows whose rolled-up columns changed (their old and new day).
--- Statement triggers on the partitioned parent fire for every write that goes through core.alert. A write made
--- directly against a partition (core.alert_2026) does NOT fire them (verified: the parent's statement trigger
--- is not run for a write addressed to a partition); loaders and the app write through core.alert only, and the
--- nightly check that compares alert_daily with core.alert is the backstop for anything else.
+-- Two sets of triggers cover the two ways to write. A write through the partitioned parent (core.alert) fires the
+-- parent's statement triggers and only those: the partitions' own statement triggers are not run for rows routed
+-- from the parent (verified, for insert and update), so one statement queues once. A write addressed straight to a
+-- partition (core.alert_2026) fires that partition's statement triggers, which are the same two triggers:
+-- core.ensure_year_partitions attaches them to every alert partition it creates, and the block after the
+-- partitions are created attaches them to the ones that exist. A partition added by hand needs them too. Should both
+-- ever fire in one transaction, the queue's per-transaction check queues a day once.
 CREATE FUNCTION core.queue_alert_rebuild() RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
@@ -2242,7 +2286,7 @@ BEGIN
     INSERT INTO summary.rebuild_queue (scope, from_day, reason)
     SELECT 'alert_day', v_day, 'alert ' || lower(TG_OP)
     WHERE NOT EXISTS (SELECT 1 FROM summary.rebuild_queue q
-                      WHERE q.scope = 'alert_day' AND q.processed_at IS NULL AND q.requested_at = now()
+                      WHERE q.scope = 'alert_day' AND q.processed_at IS NULL AND q.queued_xid = pg_current_xact_id()
                         AND q.from_day <= v_day);
   END IF;
   RETURN NULL;
@@ -2441,6 +2485,9 @@ WHERE g.customer_count <> 1 OR m.customer_id IS NULL;
 -- 15-character keys included: a 15-character id finds its 18-character twin in any case, and two 15-character
 -- ids that differ only by case stay apart (the checksum differs). Served by source_identity_sfkey_idx.
 -- Keys in every other system match case-insensitively.
+-- No SET search_path here, by measurement: with the clause, 300 lookups took 5.3 s instead of 1.5 s (the planner no longer
+-- sees the key as a constant of the calling query). It applies no polymorphic built-in to a row and names every object
+-- with its schema, so a planted function has nothing to take over.
 CREATE FUNCTION core.lookup_by_any_id(p_key text)
 RETURNS TABLE (customer_id bigint, customer_name text, lifecycle_status text,
                source_system text, entity_kind text, source_key text, source_name text,
@@ -2655,7 +2702,8 @@ BEGIN
     INSERT INTO summary.rebuild_queue (scope, from_day, reason)
     SELECT v_scope, v_day, 'cut-over windows changed (' || v_e || ')'
     WHERE NOT EXISTS (SELECT 1 FROM summary.rebuild_queue q
-                      WHERE q.scope = v_scope AND q.requested_at = now() AND q.from_day <= v_day);
+                      WHERE q.scope = v_scope AND q.processed_at IS NULL AND q.queued_xid = pg_current_xact_id()
+                        AND q.from_day <= v_day);
   END LOOP;
   RETURN v_changed;
 END $$;
@@ -3064,10 +3112,10 @@ cm AS (         -- every mapping row reachable from each SKU along its replaceme
 hit AS (        -- the mapping rows of the nearest SKU on the chain that has any in force on the line's date
   SELECT l.sold_line_id, cm.offering_id, cm.quantity_rule, cm.quantity_ratio, cm.unit_code
   FROM line l
-  JOIN cm ON cm.sku_id = l.sku_id AND daterange(cm.valid_from, cm.valid_to) @> l.start_date
+  JOIN cm ON cm.sku_id = l.sku_id AND daterange(cm.valid_from, cm.valid_to) OPERATOR(pg_catalog.@>) l.start_date
   WHERE NOT EXISTS (SELECT 1 FROM cm nearer
                     WHERE nearer.sku_id = cm.sku_id AND nearer.lvl < cm.lvl
-                      AND daterange(nearer.valid_from, nearer.valid_to) @> l.start_date)
+                      AND daterange(nearer.valid_from, nearer.valid_to) OPERATOR(pg_catalog.@>) l.start_date)
 )
 SELECT l.sold_line_id, l.deal_id, l.source_identity_id, l.sku_id, l.is_bundle, l.is_ignored,
        h.offering_id,
@@ -3089,12 +3137,12 @@ LEFT JOIN core.unit_conversion cs
        ON cs.offering_id = h.offering_id
       AND cs.from_unit_code = COALESCE(h.unit_code, l.line_unit_code, o.default_unit_code)
       AND cs.to_unit_code = o.default_unit_code
-      AND daterange(cs.valid_from, cs.valid_to) @> l.start_date
+      AND daterange(cs.valid_from, cs.valid_to) OPERATOR(pg_catalog.@>) l.start_date
 LEFT JOIN core.unit_conversion cg
        ON cg.offering_id IS NULL
       AND cg.from_unit_code = COALESCE(h.unit_code, l.line_unit_code, o.default_unit_code)
       AND cg.to_unit_code = o.default_unit_code
-      AND daterange(cg.valid_from, cg.valid_to) @> l.start_date
+      AND daterange(cg.valid_from, cg.valid_to) OPERATOR(pg_catalog.@>) l.start_date
 $$;
 
 CREATE VIEW core.v_sold_line_offering AS
@@ -3863,6 +3911,26 @@ BEGIN
   LOOP
     EXECUTE format('CREATE OR REPLACE TRIGGER no_truncate BEFORE TRUNCATE ON %I.%I '
                    'FOR EACH STATEMENT EXECUTE FUNCTION core.refuse_truncate()', r.nspname, r.relname);
+  END LOOP;
+END $$;
+
+-- The alert rebuild triggers on the alert partitions that exist now (the parent's statement triggers do not fire for a
+-- write addressed to a partition).
+DO $$
+DECLARE r record;
+BEGIN
+  FOR r IN
+    SELECT n.nspname, c.relname
+    FROM pg_inherits i
+    JOIN pg_class c ON c.oid = i.inhrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE i.inhparent = 'core.alert'::regclass
+  LOOP
+    EXECUTE format('CREATE OR REPLACE TRIGGER alert_rebuild_ins AFTER INSERT ON %I.%I '
+                   'REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION core.queue_alert_rebuild()',
+                   r.nspname, r.relname);
+    EXECUTE format('CREATE OR REPLACE TRIGGER alert_rebuild_upd AFTER UPDATE ON %I.%I '
+                   'REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows '
+                   'FOR EACH STATEMENT EXECUTE FUNCTION core.queue_alert_rebuild()', r.nspname, r.relname);
   END LOOP;
 END $$;
 

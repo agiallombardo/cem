@@ -243,10 +243,11 @@ INSERT INTO core.alert (received_at, source_system_id, source_key, norm_severity
 COMMIT;
 SELECT count(*) = 2 AS ok_two_rows, min(from_day) = :'today'::date - 8 AS ok_earliest FROM summary.rebuild_queue WHERE processed_at IS NULL AND scope = 'alert_day';
 SELECT pg_temp.clear();
-\echo 'EXPECT (documented limit) a write addressed directly to a partition does not fire the parent statement trigger'
+\echo 'EXPECT a write addressed directly to a partition queues too (the partition carries the same two triggers; see round5_paths.sql for the full check)'
 SELECT format('core.alert_%s', extract(year FROM :'today'::date - 9)::int) AS part \gset
 SELECT pg_temp.err(format($q$INSERT INTO %s (received_at, source_system_id, source_key, norm_severity) VALUES ('%s', %s, 'DIRECT', 'low')$q$, :'part', :'today'::date - 9 + time '11:00', :al)) IS NULL AS ok_direct_insert_works;
-SELECT count(*) = 0 AS ok_direct_partition_write_bypasses_the_trigger FROM summary.rebuild_queue WHERE processed_at IS NULL AND scope = 'alert_day';
+SELECT count(*) = 1 AS ok_direct_partition_write_queues_the_rebuild, min(from_day) = :'today'::date - 9 AS ok_direct_from_the_alert_day
+FROM summary.rebuild_queue WHERE processed_at IS NULL AND scope = 'alert_day';
 SELECT pg_temp.clear();
 \echo 'EXPECT a write through the partitioned parent fires it (checked above with INSERT and UPDATE)'
 SELECT count(*) = 2 AS ok_both_alert_triggers_present FROM pg_trigger WHERE tgrelid = 'core.alert'::regclass AND tgname IN ('alert_rebuild_ins', 'alert_rebuild_upd');
