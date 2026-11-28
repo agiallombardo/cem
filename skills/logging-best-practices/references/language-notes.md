@@ -25,6 +25,18 @@ The principles in SKILL.md apply everywhere. This file lists only what's **speci
 - Use `datetime.now(timezone.utc)`, not deprecated `utcnow()`.
 - Don't double-encode: pass dicts to structlog, not `json.dumps(...)` strings.
 
+## Python ASGI (FastAPI / Starlette / uvicorn)
+
+- **Exception handlers run outside your middleware.** Starlette's `Exception` (500) handler lives in `ServerErrorMiddleware`, the outermost layer. By the time it runs, your request middleware has already emitted its event and cleared contextvars, so the error event loses `request_id`. Then the middleware re-raises, and the server logs the error again. Fix: wrap the whole app in your request middleware (`app = RequestContextMiddleware(fastapi_app)`) so it's outermost. Catch `Exception` there, attach the error to the request event, emit once at ERROR, and send the 500 yourself (only if the response hasn't started).
+- **`uvicorn.access` logs the full path with query string plus the client IP**, and it stays on whenever the app is started with the `uvicorn` CLI rather than your own entry point. Disable it in your logging config (`logging.getLogger("uvicorn.access").disabled = True`), and let your middleware's wide event replace it.
+- **Route template**: `scope["route"].path` can be relative to the included router in FastAPI, so `/api/v1/jobs/{id}` logs as `/jobs/{id}`. Build an `{endpoint: full_path}` map at startup, and look it up from `scope["endpoint"]`.
+- **Wide-event state**: keep a mutable dict in `scope["state"]` (e.g. `scope["state"]["log"]`) that dependencies, handlers, and error handlers enrich; the middleware emits it.
+- **Background jobs / tasks**: `asyncio.create_task` copies the current context, so `structlog.contextvars.bind_contextvars(job_id=…)` at the top of each task scopes job fields to that task safely.
+- **Blocking**: a plain `StreamHandler` writes synchronously on the event loop. If stdout can stall, use `QueueHandler`/`QueueListener` with a **bounded** `queue.Queue(maxsize=…)` (the stdlib default is unbounded) and count drops.
+- **Root level**: set the root logger to INFO or WARNING, and apply `LOG_LEVEL=DEBUG` only to your package's logger (`logging.getLogger("yourpkg")`).
+- **Exceptions**: structlog's `format_exc_info`/`dict_tracebacks` render full exception messages and can include locals. Use a custom processor that emits type and frames only, and walks `__cause__`/`__context__` for the chain.
+- **Secrets in reprs**: type DSNs and keys as `pydantic.SecretStr`, or use `field(repr=False)` on dataclasses, so `repr(settings)` and error-tracker locals don't print them.
+
 ## Node.js / TypeScript
 
 - pino is fast and JSON-native; use `logger.child({request_id})` or `AsyncLocalStorage` for request context. `pino-pretty` only in dev.

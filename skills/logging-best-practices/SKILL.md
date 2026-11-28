@@ -23,7 +23,8 @@ Language-agnostic. References:
 |---|---|
 | **Service / app** | Everything below. |
 | **Library / SDK** | Log only through the ecosystem facade or an injected logger. **Never** configure handlers, levels, formats, or global state; never install process-level crash handlers. Default to DEBUG or quieter. Return/raise errors instead of logging them. Never log caller-supplied values that could be secrets. |
-| **CLI tool** | Results a user or pipe consumes are **program output, not logging**, and stay on stdout. Diagnostics go to **stderr**, human-readable by default; JSON only via an explicit flag/env (`--log-format=json`). TTY detection only toggles color. Verbosity via `-v`/`-q`. Human mode must still render fields (`key=value`). §3 means one summary event per command; §4 applies only across processes; the §9 canary applies if the CLI handles secrets. |
+| **CLI tool** | Results a user or pipe consumes are **program output, not logging**, and stay on stdout. Diagnostics go to **stderr**, human-readable by default; JSON only via an explicit flag/env (`--log-format=json`). TTY detection only toggles color. Verbosity via `-v`/`-q`. Human mode must still render fields (`key=value`). §3 means one summary event per command, and the stdout result doesn't count as that event. §4 applies only across processes; the §9 canary applies if the CLI handles secrets. Pagination cursors and similar metadata that a script consumes are **results**: put them in the stdout payload (e.g. a JSON envelope), not on stderr among log lines. |
+| **CLI that launches daemons** (`serve`, `worker`, `scheduler` subcommands) | Each daemon subcommand is a **service** and follows the service rules: JSON by default, its own `service` name (`app-worker`, `app-scheduler`), `started`/`stopped` events with instance and version, and crashes reported as a structured FATAL event (with frames) before exit, never a bare text line or a rich traceback. Interactive subcommands keep the CLI rules. |
 | **Browser / mobile client** | Out of scope here, except: no PII, batched and rate-limited shipping, and keep the client event time plus a server `received_at`. |
 
 Scale the setup to the deployment:
@@ -57,7 +58,7 @@ Numeric questions (p99, error rate) belong to **metrics**. Logs explain *why*; m
 | `message` (constant-ish) | `event_id` (when shipping at-least-once, for dedup) |
 | `service`, `version`/`commit`, `environment` | `host`/`instance`, `region` |
 
-`outcome` uses one enum, shared with audit events: `success`, `client_error`, `declined`, `denied`, `cancelled`, `failure`, `unknown` (the initial value; it must never survive to emit).
+`outcome` uses one enum, shared with audit events: `success`, `client_error`, `declined`, `denied`, `cancelled`, `failure`, `unknown` (the initial value; it must never survive to emit). Map domain statuses onto it and keep the domain value in its own field (`job_status`). For example: paused or released → `cancelled` with a `reason`; lease lost or stopped by shutdown → `cancelled`; retried, then exhausted → `failure`.
 
 Contextual: `user_id` (opaque server ID, not email), `tenant_id`, `operation`, `outcome`, `duration_ms`, `status_code`, `error_type`/`error_code`/`error_message`, `retry_count`, `route` (the **template** `/users/:id`, not the raw path, which carries PII and tokens), business IDs (`order_id`), feature flags.
 
@@ -88,7 +89,7 @@ Contextual: `user_id` (opaque server ID, not email), `tenant_id`, `operation`, `
 
 Prefer **one context-rich outcome event per operation per service** (a.k.a. canonical log line) over scattered `"starting"`/`"done"` lines:
 
-1. At the **boundary** (HTTP handler, RPC, queue consumer, cron job, CLI command, startup), create the event and start a monotonic timer. **Work that detaches from its caller** (fire-and-forget tasks, scheduled or queued jobs) is its own boundary. Fan-out joined within the operation aggregates into the parent event (`subtask_count`, `subtask_failures`, `max_subtask_ms`). **Queue messages that carry their own trace context are each their own boundary**, even in a batch listener: emit one event per message with `topic`, `partition`, `offset`, and `delivery_attempt`, and use span links for any batch-level event.
+1. At the **boundary** (HTTP handler, RPC, queue consumer, cron job, CLI command, startup), create the event and start a monotonic timer. **Work that detaches from its caller** (fire-and-forget tasks, scheduled or queued jobs) is its own boundary. Fan-out joined within the operation aggregates into the parent event (`subtask_count`, `subtask_failures`, `max_subtask_ms`). **Units with their own lifecycle are their own boundary** even when the caller joins them (e.g. jobs gathered concurrently but each with its own lease, retries, and stored status): one event per unit, plus a parent summary (`job_count`, `job_failures`). **Queue messages that carry their own trace context are each their own boundary**, even in a batch listener: emit one event per message with `topic`, `partition`, `offset`, and `delivery_attempt`, and use span links for any batch-level event.
 2. **Enrich** with allowlisted scalar fields as work proceeds.
 3. **Emit once in `finally`/defer**, on success and on failure.
 4. **Long-running or crash-prone work** (jobs, streams, websockets, operations longer than a few seconds): also emit a small synchronous `operation started` event with the same IDs, plus optional progress events. A `started` with no `completed` is the crash signal, because SIGKILL or OOM never runs `finally`.
@@ -144,7 +145,7 @@ finally:
 
 - Record `error_type`, a stable `error_code`, a sanitized `error_message`, the stack, and the **cause chain**.
 - **Log once, where handled.** Either handle-and-log, or wrap-and-rethrow; never both at every layer. With wide events, "handled" means **attached to the event**: inner code wraps and returns, and the boundary records it.
-- Don't echo raw dependency or exception text: it can contain input or secrets. Prefer the dependency's structured code/type/request_id.
+- **Exception text is unsafe by default**: it can contain input, secrets, SQL, or URLs with tokens. `sanitize_truncate` means an **allowlist**: keep the message only for exception types you raise yourself or explicitly mark safe. For anything else, record `error_type`, `error_code` (dependency code, SQLSTATE, HTTP status), and frames, plus a fixed reason string. Strip URL query strings and userinfo from anything you do keep, and truncate.
 - **Stack truncation**: truncate each cause *separately* (never by position in the rendered string). Keep the N frames nearest the throw site, which are the first N in Java, .NET, Node, and Go but the **last** N in Python. Keep every cause's type and message, and cap the number of causes while always keeping the outermost (what the handler saw) and the innermost (the root). Java prints the root cause last; Python prints it first.
 - **Client responses** get a generic message plus the `request_id`. Never stack traces or provider internals.
 - **Never swallow silently.** Each empty catch or ignored error does one of: log at WARN (DEBUG in libraries), attach a field to the current wide event, or carry a comment explaining why the error is expected (cache miss, EOF, cancelled context).
@@ -184,6 +185,7 @@ Security events (auth, authorization decisions, privileged actions, sensitive da
 
 - **Separate stream through a dedicated audit API**, not the best-effort ops logger. Never sampled; never silently dropped.
 - **Regulated data access** (patient records, PHI, financial records): the ops mirror carries only `audit_event_id`, never the subject or record ID.
+- **DB-native audit counts** when it meets the same bar. A trigger-written audit table (actor set per transaction) or a "row is the history" design satisfies §8 for the changes it captures, if the actor is always set, history is never overwritten or cleared, and the table is access-restricted. Logs still need what the database can't see: authentication and authorization **failures** (401/403 never reach a write), sensitive reads, actions that change no row, and a `request_id` on each audit row to join it to the ops event.
 - **Both, not either**: the audit record is the evidence. The request's wide event (its "ops mirror") carries `audit_event_id`, and the two join on `request_id`. Audit importance lives in a `severity` field; §2 levels apply to the ops mirror.
 - Audited functions read the **actor and source from `ctx`** (`SetRole(ctx, target_user_id, role)`), so every call site supplies who and where.
 - Tamper evidence, WORM storage, GDPR-safe design, failure semantics, and retention: [audit-logging.md](references/audit-logging.md).
@@ -191,7 +193,7 @@ Security events (auth, authorization decisions, privileged actions, sensitive da
 ## 9. Test your logging
 
 - Capture logs in tests. Assert the outcome event and its required fields on success **and** failure paths.
-- **Secret canary**: follow the procedure in [redaction.md](references/redaction.md#secret-canary-test), covering success and failure paths, loggers at DEBUG, and error tracking on.
+- **Secret canary**: follow the procedure in [redaction.md](references/redaction.md#secret-canary-test), covering success and failure paths, loggers at DEBUG, and error tracking on. Run at least one case **through the real server process**: in-process test clients bypass the server's access logger, which is a common leak.
 - Assert errors appear once, at the expected level, and that the exempt identifiers listed in redaction.md survive redaction.
 
 ## Review checklist

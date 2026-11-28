@@ -18,6 +18,10 @@ Then apply, in order:
    - So `password_hash`, `private_key_pem`, `secret_key_base`, `otp_code`, and `provider_token` redact, while `token_id`, `api_key_id`, `session_id`/`sessionId`, `auth_method`, and `refresh_token_expires_at` pass. Note that `hash` is not a safe suffix: password hashes are brute-forceable.
 3. **Otherwise pass.**
 
+**Plurals** fold onto the singular noun (`api_keys`, `secrets`, `passwords`, `refresh_tokens`, `cookies` redact). The exception is usage counters that end in `tokens` (`input_tokens`, `max_tokens`, `total_tokens`), which pass.
+
+**URL-valued keys** (last segment `url`, `uri`, `endpoint`, `href`, `link`, e.g. `database_url`, `redis_uri`, `webhook_endpoint`): don't redact by key, but always parse the value and strip userinfo and query string (next section). A DSN like `postgresql://user:pass@host/db` is the classic leak.
+
 Name payment tokens `payment_method_id` or `provider_token_id`. Never log a PaymentIntent `client_secret`.
 
 **A sensitive key redacts its whole value**, including subtrees and arrays. A node is judged by its own path, so `{session: {id: …}}` is redacted whole at `session`, even though a flat `session_id` passes. That errs toward safety. For pair lists (`{name, value}` or `{key, value}`: HTTP headers, params, HAR or Postman entries), match the `name`/`key` and redact the `value`.
@@ -30,7 +34,7 @@ Name payment tokens `payment_method_id` or `provider_token_id`. Never log a Paym
 
 - **Recursive and bounded.** Walk nested objects, arrays, header lists, and multi-value maps, with a max depth (e.g. 8) and cycle detection. Past the limit, replace the value with `"[TRUNCATED]"`.
 - **Fail closed and never raise.** On any internal error, emit a placeholder (`redaction_failed: true`, logger name, level) instead of the raw record. Python: set `logging.raiseExceptions = False` in production, because `Handler.handleError` otherwise prints the unredacted `msg`/`args` to stderr. That flag doesn't cover filters: an exception in a `Filter` always propagates to the caller, so wrap the redaction filter's body in try/except and fail closed.
-- **URL values**: parse them and redact query parameters and userinfo (`https://user:pass@…`), whatever the key name.
+- **URL values**: parse them and redact query parameters and userinfo (`https://user:pass@…`), whatever the key name. Always do this for URL-valued keys, and for any string value that parses as a URL.
 - **Value patterns** (last resort, strings only; the Luhn check is **mandatory in payment code**, optional elsewhere): JWTs (`eyJ…\.…\.…`), `Bearer …`, PEM blocks, and well-known prefixes (`sk_live_`/`rk_live_`, `AKIA`/`ASIA` key IDs, `gh[pousr]_`/`github_pat_`, `xox[abcdeprs]-`/`xoxe.`, `xapp-`, `xwfp-`). Luhn-valid 13–19-digit strings catch card numbers, but don't apply that check to numeric fields such as epoch-ms timestamps and IDs, because it hits about 10% of them. Type card fields as strings, so a PAN never travels as a JSON number that skips the check.
 - Replace values with `"[REDACTED]"`. Never delete the key, so readers can see that something was present.
 
@@ -47,6 +51,7 @@ Name payment tokens `payment_method_id` or `provider_token_id`. Never log a Paym
 ## Secret canary test
 
 1. Seed requests with recognizable fake secrets: a password, bearer token, session cookie **and the bare session ID**, API key, card number `4242…`, an email, and a national ID.
-2. Exercise the success path, the validation-failure path, and a dependency-failure path (ideally one whose error message echoes input).
-3. Run with your loggers at DEBUG and with error tracking or APM pointed at a capture sink.
-4. Assert that no canary string appears anywhere in the captured output, and that the pass cases in `scripts/redact_keys.py` (`span_id`, `token_id`, `card_last4`…) survive.
+2. Exercise the success path, the validation-failure path, and a dependency-failure path (ideally one whose error message echoes input). Put canaries in a header, a query string, and the body.
+3. Include at least one run **through the real server process** (e.g. uvicorn, gunicorn, Kestrel), not only an in-process test client, which skips the server's own access logger.
+4. Run with your loggers at DEBUG and with error tracking or APM pointed at a capture sink.
+5. Assert that no canary string appears anywhere in the captured output, and that the pass cases in `scripts/redact_keys.py` (`span_id`, `token_id`, `card_last4`…) survive.
