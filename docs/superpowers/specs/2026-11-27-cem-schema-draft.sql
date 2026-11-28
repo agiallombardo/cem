@@ -7,7 +7,7 @@
 -- sit in their own schema so they can be restricted in one step. Nothing here is SECURITY DEFINER.
 -- Everything is UTC: every instant is timestamptz, every "day" is a UTC day, and a guard trigger on
 -- every table and every partition refuses an insert, update or delete from a session whose time zone
--- is not UTC or whose DateStyle is not ISO (so a timestamp sent without an offset can never be read as
+-- is not UTC or whose DateStyle is not exactly ISO, MDY (so a timestamp sent without an offset can never be read as
 -- local time). Local-time display, saved views, tokens and user accounts belong to the web app's own
 -- database, not this one.
 -- Everything is retained: no partition is ever dropped by this schema.
@@ -31,7 +31,7 @@ LANGUAGE sql STABLE PARALLEL SAFE AS $$
   SELECT (now() AT TIME ZONE 'UTC')::date
 $$;
 
--- Refuses a write from a session that is not in UTC, or whose DateStyle is not ISO. Attached to every
+-- Refuses a write from a session that is not in UTC, or whose DateStyle is not exactly ISO, MDY. Attached to every
 -- table and partition at the end of this file, and to each partition ensure_year_partitions creates.
 -- A zone counts as UTC only if it is on the alias list below AND its offset right now is zero. A zone
 -- that merely has offset 0 today (Europe/London in winter) is refused.

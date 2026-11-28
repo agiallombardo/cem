@@ -736,7 +736,7 @@ SELECT pg_temp.err(format($q$SET LOCAL timezone = 'America/New_York'; INSERT INT
        pg_temp.err($q$SET LOCAL timezone = 'America/New_York'; UPDATE core.team SET name = name WHERE false$q$) LIKE 'P0001 CEM accepts writes only from a UTC session%' AS ok_ny_update_refused,
        pg_temp.err($q$SET LOCAL timezone = 'America/New_York'; DELETE FROM core.team WHERE false$q$) LIKE 'P0001 CEM accepts writes only from a UTC session%' AS ok_ny_delete_refused,
        pg_temp.err($q$SET LOCAL timezone = 'Europe/London'; INSERT INTO core.team (code,name) VALUES ('london','x')$q$) LIKE 'P0001 CEM accepts writes only from a UTC session; this session is in Europe/London%' AS ok_london_refused,
-       pg_temp.err($q$SET LOCAL datestyle = 'SQL, DMY'; INSERT INTO core.team (code,name) VALUES ('sqlstyle','x')$q$) LIKE 'P0001 CEM accepts writes only from a session with an ISO DateStyle%' AS ok_sql_datestyle_refused;
+       pg_temp.err($q$SET LOCAL datestyle = 'SQL, DMY'; INSERT INTO core.team (code,name) VALUES ('sqlstyle','x')$q$) LIKE 'P0001 CEM accepts writes only from a session with DateStyle ISO, MDY%' AS ok_sql_datestyle_refused;
 SET LOCAL timezone='GMT';    INSERT INTO core.team (code,name) VALUES ('t_gmt','x');
 SET LOCAL timezone='Etc/GMT';INSERT INTO core.team (code,name) VALUES ('t_etcgmt','x');
 SET LOCAL timezone='GMT0';   INSERT INTO core.team (code,name) VALUES ('t_gmt0','x');
