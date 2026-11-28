@@ -59,18 +59,17 @@ SET LOCAL lock_timeout = '7s';
 SELECT core.ensure_year_partitions('core.alert'::regclass, 2045, 1);
 SELECT current_setting('lock_timeout') = '7s' AS ok_lock_timeout_not_leaked,
        (SELECT proconfig FROM pg_proc WHERE oid = 'core.ensure_year_partitions(regclass,int,int)'::regprocedure) = ARRAY['lock_timeout=5s'] AS ok_function_level_setting;
-\echo 'EXPECT ERROR (not a partitioned table), then a failing year makes the call raise after trying the others'
+\echo 'EXPECT ERROR (not a partitioned table), then failing years are named in a WARNING and the years that could be created are kept (round 5: it no longer raises)'
 SELECT core.ensure_year_partitions('core.ticket'::regclass, 2030, 1);
 CREATE TABLE core.alert_overlap PARTITION OF core.alert FOR VALUES FROM ('2050-01-01 00:00:00+00') TO ('2052-01-01 00:00:00+00');
 CREATE FUNCTION pg_temp.try_helper() RETURNS text LANGUAGE plpgsql AS $$
 BEGIN
-  PERFORM core.ensure_year_partitions('core.alert'::regclass, 2050, 3);
-  RETURN 'no error';
+  RETURN 'made ' || core.ensure_year_partitions('core.alert'::regclass, 2050, 3);
 EXCEPTION WHEN OTHERS THEN
   RETURN SQLERRM;
 END $$;
-SELECT pg_temp.try_helper() LIKE 'partition creation failed for: alert_2050%alert_2051%' AS ok_raises_after_trying_every_year;
-\echo 'EXPECT the horizon view counts contiguous years from the current year, so a hole shows: 3 years normally, 1 after dropping next year's partition of one table, below_minimum then true'
+SELECT pg_temp.try_helper() = 'made 1' AS ok_warns_and_keeps_the_year_it_made, to_regclass('core.alert_2052') IS NOT NULL AS ok_2052_kept;
+\echo 'EXPECT the horizon view counts contiguous years from the current year, so a hole shows: 3 years normally, 1 after dropping the partition of next year of one table, below_minimum then true'
 SELECT bool_and(contiguous_years_ahead = 3 AND NOT below_minimum) AS ok_three_years_each, count(*) = 5 AS ok_five_tables
 FROM core.v_partition_horizon WHERE partitioned_table IN ('core.alert','core.alert_step','core.measure_daily','core.journey_event','landing.source_record');
 DROP TABLE core.journey_event_2027;
