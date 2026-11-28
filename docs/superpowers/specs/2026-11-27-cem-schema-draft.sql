@@ -1001,9 +1001,9 @@ CREATE TRIGGER sold_line_updated BEFORE UPDATE ON core.sold_line
 -- How the bundle line and the offering lines of ONE deal combine for ONE offering.
 -- Default (no row) is 'match': the two are expected to agree. A quantity only on the bundle applies
 -- to each offering in it; a quantity only on the offering lines is used as is; equal on both is that
--- quantity. A quantity of exactly 1 (or -1) on one side, against more than 1 in absolute value on the
--- other, means "not stated" (someone typed 1 instead of a discount): the other side is used and nothing is
--- flagged. If both sides are above 1 in absolute value and they differ, that is treated as a data-entry
+-- quantity. A quantity of exactly 1 (or -1) typed on one side, against more than 1 in absolute value typed on
+-- the other (the typed figures, before any ratio or unit conversion), means "not stated" (someone typed 1 instead of a discount): the other side is used and nothing is
+-- flagged. If both sides are typed above 1 in absolute value and they differ, that is treated as a data-entry
 -- error: the deal goes to the review list and the larger is counted PROVISIONALLY (so no overage is claimed
 -- on the strength of a typo) until Salesforce is corrected or a steward records which side is right.
 -- The same holds when several bundle SKUs of one deal cover the same offering (their quantities are added
@@ -1029,7 +1029,11 @@ CREATE INDEX deal_offering_override_offering_idx ON core.deal_offering_override 
 CREATE TRIGGER deal_offering_override_audit AFTER INSERT OR UPDATE OR DELETE ON core.deal_offering_override
   FOR EACH ROW EXECUTE FUNCTION core.audit_row('deal_id', 'offering_id');
 
-CREATE FUNCTION core.deal_quantity(p_mode text, p_bundle numeric, p_lines numeric, p_fixed numeric DEFAULT NULL)
+-- p_bundle and p_lines are the converted quantities (ratio and unit conversion applied). p_bundle_typed and
+-- p_lines_typed are the totals as typed on the lines, before any conversion; the "1 means not stated" test
+-- looks at those (NULL = same as the converted figure).
+CREATE FUNCTION core.deal_quantity(p_mode text, p_bundle numeric, p_lines numeric, p_fixed numeric DEFAULT NULL,
+                                   p_bundle_typed numeric DEFAULT NULL, p_lines_typed numeric DEFAULT NULL)
 RETURNS numeric
 LANGUAGE sql IMMUTABLE AS $$
   SELECT CASE COALESCE(p_mode, 'match')
@@ -1040,8 +1044,10 @@ LANGUAGE sql IMMUTABLE AS $$
            WHEN 'ignore'      THEN 0
            ELSE CASE WHEN p_bundle = 0 THEN p_lines
                      WHEN p_lines  = 0 THEN p_bundle
-                     WHEN abs(p_bundle) = 1 AND abs(p_lines) > 1 THEN p_lines     -- a 1 on the bundle: not stated
-                     WHEN abs(p_lines) = 1 AND abs(p_bundle) > 1 THEN p_bundle    -- a 1 on the lines: not stated
+                     WHEN abs(COALESCE(p_bundle_typed, p_bundle)) = 1 AND abs(COALESCE(p_lines_typed, p_lines)) > 1
+                       THEN p_lines                                               -- a 1 typed on the bundle: not stated
+                     WHEN abs(COALESCE(p_lines_typed, p_lines)) = 1 AND abs(COALESCE(p_bundle_typed, p_bundle)) > 1
+                       THEN p_bundle                                              -- a 1 typed on the lines: not stated
                      ELSE GREATEST(p_bundle, p_lines) END   -- equal, or a mismatch counted provisionally
          END
 $$;
@@ -2611,9 +2617,13 @@ SELECT * FROM core.sold_line_offering_as_of(NULL);
 -- offering in different units that cannot be converted gets one row per unit.
 -- needs_review = any of the three flags below (won deals only; cleared once a steward records a decision
 -- for the deal and offering):
---   review_bundle_lines_differ   on any start date of the deal, the bundle lines and the offering lines
---                                in force that day are both above 1 in absolute value and differ (a 1 on one
---                                side means "not stated" and is never flagged)
+--   review_bundle_lines_differ   on any start date of the deal, or the day after any line ends, the bundle lines
+--                                and the offering lines in force that day are both typed above 1 in absolute
+--                                value and their converted quantities differ (a 1 typed on one side means
+--                                "not stated" and is never flagged)
+--   ends_before_start            a line's end date is before its start date (its own, else the deal's close
+--                                date, else its creation day): the line is never in force and is left out of
+--                                the contract term (shown on core.v_deal_review, not part of needs_review)
 --   review_several_bundles       more than one bundle SKU of the deal maps this offering (their quantities
 --                                are added provisionally)
 --   review_unit_disagreement     the offering's lines are in units that cannot be converted
@@ -2626,16 +2636,25 @@ WITH lo AS (
   FROM core.v_sold_line_offering l
   LEFT JOIN core.deal_offering_override ov ON ov.deal_id = l.deal_id AND ov.offering_id = l.offering_id
 ),
-dated AS (      -- bundle lines against offering lines on each distinct start date
-  SELECT p.deal_id, p.offering_id, p.grp_unit, bool_or(abs(p.bq) > 1 AND abs(p.lq) > 1 AND p.bq <> p.lq) AS differs
+dated AS (      -- bundle lines against offering lines on each distinct start date and the day after each end date
+  SELECT p.deal_id, p.offering_id, p.grp_unit,
+         bool_or(abs(p.tbq) > 1 AND abs(p.tlq) > 1 AND p.bq <> p.lq) AS differs   -- typed > 1 on both sides
   FROM (
-    SELECT x.deal_id, x.offering_id, x.grp_unit, x.start_date,
+    SELECT x.deal_id, x.offering_id, x.grp_unit, x.chk_date,
            COALESCE(sum(y.offering_quantity) FILTER (WHERE y.is_bundle), 0)     AS bq,
-           COALESCE(sum(y.offering_quantity) FILTER (WHERE NOT y.is_bundle), 0) AS lq
-    FROM (SELECT DISTINCT deal_id, offering_id, grp_unit, start_date FROM lo WHERE offering_id IS NOT NULL) x
+           COALESCE(sum(y.offering_quantity) FILTER (WHERE NOT y.is_bundle), 0) AS lq,
+           COALESCE(sum(y.line_quantity) FILTER (WHERE y.is_bundle), 0)         AS tbq,
+           COALESCE(sum(y.line_quantity) FILTER (WHERE NOT y.is_bundle), 0)     AS tlq
+    FROM (SELECT q.deal_id, q.offering_id, q.grp_unit, q.start_date AS chk_date          -- only where the deal has both kinds
+          FROM lo q WHERE q.offering_id IS NOT NULL AND EXISTS (SELECT 1 FROM lo z WHERE z.deal_id = q.deal_id
+                  AND z.offering_id = q.offering_id AND z.grp_unit = q.grp_unit AND z.is_bundle <> q.is_bundle)
+          UNION
+          SELECT q.deal_id, q.offering_id, q.grp_unit, q.end_date + 1
+          FROM lo q WHERE q.offering_id IS NOT NULL AND q.end_date IS NOT NULL AND EXISTS (SELECT 1 FROM lo z WHERE z.deal_id = q.deal_id
+                  AND z.offering_id = q.offering_id AND z.grp_unit = q.grp_unit AND z.is_bundle <> q.is_bundle)) x
     JOIN lo y ON y.deal_id = x.deal_id AND y.offering_id = x.offering_id AND y.grp_unit = x.grp_unit
-             AND y.start_date <= x.start_date AND (y.end_date IS NULL OR y.end_date >= x.start_date)
-    GROUP BY x.deal_id, x.offering_id, x.grp_unit, x.start_date
+             AND y.start_date <= x.chk_date AND (y.end_date IS NULL OR y.end_date >= x.chk_date)
+    GROUP BY x.deal_id, x.offering_id, x.grp_unit, x.chk_date
   ) p
   GROUP BY p.deal_id, p.offering_id, p.grp_unit
 ),
@@ -2644,6 +2663,9 @@ g AS (
          lo.ov_mode, lo.ov_fixed,
          COALESCE(sum(lo.offering_quantity) FILTER (WHERE lo.is_bundle), 0)     AS bundle_quantity,
          COALESCE(sum(lo.offering_quantity) FILTER (WHERE NOT lo.is_bundle), 0) AS line_quantity,
+         COALESCE(sum(lo.line_quantity) FILTER (WHERE lo.is_bundle), 0)         AS bundle_typed,
+         COALESCE(sum(lo.line_quantity) FILTER (WHERE NOT lo.is_bundle), 0)     AS lines_typed,
+         bool_or(lo.end_date < lo.start_date) AS ends_before_start,
          count(DISTINCT lo.sku_id) FILTER (WHERE lo.is_bundle) AS bundle_sku_count,
          min(lo.start_date) AS first_start_date,
          CASE WHEN bool_or(lo.end_date IS NULL) THEN NULL ELSE max(lo.end_date) END AS last_end_date,
@@ -2656,7 +2678,8 @@ FROM (
 SELECT g.deal_id, g.source_identity_id, g.offering_id, g.unit_code,
        g.bundle_quantity, g.line_quantity, COALESCE(g.ov_mode, 'match') AS mode,
        CASE WHEN g.offering_id IS NULL THEN g.bundle_quantity + g.line_quantity
-            ELSE core.deal_quantity(g.ov_mode, g.bundle_quantity, g.line_quantity, g.ov_fixed) END AS counted_quantity,
+            ELSE core.deal_quantity(g.ov_mode, g.bundle_quantity, g.line_quantity, g.ov_fixed,
+                                    g.bundle_typed, g.lines_typed) END AS counted_quantity,
        (st.is_won AND g.ov_mode IS NULL AND g.offering_id IS NOT NULL AND COALESCE(dt.differs, false))
          AS review_bundle_lines_differ,
        (st.is_won AND g.ov_mode IS NULL AND g.offering_id IS NOT NULL AND g.bundle_sku_count > 1)
@@ -2665,7 +2688,7 @@ SELECT g.deal_id, g.source_identity_id, g.offering_id, g.unit_code,
         AND count(*) OVER (PARTITION BY g.deal_id, g.offering_id) > 1)
          AS review_unit_disagreement,
        g.first_start_date, g.last_end_date, g.start_date_guessed,
-       d.norm_stage, st.is_won
+       d.norm_stage, st.is_won, g.ends_before_start
 FROM g
 JOIN core.deal d ON d.deal_id = g.deal_id
 JOIN core.norm_deal_stage st ON st.code = d.norm_stage
@@ -2683,13 +2706,16 @@ RETURNS TABLE (customer_id bigint, source_identity_id bigint, offering_id intege
 LANGUAGE sql STABLE AS $$
   SELECT lc.customer_id, g.source_identity_id, g.offering_id, g.unit_code,
          sum(CASE WHEN g.offering_id IS NULL THEN g.bundle_quantity + g.line_quantity
-                  ELSE core.deal_quantity(g.ov_mode, g.bundle_quantity, g.line_quantity, g.ov_fixed) END)
+                  ELSE core.deal_quantity(g.ov_mode, g.bundle_quantity, g.line_quantity, g.ov_fixed,
+                                          g.bundle_typed, g.lines_typed) END)
   FROM (
     SELECT lo.deal_id, lo.source_identity_id, lo.offering_id,
            CASE WHEN ov.mode = 'fixed' THEN lo.default_unit_code ELSE lo.unit_code END AS unit_code,
            ov.mode AS ov_mode, ov.fixed_quantity AS ov_fixed,
            COALESCE(sum(lo.offering_quantity) FILTER (WHERE lo.is_bundle), 0)     AS bundle_quantity,
-           COALESCE(sum(lo.offering_quantity) FILTER (WHERE NOT lo.is_bundle), 0) AS line_quantity
+           COALESCE(sum(lo.offering_quantity) FILTER (WHERE NOT lo.is_bundle), 0) AS line_quantity,
+           COALESCE(sum(lo.line_quantity) FILTER (WHERE lo.is_bundle), 0)         AS bundle_typed,
+           COALESCE(sum(lo.line_quantity) FILTER (WHERE NOT lo.is_bundle), 0)     AS lines_typed
     FROM core.sold_line_offering_as_of(p_day) lo      -- only the lines in force on p_day
     JOIN core.deal d ON d.deal_id = lo.deal_id
     JOIN core.norm_deal_stage st ON st.code = d.norm_stage
@@ -2701,10 +2727,11 @@ LANGUAGE sql STABLE AS $$
   GROUP BY lc.customer_id, g.source_identity_id, g.offering_id, g.unit_code
 $$;
 
--- One row per contract: a won deal that is not attached to another deal (parent_deal_id IS NULL), with a counted
--- product line of its own or on a deal attached to it (add-ons and amendments, to any depth up to 10). A won
--- add-on or amendment with no parent_deal_id counts as a contract of its own (core.v_deal_unattached lists
--- them). A won deal with no counted product line is not a contract. The term comes only from product lines:
+-- One row per contract: a won deal that is not attached to another deal, with a counted product line of its
+-- own or on a deal attached to it (add-ons and amendments, to any depth up to 10). A deal is attached only to a
+-- parent that is itself a live won deal; with no parent_deal_id, or a parent that is deleted or not won, it is
+-- unattached and a won add-on or amendment then counts as a contract of its own (core.v_deal_unattached lists
+-- them). A deal below an unattached one belongs to that unattached deal's contract, not to a higher one. A won deal with no counted product line is not a contract. The term comes only from product lines:
 -- mapped to an offering, not ignored, positive quantity, on a won deal that is not deleted; fees and other
 -- non-product lines do not extend it. term_end is 'infinity' when any counted line has no end date.
 -- The renewal is the deal whose renews_deal_id is this contract (the latest by close date, then creation time;
@@ -2720,13 +2747,18 @@ CREATE VIEW core.v_contract AS
 WITH RECURSIVE base AS (
   SELECT d.deal_id, d.source_identity_id, d.deal_type
   FROM core.deal d JOIN core.norm_deal_stage st ON st.code = d.norm_stage AND st.is_won
-  WHERE d.parent_deal_id IS NULL AND d.source_deleted_at IS NULL
+  WHERE d.source_deleted_at IS NULL
+    AND NOT EXISTS (SELECT 1 FROM core.deal p
+                    JOIN core.norm_deal_stage ps ON ps.code = p.norm_stage AND ps.is_won
+                    WHERE p.deal_id = d.parent_deal_id AND p.source_deleted_at IS NULL)
 ),
 member(base_deal_id, deal_id, lvl) AS (
   SELECT deal_id, deal_id, 0 FROM base
   UNION ALL
   SELECT m.base_deal_id, d.deal_id, m.lvl + 1
-  FROM member m JOIN core.deal d ON d.parent_deal_id = m.deal_id
+  FROM member m
+  JOIN core.deal d ON d.parent_deal_id = m.deal_id
+  JOIN core.norm_deal_stage ds ON ds.code = d.norm_stage AND ds.is_won   -- only won deals are attached
   WHERE m.lvl < 10 AND d.source_deleted_at IS NULL
 ),
 term AS MATERIALIZED (
@@ -2737,6 +2769,7 @@ term AS MATERIALIZED (
   JOIN core.norm_deal_stage st ON st.code = d.norm_stage AND st.is_won
   JOIN core.v_sold_line_offering lo ON lo.deal_id = m.deal_id
   WHERE lo.is_mapped AND lo.line_quantity > 0
+    AND (lo.end_date IS NULL OR lo.end_date >= lo.start_date)      -- a line that ends before it starts is never in force
   GROUP BY m.base_deal_id
 ),
 c AS MATERIALIZED (
@@ -2786,13 +2819,16 @@ LEFT JOIN linked ln ON ln.base_deal_id = c.deal_id
 LEFT JOIN fallback fb ON fb.base_deal_id = c.deal_id
 LEFT JOIN core.norm_deal_stage rs ON rs.code = COALESCE(ln.norm_stage, fb.norm_stage);
 
--- Add-ons and amendments that are won but attached to no deal (parent_deal_id IS NULL). Each counts as a
--- contract of its own until a steward attaches it.
+-- Add-ons and amendments that are won but attached to no live won deal: parent_deal_id is empty, or the parent
+-- is deleted in the source or not won. Each counts as a contract of its own until a steward attaches it.
 CREATE VIEW core.v_deal_unattached AS
 SELECT d.deal_id, d.source_system_id, d.source_key, d.source_identity_id, d.deal_type, d.close_date, d.source_url
 FROM core.deal d
 JOIN core.norm_deal_stage st ON st.code = d.norm_stage AND st.is_won
-WHERE d.deal_type IN ('expansion', 'amendment') AND d.parent_deal_id IS NULL AND d.source_deleted_at IS NULL;
+WHERE d.deal_type IN ('expansion', 'amendment') AND d.source_deleted_at IS NULL
+  AND NOT EXISTS (SELECT 1 FROM core.deal p
+                  JOIN core.norm_deal_stage ps ON ps.code = p.norm_stage AND ps.is_won
+                  WHERE p.deal_id = d.parent_deal_id AND p.source_deleted_at IS NULL);
 
 -- Contract status of each account family, from its contracts (core.v_contract):
 --   in_term              any contract is in term
@@ -2944,6 +2980,9 @@ WHERE pm.map_status = 'unmapped';
 --   no_mapping_in_force             quantity on a SKU with no mapping in force on the line's date
 --   no_start_date                   a line has neither a start date nor a deal close date, so its
 --                                   creation day was used as the start
+--   ends_before_start               a line's end date is before its start date (its own, else the deal's close
+--                                   date, else its creation day); it is never in force and is left out of the
+--                                   contract term
 CREATE VIEW core.v_deal_review AS
 SELECT o.deal_id, o.source_identity_id, o.offering_id, o.unit_code, o.bundle_quantity, o.line_quantity,
        o.counted_quantity, r.reason
@@ -2953,7 +2992,8 @@ CROSS JOIN LATERAL (VALUES
   ('several_bundles_cover_offering',       o.review_several_bundles),
   ('unit_disagreement',                    o.review_unit_disagreement),
   ('no_mapping_in_force',                  o.offering_id IS NULL AND o.is_won),
-  ('no_start_date',                        o.start_date_guessed AND o.is_won)
+  ('no_start_date',                        o.start_date_guessed AND o.is_won),
+  ('ends_before_start',                    o.ends_before_start AND o.is_won)
 ) AS r(reason, hit)
 WHERE r.hit;
 
