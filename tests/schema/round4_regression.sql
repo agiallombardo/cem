@@ -1,7 +1,21 @@
--- Round 4 regression: run against a fresh database loaded with the revision 7 schema, session in UTC.
+-- Round 4 regression: run against a fresh database loaded with the current schema, session in UTC.
 --   podman exec -i dbarch-pgtest psql -U postgres -d <db> -X -q < round4_regression.sql
--- Each item runs in its own transaction on the shared fixture (base.sql) and is rolled back.
--- Every "ok_*" column must be t. Lines marked ERROR are expected where the echo says so.
+-- Each item builds the same small fixture inline (source systems, offerings, SKUs, one customer and one
+-- identity at the top of the item) in its own transaction and rolls it back.
+-- Every "ok_*" column must be t. Expected failures are asserted through pg_temp.err(), so no ERROR line
+-- is expected in the output.
+-- pg_temp.err(sql): runs sql in a subtransaction that is always rolled back and returns 'SQLSTATE message'
+-- of the error it raised, or 'none' when it did not fail. Expected failures are asserted as ok_* columns.
+CREATE FUNCTION pg_temp.err(p_sql text) RETURNS text LANGUAGE plpgsql AS $$
+BEGIN
+  BEGIN
+    EXECUTE p_sql;
+    RAISE EXCEPTION 'statement did not fail' USING ERRCODE = 'ZZ001';
+  EXCEPTION WHEN OTHERS THEN
+    IF SQLSTATE = 'ZZ001' THEN RETURN 'none'; END IF;
+    RETURN SQLSTATE || ' ' || SQLERRM;
+  END;
+END $$;
 \echo
 \echo ######## item S1
 \set ON_ERROR_ROLLBACK on
@@ -59,8 +73,8 @@ SET LOCAL lock_timeout = '7s';
 SELECT core.ensure_year_partitions('core.alert'::regclass, 2045, 1);
 SELECT current_setting('lock_timeout') = '7s' AS ok_lock_timeout_not_leaked,
        (SELECT proconfig FROM pg_proc WHERE oid = 'core.ensure_year_partitions(regclass,int,int)'::regprocedure) = ARRAY['lock_timeout=5s'] AS ok_function_level_setting;
-\echo 'EXPECT ERROR (not a partitioned table), then a failing year makes the call raise after trying the others'
-SELECT core.ensure_year_partitions('core.ticket'::regclass, 2030, 1);
+\echo 'EXPECT a refusal (not a partitioned table, asserted), then a failing year makes the call raise after trying the others'
+SELECT pg_temp.err($q$SELECT core.ensure_year_partitions('core.ticket'::regclass, 2030, 1)$q$) LIKE 'P0001 core.ticket is not a partitioned table%' AS ok_not_partitioned_refused;
 CREATE TABLE core.alert_overlap PARTITION OF core.alert FOR VALUES FROM ('2050-01-01 00:00:00+00') TO ('2052-01-01 00:00:00+00');
 CREATE FUNCTION pg_temp.try_helper() RETURNS text LANGUAGE plpgsql AS $$
 BEGIN
@@ -70,15 +84,13 @@ EXCEPTION WHEN OTHERS THEN
   RETURN SQLERRM;
 END $$;
 SELECT pg_temp.try_helper() LIKE 'partition creation failed for: alert_2050%alert_2051%' AS ok_raises_after_trying_every_year;
-\echo 'EXPECT the horizon view counts contiguous years from the current year, so a hole shows: 3 years normally, 1 after dropping next year's partition of one table, below_minimum then true'
+\echo 'EXPECT the horizon view counts contiguous years from the current year, so a hole shows: 3 years normally, 1 after dropping the partition of the year after this one on one table, below_minimum then true'
 SELECT bool_and(contiguous_years_ahead = 3 AND NOT below_minimum) AS ok_three_years_each, count(*) = 5 AS ok_five_tables
 FROM core.v_partition_horizon WHERE partitioned_table IN ('core.alert','core.alert_step','core.measure_daily','core.journey_event','landing.source_record');
-DROP TABLE core.journey_event_2027;
+DO $$ BEGIN EXECUTE format('DROP TABLE core.journey_event_%s', extract(year FROM core.utc_today())::int + 1); END $$;
 SELECT contiguous_years_ahead = 1 AND below_minimum AS ok_hole_visible FROM core.v_partition_horizon WHERE partitioned_table = 'core.journey_event';
-\echo 'EXPECT ERROR (time zone), and nothing written: a non-UTC session writing straight into a partition is refused'
-SET LOCAL timezone = 'America/New_York';
-INSERT INTO core.alert_2026 (received_at, source_system_id, source_key) VALUES ('2026-06-01 12:00', :al, 'direct');
-SET LOCAL timezone = 'UTC';
+\echo 'EXPECT a refusal (time zone, asserted), and nothing written: a non-UTC session writing straight into a partition is refused'
+SELECT pg_temp.err(format($q$SET LOCAL timezone = 'America/New_York'; INSERT INTO core.alert_2026 (received_at, source_system_id, source_key) VALUES ('2026-06-01 12:00', %s, 'direct')$q$, :al)) LIKE 'P0001 CEM accepts writes only from a UTC session; this session is in America/New_York%' AS ok_non_utc_partition_write_refused;
 SELECT count(*) = 0 AS ok_nothing_written FROM core.alert_2026;
 ROLLBACK;
 \echo
@@ -249,8 +261,8 @@ SELECT (SELECT count(*) FROM core.ticket WHERE chain_root_ticket_id = :t0) = 4 A
        (SELECT effective_opened_at = '2025-12-01 00:00+00' FROM core.v_ticket_effective WHERE ticket_id = :t3) AS ok_new_chain_start;
 \echo 'EXPECT the rebuild queue starts from the chain start (2025-12-01), through the root'
 SELECT min(from_day) = DATE '2025-12-01' AS ok_queue_from_chain_start FROM summary.rebuild_queue WHERE scope = 'ticket_day';
-\echo 'EXPECT ERROR (a ticket cannot be its own legacy ticket: refused by the loop guard, which fires before the CHECK), then a chain of 22 tickets is refused (hop 21 is the last)'
-UPDATE core.ticket SET migrated_from_ticket_id = ticket_id WHERE ticket_id = :t9;
+\echo 'EXPECT a refusal (a ticket cannot be its own legacy ticket: refused by the loop guard, which fires before the CHECK; asserted), then a chain of 22 tickets is refused (hop 21 is the last)'
+SELECT pg_temp.err(format($q$UPDATE core.ticket SET migrated_from_ticket_id = ticket_id WHERE ticket_id = %s$q$, :t9)) LIKE 'P0001 core.ticket: migrated_from_ticket_id = % would create a loop%' AS ok_self_migration_refused;
 CREATE FUNCTION pg_temp.deep() RETURNS text LANGUAGE plpgsql AS $$
 DECLARE v_prev bigint; v_id bigint; v_n int := 0; v_sys smallint := (SELECT source_system_id FROM core.source_system WHERE code = 'tix_a');
 BEGIN
@@ -262,8 +274,9 @@ BEGIN
 EXCEPTION WHEN check_violation THEN RETURN 'refused after ' || v_n;
 END $$;
 SELECT pg_temp.deep() = 'refused after 21' AS ok_depth_limit_21_hops;
-\echo 'EXPECT the loop guard still works on update (ERROR), and a loop through three hops is refused'
-UPDATE core.ticket SET migrated_from_ticket_id = :t3 WHERE ticket_id = :t0;
+\echo 'EXPECT the loop guard still works on update (asserted): a loop through four tickets (t0 under t3) and a loop through three hops (t1 under t3, t3 under t2 under t1) are refused'
+SELECT pg_temp.err(format($q$UPDATE core.ticket SET migrated_from_ticket_id = %s WHERE ticket_id = %s$q$, :t3, :t0)) LIKE 'P0001 core.ticket: migrated_from_ticket_id = % would create a loop%' AS ok_four_ticket_loop_refused,
+       pg_temp.err(format($q$UPDATE core.ticket SET migrated_from_ticket_id = %s WHERE ticket_id = %s$q$, :t3, :t1)) LIKE 'P0001 core.ticket: migrated_from_ticket_id = % would create a loop%' AS ok_three_hop_loop_refused;
 \echo 'EXPECT one identity with LIMIT 50 reads through ticket_identity_opened_idx (plan check with seq scans off)'
 CREATE FUNCTION pg_temp.plan_has(p_query text, p_needle text) RETURNS boolean LANGUAGE plpgsql AS $$
 DECLARE r text; v_all text := '';
@@ -319,12 +332,12 @@ SELECT bool_and(EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conrelid = f.conre
        count(*) >= 14 AS ok_found_the_self_references
 FROM pg_constraint f JOIN pg_attribute a ON a.attrelid = f.conrelid AND a.attnum = f.conkey[1]
 WHERE f.contype = 'f' AND f.conrelid = f.confrelid AND array_length(f.conkey, 1) = 1;
-\echo 'EXPECT ERROR x3: pointing at itself is refused (by the update trigger, which fires before the CHECK; the CHECK is the net for any path that skips it), a customer under itself, and a two-deal loop'
+\echo 'EXPECT 3 refusals (asserted): pointing at itself is refused (by the update trigger, which fires before the CHECK; the CHECK is the net for any path that skips it), a customer under itself, and a two-deal loop'
 INSERT INTO core.deal (source_system_id, source_key, source_identity_id) VALUES (:sf, 'D_SELF', :i1) RETURNING deal_id AS dself \gset
-UPDATE core.deal SET parent_deal_id = deal_id WHERE deal_id = :dself;
-UPDATE core.customer SET source_parent_customer_id = customer_id WHERE customer_id = :c1;
+SELECT pg_temp.err(format($q$UPDATE core.deal SET parent_deal_id = deal_id WHERE deal_id = %s$q$, :dself)) LIKE 'P0001 core.deal: parent_deal_id = % would create a loop%' AS ok_deal_self_parent_refused;
+SELECT pg_temp.err(format($q$UPDATE core.customer SET source_parent_customer_id = customer_id WHERE customer_id = %s$q$, :c1)) LIKE 'P0001 customer % would become its own ancestor%' AS ok_customer_under_itself_refused;
 INSERT INTO core.deal (source_system_id, source_key, source_identity_id, parent_deal_id) VALUES (:sf, 'D_B', :i1, :dself) RETURNING deal_id AS dbb \gset
-UPDATE core.deal SET parent_deal_id = :dbb WHERE deal_id = :dself;
+SELECT pg_temp.err(format($q$UPDATE core.deal SET parent_deal_id = %s WHERE deal_id = %s$q$, :dbb, :dself)) LIKE 'P0001 core.deal: parent_deal_id = % would create a loop%' AS ok_two_deal_loop_refused;
 ROLLBACK;
 \echo
 \echo ######## item S6
@@ -498,15 +511,15 @@ SELECT (SELECT opened_count = 4 FROM summary.v_ticket_daily_allocated WHERE sour
 INSERT INTO core.identity_allocation (source_identity_id, customer_id, share, valid_from, decided_by) VALUES (:iplain, :co, 1, '2026-01-01', 't');
 SELECT (SELECT customer_id = :co FROM core.v_allocation_issue WHERE source_identity_id = :iplain AND issue = 'customer_outside_linked_family') AS ok_outside_family_listed,
        (SELECT customer_id = :co FROM summary.v_ticket_daily_allocated WHERE source_identity_id = :iplain) AS ok_still_applied;
-\echo 'EXPECT ERROR (shares 1.5 above 1, checked at commit; forced now), ERROR (overlap for the same identity and customer), ERROR (share over 1), ERROR (share 0)'
+\echo 'EXPECT 4 refusals (asserted): shares 1.5 above 1 (checked at commit; forced now), overlap for the same identity and customer, share over 1, share 0'
 SET CONSTRAINTS core.identity_allocation_share_sum IMMEDIATE;
-INSERT INTO core.identity_allocation (source_identity_id, customer_id, share, valid_from, decided_by) VALUES (:ish, :co, 0.5, '2026-01-01', 't');
-INSERT INTO core.identity_allocation (source_identity_id, customer_id, share, valid_from, decided_by) VALUES (:ish, :cc1, 0.1, '2026-02-01', 't');
-INSERT INTO core.identity_allocation (source_identity_id, customer_id, share, valid_from, decided_by) VALUES (:ish, :cc2, 1.2, '2027-01-01', 't');
-INSERT INTO core.identity_allocation (source_identity_id, customer_id, share, valid_from, decided_by) VALUES (:ish, :cc2, 0, '2027-01-01', 't');
-\echo 'EXPECT a later row that pushes a day above 1 is refused even when the earlier row is the one changed (ERROR)'
+SELECT pg_temp.err(format($q$INSERT INTO core.identity_allocation (source_identity_id, customer_id, share, valid_from, decided_by) VALUES (%s, %s, 0.5, '2026-01-01', 't')$q$, :ish, :co)) LIKE 'P0001 identity %: allocation shares add up to 1.5%, above 1%' AS ok_shares_above_one_refused;
+SELECT pg_temp.err(format($q$INSERT INTO core.identity_allocation (source_identity_id, customer_id, share, valid_from, decided_by) VALUES (%s, %s, 0.1, '2026-02-01', 't')$q$, :ish, :cc1)) LIKE '23P01 %identity_allocation_source_identity_id_customer_id_dateran_excl%' AS ok_overlap_refused;
+SELECT pg_temp.err(format($q$INSERT INTO core.identity_allocation (source_identity_id, customer_id, share, valid_from, decided_by) VALUES (%s, %s, 1.2, '2027-01-01', 't')$q$, :ish, :cc2)) LIKE '23514 %identity_allocation_share_check%' AS ok_share_over_one_refused;
+SELECT pg_temp.err(format($q$INSERT INTO core.identity_allocation (source_identity_id, customer_id, share, valid_from, decided_by) VALUES (%s, %s, 0, '2027-01-01', 't')$q$, :ish, :cc2)) LIKE '23514 %identity_allocation_share_check%' AS ok_share_zero_refused;
+\echo 'EXPECT a later row that pushes a day above 1 is refused even when the earlier row is the one changed (asserted)'
 INSERT INTO core.identity_allocation (source_identity_id, customer_id, share, valid_from, decided_by) VALUES (:ihalf, :cc2, 0.4, '2026-06-01', 't');
-INSERT INTO core.identity_allocation (source_identity_id, customer_id, share, valid_from, valid_to, decided_by) VALUES (:ihalf, :co, 0.2, '2026-01-01', '2026-12-01', 't');
+SELECT pg_temp.err(format($q$INSERT INTO core.identity_allocation (source_identity_id, customer_id, share, valid_from, valid_to, decided_by) VALUES (%s, %s, 0.2, '2026-01-01', '2026-12-01', 't')$q$, :ihalf, :co)) LIKE 'P0001 identity %: allocation shares add up to 1.1%, above 1%' AS ok_later_row_above_one_refused;
 \echo 'EXPECT every allocation change queues a rebuild for that identity, and the audit log records it'
 INSERT INTO core.source_identity (source_system_id, entity_kind, source_key) VALUES (:tb, 'tenant', 'ONLYALLOC') RETURNING source_identity_id AS iq \gset
 INSERT INTO core.identity_allocation (source_identity_id, customer_id, share, valid_from, decided_by) VALUES (:iq, :cc1, 1, '2026-01-01', 't');
@@ -706,9 +719,9 @@ SELECT pg_temp.deal('Z_REN_NEW', :iz, 'renewal', 'open', '2024-12-01', NULL, NUL
 SELECT (SELECT renewal_deal_id = :z_new AND contract_status = 'out_of_compliance' FROM core.v_contract WHERE deal_id = :z_base) AS ok_latest_linked_renewal_wins;
 SELECT cust AS fn FROM pg_temp.fam('FamNone') \gset
 SELECT (SELECT contract_status = 'no_contract' AND contract_count = 0 FROM core.v_family_contract_status WHERE root_customer_id = :fn) AS ok_no_contract;
-\echo 'EXPECT ERROR x2: parent_deal_id pointing at itself (CHECK), and a loop through two deals (update trigger)'
-UPDATE core.deal SET parent_deal_id = deal_id WHERE deal_id = :a_addon;
-UPDATE core.deal SET parent_deal_id = :a_addon WHERE deal_id = :a_base;
+\echo 'EXPECT 2 refusals (asserted): parent_deal_id pointing at itself (update trigger; it fires before the CHECK), and a loop through two deals (update trigger)'
+SELECT pg_temp.err(format($q$UPDATE core.deal SET parent_deal_id = deal_id WHERE deal_id = %s$q$, :a_addon)) LIKE 'P0001 core.deal: parent_deal_id = % would create a loop%' AS ok_deal_self_parent_refused,
+       pg_temp.err(format($q$UPDATE core.deal SET parent_deal_id = %s WHERE deal_id = %s$q$, :a_addon, :a_base)) LIKE 'P0001 core.deal: parent_deal_id = % would create a loop%' AS ok_deal_two_loop_refused;
 SELECT (SELECT parent_deal_id = :a_base FROM core.deal WHERE deal_id = :a_addon) AS ok_parent_unchanged,
        EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'deal_parent_idx') AS ok_parent_indexed;
 ROLLBACK;
@@ -844,10 +857,10 @@ SELECT (SELECT string_agg(source_key, ',' ORDER BY source_key COLLATE "C") FROM 
        (SELECT string_agg(source_key, ',' ORDER BY source_key COLLATE "C") FROM core.v_after_cutover_record WHERE entity = 'health_finding') = 'H_LA' AS ok_health_after_cutover_listed;
 \echo '-- rows and constraints: one row per pair, entity and customer (also for everyone); a system cannot cut over to itself; entity is restricted'
 SELECT count(*) = 5 AS ok_five_rows_in_audit FROM core.audit_log WHERE table_name = 'core.source_cutover' AND action = 'INSERT';
-\echo 'EXPECT ERROR x3 (duplicate row for everyone, same system on both sides, unknown entity)'
-INSERT INTO core.source_cutover (legacy_source_system_id, successor_source_system_id, entity, customer_id, cutover_at, decided_by) VALUES (:ta, :tb, 'ticket', NULL, '2026-06-02', 't');
-INSERT INTO core.source_cutover (legacy_source_system_id, successor_source_system_id, entity, cutover_at, decided_by) VALUES (:ta, :ta, 'ticket', '2026-06-02', 't');
-INSERT INTO core.source_cutover (legacy_source_system_id, successor_source_system_id, entity, cutover_at, decided_by) VALUES (:ta, :tc, 'deal', '2026-06-02', 't');
+\echo 'EXPECT 3 refusals (asserted): duplicate row for everyone, same system on both sides, unknown entity'
+SELECT pg_temp.err(format($q$INSERT INTO core.source_cutover (legacy_source_system_id, successor_source_system_id, entity, customer_id, cutover_at, decided_by) VALUES (%s, %s, 'ticket', NULL, '2026-06-02', 't')$q$, :ta, :tb)) LIKE '23505 %source_cutover_legacy_source_system_id_successor_source_sys_key%' AS ok_duplicate_everyone_refused,
+       pg_temp.err(format($q$INSERT INTO core.source_cutover (legacy_source_system_id, successor_source_system_id, entity, cutover_at, decided_by) VALUES (%s, %s, 'ticket', '2026-06-02', 't')$q$, :ta, :ta)) LIKE '23514 %source_cutover_check%' AS ok_same_system_refused,
+       pg_temp.err(format($q$INSERT INTO core.source_cutover (legacy_source_system_id, successor_source_system_id, entity, cutover_at, decided_by) VALUES (%s, %s, 'deal', '2026-06-02', 't')$q$, :ta, :tc)) LIKE '23514 %source_cutover_entity_check%' AS ok_unknown_entity_refused;
 \echo '-- a customer change is picked up at once: moving P3 under P1 (a cut-over family) makes its tickets follow the P1 row'
 UPDATE core.customer SET source_parent_customer_id = :p1 WHERE customer_id = :p3;
 SELECT pg_temp.eff(:i3x) = 'NR_1,NR_2,P3_LB,P3_SA,P3_SM' AS ok_p3_now_in_p1_family_same_dates_as_before;
@@ -950,20 +963,20 @@ UPDATE core.identity_link SET valid_from = '2026-02-01' WHERE identity_link_id =
 SELECT valid_from = '2026-02-01 00:00+00' AS ok_proposal_redated FROM core.identity_link WHERE identity_link_id = :lx;
 UPDATE core.identity_link SET valid_from = '2026-01-15', link_status = 'confirmed', decided_by = 's', decided_at = now() WHERE identity_link_id = :lx;
 SELECT valid_from = '2026-01-15 00:00+00' AND link_status = 'confirmed' AS ok_redated_while_confirming FROM core.identity_link WHERE identity_link_id = :lx;
-\echo 'EXPECT ERROR x3: confirmed link re-dated, ended link re-dated, delete'
-UPDATE core.identity_link SET valid_from = '2026-01-01' WHERE identity_link_id = :lx;
+\echo 'EXPECT 3 refusals (asserted): confirmed link re-dated, ended link re-dated, delete'
+SELECT pg_temp.err(format($q$UPDATE core.identity_link SET valid_from = '2026-01-01' WHERE identity_link_id = %s$q$, :lx)) LIKE 'P0001 a link''s start moves only while it is a proposal%' AS ok_confirmed_redate_refused;
 UPDATE core.identity_link SET valid_to = '2026-06-01' WHERE identity_link_id = :lx;
-UPDATE core.identity_link SET valid_from = '2026-01-01' WHERE identity_link_id = :lx;
-DELETE FROM core.identity_link WHERE identity_link_id = :lx;
+SELECT pg_temp.err(format($q$UPDATE core.identity_link SET valid_from = '2026-01-01' WHERE identity_link_id = %s$q$, :lx)) LIKE 'P0001 a link''s start moves only while it is a proposal%' AS ok_ended_redate_refused,
+       pg_temp.err(format($q$DELETE FROM core.identity_link WHERE identity_link_id = %s$q$, :lx)) LIKE 'P0001 a link is never deleted%' AS ok_delete_refused;
 SELECT valid_from = '2026-01-15 00:00+00' AND valid_to = '2026-06-01 00:00+00' AS ok_nothing_changed FROM core.identity_link WHERE identity_link_id = :lx;
-\echo 'EXPECT a rejected proposal can no longer be re-dated (ERROR) but a proposal that is rejected in the same update as a new date is fine'
+\echo 'EXPECT a rejected proposal can no longer be re-dated (asserted) but a proposal that is rejected in the same update as a new date is fine'
 INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, confidence, link_status, valid_from) VALUES (:ix, :c1, 'name_suggested', 0.5, 'proposed', '2030-01-01') RETURNING identity_link_id AS ly \gset
 UPDATE core.identity_link SET valid_from = '2030-02-01', link_status = 'rejected', decided_by = 's' WHERE identity_link_id = :ly;
-UPDATE core.identity_link SET valid_from = '2030-03-01' WHERE identity_link_id = :ly;
+SELECT pg_temp.err(format($q$UPDATE core.identity_link SET valid_from = '2030-03-01' WHERE identity_link_id = %s$q$, :ly)) LIKE 'P0001 a link''s start moves only while it is a proposal%' AS ok_rejected_redate_refused;
 SELECT valid_from = '2030-02-01 00:00+00' AS ok_rejected_frozen FROM core.identity_link WHERE identity_link_id = :ly;
-\echo 'EXPECT the no-overlap rule still holds when a proposal is re-dated into a confirmed period (ERROR when it is confirmed over the other)'
+\echo 'EXPECT the no-overlap rule still holds when a proposal is re-dated into a confirmed period (refused, asserted, when it is confirmed over the other)'
 INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, confidence, link_status, valid_from) VALUES (:ix, :c1, 'name_suggested', 0.5, 'proposed', '2040-01-01') RETURNING identity_link_id AS lz \gset
-UPDATE core.identity_link SET valid_from = '2026-03-01', link_status = 'confirmed', decided_by = 's' WHERE identity_link_id = :lz;
+SELECT pg_temp.err(format($q$UPDATE core.identity_link SET valid_from = '2026-03-01', link_status = 'confirmed', decided_by = 's' WHERE identity_link_id = %s$q$, :lz)) LIKE '23P01 %identity_link_source_identity_id_tstzrange_excl%' AS ok_overlap_refused;
 SELECT link_status = 'proposed' AS ok_still_proposed FROM core.identity_link WHERE identity_link_id = :lz;
 ROLLBACK;
 \echo

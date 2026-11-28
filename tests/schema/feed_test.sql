@@ -1,17 +1,32 @@
+-- Feed test: run against a fresh database loaded with the current schema. It builds its own data.
+-- Expected failures are asserted through pg_temp.err() as ok_* columns, which must all be t; the DO blocks
+-- print NOTICE PASS/FAIL lines and no FAIL line may appear. No ERROR line is expected in the output.
 \set ON_ERROR_STOP 0
 \pset footer off
 SET timezone = 'UTC';
+-- pg_temp.err(sql): runs sql in a subtransaction that is always rolled back and returns 'SQLSTATE message'
+-- of the error it raised, or 'none' when it did not fail. Expected failures are asserted as ok_* columns.
+CREATE FUNCTION pg_temp.err(p_sql text) RETURNS text LANGUAGE plpgsql AS $$
+BEGIN
+  BEGIN
+    EXECUTE p_sql;
+    RAISE EXCEPTION 'statement did not fail' USING ERRCODE = 'ZZ001';
+  EXCEPTION WHEN OTHERS THEN
+    IF SQLSTATE = 'ZZ001' THEN RETURN 'none'; END IF;
+    RETURN SQLSTATE || ' ' || SQLERRM;
+  END;
+END $$;
 INSERT INTO core.source_system (code,name,domain) VALUES ('sf','Salesforce','crm'),('tix','Ticketing','ticketing');
 INSERT INTO core.team (code,name) VALUES ('data','Data team');
 
-\echo == CASE 1: load_batch / source_cursor for an unregistered feed are refused (EXPECT 2 FK errors)
-INSERT INTO landing.load_batch (source_system_id, entity, load_kind) VALUES (1,'ghost','delta');
-INSERT INTO landing.source_cursor (source_system_id, entity, watermark) VALUES (1,'ghost','x');
+\echo == CASE 1: load_batch / source_cursor for an unregistered feed are refused (EXPECT 2 FK refusals, asserted)
+SELECT pg_temp.err($q$INSERT INTO landing.load_batch (source_system_id, entity, load_kind) VALUES (1,'ghost','delta')$q$) LIKE '23503 %load_batch_source_system_id_entity_fkey%' AS ok_load_batch_ghost_refused,
+       pg_temp.err($q$INSERT INTO landing.source_cursor (source_system_id, entity, watermark) VALUES (1,'ghost','x')$q$) LIKE '23503 %source_cursor_source_system_id_entity_fkey%' AS ok_cursor_ghost_refused;
 
-\echo == CASE 2: feed CHECKs (EXPECT 3 errors: late_after < interval, interval <= 0, ratio > 1)
-INSERT INTO landing.feed (source_system_id,entity,description,lands_in,expected_interval,late_after) VALUES (1,'bad1','x','landing','2 hours','1 hour');
-INSERT INTO landing.feed (source_system_id,entity,description,lands_in,expected_interval,late_after) VALUES (1,'bad2','x','landing','0','1 hour');
-INSERT INTO landing.feed (source_system_id,entity,description,lands_in,expected_interval,late_after,max_reject_ratio) VALUES (1,'bad3','x','landing','1 hour','2 hours',1.5);
+\echo == CASE 2: feed CHECKs (EXPECT 3 refusals, asserted: late_after < interval, interval <= 0, ratio > 1)
+SELECT pg_temp.err($q$INSERT INTO landing.feed (source_system_id,entity,description,lands_in,expected_interval,late_after) VALUES (1,'bad1','x','landing','2 hours','1 hour')$q$) LIKE '23514 %"feed_check"%' AS ok_late_before_interval_refused,
+       pg_temp.err($q$INSERT INTO landing.feed (source_system_id,entity,description,lands_in,expected_interval,late_after) VALUES (1,'bad2','x','landing','0','1 hour')$q$) LIKE '23514 %feed_expected_interval_check%' AS ok_zero_interval_refused,
+       pg_temp.err($q$INSERT INTO landing.feed (source_system_id,entity,description,lands_in,expected_interval,late_after,max_reject_ratio) VALUES (1,'bad3','x','landing','1 hour','2 hours',1.5)$q$) LIKE '23514 %feed_max_reject_ratio_check%' AS ok_ratio_above_one_refused;
 
 INSERT INTO landing.feed (source_system_id,entity,description,lands_in,expected_interval,late_after,owner_team_id,zero_rows_is_suspect) VALUES
  (1,'f_healthy ','h','landing','1 hour','2 hours',1,false),
@@ -108,13 +123,13 @@ BEGIN
   THEN RAISE NOTICE 'PASS D-2 row totals'; ELSE RAISE NOTICE 'FAIL D-2 totals'; END IF;
 END $$;
 
-\echo == CASE 6: write from America/New_York is refused (EXPECT 3 errors: insert, update, load_batch)
+\echo == CASE 6: write from America/New_York is refused (EXPECT 3 refusals, asserted: insert, update, load_batch)
 SET timezone = 'America/New_York';
-INSERT INTO landing.feed (source_system_id,entity,description,lands_in,expected_interval,late_after) VALUES (1,'ny','x','landing','1 hour','2 hours');
-UPDATE landing.feed SET description='changed' WHERE entity='f_healthy ';
-INSERT INTO landing.load_batch (source_system_id,entity,load_kind) VALUES (1,'f_healthy ','delta');
+SELECT pg_temp.err($q$INSERT INTO landing.feed (source_system_id,entity,description,lands_in,expected_interval,late_after) VALUES (1,'ny','x','landing','1 hour','2 hours')$q$) LIKE 'P0001 CEM accepts writes only from a UTC session; this session is in America/New_York%' AS ok_ny_insert_refused,
+       pg_temp.err($q$UPDATE landing.feed SET description='changed' WHERE entity='f_healthy '$q$) LIKE 'P0001 CEM accepts writes only from a UTC session; this session is in America/New_York%' AS ok_ny_update_refused,
+       pg_temp.err($q$INSERT INTO landing.load_batch (source_system_id,entity,load_kind) VALUES (1,'f_healthy ','delta')$q$) LIKE 'P0001 CEM accepts writes only from a UTC session; this session is in America/New_York%' AS ok_ny_load_batch_refused;
 SET timezone = 'UTC';
-SELECT count(*) AS ny_rows_present FROM landing.feed WHERE entity='ny' OR description='changed';
+SELECT count(*) = 0 AS ok_no_ny_rows_present FROM landing.feed WHERE entity='ny' OR description='changed';
 
 \echo == CASE 7: audit trigger wrote feed rows
 SELECT action, count(*) FROM core.audit_log WHERE table_name='landing.feed' GROUP BY 1 ORDER BY 1;
