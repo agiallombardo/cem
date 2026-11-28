@@ -1,0 +1,934 @@
+# CEM hub schema — design
+
+Date: 2026-11-27 · Status: draft for approval, revision 7 ·
+Schema file: [2026-11-27-cem-schema-draft.sql](2026-11-27-cem-schema-draft.sql)
+
+Revision 3 followed two rounds of cold adversarial review and the owner's answers to the calls and open
+questions of revision 2. Section 13 records what the reviews found and what changed. Revision 4 applies
+the owner's rulings on the three interpretations: bundle quantities must match (a mismatch is an error to
+review), everything is UTC with no time-zone setting in this database, and audit mode is confirmed.
+Revision 5 adds the feed registry and feed health: a table of expected feeds, three views that say which are
+late or unhealthy, and a rule that nothing loads for an unregistered feed.
+Revision 6 applies the third review's data-model findings.
+Revision 7 adds the third review's scale fixes (yearly partitions, a stored ticket chain, discovery that skips hubs) and the owner's answers to the open questions (phased cut-over, splits of shared identities, add-ons and renewals as contracts).
+
+## 1. Intent
+
+CEM (Customer Enterprise Management) is a PostgreSQL hub that gives one view of every customer across
+systems that each know the customer differently. The source systems keep the low-level records. CEM keeps
+key metadata, the correlation between systems, and aggregates, and always links back to the source record.
+
+**Why now.** We are a managed service provider. For the next year every customer is spread across legacy
+and new systems (three ticketing systems, two alert platforms), each with its own service targets. Nobody
+can see the whole picture, and nobody can confirm that an offboarded customer has been deactivated everywhere.
+
+**Who uses it.** Customer and tech support, customer success managers and operations day to day. Directors,
+VPs and executives use it as a command-center view. Sales acts on overages. Finance and leadership use it
+for cost, margin and pricing analysis.
+
+## 2. Goals, non-goals, anti-goals
+
+**Goals**
+
+1. Look up a customer by any ID from any source system and see every other ID and its status.
+2. Discover which records belong together by following the references sources hold to each other,
+   transitively, with manual matching where discovery cannot decide.
+3. Know from the deals which account families are in term, out of compliance, or due for offboarding, and
+   verify that an offboarded customer is deactivated in every system.
+4. Show tickets from legacy and new systems side by side, normalized, while keeping each system's own
+   statuses, service targets and success measures.
+5. Measure the alert automation platform: enrichment, routing, rule evaluation, and the share of alerts
+   that never reach a person.
+6. Break SKUs and bundles down to offering and product family (business unit), with quantity.
+7. Roll everything up and down the account hierarchy, which follows Salesforce.
+8. Compare quantity sold with quantity observed; an overage goes to sales, a health finding goes to support.
+9. Capture revenue and operational (people) cost drivers so margin can be analysed by customer, offering
+   and family.
+10. Hold the customer journey from purchase to offboarding, and a churn-risk score that lets support and
+    operations prioritize work. Marketing and lead events are future state.
+11. Take a new source system by adding rows, not tables.
+
+**Non-goals (not part of this design or this build)**
+
+- Ticket, alert or finding content: descriptions, comments, payloads, messages.
+- Personal data of customers' people. (Our own staff's names, usernames and emails are stored.)
+- Access control: roles, grants and network rules are set up by infrastructure outside this scope.
+- The loaders, the scheduler, and the jobs that fill the summary tables.
+- The cost allocation and margin calculation rules; the churn scoring method.
+- Dashboards, the cost-entry form, and the steward screens.
+- Observability of the automation platform. CEM records that a step ran, whether it completed and how long
+  it took, nothing more.
+
+**What "build" means for this document:** the schema, the partition upkeep helper, and tests that prove the
+rules in sections 5 and 11. Everything in the non-goals list is a later plan of its own.
+
+**Anti-goals (would make it a failure even if it works)**
+
+- A record dropped or hidden because it has no customer match or no SKU mapping.
+- A ticket counted twice because it was migrated, or counted at all while in audit mode.
+- A second copy of the source systems: CEM storing content it only needs to link to.
+- A legacy system's own success measures lost in normalization.
+- Anything that fails silently: a missing partition, a stale summary, a half-built day.
+
+## 3. Constraints
+
+- **Azure Database for PostgreSQL flexible server, version 17 or later**, reached through a web app.
+  - There is no superuser. Extensions must be allow-listed in the server's `azure.extensions` parameter.
+  - The scheduler extension (`pg_cron`) needs `shared_preload_libraries`, which means a restart.
+  - The built-in connection pooler pools per transaction, so the app must set the audit actor per
+    transaction, not per session.
+- Three migrations are in flight for the next year; legacy and new systems must coexist in every table.
+- Eight years of inconsistent SKU history; the same bundle is sold with quantity in different places.
+- Costs are entered by hand through a form for now.
+- The unit of sale and measurement is the endpoint (workstations and servers). It may move to identities,
+  and the health database itself may be replaced.
+- **Everything is retained.** Backfill is 18 months for active customers and 12 months for former customers
+  whose product ended in 2026. Nothing is dropped after that.
+
+## 4. Approaches
+
+Three were considered.
+
+1. **Layered plain Postgres — chosen.** `landing` holds source records as received, stored as changes.
+   `core` holds the normalized tables. `summary` holds daily rollups. `fin` holds money.
+   Built-in yearly partitioning; two small contrib extensions.
+2. **Same layers, extension-heavy.** A time-series extension for rollups, a graph extension for hierarchy
+   and identity, vectors for fuzzy matching. More capability, more operational burden.
+3. **Full daily snapshots with views on top.** Simplest to load, but storage grows fast, history is only
+   daily, and every report pays the normalizing cost at read time.
+
+### 4.1 Extensions and layering, revisited against the final scope and challenged twice
+
+| Choice | Verdict | Reasoning |
+|---|---|---|
+| Layering | Holds | Every later need landed in an existing layer: telemetry in the measures table, the journey as one event table, risk as a summary, deals beside sold lines. `fin` is a separate schema so infrastructure can restrict money in one step |
+| Time-series extension (TimescaleDB) | No, with a trigger | Both reviewers agreed. On Azure it is the open-source edition, without compression or continuous rollups. With "retain everything", the tables to watch are `alert_step` and `alert`. Reconsider, or aggregate steps at load time, if alert steps reach several million a day. At the owner's volume (2 million alerts a year) they are far below that |
+| Graph extension (Apache AGE) | No | Transitive identity discovery was added in this revision and is the most graph-like need. It runs on built-in recursive queries because groups are small (a handful of identities per customer), and an identity with more than 25 edges is skipped as a hub. The hierarchy is capped at 10 levels |
+| Vectors (pgvector) | No | Embeddings are useful on text content, which CEM does not store. Name matching uses trigram similarity |
+| Warehouse for BI | Not now | BI reads `summary` tables, ideally on a read replica. Per-job and per-rule automation history is kept in a summary table |
+| Partitioning | Five tables, yearly, no default partitions | `alert`, `alert_step`, `measure_daily`, `journey_event`, `landing.source_record`. A row with no partition is refused, loudly. Summary tables are not partitioned. Yearly, because 2 million alerts a year does not need finer pieces and a year needs few partitions and few locks. BRIN time indexes keep a day's rollup from scanning a whole year |
+| Partition upkeep | `pg_cron` calling the schema's own helper daily, one statement per table | The helper raises if any year fails, so the scheduler records a failed run. A view shows how many contiguous years exist from the current year, so a hole is visible |
+| Snapshots versus deltas | Both, by data kind | Records are stored as changes and their history is kept permanently. Measured values get a daily snapshot. High-volume streams skip the landing layer |
+| Extensions used | `pg_trgm`, `btree_gist` | Standard contrib modules, offered on Azure |
+
+## 5. Design decisions
+
+### 5.1 Decided by the owner
+
+**Volume, curation and load order**
+
+- Alert volume is about 2 million a year, about 5,500 a day. Steps per alert are not known yet. Ten is assumed,
+  which is 20 million step rows a year.
+- The owner curates identity links, SKU mappings, product mappings and code mappings.
+- Load order: Salesforce first, then ServiceNow together with the old automation platform.
+
+**Identity and hierarchy**
+
+- CEM owns a neutral customer record; every source ID, Salesforce included, attaches to it.
+- The hierarchy follows Salesforce. A steward can override a customer's parent; the override is recorded.
+- Sources reference each other unevenly (A and B may share an ID; D may need A to reach C). CEM must follow
+  those references transitively to discover matches, and allow manual matching.
+- Shared tenants need to be flexible. By default a shared identity is linked to the family's common ancestor.
+  Where the source names the account (a site or a sub-tenant), each one is loaded as its own source identity
+  (`entity_kind` `site` or `tenant`, `source_parent_key` set) and linked to its own customer. Where the source
+  cannot tell the accounts apart, a steward splits the identity across customers by shares in
+  `core.identity_allocation`. All three keep "one customer per identity at a time".
+
+**Deals, contracts and offboarding**
+
+- Every opportunity has product lines, each with a SKU and a product start and end date.
+- A contract may sit on a child and cover the parent, on the parent and cover the child, or each may have
+  its own. Reporting shows one view for the family, with each account separate beneath it.
+- Past the product end date with the renewal closed lost: the customer shall be offboarded. Past the end
+  date with the renewal still in progress: out of compliance with their terms.
+- The source generates the renewal opportunity automatically and it points at the deal it renews. Add-ons
+  (`expansion`) and amendments attach to the deal they extend, and their lines count toward that deal's term.
+- Catalog is product family (the business unit) → offering → SKU. An opportunity may list the bundle SKU
+  and the offerings inside it, with the quantity on the bundle, on each offering, or both.
+- Revenue split across a bundle is not needed. The breakdown exists to separate offerings for operational
+  and customer success metrics.
+- The unit is the endpoint (workstations and servers).
+
+**Tickets and automation**
+
+- Alerts become tickets. Many alerts can fold into one ticket. Tickets can be parents of other tickets, and
+  children can be of a different class.
+- Each ticketing system has its own service targets; the measurements are the same.
+- The new ticketing system has an audit mode. Audit-mode tickets are captured separately for visibility
+  only; service targets and customer interaction count only after audit mode is done.
+- Automation path: enrichment jobs → possibly routed straight to the customer → evaluated against
+  threshold, pattern and exclusion rules, global or per customer. A step succeeds when its job completes.
+
+**Data kept**
+
+- Metadata only for tickets, alerts and health findings, with a link back to the source.
+- Our own staff's names, usernames and emails are stored. Customers' are not.
+- Everything is stored in UTC and checked to be UTC. A day in any rollup or term check is a UTC day.
+  Each user's local-time view is a personal setting held in the web app's own database, which also holds
+  saved views, tokens and user accounts. None of that lives in CEM.
+- Bundle quantities: the bundle line and the offering lines of one deal are expected to match. A quantity
+  only on the bundle applies to each offering in it (10,000 on the bundle and 0 on the lines means 10,000
+  of each offering). If both carry a quantity and they differ (10,000 against 1,000), it is likely a typo.
+  A quantity of 1 is not a typo: someone might put 1 instead of a discount. A 1 (or -1) on one side against
+  more than 1 in absolute value on the other means "not stated". The other side counts and nothing is flagged.
+- An audit-mode ticket is a shadow copy. It is stored and flagged, listed in its own view, and left out of
+  every count and service-target result. The legacy ticket keeps counting until the flag is cleared; then
+  the new ticket takes over.
+- Cut-over is a configuration, and it is phased by customer. While a system is in audit mode its records are
+  shadows. Once a cut-over is set, the new system holds only the net-new records and the old system stops:
+  the new system's records dated before the cut-over are shadows, and the old system's records from the
+  cut-over on are not counted. A customer that has not cut over yet stays on the old system, and the new
+  system's records for it are shadows until a row exists for it or for everyone.
+- Backfill 18 months for active customers, 12 months for former customers whose product ended in 2026;
+  retain everything going forward.
+
+**Feeds**
+
+- CEM tracks every feed's expected cadence, last success and health, and lists late feeds.
+
+**Money and scope**
+
+- Operational (people) cost is the margin focus; license and infrastructure are cost of goods. Costs are
+  entered by form.
+- Table restrictions are handled by infrastructure, outside this scope.
+- Leads and marketing are future state. Product telemetry and churn risk follow the same philosophy.
+
+### 5.2 Calls made on your behalf — check these
+
+**How your three rulings were applied (revision 4)**
+
+1. **A mismatched deal is counted provisionally at the larger figure and put on the review list.** You
+   ruled that the quantities must match; the database still needs a number while the typo stands. The
+   larger is used so that a typo never raises a false overage with sales. The deal leaves the list when
+   Salesforce is corrected or a steward records which side is right (bundle, lines, or both added).
+   Since revision 7 a 1 against a larger quantity is read as "not stated" (see 5.1) and is not listed; both
+   sides must be above 1 in absolute value and differ. Since
+   revision 6 the comparison is made on every start date of the deal, using the lines in force that day,
+   so a ramp (bundle 100 all year, offering lines 40 then 60) is caught. Two other cases are also counted
+   provisionally and listed: several bundle SKUs of one deal that map the same offering (their quantities
+   are added), and lines of one offering in units that cannot be converted. A steward can end any of these
+   by choosing a mode, including `fixed`, which states the number outright. Only won deals are listed. Quantities
+   from different deals are added for the days each is in force, so a negative amendment nets off and a
+   mid-term add-on counts from its own start date.
+2. **UTC is enforced, not only assumed.** Every table refuses a write from a database session that is not
+   set to UTC (or one of its aliases such as GMT, with an offset of zero right now) and to an ISO date
+   style, so a timestamp sent without an offset cannot be read as local time. The guard fires on insert,
+   update and delete, and sits on every partition as well as every table. Every day calculation
+   names UTC explicitly, so reads are right in any session. The `reporting_time_zone` setting and the
+   settings table are removed. Loaders must still convert a source's local timestamps before sending
+   them; the database cannot tell a wrong instant from a right one.
+3. **Audit mode is unchanged** from revision 3 and now sits under 5.1.
+
+**Identity**
+
+4. **Links are dated and never repointed.** A wrong match is ended and replaced. The database refuses two
+   customers for one identity at the same moment, across all history. Since revision 6 a link also cannot
+   be deleted, and once ended its end cannot move. Its start can be corrected only while the link is a proposal
+   (including in the update that confirms it); once confirmed it is frozen. History cannot be rewritten.
+5. **Reports use an identity's current customer, or its last one if the link was ended.** Offboarding ends
+   links, and that must neither hide a still-live identity nor move the customer's past activity into the
+   "unmatched" bucket.
+6. **Discovery proposes; a person confirms.** For each group of connected identities it proposes "link to
+   the one customer already in the group", "create a customer for this group", or flags a conflict when the
+   group already contains two customers. If all the customers are in one account family it says so
+   (`conflict_same_family`) and suggests the family's top customer. Group membership uses each identity's
+   last customer, so an offboarded customer's identities are not proposed as a new customer.
+7. **Same ID in two systems counts as a match only where a rule says those two systems share IDs.** A short
+   numeric ID that happens to exist in two unrelated systems must not link them. Keys match
+   case-insensitively, except on a rule marked as carrying Salesforce IDs: those match in the 18-character
+   form, case-sensitively, so two 15-character IDs that differ only by case stay apart.
+8. **An identity belongs to one customer at a time.** A tenant shared by a parent and its children is
+   linked to their common ancestor by default. Where activity must be split, allocation shares do it (see
+   5.1), and the link itself still names one customer.
+9. **Merging duplicates goes through one procedure.** It moves current links and children to the survivor
+   and handles the case where the survivor sits anywhere under the duplicate. The lift it makes is marked
+   as a merge override and gives way the next time Salesforce changes the parent; a steward's own override
+   stays until a steward removes it. Everything else that still names the
+   duplicate (ended links, costs, service targets, past summaries) resolves to the survivor when read.
+10. **Salesforce IDs are stored in 18-character form.** A 15-character ID typed into a lookup is converted.
+    A Salesforce ID matches case-sensitively in the lookup; IDs in other systems match case-insensitively.
+
+**Deals and offboarding**
+
+11. **Only closed-won deals count as sold.** A line counts on a day when that day falls between its product
+    start and end dates, inclusive.
+12. **Contract status is worked out per contract, then per account family.** A contract is a won deal that
+    is not attached to another deal. Its term comes only from product lines (mapped, not ignored, positive
+    quantity, won deal) on the deal and on the add-ons and amendments attached to it; a line with no end date
+    runs until further notice, so the contract is in term. The renewal that points at the contract decides:
+    open means out of compliance, closed lost means offboard due, an unmapped stage means needs stage mapping,
+    won means renewed. A contract with no linked renewal falls back to the family's latest renewal closed or
+    created after its end. A family is in term if any contract is, otherwise the worst state of its
+    contracts counts, in the order needs stage mapping, out of compliance, offboard due, lapsed.
+    `lifecycle_status` on the customer is still set by a person or a loader rule; a view lists families that
+    are due for offboarding but not yet marked.
+13. **A line whose SKU has no mapping in force on its date uses the mapping of the SKU that replaced it,
+    and so on down the chain** (up to 10 steps); the first SKU with a mapping in force wins. A SKU is on the
+    unmapped list when nothing on its chain is mapped, or when it is sold on a line in force today with no
+    mapping in force today.
+14. **Unmatched identities, unmapped SKUs and unmapped product text are work queues.** Unmapped quantity is
+    shown as its own line, never as zero.
+15. **No overage is claimed unless both sold and observed exist in the same unit**, directly or through a
+    stated conversion. Workstation and server convert to endpoint one for one. Lines of one deal are
+    converted to the offering's default unit before they are added; where no conversion exists the units
+    stay apart and the deal is listed. Unmapped quantity adds all lines, bundle or not.
+16. **Overage is judged on the whole family**; each account's own figures are kept beneath it.
+
+**Tickets and automation**
+
+17. **Both values are kept** for status, severity, priority and class: the source's own, verbatim, and a
+    normalized one from a per-system mapping table.
+18. **Product text on a ticket maps to an offering through a curated table.**
+19. **Tickets are not partitioned;** alerts, alert steps, measures, journey events and landing records are, by year.
+20. **Dirty source data is loaded and flagged, not rejected.**
+21. **Service targets can be keyed on priority, severity, class or customer**, with an explicit precedence.
+    CEM evaluates wall-clock targets. For business-hours targets it records the source's own verdict,
+    because CEM holds no business calendars.
+22. **A migrated ticket is counted once, as its newest live row.** It keeps the earliest open time and the
+    total effort of the whole chain, however many hops. A hop that is deleted, in audit mode or excluded by a
+    cut-over does not make an earlier hop count again: a ticket counts only if no later hop of its chain is
+    live. Each ticket stores the root and depth of its chain, kept by a trigger, so the view needs no
+    recursion. A child filed under any hop of a chain follows the chain's live row. An alert linked to a
+    ticket follows its chain too (`effective_ticket_id`). Service-target results of the counted
+    tickets are in `core.v_ticket_sla_effective`.
+23. **An alert may link to a ticket for any decided outcome**, because platforms open and auto-close
+    tickets for audit.
+24. **An alert's received time is part of its identity.** Every loader event for an alert must carry it.
+
+**Money, time and history**
+
+25. **Entered cost is the authoritative total. Labor rates are only a key for spreading it** across
+    customers by effort.
+26. **Cost entries are immutable.** A correction is a new row that supersedes the old one. The form
+    supplies a submission ID, so a double submit is refused. A cost can be marked superseded only by
+    inserting its superseding row, and the cost table and both audit logs refuse TRUNCATE.
+27. **Open backlog and risk scores are snapshots** and are never restated.
+28. **Changes that affect past rollups queue a rebuild**: a link change, an allocation change, a hierarchy
+    change or merge, a ticket changing in a way that rewrites past days (migration link, audit mode, deleted
+    in the source, customer, parent, open time, status), a change to a deal, a sold line, a SKU, a unit
+    conversion, a measure definition, a SKU mapping, a deal decision or a cut-over row. A trigger fires only
+    when a column that matters changes, and one transaction queues the same identity or scope once. A ticket
+    rebuild starts from the earliest open time in the whole migration chain, and is not queued again while
+    an unprocessed row already starts on or before that day. The job reads `summary.v_rebuild_pending`,
+    which has one row per scope and target.
+29. **High-volume streams (alerts, steps, journey events, measures) skip the landing layer.** Landing keeps
+    the change history of record-type entities.
+
+**Calls made in revision 7 that you did not state**
+
+30. **Partitions are yearly.** At 2 million alerts a year a month is too fine: it means twelve partitions a
+    year per table and many more locks for no gain. A year needs one. The schema creates 2025 through the
+    current UTC year plus 2, and a daily job keeps adding years. Nothing is ever dropped.
+31. **An identity with more than 25 edges is a hub.** Discovery ignores a hub's edges and
+    `core.v_identity_hub` lists it for a steward, who links it by hand. One account that thousands of tenants
+    point at would otherwise pull all of them into one group. I picked 25 because a customer rarely has more
+    than a few dozen records across all systems. Discovery also stops after 20 passes, so a chain of more than
+    20 links is split.
+32. **Allocation shares may add up to less than 1.** The database refuses a total above 1 (checked at commit,
+    on every day a share starts). A total below 1 is allowed: the rest stays with the linked customer in
+    the allocated views, and `core.v_allocation_issue` lists the identity so a steward can confirm it.
+33. **A won add-on or amendment with no parent deal counts as a contract of its own.** It is not dropped. It
+    is listed in `core.v_deal_unattached` until a steward attaches it. A lost one is neither counted nor listed.
+34. **Details of the cut-over rule.** A row that names a customer covers that customer's whole account
+    family, so a row on a child also covers the parent and the siblings. It wins over the row for everyone.
+    If two rows cover one identity, the lower row number wins. A change to a row queues a rebuild from the
+    first day that has a built summary when a row is added, removed or re-pointed, and from the earlier of
+    the old and new date when only the date moved. A measure has no effective view, so the summary job must
+    apply the table to `core.measure_daily`. Health findings have no rollup, so nothing is queued for them.
+35. **The fallback renewal compares against the day CEM first stored the deal.** That is not the day it was
+    created in Salesforce. For a deal loaded long after it was signed, almost any renewal of the family
+    counts as "created after" the end date. A link in `renews_deal_id` avoids the guess. A renewal that is
+    linked to another contract can also serve as the fallback for one with no link.
+36. **The rollup job claims queue rows before it rebuilds.** It sets `processed_at` on the rows it read, so a
+    change that arrives while it works queues a new row. That is what lets the ticket trigger skip a change
+    when an unprocessed row already covers its day, without losing one.
+
+## 6. Assumptions and open questions
+
+**Assumed (stated because no numbers were given)**
+
+| Assumption | Used for |
+|---|---|
+| Thousands of customers | Hierarchy, discovery and contract-status queries are small |
+| Tickets: up to low tens of millions over the system's life | Unpartitioned ticket table |
+| Alerts: about 2 million a year (about 5,500 a day), the owner's figure. Steps per alert are unknown; 10 is assumed, which is 20 million step rows a year | Yearly partitions, few indexes. Sizing is in section 11.3 |
+| Refresh hourly, not real time | Summary tables rebuilt by job |
+| One reporting currency, some lines in others | Currency on every money row plus an exchange-rate table |
+| Infrastructure grants the app and loaders the table rights they need | Nothing in the schema runs with elevated rights |
+
+**Open questions (the builder cannot settle these)**
+
+The owner has answered the questions on alert volume, shared tenants, a bundle line of 1, the renewal link,
+cut-over, who curates and load order. Those answers are in 5.1. Four are still open.
+
+1. **Which pairs of systems share customer IDs?** The owner will provide this later. The shared-key rules ship
+   empty, and these rules drive discovery.
+2. **Churn scoring.** The owner will define the method later. It stays in the later plans, and the risk tables
+   stay as placeholders.
+3. **Azure tier.** Not yet decided. The built-in pooler is not offered on the Burstable tier. Sign-in with
+   the app's managed identity through the pooler should be tested on your server; I could not confirm it
+   from documentation.
+4. **Past quantities and rollups follow an identity's latest customer, not the customer it belonged to on
+   that day.** That is right when a wrong match is corrected, but a divestiture would also move all past
+   history to the new owner. Should the two cases be told apart?
+
+## 7. Decision log
+
+| Decision | Choice | Why |
+|---|---|---|
+| Primary keys | `bigint` identity everywhere; partitioned tables use (id, partition key) | Internal hub, IDs generated in the database |
+| Public IDs | `customer.public_id` uuid only | The CEM customer ID is the one ID people quote outside the database |
+| Money | `numeric` + `char(3)` currency on the same row; all in `fin` | No floats; a figure is meaningless without its currency |
+| Timestamps | `timestamptz`, stored UTC | Sources are in mixed zones |
+| Calendar values | `date` for product terms, cost periods, snapshot days, validity. "Today" is the UTC day | These are days, not instants |
+| Future local events | N/A | CEM records what happened; it schedules nothing |
+| Enumerations | `text` + `CHECK` for fixed sets; lookup tables for normalized vocabularies, units, journey types, cost categories | Lookups carry attributes (open, live, won, rank) and are extended by rows. "Open" is read from the lookup, never hard-coded |
+| Multi-tenancy | N/A | Single internal organization |
+| Tenant enforcement | N/A | Access control is infrastructure's, outside this scope |
+| Uniqueness | (source system, source key) on every sourced table; case-insensitive lookup index on identity keys | Makes every load idempotent and any-ID lookup fast |
+| Deletion | No deletes of sourced data; a vanished record gets `source_deleted_at` and stops counting | Offboarding checks need to see what a source used to hold |
+| History / audit | `landing.source_record` keeps every changed version of record-type entities; `core.audit_log` and `fin.audit_log` record human-curated tables; identity links are dated | What the source said, and what a person decided, are separate histories |
+| Concurrency | `version` on `customer` for steward edits; loaders upsert by natural key | Only curated rows are user-edited |
+| Derived values | Normalized codes derived at load from `code_map`; summaries rebuilt per day with a completion marker; a rebuild queue filled by triggers, claimed by the job and read through a coalescing view; a ticket's migration chain stored on the ticket by trigger | Reconciliation in section 11 |
+| Idempotency | Natural-key unique constraints; landing writes only when the payload hash changes; `submission_id` on cost entries | Retries, re-pulls and double submits cannot duplicate |
+| Audit columns | `updated_at` by trigger, moved only by a real change (and not by "seen again") | A re-pull of unchanged rows must not look like a change |
+| Partitioning | Yearly range on five tables; no default partitions; nothing dropped | High volume; a missing partition fails loudly. Yearly because the volume is about 2 million alerts a year |
+| JSONB | `source_metrics`, `attributes`, landing `payload`, risk `drivers` | Schemaless and rarely filtered. Anything filtered on is a column |
+| PII / secrets | No customer content or customer personal data. Staff names, usernames and emails on `assignee`. Money in `fin` | Owner's decision |
+
+## 8. Entity diagram
+
+```mermaid
+erDiagram
+  source_system ||--o{ source_identity : registers
+  source_system ||--o{ code_map : "translated by"
+  source_system ||--o{ source_cutover : "legacy side of"
+  source_system ||--o{ source_cutover : "successor side of"
+  customer ||--o{ source_cutover : "cut over for"
+  customer ||--o{ customer : "parent of"
+  customer ||--o{ identity_link : "is linked by"
+  source_identity ||--o{ identity_link : "links to"
+  source_identity ||--o{ identity_allocation : "split by"
+  customer ||--o{ identity_allocation : "receives a share"
+  source_identity ||--o{ identity_xref : "references"
+
+  product_family ||--o{ offering : contains
+  offering ||--o{ sku_offering_map : "delivered by"
+  offering ||--o{ product_map : "named as"
+  sku ||--o{ sku_offering_map : "breaks down to"
+  sku ||--o{ sku : "replaced by"
+  source_identity ||--o{ deal : "signed"
+  deal ||--o{ deal : "renewed by"
+  deal ||--o{ deal : "has add-ons"
+  deal ||--o{ sold_line : contains
+  deal ||--o{ deal_offering_override : "steward decision"
+  sku ||--o{ sold_line : "sold as"
+  sold_line ||--o| sold_line_price : "priced (fin)"
+
+  source_identity ||--o{ ticket : raises
+  ticket ||--o{ ticket : "parent of"
+  ticket ||--o| ticket : "migrated from"
+  ticket ||--o{ ticket_sla_result : "judged by"
+  sla_policy ||--o{ ticket_sla_result : applies
+  team ||--o{ assignee : has
+  assignee ||--o{ ticket : "assigned to"
+
+  source_identity ||--o{ alert : receives
+  ticket ||--o{ alert : "folds in"
+  alert ||--o{ alert_step : "passes through"
+  automation_job ||--o{ alert_step : runs
+  automation_rule ||--o{ alert_step : evaluates
+  automation_rule ||--o{ alert : decides
+
+  measure_definition ||--o{ measure_daily : defines
+  source_identity ||--o{ measure_daily : "measured for"
+  source_identity ||--o{ health_finding : has
+  ticket ||--o{ health_finding : handles
+
+  source_identity ||--o{ journey_event : experiences
+  customer ||--o{ customer_risk_daily : "scored in"
+  risk_model ||--o{ customer_risk_daily : produces
+  customer ||--o{ customer_offering_daily : "sold vs observed"
+  source_identity ||--o{ ticket_daily : "rolled up in"
+  source_identity ||--o{ alert_daily : "rolled up in"
+
+  cost_category ||--o{ cost_entry : classifies
+  customer ||--o{ cost_entry : "cost scoped to"
+  team ||--o{ labor_rate : "costs per hour"
+```
+
+## 9. Schema definitions
+
+The complete, runnable target-state schema is in
+[2026-11-27-cem-schema-draft.sql](2026-11-27-cem-schema-draft.sql): 4 schemas, 60 tables (5 partitioned,
+with 20 yearly partitions at creation), 45 views, and 27 functions (the trigger functions included) for
+lookup, sold quantity on a date, merge, yearly partition upkeep, statistics on partitioned tables, the
+cut-over windows, ticket chains and Salesforce ID conversion. The counts were read from a database built from
+the file.
+
+| Layer | Tables |
+|---|---|
+| `landing` | `feed`, `load_batch`, `source_cursor`, `source_record_current`, `source_record`, `rejected_row` |
+| `core` — sources, normalization | `source_system`, `source_cutover`, `shared_key_rule`, `norm_status`, `norm_identity_status`, `norm_deal_stage`, `norm_severity`, `norm_priority`, `norm_class`, `code_map`, `audit_log` |
+| `core` — identity | `customer`, `source_identity`, `identity_xref`, `identity_link`, `identity_allocation` |
+| `core` — people | `team`, `assignee` |
+| `core` — catalog | `unit`, `unit_conversion`, `product_family`, `offering`, `sku`, `sku_offering_map`, `product_map` |
+| `core` — deals | `deal`, `sold_line`, `deal_offering_override` |
+| `core` — tickets | `ticket`, `sla_policy`, `ticket_sla_result` |
+| `core` — automation | `automation_job`, `automation_rule`, `alert`, `alert_step` |
+| `core` — health and telemetry | `measure_definition`, `measure_daily`, `health_finding` |
+| `core` — journey and risk | `journey_event_type`, `journey_event`, `risk_model` |
+| `fin` | `sold_line_price`, `fx_rate`, `cost_category`, `labor_rate`, `cost_entry`, `audit_log` |
+| `summary` | `ticket_daily`, `alert_daily`, `alert_step_daily`, `customer_offering_daily`, `customer_risk_daily`, `day_state`, `rebuild_queue` |
+
+**The views and functions that answer the headline questions**
+
+| Question | Object |
+|---|---|
+| Find a customer by any ID | `core.lookup_by_any_id(text)` |
+| Which records belong together | `core.v_identity_component`, `core.v_link_suggestion`. Identities with more than 25 edges are left out and listed in `core.v_identity_hub` |
+| What is not matched or mapped yet | `core.v_unmatched_identity`, `core.v_unmapped_sku`, `core.v_unmapped_product`, `core.v_deal_review` (reasons: `bundle_and_lines_differ`, `several_bundles_cover_offering`, `unit_disagreement`, `no_mapping_in_force`, `no_start_date`) |
+| What did each account hold on a date | `core.sold_quantity_as_of(date)`, which uses `core.sold_line_offering_as_of(date)` |
+| How does each deal break down | `core.v_deal_offering` (with the three review flags); lines broken down by offering in `core.v_sold_line_offering` |
+| Who is in term, out of compliance, needs a stage mapped, due for offboarding, renewed | `core.v_contract` (per contract), `core.v_family_contract_status` (per family), `core.v_offboarding_due`. Add-ons with no parent deal: `core.v_deal_unattached` |
+| Is an offboarded customer still live anywhere | `core.v_offboarding_gap`, `core.v_offboarding_suspect` |
+| Which tickets count | `core.v_ticket_effective` (service-target results of those tickets in `core.v_ticket_sla_effective`); audit mode and cut-over shadows in `core.v_ticket_audit_mode`; every ticket with a live flag in `core.v_ticket_live` |
+| Which alerts and findings count after a cut-over | `core.v_alert_effective` (with the effective ticket of the linked ticket's chain), `core.v_health_finding_effective`; records still written to the old system after cut-over in `core.v_after_cutover_record`. The windows come from `core.cutover_window(entity)`, shown for reading in `core.v_cutover_window` |
+| How is a shared identity split | `core.identity_allocation`; totals split by share in `summary.v_ticket_daily_allocated` and `summary.v_alert_daily_allocated`; problems in `core.v_allocation_issue` |
+| What work waits for the rollup job | `summary.v_rebuild_pending` |
+| Which SKU a line really maps through | `core.v_sku_chain` (each SKU with the SKUs that replaced it), used by `core.v_sold_line_offering` |
+| Who is over their purchased quantity | `summary.v_current_overage` |
+| Which feeds are late or unhealthy | `landing.v_late_feed`, `landing.v_feed_health` (run history by day in `landing.v_feed_run_daily`) |
+| Is anything stale or missing | `summary.v_missing_day`, `core.v_partition_horizon` (contiguous years of partitions ahead), `core.v_alert_missing_ticket`, `core.v_ticket_quality_issue` |
+
+**How a new source system is added**
+
+1. Insert a `source_system` row (and set the old system's successor if it replaces one).
+2. Insert `code_map` rows translating its statuses, severities, priorities and classes.
+3. Insert `shared_key_rule` rows if it uses another system's customer IDs (mark `key_is_salesforce_id` if they are Salesforce IDs).
+4. Insert `sla_policy` rows for its service targets, and `measure_definition` rows if it produces measures.
+5. Insert a `feed` row for each entity it will load, with its expected interval and when it counts as late.
+6. Write its loader to land records, record any references to other systems' IDs in `identity_xref`, and
+   upsert into the existing `core` tables.
+7. When customers move from the old system to the new one, insert `source_cutover` rows: one per customer
+   (it covers the customer's whole family), or one for everyone. Until a customer has a row, the new
+   system's records for it are shadows.
+
+No new tables are needed unless the source brings a new *kind* of thing.
+
+## 10. Index ↔ query map
+
+| Query | Served by |
+|---|---|
+| Look up any source ID (Salesforce IDs case-sensitive in 18-character form, others case-insensitive) | `source_identity_key_idx (lower(source_key))`, then an exact check for Salesforce. 13 ms against 5,000 customers and 20,000 identities |
+| Open queue rows of the same identity or scope in this transaction (rebuild dedupe) | `rebuild_queue_identity_idx`, `rebuild_queue_open_idx` |
+| An unprocessed ticket-day row that already covers a day (the ticket trigger's probe) | `rebuild_queue_ticket_day_idx` |
+| All identities for a customer | `identity_link_customer_idx` |
+| Current or last customer for an identity | `identity_link_identity_idx`; the exclusion constraint's index |
+| Follow references between identities | `identity_xref_ref_idx`; the unique key on `identity_xref` |
+| References waiting for their target record | `identity_xref_unresolved_idx` |
+| Suggest matches by similar name | `source_identity_name_trgm_idx`, `customer_name_trgm_idx` |
+| Steward queue of proposed links, best first | `identity_link_queue_idx` |
+| Children of a customer; hierarchy walk | `customer_parent_idx` |
+| Offboarded customers | `customer_lifecycle_idx` |
+| A customer's deals | `deal_identity_idx (source_identity_id, close_date)` |
+| The renewal of a deal; the add-ons attached to a deal | `deal_renews_idx`; `deal_parent_idx` |
+| The shares of one identity; the identities allocated to a customer | `identity_allocation_identity_idx`; `identity_allocation_customer_idx` |
+| Cut-over rows of a customer or system pair | `source_cutover_customer_idx`, `source_cutover_successor_idx`; the unique key leads with the legacy system |
+| Lines of a deal | `sold_line_deal_idx` |
+| Lines in force on a date | `sold_line_term_idx (end_date, start_date)` |
+| Lines sold under a SKU | `sold_line_sku_idx` |
+| Mapping in force for a SKU on a date | `sku_offering_map` exclusion index (leads with `sku_id`) |
+| Unmapped product text | `product_map_unmapped_idx` |
+| A customer's tickets, newest first (paged) | `ticket_identity_opened_idx (source_identity_id, opened_at DESC, ticket_id DESC)`, on `core.ticket` |
+| Open tickets by severity | `ticket_status_idx (norm_status, norm_severity, opened_at)` |
+| Find a ticket by the number people quote | `ticket_number_idx (lower(source_number))` |
+| Children of a ticket | `ticket_parent_idx` |
+| Successor of a legacy ticket | `ticket_migrated_from_uq` |
+| Later hops of a migration chain, found by its root (the root itself by primary key) | `ticket_chain_idx` (only rows with depth above 0, about one ticket in ten) |
+| Audit-mode tickets | `ticket_audit_mode_idx` |
+| Daily rollup: opened / resolved / changed in a day | `ticket_opened_idx`, `ticket_resolved_idx`, `ticket_updated_idx` |
+| Daily rollup of alerts, steps, journey events and landing records: one day of a year-sized partition | `alert_received_brin`, `alert_step_received_brin`, `journey_event_occurred_brin`, `source_record_received_brin` (BRIN indexes on the time column) |
+| Workload by assignee, team, offering | `ticket_assignee_idx`, `ticket_team_idx`, `ticket_offering_idx` |
+| Service-target results per policy | `ticket_sla_result_policy_idx` |
+| A customer's alerts in a period | `alert_identity_idx` |
+| Alerts folded into a ticket | `alert_ticket_idx` |
+| Which rules decide the most alerts | `alert_rule_idx` |
+| Alerts still undecided | `alert_pending_idx` |
+| Alerts handed to a person with no ticket yet | `alert_no_ticket_idx` |
+| Steps of one alert | `alert_step` unique key `(alert_id, alert_received_at, step_seq)` |
+| Job reliability, rule match rates over time | `alert_step_daily_job_idx`, `alert_step_daily_rule_idx` |
+| A customer's measure history | `measure_daily` unique key (leads with `source_identity_id, measure_id`) |
+| One measure across all customers for a day | `measure_daily_measure_idx` |
+| Open health findings by severity | `health_finding_status_idx` |
+| Findings with no ticket; findings for a ticket | `health_finding_ticket_idx` |
+| A customer's journey timeline | `journey_event_identity_idx` |
+| Riskiest customers today; one customer's risk trend | `customer_risk_daily_rank_idx`, `customer_risk_daily_customer_idx` |
+| Current overages for sales | `customer_offering_daily_overage_idx` + `day_state` |
+| A customer's ticket and alert totals over time | `ticket_daily_identity_idx`, `alert_daily_identity_idx` |
+| Command-center totals for a date range | Unique keys of `ticket_daily` and `alert_daily` (lead with `activity_date`) |
+| Costs for a period, by customer, team, category | `cost_entry_period_idx`, `cost_entry_customer_idx`, `cost_entry_team_idx`, `cost_entry_category_idx` |
+| Has this source record changed | `landing.source_record_current` primary key (one probe) |
+| Version history of a source record | `source_record_key_idx` |
+| Loader rejects awaiting attention | `rejected_row_open_idx` |
+| Last success of a feed (feed health) | `load_batch_success_idx` |
+| Rebuild work waiting | `rebuild_queue_open_idx` |
+| Who changed this mapping or link | `audit_log_row_idx` |
+
+Two notes for whoever writes the queries:
+
+- `core.v_ticket_effective` reads the stored chain, so a filter on `source_identity_id` goes through
+  `ticket_identity_opened_idx`: one customer's tickets with `LIMIT 50` took about 2 ms over 2 million tickets.
+  The whole view, with the chain columns, took about 2.0 to 2.1 s (13.1). A query on a partitioned table
+  must carry a time range, so the planner reads one partition, not all of them.
+- `core.alert_step` has no per-job or per-rule index on purpose. It is the highest-volume table; those
+  questions are answered from `summary.alert_step_daily`.
+
+## 11. Rules the database cannot enforce
+
+| Rule | Enforced by |
+|---|---|
+| Normalized codes on a row match the current `code_map` | Loader at write time; a re-derive job after any `code_map` change |
+| An alert is unique per (system, key) across years | The database enforces (system, key, received time). Loaders must carry the original received time on every event |
+| Loaders do not overwrite steward-owned columns | Loader upserts must leave out `sku.is_ignored`, `sku.replaced_by_sku_id`, `assignee.team_id`, and the override columns on `customer`. `customer.parent_override_origin` is set by a trigger and is not written by loaders |
+| Loaders propose links; people confirm them | Loader convention: insert links as `proposed`, except where a shared-key rule makes the match certain |
+| Unchanged rows are not rewritten | Loader upserts use `ON CONFLICT … DO UPDATE … WHERE` the incoming row differs. The trigger only protects `updated_at`; the write itself still costs |
+| A row for a year with no partition is recorded, not lost | Loaders check the partition range (or use a savepoint per row) and write misfits to `landing.rejected_row`. One bad timestamp otherwise fails the whole batch |
+| Summary rows equal what `core` would produce | The job rebuilds a day in one transaction and marks it complete in `day_state`. `summary.v_missing_day` lists days never completed; a missing day is not a zero day |
+| Queued rebuilds are processed | The rollup job reads `summary.v_rebuild_pending` and drains `summary.rebuild_queue`. It sets `processed_at` on the rows it read before it rebuilds. A change made while a rebuild is running is queued as its own row. Within a transaction the same identity or scope is queued once, and a ticket change is skipped only while an unprocessed row already starts on or before its day |
+| The audit logs keep every row | Only TRUNCATE is refused. Rows can still be deleted or changed by a role that owns the tables, so infrastructure should withhold update and delete rights on both audit logs |
+| A `merge` parent override gives way to Salesforce | The hierarchy trigger drops it when `source_parent_customer_id` changes, except inside `merge_customer()` |
+| Salesforce IDs are recognised in `lookup_by_any_id` | By the source system code `salesforce`. A Salesforce system under another code would be matched case-insensitively |
+| Only won deals from the right Salesforce object are loaded as sold lines | Loader design |
+| Only one measure is the overage basis for an offering on a date | Validity dates on `measure_definition`; the rollup job picks the measure valid that day |
+| Service-target matching resolves merged customers and breaks ties the same way everywhere | The evaluation job: highest precedence, then lowest policy ID |
+| Content and customers' personal data never reach CEM | Each loader strips them before landing; reviewed per source |
+| Hierarchy and merge loops under two simultaneous edits | Triggers cover one editor at a time; steward edits are rare and use the `version` column |
+| Every run of every feed has a `load_batch` row, including a failed one and the streams that skip landing | Loader design. A run with no row is invisible: feed health would call the feed late or never loaded, or miss a failure |
+| Next years' partitions exist | A daily `pg_cron` call to `core.ensure_year_partitions(table, current year, 3)`, one statement per table, as the table owner. It raises on any failure. Alert when `core.v_partition_horizon.below_minimum` is true (fewer than 2 contiguous years ahead) |
+| Every query on a partitioned table carries a time range | App and report convention. Without a range the planner reads every partition |
+| Cut-over rows say what really happened | A steward sets them. The database then applies them to ticket, alert and finding counts. For measures the summary job must read `core.source_cutover` itself, because no view picks the measure in force |
+| Identities that are hubs (more than 25 edges) are linked correctly | Discovery skips them. A steward links them by hand from `core.v_identity_hub` |
+| Allocation shares describe real usage | A steward decides them. The database checks that shares add up to at most 1 and `core.v_allocation_issue` lists shares that do not add up to 1 or that name a customer outside the linked family |
+| The audit actor is the real person | The app sets `cem.actor` per transaction. `db_user` records the database login as a second witness |
+| Access to money is restricted | Infrastructure, outside this scope. If table rights are restricted by role, the audit and cost triggers run as the caller and need insert rights on the audit tables |
+
+### 11.1 Operations: scheduled jobs and connection settings
+
+Scheduled jobs (infrastructure sets them up; the schema supplies what they call):
+
+| Job | When | Notes |
+|---|---|---|
+| `core.ensure_year_partitions(table, current year, 3)` | Once a day, one statement per table (five statements), as the table owner | Each statement is its own transaction, so one table's failure does not hide another's. A failure raises, so `pg_cron` records a failed run |
+| `core.analyze_partitioned_parents()` | Nightly | Autovacuum analyzes partitions but never a partitioned parent, so without this the planner has no statistics for queries through the parent |
+| Summary jobs | As needed, at least hourly | Read `summary.v_rebuild_pending` (one row per scope and target), claim the rows by setting `processed_at` up to the `max_rebuild_id` read, then rebuild. A failed run clears `processed_at` on the rows it claimed. For measures, apply `core.source_cutover` |
+
+Connection settings that infrastructure must apply:
+
+- **Time zone is UTC** in the connection string or on the role. A driver that sends its own time zone has
+  every write refused by the UTC guard. The date style must be ISO.
+- **`plan_cache_mode = force_custom_plan`** for the app and reporting roles. Custom plans let the planner prune
+  partitions and push filters into the views using the actual values.
+- **Every query on a partitioned table carries a time range**, as the app and reports are written.
+
+### 11.2 Kept on purpose
+
+| Item | Why it stays |
+|---|---|
+| The `alert_step` to `alert` foreign key | It measured 6 times the load cost of a table without it. At 20 million steps a year that is immaterial, and the integrity is worth it. Revisit above a few million steps a day |
+| Ticket updates are not HOT | `updated_at` is indexed for the incremental rollups, so an update writes new index entries. Acceptable at this volume |
+| `core.lookup_by_any_id` grows with the number of links | The review measured 28 ms at 30,000 links. On the revision 7 data (44,000 links) one lookup took 21 to 22 ms. The cost follows the links of the customer found |
+| No fillfactor on alert partitions | Revision 6 left 15% free on alert partitions. Disposition updates were measured and are never HOT, so it bought nothing. Removed |
+
+### 11.3 Size projection
+
+From the reviewer's measured bytes per row: an alert takes 331 bytes with its indexes and a step 182 bytes. At
+2 million alerts and 20 million steps a year (10 steps per alert, assumed):
+
+| | Per year | At ten years |
+|---|---|---|
+| `core.alert` (2,000,000 x 331 bytes) | 0.66 GB | 6.6 GB |
+| `core.alert_step` (20,000,000 x 182 bytes) | 3.64 GB | 36.4 GB |
+| Total | about 4.3 GB | about 43 GB |
+
+`landing.source_record` and `core.measure_daily` were not sized. The first depends on payload size and how
+often records change; the second on identities, measures, offerings and days. The step count per alert is
+still a guess.
+
+## 12. Migration plan
+
+None. This is a new database with no existing tables. The schema creates yearly partitions from 2025 (the
+backfill reaches back 18 months before go-live) through the current UTC year plus 2, so the backfill has
+somewhere to land. A daily job keeps adding years.
+
+## 13. Verification
+
+### 13.1 Cold adversarial review, three rounds
+
+Each round used two reviewers given the files and the owner's requirements but none of the design
+reasoning: one for the data model, one for scale, operability and access. Round 1 also had a builder
+read-through.
+
+| Round | Data model | Scale and access |
+|---|---|---|
+| 1 (revision 1) | Blocker, 23 findings | Blocker, 16 findings |
+| 2 (revision 2) | Blocker, 20 findings | Fix first, 17 findings; no architecture change needed |
+| 3 (revision 4) | Blocker, 5 critical, 16 important, 4 minor. Three of the four minor findings were fixed in revision 6; the fourth (alerts following a migrated ticket) in revision 7 | Fix first, 3 critical, 7 important, 5 minor; no architecture change |
+
+**Round 2 findings and what revision 3 did**
+
+| Finding | Resolution in revision 3 |
+|---|---|
+| Bundles nested more than one level were double-counted | The parent-line rule is gone. Quantity is resolved per deal and offering by grouping, which has no levels |
+| One child line zeroed a bundle for its whole term, ignoring dates, status and sign | Quantity is worked out for a given day from the lines in force that day. Amendments and add-ons are separate deals that add or net off |
+| Merging hid a duplicate's ended links from the offboarding check | The last-customer view resolves through merges. Tested with an ended link on a merged customer |
+| Link changes, hierarchy moves and mapping changes did not all queue a rebuild | One queue trigger covers links (both directions), hierarchy moves, ticket supersession, audit-mode changes, SKU mappings and deal decisions. Links can no longer be repointed in place |
+| Two-hop ticket migrations lost the original open time | The chain is walked to its start; earliest open time and total effort are kept |
+| Deleted tickets still counted as open; a new open status was ignored; children of a migrated parent were orphaned | Deleted rows excluded; "open" read from the lookup table; children follow the parent's successor |
+| The review list never drained and the override was too coarse | The override is per deal and offering, and recording which side is right clears the entry (revision 4 dropped the "confirm the default" mode: a mismatch is an error, not a default) |
+| A migrated ticket could be counted on two past days | Supersession queues a rebuild from the legacy open day |
+| Looking up an ID whose link had ended returned no customer | Lookup falls back to the last customer and flags the link as not current |
+| Merge failed when the survivor sat under the duplicate; direct merges were possible | Handled in the procedure; direct merges refused; a merged customer cannot be a parent |
+| Loop guard missing on two self-references | Added to source-system successors and measure supersession |
+| Mapping status could contradict the mapping rows | The status column is gone; "unmapped" is derived from the rows |
+| Double submit of a cost was accepted when the form sent no ID | The ID is required and has no default |
+| The sold-quantity view became quadratic at 500,000 lines on default memory | Rewritten as grouped aggregation. 0.6 s at 500,000 lines with 4 MB work memory |
+| Partition helper failed silently and stalled ingest for 4 s | Raises on any failure; lock timeout cut to 1 s; a horizon view to alert on |
+| Retention could drop months whose rollups were never built | Nothing is dropped any more; the drop helper was removed |
+| An unchanged re-pull still moved `updated_at` on identities | "Seen again" no longer counts as a change. Loader rule added for the write itself; alert partitions leave 15% free space |
+| The loop check ran on every upsert that named the column | It now runs only when the reference changes |
+| The offboarding look-alike view took 10.7 s | Driven from the few offboarded customers into the name index |
+| Ending links moved past activity to "unmatched"; missing days read as zero | Summaries resolve through the last customer; a missing-day view added |
+| "Open" hard-coded in an index and a view | Index covers all statuses; the view reads the lookup |
+| Definer-rights functions could be abused; role gaps | No function runs with elevated rights and the schema defines no roles: access control is infrastructure's |
+| Date handling used the session's zone and treated end dates as exclusive | "Today" is the UTC day (a zone setting in revision 3, removed in revision 4); end dates are inclusive |
+| A deleted identity still counted as live | Excluded |
+| Volume of `alert_daily`, landing versions and daily measures understated | Recorded in open question 1 and section 6. Not changed: with everything retained these need real numbers before choosing a remedy |
+
+**Round 3 findings and what revision 6 did**
+
+| Finding | Resolution in revision 6 |
+|---|---|
+| C1. A migration chain was counted twice when a middle hop was deleted or in audit mode | A ticket counts only if no later hop of its chain is live, through deleted and audit-mode hops, up to 20 hops |
+| C2. Contract status ignored lines with no end date | A line with no end date runs until further notice: the last end date is `infinity` and the family is in term |
+| C3. Two bundle SKUs mapping one offering were added silently | Still added as the provisional count, but listed as `several_bundles_cover_offering`. New override mode `fixed` with a `fixed_quantity` lets a steward state the number |
+| C4. The rebuild queue missed changes that rewrite past rollups | Sold lines, deals, SKUs, unit conversions, measure definitions, more ticket columns and customer merges now queue a rebuild, only when a column that matters changes |
+| C5. A won line with no start date and no deal close date vanished | The start date falls back to the day the line was created, the same date the mapping uses, and the deal is listed as `no_start_date` |
+| I1. An unmapped bundle and an unmapped plain SKU in one deal lost quantity | For unmapped quantity all lines are added, bundle or not |
+| I2. Units that disagree inside a deal were double counted | Lines are converted to the offering's default unit first. Where no conversion exists the units stay apart and the deal is listed as `unit_disagreement` |
+| I3. The bundle and lines check used whole-deal totals | It is made on each start date of the deal, using the lines in force that day |
+| I4. SKU replacement followed one hop and ignored dates | The replacement chain is followed up to 10 steps to the first SKU with a mapping in force on the line's date. The unmapped list also shows SKUs sold today whose mapping has lapsed. New view `core.v_sku_chain` |
+| I5. Fee and other non-product lines extended the contract term | The term comes only from mapped, non-ignored lines of won deals with positive quantity |
+| I6. A stale open renewal outranked the latest lost one; an unknown stage counted as open | Only the latest renewal decides. An unknown stage gives the new status `needs_stage_mapping` |
+| I7. A child's effective parent followed one hop | It resolves to the live row of the parent's whole chain |
+| I8. The rebuild start day used only the immediate legacy ticket | It uses the earliest open time over the whole chain |
+| I9. Merging a grandparent into its grandchild failed | The survivor is lifted when it is any descendant of the duplicate |
+| I10. A merge left a permanent steward override | New column `parent_override_origin`. A merge override is dropped when Salesforce next changes the parent; a steward override stays |
+| I11. Link history could be erased | Delete is refused, the start cannot move, and an end that is set cannot move |
+| I12. Gaps in the UTC guard | The guard covers insert, update and delete, every partition (also those made later) and the check view. GMT-style names are accepted only when the offset is zero now, so Europe/London is refused. An ISO date style is required |
+| I13. Costs could be hidden or wiped | A cost is marked superseded only by inserting its superseding row. TRUNCATE is refused on the cost table and both audit logs |
+| I14. Discovery proposed a new customer for an offboarded customer's identities | Group membership uses each identity's last customer |
+| I15. Case-insensitive matching conflated 15-character Salesforce IDs | New flag `key_is_salesforce_id` on shared-key rules, and the lookup, compare the 18-character form case-sensitively for Salesforce IDs |
+| I16. Past quantities follow an identity's latest customer | Not changed on purpose: a corrected wrong match must move history. Recorded as open question 11 |
+| M1. The review list included deals that were not won | Won deals only |
+| M2. Service-target results of superseded tickets were counted | New view `core.v_ticket_sla_effective` |
+| M3. A shared tenant of parent and child was a plain conflict | Labelled `conflict_same_family`, suggesting the family's top customer |
+
+**Round 3 scale findings and what revision 7 did**
+
+The scale reviewer found 3 critical, 7 important and 5 minor issues and said no architecture change was needed.
+The owner's volume (about 2 million alerts a year, where the review had assumed millions a day) settled several
+of them. The rows below follow the decided changes, in the order they were made.
+
+| Finding | Resolution in revision 7 |
+|---|---|
+| Critical. Monthly partitions at millions of alerts a day exhausted the lock table | At 2 million alerts a year the partitions are yearly, about 20 in all for the five tables. A statement touches few partitions and holds few locks |
+| Critical. The partition helper did too much work and its lock timeout leaked into the caller's transaction | New `core.ensure_year_partitions(table, from year, years)`. It still tries each year on its own and raises at the end. The lock timeout is a function-level setting. The fillfactor parameter is gone, and the helper attaches the UTC guard to each partition it creates |
+| Critical. A day's rollup would scan a whole year of a partition | BRIN indexes on the time column of `alert`, `alert_step`, `journey_event` and `landing.source_record` |
+| Important. Identity discovery was quadratic: one account that thousands of tenants point at made a giant group | Discovery passes the smallest id along edges instead of listing every pair. Identities with more than 25 edges are skipped and listed in `core.v_identity_hub`. With 3,000 tenants pointing at one account, the hub list took 0.3 s, whole discovery over 50,000 identities 0.5 s, and the largest group had 3 identities |
+| Important. A ticket's migration chain was recomputed by recursion on every read | The chain root and depth are stored on the ticket by trigger, and `core.v_ticket_effective` has no recursion. One customer's tickets with `LIMIT 50` take about 2 ms. The full view took 2.0 to 2.1 s, a little over the 2 s target (13.1) |
+| Important. Insert-time loop triggers could never catch anything | Removed from every table. Keys are generated, so no existing row can point at a row being inserted. The update triggers stay, and every self-referencing key now has a CHECK against pointing at itself (two were missing, on `customer`) |
+| Important. The rebuild queue grew one row per migrated ticket and had no way to drain | `processed_at` and its partial index already existed. The ticket trigger now skips a change when an unprocessed row already covers its day (100,000 migrated tickets queued 45 rows). New view `summary.v_rebuild_pending`. The job claims rows before it rebuilds |
+| Important. Partitioned parents had no statistics | New `core.analyze_partitioned_parents()`, scheduled nightly |
+| Important. Connection settings and jobs were not written down | Section 11.1: UTC on the connection or role, `plan_cache_mode = force_custom_plan`, a time range on every query on a partitioned table, and the job list |
+| Important. The size projection and timing claims did not match measurements | Sizing redone from measured bytes per row (11.3). The earlier "effective tickets 1.0 s" was a `count(*)` that skipped the chain join; the measured full view is 2.0 to 2.1 s |
+| Minor. Alert partitions left 15% free for updates that are never HOT | Removed (11.2) |
+| Minor. The `alert_step` foreign key costs 6 times the load time | Kept: immaterial at 20 million steps a year, and the integrity is worth it (11.2) |
+| Minor. Ticket updates are not HOT because `updated_at` is indexed | Kept: acceptable at this volume (11.2) |
+| Minor. `core.lookup_by_any_id` grows with the number of links | Kept: 28 ms at 30,000 links in the review, 21 to 22 ms at 44,000 links here (11.2) |
+| Minor. The alert volume assumption was far above the real one | Replaced with the owner's figure everywhere, including the sizing text |
+
+**Not done:** the third review ran on revision 4. Its fixes (revision 6), the feed registry (revision 5) and
+the scale fixes and owner changes of revision 7 have not themselves been reviewed cold. Revisions 5, 6 and 7
+were verified only by the tests below, which I wrote. The earlier rounds each found real defects in fixes that
+my own tests had passed.
+
+**Revision 4 checks.** Applied to a fresh PostgreSQL 17 database and the revision 3 test script re-run with
+the same results. In addition: a deal with 1 on the bundle and 100 on the lines is listed for review and
+counted at 100; a deal with 100 and 20 leaves the list once a steward records "both added" and counts 120;
+the old "larger" decision is refused; an insert or update from a session set to America/New_York is
+refused while reads work and return the UTC day; every table carries the UTC guard. The timings in 13.2
+were not re-measured; the only query change is the review condition.
+
+**Revision 5 checks.** Applied to a fresh PostgreSQL 17 database with no errors; the database then held 58
+tables and 30 views, and every table carried the UTC guard. A load run or cursor for an unregistered feed
+is refused by the composite foreign key. Ten feeds were loaded with test runs. Each of the eight health
+states (retired, paused, stuck, never loaded, late, failing, degraded, healthy) came back for the feed
+built for it, with a reason; degraded was reached three ways (reject ratio, an open rejected row, and zero
+rows on a feed marked suspect). `landing.v_late_feed` listed exactly four feeds, in the order stuck,
+failing, never loaded, late. `landing.v_feed_run_daily` split runs at 23:30 and 00:30 UTC onto separate
+days, left out a run 100 days old, and gave the right totals and run seconds. An insert or update on
+`landing.feed` from a session set to America/New_York is refused. The earlier regression script was re-run
+on a fresh database and gave the same results apart from timestamps and one generated ID; it needs no feed
+rows because it never loads a batch. Not measured: speed of the health view at production volumes. It reads
+tens of feeds through the two `load_batch` indexes, but I did not time it on a large `load_batch`.
+
+**Revision 6 checks.** Applied to a fresh PostgreSQL 17 database with no errors; it held 58 tables and 32
+views (counted in the database). The script `round3_regression.sql` has one test per item on a shared
+fixture, each in its own rolled-back transaction, and every result column came back true. The expected
+errors appeared where intended: a `fixed` override without a number or a number without `fixed`, link
+delete and re-dating, hiding a cost, TRUNCATE of the three tables, and writes from America/New_York,
+Europe/London and a non-ISO date style. GMT, Etc/GMT, GMT0, +00 and UTC0 sessions were accepted. A new
+partition carried the guard, and the guard view reported a partition whose guard I dropped. The three
+earlier regression scripts were re-run and compared with revision 5 output run the same way. Differences:
+the number of queue rows rose (all_sold 2 to 3, customer 12 to 14, identity 7 to 8 and 7 to 10) because
+more changes now queue; the override table's failing-row text has the new column; context line numbers in
+the guard function moved. Nothing else changed. The old smoke script's two updates of a column that does
+not exist on `core.customer` still fail, as before. Lint gave only the two known errors (`fin.audit_log`,
+`core.measure_daily`). Speed, with 5,000 customers, 100,000 deals, 500,000 sold lines and 1,000,000
+tickets (about 5% in chains) at 4 MB work memory, on data I generated for this run, the revision 5 schema
+and revision 6 timed on the same data: sold quantity on a date 1.1 s before, 1.9 to 2.1 s now; deal review
+list 1.8 s before, 3.8 to 4.2 s now (13.7 s with my first version, which scanned the deal view five times;
+now one scan); effective tickets 1.0 s before, 1.0 s now (that was a `count(*)` that skipped the chain join; see the revision 7 checks for the full view); contract status 0.25 s before, 0.25 to 0.28 s
+now; one lookup by ID 15 ms before, 13 ms now. Against the figures in 13.2 (0.6 s, 3.3 s, 1.0 s, 0.7 s,
+9 ms) the sold quantity query is 3.3 times slower; I tried two rewrites and kept the simpler one. The time
+goes to joining 500,000 lines to the SKU chain and offering and spilling at 4 MB. Not verified: any
+timing at production volumes beyond these; the rebuild job itself, which does not exist yet; the 'fixed'
+mode with unconvertible units beyond the logic reading.
+
+**Revision 7 checks.** Applied to a fresh PostgreSQL 17 database with no errors. The database then held 4
+schemas, 60 tables (5 partitioned, with 20 yearly partitions), 45 views and 27 functions, counted in the
+database, and every table and partition carried the UTC guard. The script `round4_regression.sql` has one item
+for each change on a shared fixture (14 items covering S1 to S7, Q2 to Q5, X1 and X2), each in its own
+rolled-back transaction. All 182 result columns came back true, and the expected errors appeared where
+intended. Among the things shown: a non-UTC write straight into a partition is refused; a hole in the
+partitions shows in the horizon view; the hub case joins no group; a three-hop chain and a re-linked chain keep
+the right root and depth; 22 tickets in one chain are refused; ten migrated tickets queue one row; an allocation
+of 60 and 40 splits the daily rows 6 and 4 and the totals equal the unallocated totals; shares above 1 are
+refused; 1 against 100 counts 100 either way, -1 against -100 counts -100, 1 against 1 counts 1 and 100
+against 20 is flagged; add-ons extend a contract's term; a family with two contracts in different states takes
+the worst; two customers of one system pair cut over on different dates while a third with no row stays on the
+legacy system and a pair with no rows is unchanged; legacy records after cut-over are listed and not counted,
+for tickets, alerts and findings; a proposed link can be re-dated, a confirmed one cannot; an alert linked to
+a legacy ticket reports its successor. The earlier scripts were re-run on fresh databases and compared with
+the revision 6 output. `round3_regression.sql` came back identical except for the helper's new name and the
+new text of the link-start error. `smoke3.sql` and `smoke4.sql` differ only where a decided change alters the
+result: yearly partition names in two error lines; the horizon view's columns and values (3 years ahead, not
+6 months); the helper's name and the error context; a bundle line of 1 beside offering lines of 100 is no
+longer flagged (one column went from true to false and that deal left the review list); and the rebuild
+queue holds 1 ticket-day row where it held 3 (the new coalescing). `feed_test.sql` is identical apart from times. Lint gave only the two
+known errors (`fin.audit_log`, `core.measure_daily`) and one more false-positive warning (`core.source_cutover`
+leads its unique key with the legacy system, which the linter does not read).
+
+Speed, on data I generated for this run, at the default 4 MB work memory, loaded with every trigger on: 5,000
+customers, 50,000 identities (20,000 Salesforce accounts, 27,000 ticketing organizations and 3,000 tenants that
+point at one account), 100,000 deals, 500,000 sold lines and 2,000,000 tickets. Of the tickets, 190,000 are in
+migration chains (90,000 chains, 10,000 of them three hops), 100,000 have a parent, 9,478 are deleted and 6,309
+are in audit mode. 200 families are offboarded. Each query ran several times; the ranges are the spread.
+
+| Query | Revision 7 | Target |
+|---|---|---|
+| `core.sold_quantity_as_of(current_date)` | 0.75 to 0.85 s (1.7 to 2.0 s before its rewrite, same data) | near 1 s |
+| `core.v_deal_review` | 3.4 to 3.7 s (3.7 to 4.1 s before) | none |
+| Full `core.v_ticket_effective`, with `sum(chain_time_worked_seconds)` and the other chain columns | 2.0 to 2.1 s | under 2 s: missed by a small margin |
+| `core.v_ticket_effective` for one identity, `LIMIT 50` | 2 to 3 ms | under 50 ms |
+| `core.v_family_contract_status` | 2.7 to 2.8 s | none |
+| `core.v_offboarding_gap` (200 families) | 0.17 to 0.21 s | none |
+| `core.v_link_suggestion` over 50,000 identities | 0.75 to 0.82 s | none |
+| Discovery, hub case: `core.v_identity_hub`, `core.v_identity_component` | 0.32 s, 0.5 s | well under 1 s |
+| `core.lookup_by_any_id` | 21 to 22 ms | none |
+
+The full ticket view just misses its target. In `EXPLAIN ANALYZE` it is two branches. The first, the 1.8 million
+tickets with no earlier hop, spends about 1.3 s: a parallel scan, the two joins to the cut-over windows (empty
+here), a hash anti join against the live later hops, the join to `norm_status`, and wide rows passed through
+Gather. The second, the 89,000 later hops, spends about 0.85 s, mostly in the nested loop that reads each
+chain for its totals. The planner underestimates how many tickets are live, because the cut-over date test has
+only a default selectivity, so it hashes the big side of the anti join. I did not find a change that stays
+correct and is cheaper. With a cut-over row for everyone the full view took 1.1 to 1.2 s (fewer tickets count)
+and one identity 2 to 3 ms. With 401 rows, one per family, the full view took 1.8 s and one identity 0.13 s;
+the windows themselves took 2 ms and 71 ms. The sold-quantity rewrite computes the line breakdown only for the
+lines in force on the day, and its output matched the old query row for row on the two days I compared. Not
+verified: any timing at production volumes beyond these, with more than 401 cut-over rows, or on the
+`landing.source_record` and `core.measure_daily` tables, which this data does not fill; the rollup jobs
+themselves, which do not exist yet; the hub case from the reviewer's own script, which I did not have (I built
+an equivalent); and the allocated daily views at volume.
+
+### 13.2 Execution
+
+**Executed, not only linted.** Revision 3 was applied to a fresh database on a throwaway PostgreSQL 17
+container and ran clean. A test script then confirmed:
+
+- **Normalization:** deal-stage and identity-status mappings are accepted; a source-system successor loop
+  is refused.
+- **Hierarchy:** the parent in effect follows the Salesforce parent, switches to a steward override and
+  back; a loop is refused; a merged customer cannot be a parent.
+- **Discovery:** with "ServiceNow shares Salesforce IDs" declared, a health record referencing the
+  Salesforce account, and the Salesforce account referencing an alert tenant, all four are proposed for the
+  one customer. A separate pair with no customer is proposed as a new customer.
+- **Links:** repointing a link is refused; a second customer for the same identity at the same time is
+  refused.
+- **Lookup:** a 15-character Salesforce ID returns the customer and all five of its identities. So does an
+  ID whose link was ended, and so does an ended ID that belonged to a merged-away duplicate.
+- **Merge:** a direct merge is refused; merging a parent into its own child works and lifts the child.
+- **Deals:** bundle alone, bundle and lines both 100, and bundle 1 with lines 100 each count 100. Bundle
+  100 with a line of 20 counts 100 and is flagged; after a steward sets it to "add", it counts 120 and
+  leaves the list. A negative amendment and an add-on on a replaced SKU both apply from their start date
+  (420 in March, 430 in August). A lost deal and an expired deal count nothing. Unmapped quantity shows as
+  its own line.
+- **Contract status:** in term; then, with the end date passed, out of compliance while the renewal is
+  open and offboard due once it is closed lost.
+- **Tickets:** a three-system migration chain appears once with the January open time and the summed
+  effort. An audit-mode ticket is listed separately while the legacy ticket counts; clearing the flag
+  swaps them. A deleted ticket is gone. A newly added open status is treated as open. A child of a legacy
+  parent points at the successor. Parent and migration loops are refused.
+- **Offboarding:** an offboarded customer lists five live identities, including one whose link was ended
+  and one inherited from a merged duplicate, plus open tickets and an active child.
+- **Alerts:** rows land in the right months; a row for a month with no partition is refused; an evaluation
+  step cannot "succeed" and an enrichment step cannot "match"; the horizon view shows six months ahead.
+- **Money:** a double submit and a missing submission ID are refused; a correction supersedes; an edit is
+  refused.
+- **Overage:** judged on the family row (40 over); a unit with nothing sold claims none.
+- **Change tracking:** "seen again" on an identity does not move `updated_at`.
+
+**Timings** (revision 3; re-measured in the revision 6 and revision 7 checks above) with 5,000 customers, 100,000 deals, 500,000 sold lines and 1,050,000 tickets, at Azure's
+default 4 MB work memory: sold quantity on a date 0.6 s; deal review list 3.3 s; effective tickets 1.0 s
+(a `count(*)` that skipped the chain join; the full view is 2.0 to 2.1 s in revision 7);
+contract status for all families 0.7 s; lookup by ID 9 ms.
+
+### 13.3 Lint (`ddl_lint.py`)
+
+| Finding | Resolution |
+|---|---|
+| ERROR: no primary key on `fin.audit_log` | False positive. The key is added by `ALTER TABLE` on the next line |
+| ERROR: no primary key on `core.measure_daily` | Justified. It has a `UNIQUE NULLS NOT DISTINCT` key, because `offering_id` is legitimately empty for a customer-wide measure |
+| WARN: foreign key not indexed — `sku_offering_map.sku_id`, `labor_rate.team_id`, `measure_daily.source_identity_id` | False positives. Each leads an exclusion or unique index the linter does not read |
+| WARN: foreign key not indexed — `alert_step.automation_job_id`, `alert_step.automation_rule_id` | Deliberate. See the note under section 10 |
+| WARN: foreign key not indexed — references to `norm_*`, `unit`, `source_system`, `offering`, `risk_model` | Justified. Small reference tables whose rows are never deleted |
+| WARN: foreign key not indexed — `source_cutover.legacy_source_system_id` | False positive. It leads the unique key, which the linter does not read |
+| INFO: identity column on partitioned table needs PG17+ | Accepted; minimum version is 17 |
+| INFO: no `created_at` | Accepted. Sourced rows carry `first_seen_at`, `source_updated_at` or `loaded_at` |
+
+## 14. Later plans (not this build)
+
+- Loaders per source, including which fields are stripped and which references feed `identity_xref`. The
+  load order is Salesforce first, then ServiceNow together with the old automation platform (decided by the
+  owner).
+- The jobs that fill `summary`, drain `rebuild_queue`, re-derive normalized codes, and evaluate service
+  targets.
+- The `pg_cron` schedule for partition creation and the nightly statistics job (section 11.1).
+- The cost-entry form and the steward screens for links, discovery suggestions, SKU and product mappings,
+  and deal decisions.
+- A calendar table for BI tools, if the chosen tool wants one.
+- The margin layer: monthly cost allocation and margin by customer, offering and family, in `fin`.
+- The churn scoring method. The owner will define it later; the risk tables stay as placeholders.
+- Marketing and lead sources.

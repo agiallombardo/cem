@@ -1,0 +1,1130 @@
+<title>CEM Schema Atlas</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<style>
+:root {
+  --bg: #f2f5f8;
+  --surface: #ffffff;
+  --surface-2: #e8edf2;
+  --ink: #16202b;
+  --ink-2: #374454;
+  --muted: #566475;
+  --line: #cdd5de;
+  --line-strong: #8794a4;
+  --accent: #b5361a;
+  --accent-ink: #ffffff;
+  --c-landing: #1f7a85;
+  --c-core: #2c5aa0;
+  --c-summary: #98620f;
+  --c-fin: #4d7820;
+  --on-schema: #ffffff;
+  --t-landing: #dff0f1;
+  --t-core: #e0e9f6;
+  --t-summary: #f5e9d4;
+  --t-fin: #e5efd7;
+  --chip-bg: #edf0f4;
+  --code-bg: #e8edf2;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #11171e;
+    --surface: #19212a;
+    --surface-2: #222c37;
+    --ink: #e6ebf0;
+    --ink-2: #c1cad4;
+    --muted: #94a1af;
+    --line: #34414e;
+    --line-strong: #6d7c8c;
+    --accent: #ff8f6b;
+    --accent-ink: #1a0d08;
+    --c-landing: #5cc0ca;
+    --c-core: #82a9e8;
+    --c-summary: #e2a752;
+    --c-fin: #9dc666;
+    --on-schema: #0e151c;
+    --t-landing: #16313a;
+    --t-core: #172840;
+    --t-summary: #3a2d14;
+    --t-fin: #263519;
+    --chip-bg: #252f3a;
+    --code-bg: #222c37;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #11171e;
+  --surface: #19212a;
+  --surface-2: #222c37;
+  --ink: #e6ebf0;
+  --ink-2: #c1cad4;
+  --muted: #94a1af;
+  --line: #34414e;
+  --line-strong: #6d7c8c;
+  --accent: #ff8f6b;
+  --accent-ink: #1a0d08;
+  --c-landing: #5cc0ca;
+  --c-core: #82a9e8;
+  --c-summary: #e2a752;
+  --c-fin: #9dc666;
+  --on-schema: #0e151c;
+  --t-landing: #16313a;
+  --t-core: #172840;
+  --t-summary: #3a2d14;
+  --t-fin: #263519;
+  --chip-bg: #252f3a;
+  --code-bg: #222c37;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 15px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+.mono, code, .er-text { font-family: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace; }
+code { font-size: 0.9em; background: var(--code-bg); padding: 1px 5px; border-radius: 3px; }
+a { color: var(--accent); text-underline-offset: 2px; }
+a:hover { text-decoration-thickness: 2px; }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+button { font: inherit; color: inherit; }
+.num { font-variant-numeric: tabular-nums; }
+
+.wrap {
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 24px 56px;
+  max-width: 1240px;
+  margin: 0 auto;
+}
+
+/* header */
+.top { border-bottom: 2px solid var(--ink); padding-bottom: 16px; }
+.top h1 { margin: 0 0 4px; font-size: 28px; line-height: 1.15; letter-spacing: -0.01em; }
+.top .purpose { margin: 0 0 14px; max-width: 70ch; color: var(--ink-2); }
+.stats { display: flex; flex-wrap: wrap; gap: 6px 22px; margin: 0; padding: 0; list-style: none; }
+.stats li { min-width: 0; }
+.stats b { font-size: 20px; font-weight: 700; margin-right: 4px; }
+.stats span { color: var(--muted); }
+.status { display: inline-block; margin-left: 0; padding: 1px 8px; border: 1px solid var(--accent); color: var(--accent); font-size: 13px; font-weight: 600; letter-spacing: 0.02em; }
+.meta-line { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; margin: 0 0 12px; color: var(--muted); font-size: 14px; }
+.jump { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-top: 14px; font-size: 14px; }
+
+/* sections */
+section.sec { display: grid; grid-template-columns: 170px minmax(0, 1fr); gap: 8px 28px; padding-block: 28px; border-bottom: 1px solid var(--line); }
+section.sec > h2 { margin: 0; font-size: 13px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); font-weight: 700; padding-top: 4px; }
+.sec-body { min-width: 0; }
+.sec-body > p:first-child { margin-top: 0; }
+@media (max-width: 800px) {
+  section.sec { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* scroll containers */
+.scroll { overflow-x: auto; max-width: 100%; border: 1px solid var(--line); background: var(--surface); }
+.scroll > svg { display: block; }
+
+/* layer diagram */
+.lg-src { fill: var(--surface); stroke: var(--line-strong); stroke-width: 1; }
+.lg-src-t { fill: var(--ink); font-size: 13px; font-weight: 600; font-family: inherit; }
+.lg-src-s { fill: var(--muted); font-size: 11px; font-family: inherit; }
+.lg-box-landing { fill: var(--t-landing); stroke: var(--c-landing); stroke-width: 1.5; }
+.lg-box-core { fill: var(--t-core); stroke: var(--c-core); stroke-width: 1.5; }
+.lg-box-summary { fill: var(--t-summary); stroke: var(--c-summary); stroke-width: 1.5; }
+.lg-box-fin { fill: var(--t-fin); stroke: var(--c-fin); stroke-width: 1.5; }
+.lg-bar-landing { fill: var(--c-landing); } .lg-bar-core { fill: var(--c-core); }
+.lg-bar-summary { fill: var(--c-summary); } .lg-bar-fin { fill: var(--c-fin); }
+.lg-h { fill: var(--ink); font-size: 16px; font-weight: 700; font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+.lg-n { fill: var(--ink); font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.lg-d { fill: var(--ink-2); font-size: 12px; font-family: inherit; }
+.lg-line { stroke: var(--ink-2); stroke-width: 1.6; fill: none; }
+.lg-direct { stroke: var(--accent); stroke-width: 2; fill: none; stroke-dasharray: 7 4; }
+.lg-arrow { fill: var(--ink-2); }
+.lg-arrow-d { fill: var(--accent); }
+.lg-lbl { fill: var(--ink-2); font-size: 11px; font-family: inherit; }
+.lg-lbl-d { fill: var(--accent); font-size: 11px; font-weight: 600; font-family: inherit; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 20px; margin: 10px 0 0; font-size: 13px; color: var(--ink-2); }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.sw { width: 12px; height: 12px; display: inline-block; border: 1px solid var(--line-strong); }
+.sw.landing { background: var(--c-landing); border-color: var(--c-landing); }
+.sw.core { background: var(--c-core); border-color: var(--c-core); }
+.sw.summary { background: var(--c-summary); border-color: var(--c-summary); }
+.sw.fin { background: var(--c-fin); border-color: var(--c-fin); }
+.ln { width: 28px; height: 0; display: inline-block; border-top: 2px solid var(--ink-2); }
+.ln.d { border-top: 2px dashed var(--accent); }
+
+/* domain tabs */
+.tabs { display: flex; flex-wrap: wrap; gap: 0; border-bottom: 2px solid var(--ink); margin-bottom: 14px; }
+.tab { background: transparent; border: 0; border-bottom: 4px solid transparent; margin-bottom: -2px; padding: 8px 12px 6px; cursor: pointer; font-size: 14px; color: var(--ink-2); min-width: 0; text-align: left; }
+.tab:hover { background: var(--surface-2); }
+.tab[aria-selected="true"] { color: var(--ink); font-weight: 700; border-bottom-color: var(--accent); }
+.tab .cnt { color: var(--muted); font-weight: 400; font-variant-numeric: tabular-nums; margin-left: 4px; }
+.dom-head { display: flex; flex-wrap: wrap; gap: 4px 18px; align-items: baseline; margin-bottom: 8px; }
+.dom-head h3 { margin: 0; font-size: 18px; }
+.dom-head p { margin: 0; color: var(--ink-2); min-width: 0; flex: 1 1 320px; }
+.dom-facts { color: var(--muted); font-size: 13px; margin: 0 0 8px; }
+.er-wrap { max-height: 760px; overflow: auto; }
+
+/* ER svg */
+.er-box { fill: var(--surface); stroke: var(--line-strong); stroke-width: 1; }
+.er-h-landing { fill: var(--c-landing); } .er-h-core { fill: var(--c-core); }
+.er-h-summary { fill: var(--c-summary); } .er-h-fin { fill: var(--c-fin); }
+.er-hn { fill: var(--on-schema); font-size: 12.5px; font-weight: 700; }
+.er-pill { fill: var(--surface); stroke: var(--surface); stroke-width: 1; }
+.er-pill-t { fill: var(--ink); font-size: 9.5px; font-weight: 600; font-family: inherit; }
+.er-col { fill: var(--ink); font-size: 12px; }
+.er-pk { font-weight: 700; }
+.er-tag { fill: var(--muted); font-size: 9.5px; font-weight: 700; font-family: inherit; }
+.er-chip { fill: var(--chip-bg); stroke: var(--line-strong); stroke-width: 1; }
+.er-chip-t { fill: var(--ink-2); font-size: 10.5px; }
+.er-empty { fill: var(--muted); font-size: 11px; font-style: italic; font-family: inherit; }
+.er-edge { stroke: var(--ink-2); stroke-width: 1.4; fill: none; }
+.er-edge.hl { stroke: var(--accent); stroke-width: 2.4; }
+.er-mark { stroke: var(--ink-2); stroke-width: 1.4; fill: none; }
+.er-mark.hl { stroke: var(--accent); stroke-width: 2.4; }
+svg a.er-node { cursor: pointer; outline: none; }
+svg a.er-node:hover .er-box, svg a.er-node:focus-visible .er-box { stroke: var(--accent); stroke-width: 2.5; }
+svg a.er-node:focus-visible .er-focus { stroke: var(--accent); stroke-width: 3; }
+.er-focus { fill: none; stroke: none; }
+svg g.er-chiplink { cursor: pointer; }
+svg g.er-chiplink:hover .er-chip { stroke: var(--accent); stroke-width: 2; }
+.key-sample { vertical-align: middle; }
+
+/* browser */
+.browser { display: grid; grid-template-columns: minmax(0, 300px) minmax(0, 1fr); gap: 20px; align-items: start; }
+@media (max-width: 800px) { .browser { grid-template-columns: minmax(0, 1fr); } }
+.search { width: 100%; padding: 8px 10px; border: 1px solid var(--line-strong); background: var(--surface); color: var(--ink); font: inherit; border-radius: 0; }
+.filters { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.chipbtn { border: 1px solid var(--line-strong); background: var(--surface); padding: 2px 10px; cursor: pointer; font-size: 13px; }
+.chipbtn[aria-pressed="true"] { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+.listcount { font-size: 13px; color: var(--muted); margin: 4px 0; }
+.objlist { border: 1px solid var(--line); background: var(--surface); max-height: 560px; overflow-y: auto; }
+@media (max-width: 800px) { .objlist { max-height: 280px; } }
+.grp { position: sticky; top: 0; background: var(--surface-2); font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; padding: 3px 10px; color: var(--ink-2); font-weight: 700; border-bottom: 1px solid var(--line); }
+.item { display: flex; align-items: center; gap: 8px; padding: 4px 10px 4px 8px; text-decoration: none; color: var(--ink); border-left: 5px solid transparent; font-size: 13px; min-width: 0; }
+.item:hover { background: var(--surface-2); }
+.item[aria-current="true"] { background: var(--surface-2); font-weight: 700; }
+.item.s-landing { border-left-color: var(--c-landing); } .item.s-core { border-left-color: var(--c-core); }
+.item.s-summary { border-left-color: var(--c-summary); } .item.s-fin { border-left-color: var(--c-fin); }
+.item .nm { overflow-wrap: anywhere; min-width: 0; flex: 1; }
+.item .k { color: var(--muted); font-size: 11px; font-weight: 400; }
+.detail { min-width: 0; }
+.detail h3 { margin: 0 0 6px; font-size: 20px; overflow-wrap: anywhere; }
+.badges { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.badge { display: inline-block; padding: 1px 8px; font-size: 12px; font-weight: 700; border: 1px solid var(--line-strong); color: var(--ink-2); background: var(--surface); }
+.badge.landing { background: var(--c-landing); border-color: var(--c-landing); color: var(--on-schema); }
+.badge.core { background: var(--c-core); border-color: var(--c-core); color: var(--on-schema); }
+.badge.summary { background: var(--c-summary); border-color: var(--c-summary); color: var(--on-schema); }
+.badge.fin { background: var(--c-fin); border-color: var(--c-fin); color: var(--on-schema); }
+.badge.part { border-color: var(--accent); color: var(--accent); }
+.detail .why { margin: 0 0 12px; max-width: 75ch; }
+table.cols { border-collapse: collapse; width: 100%; font-size: 13px; }
+table.cols th, table.cols td { text-align: left; padding: 4px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; vertical-align: top; }
+table.cols th { background: var(--surface-2); font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--ink-2); position: sticky; top: 0; }
+table.cols td.req { text-align: center; }
+.keytag { font-weight: 700; font-size: 11px; padding: 0 5px; border: 1px solid var(--line-strong); }
+.refby { margin-top: 14px; font-size: 13px; }
+.refby h4 { margin: 0 0 4px; font-size: 13px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+.refby ul { margin: 0; padding: 0; list-style: none; display: flex; flex-wrap: wrap; gap: 4px 14px; }
+
+/* questions */
+table.qs { border-collapse: collapse; width: 100%; font-size: 14px; }
+table.qs th, table.qs td { text-align: left; padding: 7px 12px 7px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+table.qs th { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+table.qs td.obj { min-width: 0; overflow-wrap: anywhere; }
+table.qs td.obj span.sep { color: var(--muted); }
+.obj a, .obj code { font-size: 13px; }
+.obj .fn { margin-right: 8px; white-space: nowrap; }
+.obj .fn + .fn { }
+
+/* lists */
+ol.rules, ol.open { margin: 0; padding-left: 22px; max-width: 80ch; }
+ol.rules li, ol.open li { margin-bottom: 8px; padding-left: 4px; }
+ol.rules li::marker, ol.open li::marker { color: var(--muted); font-variant-numeric: tabular-nums; font-weight: 700; }
+.foot { margin-top: 24px; color: var(--muted); font-size: 13px; }
+
+@media (prefers-reduced-motion: reduce) {
+  * { scroll-behavior: auto !important; transition: none !important; animation: none !important; }
+}
+</style>
+
+<div class="wrap">
+  <div class="top" role="banner">
+    <h1>CEM Schema Atlas</h1>
+    <p class="purpose">A map of the CEM hub database: what each table and view is for, how the tables connect, and which object answers which question.</p>
+    <p class="meta-line"><span>Revision <b class="num">7</b></span><span class="status">Draft for approval</span><span>PostgreSQL 17 or later, Azure flexible server</span></p>
+    <ul class="stats" id="stats">
+      <li><b class="num" id="st-schemas">4</b><span>schemas</span></li>
+      <li><b class="num" id="st-tables">60</b><span>tables</span></li>
+      <li><b class="num" id="st-part">5</b><span>partitioned</span></li>
+      <li><b class="num" id="st-views">45</b><span>views</span></li>
+    </ul>
+    <nav class="jump" aria-label="Sections">
+      <a href="#sec-layers">Layers</a><a href="#sec-domains">Domain diagrams</a><a href="#sec-browser">Table browser</a><a href="#sec-questions">Questions</a><a href="#sec-rules">Key rules</a><a href="#sec-open">Open questions</a>
+    </nav>
+  </div>
+
+  <section class="sec" id="sec-layers">
+    <h2>Layers</h2>
+    <div class="sec-body">
+      <p>Record-type data (accounts, deals, SKUs, tickets, findings) lands first, as received and stored as changes, then moves to core. High-volume streams skip landing and load straight into core. Money sits in its own schema beside core so it can be restricted in one step.</p>
+      <div class="scroll">
+      <svg id="layer-svg" viewBox="0 0 960 510" width="960" height="510" role="img" aria-labelledby="lg-title lg-desc">
+        <title id="lg-title">Layer diagram</title>
+        <desc id="lg-desc">Source systems feed landing, then core, then summary. Fin sits beside core. Alerts, alert steps, measures and journey events skip landing and load straight into core. The cost form loads straight into fin.</desc>
+        <defs>
+          <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path class="lg-arrow" d="M0 0 L10 5 L0 10 z"/></marker>
+          <marker id="ahd" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path class="lg-arrow-d" d="M0 0 L10 5 L0 10 z"/></marker>
+        </defs>
+        <text class="lg-d" x="16" y="26" font-weight="700">Sources</text>
+        <text class="lg-d" x="270" y="26" font-weight="700">Landing</text>
+        <text class="lg-d" x="490" y="26" font-weight="700">Core</text>
+        <text class="lg-d" x="750" y="26" font-weight="700">Summary</text>
+
+        <!-- sources -->
+        <g>
+          <rect class="lg-src" x="16" y="48" width="184" height="40"/><text class="lg-src-t" x="26" y="65">Salesforce</text><text class="lg-src-s" x="26" y="80">accounts, deals, SKUs</text>
+          <rect class="lg-src" x="16" y="100" width="184" height="40"/><text class="lg-src-t" x="26" y="117">New ticketing</text><text class="lg-src-s" x="26" y="132">tickets, audit mode</text>
+          <rect class="lg-src" x="16" y="152" width="184" height="40"/><text class="lg-src-t" x="26" y="169">ServiceNow</text><text class="lg-src-s" x="26" y="184">tickets</text>
+          <rect class="lg-src" x="16" y="204" width="184" height="40"/><text class="lg-src-t" x="26" y="221">Old ticketing</text><text class="lg-src-s" x="26" y="236">tickets</text>
+          <rect class="lg-src" x="16" y="256" width="184" height="40"/><text class="lg-src-t" x="26" y="273">Health analytics</text><text class="lg-src-s" x="26" y="288">findings, daily measures</text>
+          <rect class="lg-src" x="16" y="308" width="184" height="40"/><text class="lg-src-t" x="26" y="325">New alert automation</text><text class="lg-src-s" x="26" y="340">alerts, steps, rules</text>
+          <rect class="lg-src" x="16" y="360" width="184" height="40"/><text class="lg-src-t" x="26" y="377">Old alert automation</text><text class="lg-src-s" x="26" y="392">alerts, steps, rules</text>
+          <rect class="lg-src" x="16" y="412" width="184" height="40"/><text class="lg-src-t" x="26" y="429">Cost form</text><text class="lg-src-s" x="26" y="444">entered costs</text>
+        </g>
+
+        <!-- landing -->
+        <rect class="lg-box-landing" x="270" y="36" width="140" height="216"/>
+        <rect class="lg-bar-landing" x="270" y="36" width="140" height="6"/>
+        <text class="lg-h" x="282" y="66">landing</text>
+        <text class="lg-n" x="282" y="86"><tspan id="lg-n-landing">5</tspan> tables</text>
+        <text class="lg-d" x="282" y="108">as received,</text>
+        <text class="lg-d" x="282" y="124">stored as changes</text>
+        <text class="lg-d" x="282" y="148">record types only</text>
+
+        <!-- core -->
+        <rect class="lg-box-core" x="490" y="36" width="180" height="360"/>
+        <rect class="lg-bar-core" x="490" y="36" width="180" height="6"/>
+        <text class="lg-h" x="502" y="66">core</text>
+        <text class="lg-n" x="502" y="86"><tspan id="lg-n-core">0</tspan> tables, <tspan id="lg-n-corev">0</tspan> views</text>
+        <text class="lg-d" x="502" y="108">normalized: identity,</text>
+        <text class="lg-d" x="502" y="124">catalog, deals, tickets,</text>
+        <text class="lg-d" x="502" y="140">alerts, health, journey</text>
+        <text class="lg-d" x="502" y="168">5 partitioned tables:</text>
+        <text class="lg-d" x="502" y="184">alert, alert_step,</text>
+        <text class="lg-d" x="502" y="200">measure_daily,</text>
+        <text class="lg-d" x="502" y="216">journey_event, and</text>
+        <text class="lg-d" x="502" y="232">landing.source_record</text>
+
+        <!-- summary -->
+        <rect class="lg-box-summary" x="750" y="36" width="194" height="360"/>
+        <rect class="lg-bar-summary" x="750" y="36" width="194" height="6"/>
+        <text class="lg-h" x="762" y="66">summary</text>
+        <text class="lg-n" x="762" y="86"><tspan id="lg-n-summary">7</tspan> tables, <tspan id="lg-n-summaryv">0</tspan> views</text>
+        <text class="lg-d" x="762" y="108">daily rollups,</text>
+        <text class="lg-d" x="762" y="124">rebuilt by job</text>
+        <text class="lg-d" x="762" y="148">command-center view,</text>
+        <text class="lg-d" x="762" y="164">overages for sales,</text>
+        <text class="lg-d" x="762" y="180">churn-risk scores</text>
+
+        <!-- fin -->
+        <rect class="lg-box-fin" x="490" y="424" width="180" height="70"/>
+        <rect class="lg-bar-fin" x="490" y="424" width="180" height="6"/>
+        <text class="lg-h" x="502" y="452">fin</text>
+        <text class="lg-n" x="540" y="452"><tspan id="lg-n-fin">6</tspan> tables</text>
+        <text class="lg-d" x="502" y="472">prices, rates, entered costs</text>
+        <text class="lg-d" x="502" y="487">its own schema</text>
+
+        <!-- arrows via landing -->
+        <path class="lg-line" d="M200 68 H268" marker-end="url(#ah)"/>
+        <path class="lg-line" d="M200 120 H268" marker-end="url(#ah)"/>
+        <path class="lg-line" d="M200 172 H268" marker-end="url(#ah)"/>
+        <path class="lg-line" d="M200 224 H268" marker-end="url(#ah)"/>
+        <path class="lg-line" d="M200 268 H236 V238 H268" marker-end="url(#ah)"/>
+        <path class="lg-line" d="M410 144 H488" marker-end="url(#ah)"/>
+        <text class="lg-lbl" x="414" y="136">normalized</text>
+        <text class="lg-lbl" x="204" y="262">findings</text>
+        <!-- direct streams -->
+        <path class="lg-direct" d="M200 288 H488" marker-end="url(#ahd)"/>
+        <text class="lg-lbl-d" x="290" y="282">daily measures</text>
+        <path class="lg-direct" d="M200 328 H488" marker-end="url(#ahd)"/>
+        <text class="lg-lbl-d" x="290" y="322">alerts, alert steps</text>
+        <path class="lg-direct" d="M200 380 H488" marker-end="url(#ahd)"/>
+        <text class="lg-lbl-d" x="290" y="374">alerts, alert steps</text>
+        <path class="lg-direct" d="M200 432 H488" marker-end="url(#ahd)"/>
+        <text class="lg-lbl-d" x="290" y="426">entered costs</text>
+        <!-- core to summary, core and fin -->
+        <path class="lg-line" d="M670 216 H748" marker-end="url(#ah)"/>
+        <text class="lg-lbl" x="678" y="208">rolled up</text>
+        <path class="lg-line" d="M580 424 V398" marker-end="url(#ah)"/>
+        <text class="lg-lbl" x="590" y="414">fin refers to core</text>
+        <text class="lg-lbl-d" x="16" y="484">Journey events also load straight into core, with no landing copy.</text>
+      </svg>
+      </div>
+      <div class="legend" aria-label="Legend">
+        <span><i class="sw landing"></i>landing</span><span><i class="sw core"></i>core</span><span><i class="sw summary"></i>summary</span><span><i class="sw fin"></i>fin</span>
+        <span><i class="ln"></i>passes through landing</span><span><i class="ln d"></i>skips landing</span>
+      </div>
+    </div>
+  </section>
+
+  <section class="sec" id="sec-domains">
+    <h2>Domain diagrams</h2>
+    <div class="sec-body">
+      <p>Each box lists only primary-key and foreign-key columns. A line runs from the referenced table (single bar) to the referencing table (crow's foot, the many end). A chip such as <code>-&gt; customer</code> is a foreign key to a table in another domain. Select a box or a chip to open the table.</p>
+      <div class="tabs" role="tablist" aria-label="Domains" id="tabs"></div>
+      <div id="dom-panel" role="tabpanel" aria-live="polite"></div>
+    </div>
+  </section>
+
+  <section class="sec" id="sec-browser">
+    <h2>Table browser</h2>
+    <div class="sec-body">
+      <div class="browser">
+        <div>
+          <label for="q" class="listcount" style="display:block">Search tables and views by name</label>
+          <input id="q" class="search" type="search" placeholder="ticket, v_offboarding, core.alert" autocomplete="off" spellcheck="false">
+          <div class="filters" role="group" aria-label="Filter by kind">
+            <button class="chipbtn" type="button" data-kind="all" aria-pressed="true">All</button>
+            <button class="chipbtn" type="button" data-kind="table" aria-pressed="false">Tables</button>
+            <button class="chipbtn" type="button" data-kind="view" aria-pressed="false">Views</button>
+          </div>
+          <div class="listcount num" id="listcount" aria-live="polite"></div>
+          <div class="objlist" id="objlist"></div>
+        </div>
+        <div class="detail" id="detail" aria-live="polite"></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="sec" id="sec-questions">
+    <h2>Questions this answers</h2>
+    <div class="sec-body">
+      <div class="scroll" style="border:0;background:transparent">
+      <table class="qs">
+        <thead><tr><th scope="col">Question</th><th scope="col">Object</th></tr></thead>
+        <tbody id="qbody"></tbody>
+      </table>
+      </div>
+    </div>
+  </section>
+
+  <section class="sec" id="sec-rules">
+    <h2>Key rules</h2>
+    <div class="sec-body">
+      <ol class="rules">
+        <li><b>Bundle quantities must match, except a 1.</b> A bundle line and its offering lines on one deal are expected to agree on every start date of the deal. If both sides are above 1 and differ, the deal goes to the review list and the larger figure is counted provisionally, so a typo never raises a false overage. A quantity of exactly 1 against a larger one means &ldquo;not stated&rdquo;: the larger counts and nothing is flagged. A steward records which side is right.</li>
+        <li><b>Everything is UTC.</b> Every table and partition refuses an insert, update or delete from a session whose time zone is not UTC (GMT-style names count only at offset zero) or whose date style is not ISO. Days in any rollup or term check are UTC days.</li>
+        <li><b>Audit-mode tickets are shadow copies.</b> They are stored and flagged, listed on their own, and left out of every count and service-target result. The legacy ticket keeps counting until the flag is cleared.</li>
+        <li><b>Salesforce leads the hierarchy.</b> The parent in effect follows Salesforce unless a steward records an override. An override made by a merge gives way when Salesforce next changes the parent; a steward's stays.</li>
+        <li><b>Links are dated and never repointed.</b> A wrong match is ended and replaced; a link cannot be deleted, and once confirmed it cannot be re-dated (a proposal can). An identity belongs to one customer at a time; a shared identity is split by allocation shares, not by a second link.</li>
+        <li><b>Cut-over is phased by customer.</b> Once a cut-over is set for a pair of systems, the new system's records dated before the customer's cut-over are shadows and the old system's records from that date on are not counted. A customer with no row has not cut over: the new system's records for it stay shadows. A pair with no rows at all changes nothing.</li>
+        <li><b>Contracts are deals, add-ons included.</b> A contract is a won deal that is not attached to another; add-ons and amendments attach through the parent deal and extend its term. The renewal the source generates decides the status. A won add-on with no parent counts as a contract of its own and is listed.</li>
+        <li><b>Nothing is ever dropped.</b> Unmatched identities and unmapped SKUs become work queues, source records are kept as changes, and no partition is removed. Partitions are yearly, created ahead by a daily job.</li>
+      </ol>
+    </div>
+  </section>
+
+  <section class="sec" id="sec-open">
+    <h2>Open questions</h2>
+    <div class="sec-body">
+      <ol class="open">
+        <li><b>Shared customer IDs.</b> Which pairs of systems share them? The owner will provide this later. The shared-key rules ship empty, and these rules drive discovery.</li>
+        <li><b>Churn scoring.</b> The owner will define the method later. The risk tables stay as placeholders until then.</li>
+        <li><b>Azure tier.</b> Not yet decided. The built-in pooler is not offered on the Burstable tier, and managed-identity sign-in through it needs testing on the real server.</li>
+        <li><b>Past ownership.</b> Past quantities and rollups follow an identity's latest customer, not the customer it belonged to on that day. That is right when a wrong match is corrected, but a divestiture would also move all past history to the new owner. Should the two cases be told apart?</li>
+      </ol>
+      <p class="foot">Source: design document and draft SQL, revision 7, dated 2026-11-27. Structure on this page is read from the applied schema; purposes come from the SQL comments.</p>
+    </div>
+  </section>
+</div>
+
+<script>
+(function () {
+  "use strict";
+  var META = {"tables":[{"s":"core","n":"alert","p":true,"c":[["alert_id","bigint",true,true,null],["received_at","timestamp with time zone",true,true,null],["source_system_id","smallint",true,false,"core.source_system"],["source_key","text",true,false,null],["source_url","text",false,false,null],["source_identity_id","bigint",false,false,"core.source_identity"],["offering_id","integer",false,false,"core.offering"],["source_product","text",false,false,null],["alert_type","text",false,false,null],["source_severity","text",false,false,null],["norm_severity","text",true,false,"core.norm_severity"],["source_status","text",false,false,null],["norm_status","text",true,false,"core.norm_status"],["disposition","text",true,false,null],["disposition_at","timestamp with time zone",false,false,null],["disposition_rule_id","bigint",false,false,"core.automation_rule"],["ticket_id","bigint",false,false,"core.ticket"],["closed_at","timestamp with time zone",false,false,null],["source_metrics","jsonb",true,false,null],["source_updated_at","timestamp with time zone",false,false,null],["updated_at","timestamp with time zone",true,false,null]]},{"s":"core","n":"alert_step","p":true,"c":[["alert_step_id","bigint",true,true,null],["alert_id","bigint",true,false,"core.alert"],["alert_received_at","timestamp with time zone",true,true,"core.alert"],["step_seq","smallint",true,false,null],["step_kind","text",true,false,null],["automation_job_id","integer",false,false,"core.automation_job"],["automation_rule_id","bigint",false,false,"core.automation_rule"],["outcome","text",true,false,null],["started_at","timestamp with time zone",true,false,null],["ended_at","timestamp with time zone",false,false,null]]},{"s":"core","n":"assignee","p":false,"c":[["assignee_id","bigint",true,true,null],["source_system_id","smallint",true,false,"core.source_system"],["source_key","text",true,false,null],["username","text",false,false,null],["display_name","text",false,false,null],["email","text",false,false,null],["kind","text",true,false,null],["team_id","integer",false,false,"core.team"],["updated_at","timestamp with time zone",true,false,null]]},{"s":"core","n":"audit_log","p":false,"c":[["audit_id","bigint",true,true,null],["table_name","text",true,false,null],["row_pk","text",true,false,null],["action","text",true,false,null],["actor","text",true,false,null],["db_user","text",true,false,null],["before_row","jsonb",false,false,null],["after_row","jsonb",false,false,null],["at","timestamp with time zone",true,false,null]]},{"s":"core","n":"automation_job","p":false,"c":[["automation_job_id","integer",true,true,null],["source_system_id","smallint",true,false,"core.source_system"],["source_key","text",true,false,null],["name","text",true,false,null],["step_kind","text",true,false,null],["is_active","boolean",true,false,null],["updated_at","timestamp with time zone",true,false,null]]},{"s":"core","n":"automation_rule","p":false,"c":[["automation_rule_id","bigint",true,true,null],["source_system_id","smallint",true,false,"core.source_system"],["source_key","text",true,false,null],["source_version","text",false,false,null],["name","text",true,false,null],["rule_kind","text",true,false,null],["scope","text",true,false,null],["source_identity_id","bigint",false,false,"core.source_identity"],["migrated_from_rule_id","bigint",false,false,"core.automation_rule"],["is_active","boolean",true,false,null],["source_url","text",false,false,null],["source_updated_at","timestamp with time zone",false,false,null],["updated_at","timestamp with time zone",true,false,null]]},{"s":"core","n":"code_map","p":false,"c":[["source_system_id","smallint",true,true,"core.source_system"],["entity","text",true,true,null],["code_kind","text",true,true,null],["source_value","text",true,true,null],["norm_status","text",false,false,"core.norm_status"],["norm_identity_status","text",false,false,"core.norm_identity_status"],["norm_deal_stage","text",false,false,"core.norm_deal_stage"],["norm_severity","text",false,false,"core.norm_severity"],["norm_priority","text",false,false,"core.norm_priority"],["norm_class","text",false,false,"core.norm_class"],["note","text",false,false,null],["updated_at","timestamp with time zone",true,false,null]]},{"s":"core","n":"customer","p":false,"c":[["customer_id","bigint",true,true,null],["public_id","uuid",true,false,null],["display_name","text",true,false,null],["lifecycle_status","text",true,false,null],["source_parent_customer_id","bigint",false,false,"core.customer"],["parent_is_overridden","boolean",true,false,null],["override_parent_customer_id","bigint",false,false,"core.customer"],["parent_override_origin","text",false,false,null],["parent_customer_id","bigint",false,false,"core.customer"],["merged_into_customer_id","bigint",false,false,"core.customer"],["onboarded_on","date",false,false,null],["offboarded_on","date",false,false,null],["version","integer",true,false,null],["created_at","timestamp with time zone",true,false,null],["updated_at","timestamp with time zone",true,false,null]]},{"s":"core","n":"deal","p":false,"c":[["deal_id","bigint",true,true,null],["source_system_id","smallint",true,false,"core.source_system"],["source_key","text",true,false,null],["source_identity_id","bigint",true,false,"core.source_identity"],["deal_type","text",true,false,null],["source_stage","text",false,false,null],["norm_stage","text",true,false,"core.norm_deal_stage"],["close_date","date",false,false,null],["renews_deal_id","bigint",false,false,"core.deal"],["parent_deal_id","bigint",false,false,"core.deal"],["source_url","text",false,false,null],["source_deleted_at","timestamp with time zone",false,false,null],["source_updated_at","timestamp with time zone",false,false,null],["created_at","timestamp with time zone",true,false,null],["updated_at","timestamp with time zone",true,false,null]]},{"s":"core","n":"deal_offering_override","p":false,"c":[["deal_id","bigint",true,true,"core.deal"],["offering_id","integer",true,true,"core.offering"],["mode","text",true,false,null],["fixed_quantity","numeric(18,4)",false,false,null],["decided_by","text",true,false,null],["note","text",false,false,null],["decided_at","timestamp with time zone",true,false,null]]},{"s":"core","n":"health_finding","p":false,"c":[["health_finding_id","bigint",true,true,null],["source_system_id","smallint",true,false,"core.source_system"],["source_key","text",true,false,null],["source_url","text",false,false,null],["source_identity_id","bigint",false,false,"core.source_identity"],["offering_id","integer",false,false,"core.offering"],["source_product","text",false,false,null],["finding_type","text",true,false,null],["source_severity","text",false,false,null],["norm_severity","text",true,false,"core.norm_severity"],["source_status","text",false,false,null],["norm_status","text",true,false,"core.norm_status"],["detected_at","timestamp with time zone",true,false,null],["resolved_at","timestamp with time zone",false,false,null],["ticket_id","bigint",false,false,"core.ticket"],["migrated_from_finding_id","bigint",false,false,"core.health_finding"],["source_deleted_at","timestamp with time zone",false,false,null],["source_updated_at","timestamp with time zone",false,false,null],["updated_at","timestamp with time zone",true,false,null]]},{"s":"core","n":"identity_allocation","p":false,"c":[["identity_allocation_id","bigint",true,true,null],["source_identity_id","bigint",true,false,"core.source_identity"],["customer_id","bigint",true,false,"core.customer"],["share","numeric(7,6)",true,false,null],["valid_from","date",true,false,null],["valid_to","date",false,false,null],["note","text",false,false,null],["decided_by","text",true,false,null],["created_at","timestamp with time zone",true,false,null]]},{"s":"core","n":"identity_link","p":false,"c":[["identity_link_id","bigint",true,true,null],["source_identity_id","bigint",true,false,"core.source_identity"],["customer_id","bigint",true,false,"core.customer"],["match_method","text",true,false,null],["confidence","numeric(4,3)",true,false,null],["link_status","text",true,false,null],["valid_from","timestamp with time zone",true,false,null],["valid_to","timestamp with time zone",false,false,null],["decided_by","text",false,false,null],["decided_at","timestamp with time zone",false,false,null],["note","text",false,false,null],["created_at","timestamp with time zone",true,false,null]]},{"s":"core","n":"identity_xref","p":false,"c":[["identity_xref_id","bigint",true,true,null],["source_identity_id","bigint",true,false,"core.source_identity"],["ref_source_system_id","smallint",true,false,"core.source_system"],["ref_source_key","text",true,false,null],["ref_identity_id","bigint",false,false,"core.source_identity"],["evidence","text",true,false,null],["first_seen_at","timestamp with time zone",true,false,null],["last_seen_at","timestamp with time zone",true,false,null]]},{"s":"core","n":"journey_event","p":true,"c":[["journey_event_id","bigint",true,true,null],["occurred_at","timestamp with time zone",true,true,null],["event_type","text",true,false,"core.journey_event_type"],["source_system_id","smallint",true,false,"core.source_system"],["source_key","text",true,false,null],["source_identity_id","bigint",true,false,"core.source_identity"],["offering_id","integer",false,false,"core.offering"],["channel","text",false,false,null],["source_url","text",false,false,null],["attributes","jsonb",true,false,null],["loaded_at","timestamp with time zone",true,false,null]]},{"s":"core","n":"journey_event_type","p":false,"c":[["code","text",true,true,null],["stage","text",true,false,null],["name","text",true,false,null],["is_future","boolean",true,false,null],["sort_order","smallint",true,false,null]]},{"s":"core","n":"measure_daily","p":true,"c":[["measure_date","date",true,false,null],["measure_id","integer",true,false,"core.measure_definition"],["source_identity_id","bigint",true,false,"core.source_identity"],["offering_id","integer",false,false,"core.offering"],["value","numeric(20,4)",true,false,null],["loaded_at","timestamp with time zone",true,false,null]]},{"s":"core","n":"measure_definition","p":false,"c":[["measure_id","integer",true,true,null],["code","text",true,false,null],["name","text",true,false,null],["measure_kind","text",true,false,null],["source_system_id","smallint",true,false,"core.source_system"],["unit_code","text",false,false,"core.unit"],["rollup","text",true,false,null],["is_overage_basis","boolean",true,false,null],["higher_is_better","boolean",false,false,null],["supersedes_measure_id","integer",false,false,"core.measure_definition"],["valid_from","date",true,false,null],["valid_to","date",false,false,null],["is_active","boolean",true,false,null],["updated_at","timestamp with time zone",true,false,null]]},{"s":"core","n":"norm_class","p":false,"c":[["code","text",true,true,null],["description","text",true,false,null]]},{"s":"core","n":"norm_deal_stage","p":false,"c":[["code","text",true,true,null],["is_open","boolean",true,false,null],["is_won","boolean",true,false,null],["sort_order","smallint",true,false,null]]},{"s":"core","n":"norm_identity_status","p":false,"c":[["code","text",true,true,null],["is_live","boolean",true,false,null],["sort_order","smallint",true,false,null]]},{"s":"core","n":"norm_priority","p":false,"c":[["code","text",true,true,null],["rank","smallint",true,false,null]]},{"s":"core","n":"norm_severity","p":false,"c":[["code","text",true,true,null],["rank","smallint",true,false,null]]},{"s":"core","n":"norm_status","p":false,"c":[["code","text",true,true,null],["is_open","boolean",true,false,null],["sort_order","smallint",true,false,null]]},{"s":"core","n":"offering","p":false,"c":[["offering_id","integer",true,true,null],["product_family_id","integer",true,false,"core.product_family"],["code","text",true,false,null],["name","text",true,false,null],["default_unit_code","text",true,false,"core.unit"],["is_active","boolean",true,false,null],["updated_at","timestamp with time zone",true,false,null]]},{"s":"core","n":"product_family","p":false,"c":[["product_family_id","integer",true,true,null],["code","text",true,false,null],["name","text",true,false,null],["is_active","boolean",true,false,null],["updated_at","timestamp with time zone",true,false,null]]},{"s":"core","n":"product_map","p":false,"c":[["source_system_id","smallint",true,true,"core.source_system"],["source_product","text",true,true,null],["offering_id","integer",false,false,"core.offering"],["map_status","text",true,false,null],["decided_by","text",false,false,null],["first_seen_at","timestamp with time zone",true,false,null],["updated_at","timestamp with time zone",true,false,null]]},{"s":"core","n":"risk_model","p":false,"c":[["risk_model_id","integer",true,true,null],["code","text",true,false,null],["version","integer",true,false,null],["description","text",true,false,null],["is_current","boolean",true,false,null],["created_at","timestamp with time zone",true,false,null]]},{"s":"core","n":"shared_key_rule","p":false,"c":[["source_system_a","smallint",true,true,"core.source_system"],["source_system_b","smallint",true,true,"core.source_system"],["note","text",false,false,null],["key_is_salesforce_id","boolean",true,false,null]]},{"s":"core","n":"sku","p":false,"c":[["sku_id","bigint",true,true,null],["source_system_id","smallint",true,false,"core.source_system"],["sku_code","text",true,false,null],["name","text",false,false,null],["source_status","text",false,false,null],["is_active","boolean",true,false,null],["is_bundle","boolean",true,false,null],["is_ignored","boolean",true,false,null],["replaced_by_sku_id","bigint",false,false,"core.sku"],["first_seen_at","timestamp with time zone",true,false,null],["source_updated_at","timestamp with time zone",false,false,null],["updated_at","timestamp with time zone",true,false,null]]},{"s":"core","n":"sku_offering_map","p":false,"c":[["sku_offering_map_id","bigint",true,true,null],["sku_id","bigint",true,false,"core.sku"],["offering_id","integer",true,false,"core.offering"],["quantity_rule","text",true,false,null],["quantity_ratio","numeric(12,4)",false,false,null],["unit_code","text",false,false,"core.unit"],["valid_from","date",true,false,null],["valid_to","date",false,false,null],["decided_by","text",true,false,null],["note","text",false,false,null],["created_at","timestamp with time zone",true,false,null],["updated_at","timestamp with time zone",true,false,null]]},{"s":"core","n":"sla_policy","p":false,"c":[["sla_policy_id","integer",true,true,null],["source_system_id","smallint",true,false,"core.source_system"],["name","text",true,false,null],["metric","text",true,false,null],["norm_priority","text",false,false,"core.norm_priority"],["norm_severity","text",false,false,"core.norm_severity"],["norm_class","text",false,false,"core.norm_class"],["customer_id","bigint",false,false,"core.customer"],["precedence","smallint",true,false,null],["target_seconds","integer",true,false,null],["business_hours_only","boolean",true,false,null],["valid_from","date",true,false,null],["valid_to","date",false,false,null],["updated_at","timestamp with time zone",true,false,null]]},{"s":"core","n":"sold_line","p":false,"c":[["sold_line_id","bigint",true,true,null],["deal_id","bigint",true,false,"core.deal"],["source_system_id","smallint",true,false,"core.source_system"],["source_key","text",true,false,null],["sku_id","bigint",true,false,"core.sku"],["quantity","numeric(18,4)",true,false,null],["unit_code","text",false,false,"core.unit"],["start_date","date",false,false,null],["end_date","date",false,false,null],["source_status","text",false,false,null],["source_url","text",false,false,null],["source_deleted_at","timestamp with time zone",false,false,null],["source_updated_at","timestamp with time zone",false,false,null],["created_at","timestamp with time zone",true,false,null],["updated_at","timestamp with time zone",true,false,null]]},{"s":"core","n":"source_cutover","p":false,"c":[["source_cutover_id","bigint",true,true,null],["legacy_source_system_id","smallint",true,false,"core.source_system"],["successor_source_system_id","smallint",true,false,"core.source_system"],["entity","text",true,false,null],["customer_id","bigint",false,false,"core.customer"],["cutover_at","timestamp with time zone",true,false,null],["note","text",false,false,null],["decided_by","text",true,false,null],["created_at","timestamp with time zone",true,false,null],["updated_at","timestamp with time zone",true,false,null]]},{"s":"core","n":"source_identity","p":false,"c":[["source_identity_id","bigint",true,true,null],["source_system_id","smallint",true,false,"core.source_system"],["entity_kind","text",true,false,null],["source_key","text",true,false,null],["source_name","text",false,false,null],["source_status","text",false,false,null],["norm_status","text",true,false,"core.norm_identity_status"],["source_parent_key","text",false,false,null],["source_url","text",false,false,null],["attributes","jsonb",true,false,null],["first_seen_at","timestamp with time zone",true,false,null],["last_seen_at","timestamp with time zone",true,false,null],["source_deleted_at","timestamp with time zone",false,false,null],["source_updated_at","timestamp with time zone",false,false,null],["updated_at","timestamp with time zone",true,false,null]]},{"s":"core","n":"source_system","p":false,"c":[["source_system_id","smallint",true,true,null],["code","text",true,false,null],["name","text",true,false,null],["domain","text",true,false,null],["lifecycle","text",true,false,null],["successor_source_system_id","smallint",false,false,"core.source_system"],["record_url_template","text",false,false,null],["created_at","timestamp with time zone",true,false,null],["updated_at","timestamp with time zone",true,false,null]]},{"s":"core","n":"team","p":false,"c":[["team_id","integer",true,true,null],["code","text",true,false,null],["name","text",true,false,null],["tier","smallint",false,false,null],["function","text",true,false,null],["is_active","boolean",true,false,null],["updated_at","timestamp with time zone",true,false,null]]},{"s":"core","n":"ticket","p":false,"c":[["ticket_id","bigint",true,true,null],["source_system_id","smallint",true,false,"core.source_system"],["source_key","text",true,false,null],["source_number","text",false,false,null],["source_url","text",false,false,null],["source_identity_id","bigint",false,false,"core.source_identity"],["offering_id","integer",false,false,"core.offering"],["source_product","text",false,false,null],["origin","text",true,false,null],["is_audit_mode","boolean",true,false,null],["source_class","text",false,false,null],["norm_class","text",true,false,"core.norm_class"],["source_status","text",false,false,null],["norm_status","text",true,false,"core.norm_status"],["source_severity","text",false,false,null],["norm_severity","text",true,false,"core.norm_severity"],["source_priority","text",false,false,null],["norm_priority","text",true,false,"core.norm_priority"],["assignee_id","bigint",false,false,"core.assignee"],["team_id","integer",false,false,"core.team"],["parent_ticket_id","bigint",false,false,"core.ticket"],["migrated_from_ticket_id","bigint",false,false,"core.ticket"],["chain_root_ticket_id","bigint",true,false,null],["chain_depth","smallint",true,false,null],["opened_at","timestamp with time zone",true,false,null],["opened_at_is_estimated","boolean",true,false,null],["acknowledged_at","timestamp with time zone",false,false,null],["first_response_at","timestamp with time zone",false,false,null],["resolved_at","timestamp with time zone",false,false,null],["closed_at","timestamp with time zone",false,false,null],["time_worked_seconds","bigint",false,false,null],["on_hold_seconds","bigint",false,false,null],["reopen_count","integer",true,false,null],["reassignment_count","integer",true,false,null],["source_metrics","jsonb",true,false,null],["source_deleted_at","timestamp with time zone",false,false,null],["source_updated_at","timestamp with time zone",false,false,null],["created_at","timestamp with time zone",true,false,null],["updated_at","timestamp with time zone",true,false,null]]},{"s":"core","n":"ticket_sla_result","p":false,"c":[["ticket_id","bigint",true,true,"core.ticket"],["sla_policy_id","integer",true,true,"core.sla_policy"],["elapsed_seconds","integer",false,false,null],["met","boolean",false,false,null],["source_reported","boolean",true,false,null],["evaluated_at","timestamp with time zone",true,false,null]]},{"s":"core","n":"unit","p":false,"c":[["unit_code","text",true,true,null],["description","text",true,false,null]]},{"s":"core","n":"unit_conversion","p":false,"c":[["unit_conversion_id","integer",true,true,null],["offering_id","integer",false,false,"core.offering"],["from_unit_code","text",true,false,"core.unit"],["to_unit_code","text",true,false,"core.unit"],["factor","numeric(18,6)",true,false,null],["valid_from","date",true,false,null],["valid_to","date",false,false,null]]},{"s":"fin","n":"audit_log","p":false,"c":[["audit_id","bigint",true,true,null],["table_name","text",true,false,null],["row_pk","text",true,false,null],["action","text",true,false,null],["actor","text",true,false,null],["db_user","text",true,false,null],["before_row","jsonb",false,false,null],["after_row","jsonb",false,false,null],["at","timestamp with time zone",true,false,null]]},{"s":"fin","n":"cost_category","p":false,"c":[["code","text",true,true,null],["name","text",true,false,null],["cost_class","text",true,false,null]]},{"s":"fin","n":"cost_entry","p":false,"c":[["cost_entry_id","bigint",true,true,null],["submission_id","uuid",true,false,null],["cost_category","text",true,false,"fin.cost_category"],["period_start","date",true,false,null],["period_end","date",true,false,null],["amount","numeric(18,2)",true,false,null],["currency","character(3)",true,false,null],["customer_id","bigint",false,false,"core.customer"],["offering_id","integer",false,false,"core.offering"],["product_family_id","integer",false,false,"core.product_family"],["team_id","integer",false,false,"core.team"],["allocation_method","text",true,false,null],["fte","numeric(8,2)",false,false,null],["note","text",false,false,null],["entered_by","text",true,false,null],["entered_at","timestamp with time zone",true,false,null],["supersedes_entry_id","bigint",false,false,"fin.cost_entry"],["is_superseded","boolean",true,false,null]]},{"s":"fin","n":"fx_rate","p":false,"c":[["currency","character(3)",true,true,null],["rate_date","date",true,true,null],["rate_to_reporting","numeric(18,8)",true,false,null]]},{"s":"fin","n":"labor_rate","p":false,"c":[["labor_rate_id","integer",true,true,null],["team_id","integer",true,false,"core.team"],["currency","character(3)",true,false,null],["hourly_rate","numeric(12,2)",true,false,null],["valid_from","date",true,false,null],["valid_to","date",false,false,null],["entered_by","text",true,false,null],["entered_at","timestamp with time zone",true,false,null]]},{"s":"fin","n":"sold_line_price","p":false,"c":[["sold_line_id","bigint",true,true,"core.sold_line"],["currency","character(3)",true,false,null],["unit_price","numeric(18,4)",false,false,null],["discount_amount","numeric(18,2)",false,false,null],["total_amount","numeric(18,2)",true,false,null],["amount_basis","text",true,false,null],["updated_at","timestamp with time zone",true,false,null]]},{"s":"landing","n":"feed","p":false,"c":[["feed_id","smallint",true,true,null],["source_system_id","smallint",true,false,"core.source_system"],["entity","text",true,false,null],["description","text",true,false,null],["lands_in","text",true,false,null],["expected_interval","interval",true,false,null],["late_after","interval",true,false,null],["max_run_time","interval",true,false,null],["max_reject_ratio","numeric(5,4)",true,false,null],["zero_rows_is_suspect","boolean",true,false,null],["owner_team_id","integer",false,false,"core.team"],["is_enabled","boolean",true,false,null],["paused_until","timestamp with time zone",false,false,null],["retired_at","timestamp with time zone",false,false,null],["created_at","timestamp with time zone",true,false,null],["updated_at","timestamp with time zone",true,false,null]]},{"s":"landing","n":"load_batch","p":false,"c":[["load_batch_id","bigint",true,true,null],["source_system_id","smallint",true,false,"core.source_system"],["entity","text",true,false,"landing.feed"],["load_kind","text",true,false,null],["status","text",true,false,null],["started_at","timestamp with time zone",true,false,null],["finished_at","timestamp with time zone",false,false,null],["rows_received","bigint",true,false,null],["rows_changed","bigint",true,false,null],["rows_rejected","bigint",true,false,null],["watermark_to","text",false,false,null],["error","text",false,false,null]]},{"s":"landing","n":"rejected_row","p":false,"c":[["rejected_row_id","bigint",true,true,null],["source_system_id","smallint",true,false,"core.source_system"],["entity","text",true,false,null],["source_key","text",false,false,null],["load_batch_id","bigint",false,false,"landing.load_batch"],["reason","text",true,false,null],["payload","jsonb",false,false,null],["rejected_at","timestamp with time zone",true,false,null],["resolved_at","timestamp with time zone",false,false,null]]},{"s":"landing","n":"source_cursor","p":false,"c":[["source_system_id","smallint",true,true,"core.source_system"],["entity","text",true,true,"landing.feed"],["watermark","text",true,false,null],["last_success_at","timestamp with time zone",true,false,null]]},{"s":"landing","n":"source_record","p":true,"c":[["source_record_id","bigint",true,true,null],["received_at","timestamp with time zone",true,true,null],["source_system_id","smallint",true,false,"core.source_system"],["entity","text",true,false,null],["source_key","text",true,false,null],["load_batch_id","bigint",true,false,"landing.load_batch"],["payload","jsonb",true,false,null],["payload_hash","bytea",true,false,null],["is_deleted","boolean",true,false,null],["source_updated_at","timestamp with time zone",false,false,null]]},{"s":"landing","n":"source_record_current","p":false,"c":[["source_system_id","smallint",true,true,"core.source_system"],["entity","text",true,true,null],["source_key","text",true,true,null],["payload_hash","bytea",true,false,null],["is_deleted","boolean",true,false,null],["last_received_at","timestamp with time zone",true,false,null]]},{"s":"summary","n":"alert_daily","p":false,"c":[["alert_daily_id","bigint",true,true,null],["activity_date","date",true,false,null],["source_system_id","smallint",true,false,"core.source_system"],["source_identity_id","bigint",false,false,"core.source_identity"],["offering_id","integer",false,false,"core.offering"],["norm_severity","text",true,false,"core.norm_severity"],["received_count","integer",true,false,null],["routed_to_customer_count","integer",true,false,null],["excluded_by_rule_count","integer",true,false,null],["closed_by_automation_count","integer",true,false,null],["handed_to_person_count","integer",true,false,null],["pending_count","integer",true,false,null],["sum_to_disposition_ms","bigint",true,false,null],["refreshed_at","timestamp with time zone",true,false,null]]},{"s":"summary","n":"alert_step_daily","p":false,"c":[["alert_step_daily_id","bigint",true,true,null],["activity_date","date",true,false,null],["source_system_id","smallint",true,false,"core.source_system"],["step_kind","text",true,false,null],["automation_job_id","integer",false,false,"core.automation_job"],["automation_rule_id","bigint",false,false,"core.automation_rule"],["outcome","text",true,false,null],["step_count","bigint",true,false,null],["sum_duration_ms","bigint",true,false,null],["max_duration_ms","bigint",true,false,null],["refreshed_at","timestamp with time zone",true,false,null]]},{"s":"summary","n":"customer_offering_daily","p":false,"c":[["customer_offering_daily_id","bigint",true,true,null],["snapshot_date","date",true,false,null],["customer_id","bigint",false,false,"core.customer"],["rollup_level","text",true,false,null],["offering_id","integer",false,false,"core.offering"],["unit_code","text",false,false,"core.unit"],["sold_quantity","numeric(20,4)",false,false,null],["observed_quantity","numeric(20,4)",false,false,null],["overage_quantity","numeric(20,4)",false,false,null],["refreshed_at","timestamp with time zone",true,false,null]]},{"s":"summary","n":"customer_risk_daily","p":false,"c":[["snapshot_date","date",true,true,null],["customer_id","bigint",true,true,"core.customer"],["risk_model_id","integer",true,true,"core.risk_model"],["score","numeric(5,2)",true,false,null],["band","text",true,false,null],["drivers","jsonb",true,false,null],["refreshed_at","timestamp with time zone",true,false,null]]},{"s":"summary","n":"day_state","p":false,"c":[["summary_table","text",true,true,null],["day","date",true,true,null],["status","text",true,false,null],["completed_at","timestamp with time zone",false,false,null]]},{"s":"summary","n":"rebuild_queue","p":false,"c":[["rebuild_id","bigint",true,true,null],["scope","text",true,false,null],["source_identity_id","bigint",false,false,"core.source_identity"],["customer_id","bigint",false,false,"core.customer"],["from_day","date",false,false,null],["reason","text",true,false,null],["requested_at","timestamp with time zone",true,false,null],["processed_at","timestamp with time zone",false,false,null]]},{"s":"summary","n":"ticket_daily","p":false,"c":[["ticket_daily_id","bigint",true,true,null],["activity_date","date",true,false,null],["source_system_id","smallint",true,false,"core.source_system"],["source_identity_id","bigint",false,false,"core.source_identity"],["offering_id","integer",false,false,"core.offering"],["norm_class","text",true,false,"core.norm_class"],["norm_severity","text",true,false,"core.norm_severity"],["opened_count","integer",true,false,null],["top_level_opened_count","integer",true,false,null],["resolved_count","integer",true,false,null],["closed_count","integer",true,false,null],["open_backlog_count","integer",true,false,null],["reopened_count","integer",true,false,null],["sla_met_count","integer",true,false,null],["sla_missed_count","integer",true,false,null],["sum_ack_seconds","bigint",true,false,null],["sum_first_response_seconds","bigint",true,false,null],["sum_resolve_seconds","bigint",true,false,null],["sum_time_worked_seconds","bigint",true,false,null],["audit_mode_opened_count","integer",true,false,null],["refreshed_at","timestamp with time zone",true,false,null]]}],"views":["core.v_family_contract_status","core.v_contract","core.v_deal_unattached","core.v_customer_resolved","core.v_identity_current","core.v_identity_last_customer","core.v_customer_tree","core.v_identity_edge","core.v_identity_hub","core.v_identity_component","core.v_link_suggestion","core.v_cutover_identity","core.v_cutover_window","core.v_after_cutover_record","core.v_health_finding_effective","core.v_ticket_live","core.v_ticket_effective","core.v_ticket_sla_effective","core.v_ticket_audit_mode","core.v_alert_effective","core.v_sku_chain","core.v_sold_line_offering","core.v_deal_offering","core.v_offboarding_due","core.v_offboarding_gap","core.v_offboarding_suspect","core.v_unmatched_identity","core.v_unmapped_sku","core.v_unmapped_product","core.v_deal_review","core.v_allocation_issue","summary.v_ticket_daily_customer","summary.v_alert_daily_customer","summary.v_ticket_daily_allocated","summary.v_alert_daily_allocated","summary.v_rebuild_pending","summary.v_current_overage","summary.v_missing_day","core.v_ticket_quality_issue","core.v_alert_missing_ticket","core.v_partition_horizon","landing.v_feed_health","landing.v_late_feed","landing.v_feed_run_daily","core.v_missing_utc_guard"]};
+
+  var DESC = {
+    "core.audit_log": "Record of human-made changes to curated core tables: who, when, and the row's before and after.",
+    "fin.audit_log": "The same change record for the money tables, kept in fin so it can be restricted with them.",
+    "core.source_system": "One row per source system, legacy or new, with the system that replaced it if any. A new source is added as a row.",
+    "core.shared_key_rule": "Declares that two systems use the same customer ID, so equal IDs in those two systems count as a match. Salesforce IDs match in 18-character form, case-sensitively.",
+    "core.norm_status": "Normalized status for work items (tickets, alerts, health findings), with the flags that say which are open.",
+    "core.norm_identity_status": "Normalized state of how a source system holds a customer, such as active or offboarded.",
+    "core.norm_deal_stage": "Normalized deal stages, including which count as won or lost.",
+    "core.norm_severity": "Normalized severity levels with a rank.",
+    "core.norm_priority": "Normalized priority levels.",
+    "core.norm_class": "Normalized ticket classes.",
+    "core.code_map": "Per-source translation of status, stage, severity, priority and class to the normalized values. Adding a source means adding rows.",
+    "core.customer": "The neutral customer record. Hierarchy follows Salesforce unless a steward overrides it; the parent in effect and who made an override are set by trigger.",
+    "core.source_identity": "One row per record that represents a customer in any source system. Salesforce keys are stored in 18-character form.",
+    "core.identity_xref": "Evidence that one system's record points at another system's record. Used to discover links; never a link by itself.",
+    "core.identity_link": "Dated link from a source identity to a CEM customer. Never repointed or deleted; once confirmed it is not re-dated: a wrong link is ended and a new one created.",
+    "core.team": "Our own support and operations teams. Also the basis for labor cost.",
+    "core.assignee": "Company staff and groups that tickets are assigned to. Never a customer's person.",
+    "core.unit": "Units of sale and measurement, such as endpoint, workstation and server.",
+    "core.product_family": "Product families, the business unit and top of the catalog.",
+    "core.offering": "An offering within a product family; the level used for operational and customer success metrics.",
+    "core.unit_conversion": "A conversion that lets sold and observed quantities be compared when their units differ.",
+    "core.sku": "Every SKU ever seen in a source, active or not. Never deleted. A SKU with no mapping on its replacement chain is unmapped unless a steward marks it ignored.",
+    "core.sku_offering_map": "What a SKU delivers. A plain SKU has one row; a bundle has several, possibly across families.",
+    "core.product_map": "Translates the product text on a ticket, alert or finding to an offering. Unmapped values queue up.",
+    "core.deal": "One row per Salesforce opportunity. Its type and stage drive the contract status. A renewal points at the deal it renews; an add-on or amendment points at the deal it attaches to.",
+    "core.sold_line": "One row per product line on a deal: SKU, quantity, product start and end date.",
+    "core.deal_offering_override": "A steward's decision on how the bundle line and offering lines of one deal combine for one offering, or the number itself (fixed).",
+    "core.ticket": "Ticket metadata from every ticketing system, legacy and new, with source and normalized codes and a link back to the source. Each ticket stores the root and depth of its migration chain.",
+    "core.sla_policy": "Service-time targets per ticketing system. The highest precedence wins; the lowest policy ID breaks a tie.",
+    "core.ticket_sla_result": "The service-target result of one ticket under one policy: evaluated by CEM, or the source's own verdict for business-hours targets.",
+    "core.automation_job": "Enrichment and routing jobs of the alert automation platform.",
+    "core.automation_rule": "Rule metadata only; the rule logic stays in the platform.",
+    "core.alert": "Alert metadata. Partitioned by year, kept permanently. The received time is part of an alert's identity.",
+    "core.alert_step": "The variable path an alert takes before it is closed or reaches a person. Partitioned by year.",
+    "core.measure_definition": "A measure is a row, not a column. Validity dates say which measure counts on a given day when a source is replaced.",
+    "core.measure_daily": "One value per measure, customer identity, offering and reporting day. Partitioned by year.",
+    "core.health_finding": "Health findings: metadata and a link back to the source, like tickets.",
+    "core.journey_event_type": "Types of customer journey event, purchase to offboarding, with marketing and lead types ready for later.",
+    "core.journey_event": "Customer journey events from purchase to offboarding. Partitioned by year.",
+    "core.risk_model": "A scoring method and its version. The method itself is defined outside the schema.",
+    "fin.sold_line_price": "Price of a sold line, with its currency.",
+    "fin.fx_rate": "Exchange rates between currencies by date, so lines in other currencies can be reported in one.",
+    "fin.cost_category": "Cost categories. Operational (people) cost is the margin focus; license and infrastructure are cost of goods.",
+    "fin.labor_rate": "Hourly cost of a team's time. A key for spreading entered labor cost across customers by effort, not a total.",
+    "fin.cost_entry": "Costs entered by form. Rows are immutable: a correction is a new row that supersedes the old one.",
+    "landing.feed": "The feed registry: one row per entity from one source system, with its expected cadence and limits. Nothing loads for an unregistered feed.",
+    "landing.load_batch": "One row per load run of a feed, so every landed record can be traced to the run that brought it. Streams that skip landing record their runs here too.",
+    "landing.source_cursor": "Where each feed left off.",
+    "landing.source_record_current": "Latest known version of each record: one probe answers whether it has changed.",
+    "landing.source_record": "One row per changed version of a source record, kept permanently. Partitioned by year.",
+    "landing.rejected_row": "Rows a loader could not place, such as no partition for their year. Never silent.",
+    "summary.ticket_daily": "Daily ticket totals per source identity. The customer is resolved when read.",
+    "summary.alert_daily": "Daily alert totals per source identity. The customer is resolved when read.",
+    "summary.alert_step_daily": "Per-job and per-rule automation totals by day.",
+    "summary.customer_offering_daily": "Sold versus observed per customer and offering. Overage is judged on the whole account family.",
+    "summary.customer_risk_daily": "Churn-risk score per customer per day with the signals that drove it. Point-in-time, never restated.",
+    "summary.day_state": "Which days of which summary are complete. A day with no row was never built; it is missing, not zero.",
+    "summary.rebuild_queue": "Work for the rollup job, filled by triggers when something that past rollups depend on changes. The job claims rows by setting processed_at.",
+    "core.identity_allocation": "Splits one shared source identity across several customers, with dated shares that add up to at most 1, for when the source cannot tell the accounts apart. The default is no row: the identity belongs to its linked customer.",
+    "core.source_cutover": "Phased cut-over from a legacy system to its successor, per entity, for everyone or for one customer's whole account family. Decides which records are shadows and which are no longer counted.",
+    "core.v_identity_hub": "Identities with more than 25 edges. Discovery ignores their edges; a steward links them by hand.",
+    "core.v_cutover_identity": "The source identities each customer-specific cut-over row covers: the customer's account family, by the identity's last customer.",
+    "core.v_cutover_window": "For each entity, system and identity, the dates outside which that system's records do not count. Read from core.cutover_window(entity).",
+    "core.v_after_cutover_record": "Tickets, alerts and findings written to the legacy system after its cut-over date. Not counted; listed so someone can look.",
+    "core.v_ticket_live": "Every ticket with a flag that says whether it is live: not deleted, not in audit mode, and not excluded by a cut-over.",
+    "core.v_alert_effective": "Alerts that count after the cut-over rule, with the effective ticket of the linked ticket's migration chain, so an alert on a legacy ticket follows it to its successor.",
+    "core.v_health_finding_effective": "Health findings that count: not deleted and not excluded by a cut-over.",
+    "core.v_contract": "One row per contract: a won deal not attached to another, with its term (own lines plus attached add-ons), its renewal and a status: in term, needs stage mapping, out of compliance, offboard due, renewed, or lapsed with no renewal.",
+    "core.v_deal_unattached": "Won add-ons and amendments with no parent deal. Each counts as a contract of its own until a steward attaches it.",
+    "core.v_allocation_issue": "Identities whose allocation shares today do not add up to 1, or that allocate to a customer outside the linked customer's family.",
+    "summary.v_ticket_daily_allocated": "Daily ticket totals split across customers by the identity's allocation shares, as numbers; the rest stays with the linked customer.",
+    "summary.v_alert_daily_allocated": "Daily alert totals split across customers by the identity's allocation shares, as numbers; the rest stays with the linked customer.",
+    "summary.v_rebuild_pending": "Unprocessed rebuild work, one row per scope and target with the earliest day and how many queue rows it stands for.",
+    "core.v_customer_resolved": "A merged-away customer resolved to its final survivor.",
+    "core.v_identity_current": "Every source identity with the customer it currently belongs to; empty means unmatched.",
+    "core.v_identity_last_customer": "The customer each identity belongs to now, or last belonged to if its link was ended, resolved through merges.",
+    "core.v_customer_tree": "Hierarchy flattened: each customer with its top-level ancestor (its account family) and its path.",
+    "core.v_identity_edge": "Undirected edges between identities: a resolved cross-reference, or the same key in two systems that share keys.",
+    "core.v_identity_component": "Groups of identities connected through any chain of edges, found by passing the smallest id along edges (20 passes). Edges of hubs are ignored.",
+    "core.v_link_suggestion": "What discovery proposes for each group: link to the one customer already there, create a new one, or flag a conflict (same family: suggest the top customer).",
+    "core.v_ticket_effective": "The tickets that count. Excludes audit-mode rows, cut-over shadows, deleted rows and every earlier hop of a chain that has a live later hop. Read from the stored chain, with no recursion.",
+    "core.v_ticket_sla_effective": "Service-target results of the tickets that count, so a migrated ticket is not judged twice.",
+    "core.v_sku_chain": "Each SKU with the SKUs that replaced it, up to 10 steps. Used to find the mapping in force on a line's date.",
+    "core.v_ticket_audit_mode": "Audit-mode tickets and cut-over shadows, for visibility only.",
+    "core.v_sold_line_offering": "Each sold line broken down to offerings through the SKU mapping in force when the line started, following replaced SKUs and converting units. Every line ever sold; core.sold_line_offering_as_of(date) does the same for one day.",
+    "core.v_deal_offering": "One row per deal, offering and unit: what the bundle implies, what the lines say, what is counted, and why a won deal needs review. A quantity of 1 against a larger one means \"not stated\" and is not flagged.",
+    "core.v_family_contract_status": "Contract status of each account family, built from its contracts: in term (a line with no end date counts as in term), needs stage mapping, out of compliance, offboard due, lapsed with no renewal, or no contract. Renewed contracts are ignored.",
+    "core.v_offboarding_due": "Families that should be offboarded by contract but are not yet marked so in CEM.",
+    "core.v_offboarding_gap": "Everything still live for a customer that is offboarding or offboarded.",
+    "core.v_offboarding_suspect": "Live identities never linked whose name resembles an offboarded customer.",
+    "core.v_unmatched_identity": "Source identities not yet linked to any customer. A steward work queue.",
+    "core.v_unmapped_sku": "SKUs with no offering mapping, or sold today with no mapping in force today, that a steward has not marked ignored. A steward work queue.",
+    "core.v_unmapped_product": "Product text from tickets, alerts and findings with no offering mapping yet. A steward work queue.",
+    "core.v_deal_review": "Won deals to check by eye, one row per reason. A quantity reason clears once a steward records a decision.",
+    "summary.v_ticket_daily_customer": "Daily ticket totals resolved to customers.",
+    "summary.v_alert_daily_customer": "Daily alert totals resolved to customers.",
+    "summary.v_current_overage": "Overages for sales follow-up: latest complete day, judged on the whole account family.",
+    "summary.v_missing_day": "Days in the last 400 that a summary has not completed. A missing day is not a zero day.",
+    "core.v_ticket_quality_issue": "Data-quality flags the loader does not reject. Dirty source data is kept and surfaced.",
+    "core.v_alert_missing_ticket": "Alerts handed to a person more than an hour ago that still have no ticket link.",
+    "core.v_partition_horizon": "How many contiguous years of partitions exist from the current UTC year forward, per partitioned table. A hole shows as a short count; below 2 is flagged.",
+    "landing.v_feed_health": "One row per feed: last run, last success, 24-hour volumes and a health status (healthy, degraded, failing, late, stuck, never loaded, paused, retired) with a reason.",
+    "landing.v_late_feed": "Feeds that are late, stuck, failing or never loaded, worst first, with how overdue each is.",
+    "landing.v_feed_run_daily": "Runs, outcomes, rows and run time per feed per UTC day, for the last 90 days.",
+    "core.v_missing_utc_guard": "Tables and partitions that lack the UTC guard trigger."
+  };
+
+  var DOMAINS = [
+    { id: "customers", name: "Customers and identity", note: "The neutral customer record, every source ID attached to it, the evidence used to match them, shared-identity splits and the phased cut-over to new systems.",
+      t: ["customer", "source_system", "source_cutover", "source_identity", "identity_link", "identity_allocation", "identity_xref", "shared_key_rule"] },
+    { id: "products", name: "Products and deals", note: "Catalog from product family to SKU, and what Salesforce deals sold.",
+      t: ["product_family", "offering", "sku", "sku_offering_map", "product_map", "unit", "unit_conversion", "deal", "sold_line", "deal_offering_override"] },
+    { id: "tickets", name: "Tickets", note: "Legacy and new ticketing side by side, with assignees, teams and service targets.",
+      t: ["ticket", "assignee", "team", "sla_policy", "ticket_sla_result"] },
+    { id: "alerts", name: "Alerts and automation", note: "Alerts, the steps they pass through, and the jobs and rules behind them.",
+      t: ["alert", "alert_step", "automation_job", "automation_rule"] },
+    { id: "health", name: "Health, measures, journey and risk", note: "Health findings, daily measures, the customer journey and churn-risk models.",
+      t: ["health_finding", "measure_definition", "measure_daily", "journey_event_type", "journey_event", "risk_model"] },
+    { id: "norm", name: "Normalization and audit", note: "Normalized vocabularies, per-source code translation and the audit trail of curated data.",
+      t: ["norm_status", "norm_identity_status", "norm_deal_stage", "norm_severity", "norm_priority", "norm_class", "code_map", "core.audit_log"] },
+    { id: "money", name: "Money (fin)", note: "Prices, exchange rates, labor rates and entered costs, in their own schema.",
+      t: ["cost_category", "cost_entry", "labor_rate", "fx_rate", "sold_line_price", "fin.audit_log"] },
+    { id: "landing", name: "Landing", note: "What each source sent, stored as changes, plus the feed registry, load bookkeeping and rejects.",
+      t: ["feed", "load_batch", "source_cursor", "source_record", "source_record_current", "rejected_row"] },
+    { id: "summaries", name: "Summaries", note: "Daily rollups and the bookkeeping that says which days are complete.",
+      t: ["ticket_daily", "alert_daily", "alert_step_daily", "customer_offering_daily", "customer_risk_daily", "day_state", "rebuild_queue"] }
+  ];
+
+  var QUESTIONS = [
+    ["Look up a customer by any ID from any source system", ["core.lookup_by_any_id(text)"]],
+    ["Which records belong together", ["core.v_identity_component", "core.v_link_suggestion"]],
+    ["What proposed identity matches are waiting for a person", ["core.v_link_suggestion"]],
+    ["What is not matched or mapped yet", ["core.v_unmatched_identity", "core.v_unmapped_sku", "core.v_unmapped_product"]],
+    ["Which deals should be checked by eye", ["core.v_deal_review"]],
+    ["Which SKU a sold line maps through", ["core.v_sku_chain", "core.v_sold_line_offering"]],
+    ["What quantity was sold per offering on a date", ["core.sold_quantity_as_of(date)"]],
+    ["How does each deal break down", ["core.v_deal_offering"]],
+    ["Contract status per contract: in term, out of compliance, due for offboarding, renewed", ["core.v_contract"]],
+    ["Contract status per account family", ["core.v_family_contract_status"]],
+    ["Which add-ons and amendments are attached to no deal", ["core.v_deal_unattached"]],
+    ["Who is due for offboarding", ["core.v_offboarding_due"]],
+    ["Is an offboarded customer still live anywhere", ["core.v_offboarding_gap", "core.v_offboarding_suspect"]],
+    ["Which tickets count, once each across a migration", ["core.v_ticket_effective", "core.v_ticket_sla_effective"]],
+    ["Which tickets are shadow copies in audit mode or before cut-over", ["core.v_ticket_audit_mode"]],
+    ["Which alerts and findings count after a cut-over, and what is still written to the old system", ["core.v_alert_effective", "core.v_health_finding_effective", "core.v_after_cutover_record"]],
+    ["Which shared identities are split across customers, and which splits need a look", ["core.v_allocation_issue", "summary.v_ticket_daily_allocated", "summary.v_alert_daily_allocated"]],
+    ["Which identities discovery skips because too many records point at them", ["core.v_identity_hub"]],
+    ["What work is waiting for the rollup job", ["summary.v_rebuild_pending"]],
+    ["Who is over their purchased quantity (overage)", ["summary.v_current_overage"]],
+    ["Which feeds are late or unhealthy", ["landing.v_late_feed", "landing.v_feed_health", "landing.v_feed_run_daily"]],
+    ["Is anything stale or missing", ["summary.v_missing_day", "core.v_partition_horizon", "core.v_alert_missing_ticket", "core.v_ticket_quality_issue"]]
+  ];
+
+  var SCHEMA_ORDER = ["landing", "core", "summary", "fin"];
+
+  /* ---------- helpers ---------- */
+  var SVGNS = "http://www.w3.org/2000/svg";
+  function h(tag, props, kids) {
+    var e = document.createElement(tag);
+    if (props) for (var k in props) {
+      if (k === "text") e.textContent = props[k];
+      else if (k === "class") e.className = props[k];
+      else e.setAttribute(k, props[k]);
+    }
+    (kids || []).forEach(function (c) { if (c != null) e.appendChild(typeof c === "string" ? document.createTextNode(c) : c); });
+    return e;
+  }
+  function sv(tag, attrs, text) {
+    var e = document.createElementNS(SVGNS, tag);
+    if (attrs) for (var k in attrs) e.setAttribute(k, attrs[k]);
+    if (text != null) e.textContent = text;
+    return e;
+  }
+  function pad(n) { return String(n); }
+
+  /* ---------- data ---------- */
+  var tables = META.tables, views = META.views;
+  var byKey = {}, objs = {}, order = [];
+  tables.forEach(function (t) {
+    var k = t.s + "." + t.n;
+    byKey[k] = t;
+    objs[t.s + "-" + t.n] = { kind: "table", s: t.s, n: t.n, full: k, t: t };
+  });
+  views.forEach(function (v) {
+    var p = v.split(".");
+    objs[p[0] + "-" + p[1]] = { kind: "view", s: p[0], n: p[1], full: v };
+  });
+  Object.keys(objs).forEach(function (id) { objs[id].id = id; order.push(objs[id]); });
+  var nameIndex = {};
+  tables.forEach(function (t) { (nameIndex[t.n] = nameIndex[t.n] || []).push(t.s + "." + t.n); });
+  function resolve(name) {
+    if (name.indexOf(".") >= 0) return name;
+    var l = nameIndex[name];
+    return l && l.length === 1 ? l[0] : null;
+  }
+  var domainOf = {};
+  DOMAINS.forEach(function (d) {
+    d.keys = d.t.map(resolve);
+    d.keys.forEach(function (k) { if (k) domainOf[k] = d; });
+  });
+  var refBy = {};
+  tables.forEach(function (t) {
+    t.c.forEach(function (c) {
+      if (c[4]) (refBy[c[4]] = refBy[c[4]] || []).push({ from: t.s + "." + t.n, col: c[0] });
+    });
+  });
+  function idOfFull(full) { return full.replace(".", "-"); }
+
+  /* ---------- header counts ---------- */
+  (function () {
+    var cnt = {}, vcnt = {}, part = 0;
+    tables.forEach(function (t) { cnt[t.s] = (cnt[t.s] || 0) + 1; if (t.p) part++; });
+    views.forEach(function (v) { var s = v.split(".")[0]; vcnt[s] = (vcnt[s] || 0) + 1; });
+    var schemas = {};
+    tables.forEach(function (t) { schemas[t.s] = 1; });
+    function set(id, v) { var e = document.getElementById(id); if (e) e.textContent = String(v); }
+    set("st-schemas", Object.keys(schemas).length);
+    set("st-tables", tables.length);
+    set("st-part", part);
+    set("st-views", views.length);
+    set("lg-n-landing", cnt.landing || 0);
+    set("lg-n-core", cnt.core || 0);
+    set("lg-n-corev", vcnt.core || 0);
+    set("lg-n-summary", cnt.summary || 0);
+    set("lg-n-summaryv", vcnt.summary || 0);
+    set("lg-n-fin", cnt.fin || 0);
+  })();
+
+  /* ---------- routing ---------- */
+  var currentId = null;
+  var scrollNext = false;
+  function go(id, opts) {
+    if (!objs[id]) return;
+    currentId = id;
+    renderDetail();
+    markList();
+    if (opts && opts.scroll) {
+      var d = document.getElementById("sec-browser");
+      var rm = false;
+      try { rm = window.matchMedia("(prefers-reduced-motion: reduce)").matches; } catch (e) {}
+      if (d && d.scrollIntoView) d.scrollIntoView({ behavior: rm ? "auto" : "smooth", block: "start" });
+    }
+  }
+  function onHash() {
+    var id = "";
+    try { id = decodeURIComponent(location.hash.replace(/^#/, "")); } catch (e) { id = ""; }
+    if (objs[id]) { go(id, { scroll: scrollNext }); }
+    scrollNext = false;
+  }
+  window.addEventListener("hashchange", onHash);
+
+  /* ---------- table browser ---------- */
+  var listEl = document.getElementById("objlist");
+  var countEl = document.getElementById("listcount");
+  var qEl = document.getElementById("q");
+  var kindFilter = "all";
+
+  function renderList() {
+    var q = qEl.value.trim().toLowerCase();
+    listEl.textContent = "";
+    var n = 0;
+    SCHEMA_ORDER.forEach(function (s) {
+      ["table", "view"].forEach(function (kind) {
+        if (kindFilter !== "all" && kindFilter !== kind) return;
+        var items = order.filter(function (o) {
+          return o.s === s && o.kind === kind && (!q || o.full.toLowerCase().indexOf(q) >= 0);
+        }).sort(function (a, b) { return a.n < b.n ? -1 : 1; });
+        if (!items.length) return;
+        listEl.appendChild(h("div", { class: "grp", text: s + " " + (kind === "table" ? "tables" : "views") + " (" + items.length + ")" }));
+        items.forEach(function (o) {
+          var a = h("a", { class: "item s-" + o.s, href: "#" + o.id, "data-id": o.id });
+          a.appendChild(h("span", { class: "nm mono", text: o.n }));
+          if (o.kind === "table" && o.t.p) a.appendChild(h("span", { class: "k", text: "partitioned" }));
+          listEl.appendChild(a);
+          n++;
+        });
+      });
+    });
+    if (!n) listEl.appendChild(h("div", { class: "grp", text: "No match" }));
+    countEl.textContent = n + " of " + order.length + " shown";
+    markList();
+  }
+  function markList() {
+    var as = listEl.querySelectorAll("a.item");
+    for (var i = 0; i < as.length; i++) {
+      if (as[i].getAttribute("data-id") === currentId) as[i].setAttribute("aria-current", "true");
+      else as[i].removeAttribute("aria-current");
+    }
+  }
+  qEl.addEventListener("input", renderList);
+  Array.prototype.forEach.call(document.querySelectorAll(".chipbtn"), function (b) {
+    b.addEventListener("click", function () {
+      kindFilter = b.getAttribute("data-kind");
+      Array.prototype.forEach.call(document.querySelectorAll(".chipbtn"), function (x) {
+        x.setAttribute("aria-pressed", x === b ? "true" : "false");
+      });
+      renderList();
+    });
+  });
+
+  function refLink(full) {
+    var a = h("a", { href: "#" + idOfFull(full), class: "mono", text: full });
+    return a;
+  }
+
+  function renderDetail() {
+    var el = document.getElementById("detail");
+    el.textContent = "";
+    var o = objs[currentId];
+    if (!o) return;
+    el.appendChild(h("h3", { class: "mono", text: o.full }));
+    var b = h("div", { class: "badges" });
+    b.appendChild(h("span", { class: "badge " + o.s, text: o.s }));
+    b.appendChild(h("span", { class: "badge", text: o.kind }));
+    if (o.kind === "table" && o.t.p) b.appendChild(h("span", { class: "badge part", text: "partitioned by year" }));
+    var dom = domainOf[o.full];
+    if (dom) b.appendChild(h("span", { class: "badge", text: dom.name }));
+    el.appendChild(b);
+    el.appendChild(h("p", { class: "why", text: DESC[o.full] || "No description recorded." }));
+    if (o.kind === "view") {
+      el.appendChild(h("p", { class: "why", text: "Column lists are not part of the exported structure for views. See the view definition in the draft SQL." }));
+      return;
+    }
+    var t = o.t;
+    var tb = h("table", { class: "cols" });
+    tb.appendChild(h("thead", null, [h("tr", null, ["Column", "Type", "Required", "Key", "References"].map(function (x) { return h("th", { scope: "col", text: x }); }))]));
+    var body = h("tbody");
+    t.c.forEach(function (c) {
+      var tr = h("tr");
+      tr.appendChild(h("td", { class: "mono", text: c[0] }));
+      tr.appendChild(h("td", { class: "mono", text: c[1] }));
+      tr.appendChild(h("td", { class: "req", text: c[2] ? "yes" : "" }));
+      var k = h("td");
+      if (c[3]) k.appendChild(h("span", { class: "keytag", text: "PK" }));
+      if (c[3] && c[4]) k.appendChild(document.createTextNode(" "));
+      if (c[4]) k.appendChild(h("span", { class: "keytag", text: "FK" }));
+      tr.appendChild(k);
+      var r = h("td");
+      if (c[4]) r.appendChild(refLink(c[4]));
+      tr.appendChild(r);
+      body.appendChild(tr);
+    });
+    tb.appendChild(body);
+    var sc = h("div", { class: "scroll" });
+    sc.appendChild(tb);
+    el.appendChild(sc);
+    var rb = refBy[o.full];
+    if (rb && rb.length) {
+      var seen = {}, ul = h("ul");
+      rb.forEach(function (r) {
+        var key = r.from + "|" + r.col;
+        if (seen[key]) return; seen[key] = 1;
+        var li = h("li");
+        li.appendChild(refLink(r.from));
+        li.appendChild(h("span", { class: "mono", text: " (" + r.col + ")" }));
+        ul.appendChild(li);
+      });
+      el.appendChild(h("div", { class: "refby" }, [h("h4", { text: "Referenced by" }), ul]));
+    }
+  }
+
+  /* ---------- questions ---------- */
+  (function () {
+    var tb = document.getElementById("qbody");
+    QUESTIONS.forEach(function (q) {
+      var tr = h("tr");
+      tr.appendChild(h("td", { text: q[0] }));
+      var td = h("td", { class: "obj" });
+      q[1].forEach(function (name) {
+        var base = name.replace(/\(.*$/, "");
+        var id = base.replace(".", "-");
+        var span = h("span", { class: "fn" });
+        if (objs[id]) span.appendChild(h("a", { class: "mono", href: "#" + id, text: name }));
+        else span.appendChild(h("code", { text: name }));
+        td.appendChild(span);
+      });
+      tr.appendChild(td);
+      tb.appendChild(tr);
+    });
+  })();
+
+  /* ---------- ER diagrams ---------- */
+  var HEAD = 26, ROW = 20, GAP = 26, MAXH = 620, CW = 7.4;
+  var PADX = 14;
+
+  function textW(s, k) { return s.length * (k || CW); }
+
+  function buildER(dom) {
+    var set = {};
+    dom.keys.forEach(function (k) { set[k] = 1; });
+    var nodes = dom.keys.map(function (k) {
+      var t = byKey[k];
+      var rows = t.c.filter(function (c) { return c[3] || c[4]; }).map(function (c) { return { name: c[0], pk: !!c[3], fk: c[4], kind: null }; });
+      return { key: k, t: t, s: t.s, n: t.n, rows: rows, h: HEAD + Math.max(1, rows.length) * ROW + 8, depth: 0 };
+    });
+    var nm = {};
+    nodes.forEach(function (n) { nm[n.key] = n; });
+    var edges = [], loops = [], chips = 0;
+
+    // depth from in-domain foreign keys
+    var inEdges = [];
+    nodes.forEach(function (n) {
+      n.rows.forEach(function (r) {
+        if (r.fk && r.fk !== n.key && set[r.fk]) inEdges.push({ c: n, p: nm[r.fk] });
+      });
+    });
+    for (var it = 0; it <= nodes.length + 1; it++) {
+      var changed = false;
+      inEdges.forEach(function (e) { if (e.c.depth < e.p.depth + 1) { e.c.depth = e.p.depth + 1; changed = true; } });
+      if (!changed) break;
+    }
+    // classify
+    nodes.forEach(function (n) {
+      var seen = {};
+      n.rows.forEach(function (r, i) {
+        if (!r.fk) return;
+        if (r.fk === n.key) { r.kind = "self"; loops.push({ n: n, i: i, col: r.name }); return; }
+        if (set[r.fk] && nm[r.fk].depth < n.depth) {
+          r.kind = "in";
+          var ek = r.fk;
+          if (!seen[ek]) { seen[ek] = { c: n, p: nm[r.fk], i: i, cols: [r.name] }; edges.push(seen[ek]); }
+          else seen[ek].cols.push(r.name);
+        } else { r.kind = "out"; chips++; }
+      });
+    });
+
+    // ordering inside depth groups
+    var maxD = 0;
+    nodes.forEach(function (n) { if (n.depth > maxD) maxD = n.depth; });
+    var groups = [];
+    for (var d = 0; d <= maxD; d++) groups.push([]);
+    nodes.forEach(function (n) { groups[n.depth].push(n); });
+    function est(g) { var y = 0; g.forEach(function (n) { n.cy = y + n.h / 2; y += n.h + GAP; }); }
+    groups.forEach(function (g, d) {
+      g.sort(function (a, b) { return a.n < b.n ? -1 : 1; });
+      if (d > 0) {
+        g.forEach(function (n) {
+          var ps = edges.filter(function (e) { return e.c === n; });
+          n.bary = ps.length ? ps.reduce(function (a, e) { return a + e.p.cy; }, 0) / ps.length : 1e9;
+        });
+        g.sort(function (a, b) { return a.bary - b.bary || (a.n < b.n ? -1 : 1); });
+      }
+      est(g);
+    });
+
+    // split tall groups into sub-columns
+    var cols = [];
+    groups.forEach(function (g) {
+      if (!g.length) return;
+      var total = g.reduce(function (a, n) { return a + n.h + GAP; }, -GAP);
+      var k = Math.max(1, Math.ceil(total / MAXH));
+      var target = total / k;
+      var cur = [], curH = 0, made = 1;
+      g.forEach(function (n) {
+        if (cur.length && curH + n.h > target * 1.1 && made < k) { cols.push(cur); cur = []; curH = 0; made++; }
+        cur.push(n); curH += n.h + GAP;
+      });
+      cols.push(cur);
+    });
+    cols.forEach(function (c, i) { c.forEach(function (n) { n.col = i; }); });
+
+    // widths
+    var loopsBy = {};
+    loops.forEach(function (l) { loopsBy[l.n.key] = (loopsBy[l.n.key] || 0) + 1; });
+    nodes.forEach(function (n) {
+      var w = Math.max(160, textW(n.n, 8) + 24 + (n.t.p ? 74 : 0));
+      n.rows.forEach(function (r) {
+        var rw = 10 + textW(r.name) + 16;
+        if (r.pk) rw += 24;
+        if (r.kind === "out") { r.chipText = "-> " + (r.fk.split(".")[0] === n.s ? r.fk.split(".")[1] : r.fk); r.chipW = textW(r.chipText, 6.4) + 12; rw += r.chipW + 6; }
+        else if (r.kind === "in" || r.kind === "self") rw += 24;
+        w = Math.max(w, rw);
+      });
+      n.w = Math.ceil(w);
+    });
+    var colW = cols.map(function (c) { return Math.max.apply(null, c.map(function (n) { return n.w; })); });
+    cols.forEach(function (c, i) { c.forEach(function (n) { n.w = colW[i]; }); });
+    var loopRes = cols.map(function (c) {
+      var m = 0;
+      c.forEach(function (n) { if (loopsBy[n.key] > m) m = loopsBy[n.key]; });
+      return m ? 22 + 9 * m : 0;
+    });
+
+    // vertical placement
+    var nLong = 0;
+    edges.forEach(function (e) { if (e.c.col - e.p.col > 1) nLong++; });
+    var top = 12 + (nLong ? 10 * nLong + 10 : 0);
+    var bottom = 0;
+    cols.forEach(function (c) {
+      var y = top;
+      c.forEach(function (n) { n.y = y; y += n.h + GAP; });
+      bottom = Math.max(bottom, y - GAP);
+    });
+
+    // lanes
+    var lanes = cols.map(function () { return 0; });
+    edges.sort(function (a, b) { return a.c.y - b.c.y; });
+    var longIdx = 0;
+    edges.forEach(function (e) {
+      var span = e.c.col - e.p.col;
+      if (span === 1) { e.gp = e.p.col; e.lp = lanes[e.gp]++; e.lc = e.lp; }
+      else {
+        e.gp = e.p.col; e.lp = lanes[e.gp]++;
+        e.gc = e.c.col - 1; e.lc = lanes[e.gc]++;
+        e.ty = 10 + 10 * longIdx++;
+      }
+    });
+    var gw = cols.map(function (c, i) { return Math.max(i === cols.length - 1 ? loopRes[i] + 14 : 70, loopRes[i] + 30 + 12 * lanes[i] + 16); });
+    var colX = [], x = PADX;
+    cols.forEach(function (c, i) { colX[i] = x; x += colW[i] + gw[i]; });
+    var W = x, H = bottom + 16;
+    cols.forEach(function (c, i) { c.forEach(function (n) { n.x = colX[i]; }); });
+    function laneX(g, k) { return colX[g] + colW[g] + loopRes[g] + 16 + 12 * k; }
+
+    var svg = sv("svg", { width: W, height: H, viewBox: "0 0 " + W + " " + H, role: "group", "aria-label": dom.name + " entity diagram" });
+    var gEdges = sv("g"), gNodes = sv("g");
+    svg.appendChild(gEdges); svg.appendChild(gNodes);
+    var edgeEls = [];
+
+    function crow(g, x0, y0, dir, cls) {
+      // crow's foot at (x0,y0) opening away from the box in direction dir (-1 left, +1 right)
+      var p = sv("path", { d: "M" + x0 + " " + y0 + " L" + (x0 + dir * 10) + " " + (y0 - 5) + " M" + x0 + " " + y0 + " L" + (x0 + dir * 10) + " " + (y0 + 5) + " M" + x0 + " " + y0 + " L" + (x0 + dir * 10) + " " + y0, class: cls, fill: "none" });
+      g.appendChild(p); return p;
+    }
+    function bar(g, x0, y0, cls) {
+      var p = sv("path", { d: "M" + x0 + " " + (y0 - 5) + " V" + (y0 + 5), class: cls, fill: "none" });
+      g.appendChild(p); return p;
+    }
+
+    edges.forEach(function (e) {
+      var g = sv("g");
+      var px = e.p.x + e.p.w, py = e.p.y + HEAD / 2;
+      var cx = e.c.x, cy = e.c.y + HEAD + e.i * ROW + ROW / 2;
+      var d;
+      var Lp = laneX(e.gp, e.lp);
+      if (e.c.col - e.p.col === 1) {
+        d = "M" + px + " " + py + " H" + Lp + " V" + cy + " H" + cx;
+      } else {
+        var Lc = laneX(e.gc, e.lc);
+        d = "M" + px + " " + py + " H" + Lp + " V" + e.ty + " H" + Lc + " V" + cy + " H" + cx;
+      }
+      var parts = [];
+      parts.push(g.appendChild(sv("path", { d: d, class: "er-edge", fill: "none" })));
+      parts.push(bar(g, px + 7, py, "er-mark"));
+      parts.push(crow(g, cx, cy, -1, "er-mark"));
+      g.appendChild(sv("title", null, e.c.n + "." + e.cols.join(", ") + " references " + e.p.n));
+      gEdges.appendChild(g);
+      edgeEls.push({ a: e.c.key, b: e.p.key, parts: parts });
+    });
+    loops.forEach(function (l, idx) {
+      var n = l.n;
+      var k = 0;
+      loops.forEach(function (o, j) { if (o.n === n && o.i < l.i) k++; });
+      var x2 = n.x + n.w, ry = n.y + HEAD + l.i * ROW + ROW / 2, hy = n.y + HEAD / 2;
+      var r = 14 + 9 * k;
+      var g = sv("g");
+      var parts = [];
+      parts.push(g.appendChild(sv("path", { d: "M" + x2 + " " + ry + " H" + (x2 + r) + " V" + hy + " H" + x2, class: "er-edge", fill: "none" })));
+      parts.push(bar(g, x2 + 7, hy, "er-mark"));
+      parts.push(crow(g, x2, ry, 1, "er-mark"));
+      g.appendChild(sv("title", null, n.n + "." + l.col + " references " + n.n + " (self)"));
+      gEdges.appendChild(g);
+      edgeEls.push({ a: n.key, b: n.key, parts: parts });
+    });
+
+    function hl(key, on) {
+      edgeEls.forEach(function (e) {
+        if (e.a === key || e.b === key) e.parts.forEach(function (p) {
+          var base = p.getAttribute("class").replace(" hl", "");
+          p.setAttribute("class", on ? base + " hl" : base);
+        });
+      });
+    }
+
+    nodes.forEach(function (n) {
+      var a = sv("a", { class: "er-node", "aria-label": n.s + "." + n.n + (n.t.p ? ", partitioned" : "") + ", open details" });
+      a.setAttribute("href", "#" + n.s + "-" + n.n);
+      a.appendChild(sv("title", null, n.s + "." + n.n));
+      a.appendChild(sv("rect", { class: "er-box", x: n.x, y: n.y, width: n.w, height: n.h, rx: 2, fill: "var(--surface)" }));
+      a.appendChild(sv("rect", { class: "er-h-" + n.s, x: n.x, y: n.y, width: n.w, height: HEAD, rx: 2, fill: "var(--c-" + n.s + ")" }));
+      a.appendChild(sv("text", { class: "er-hn er-text", x: n.x + 10, y: n.y + 17.5 }, n.n));
+      if (n.t.p) {
+        var pw = 66;
+        a.appendChild(sv("rect", { class: "er-pill", x: n.x + n.w - pw - 6, y: n.y + 6, width: pw, height: 14, rx: 7, fill: "var(--surface)" }));
+        a.appendChild(sv("text", { class: "er-pill-t", x: n.x + n.w - pw / 2 - 6, y: n.y + 16.2, "text-anchor": "middle" }, "partitioned"));
+      }
+      if (!n.rows.length) a.appendChild(sv("text", { class: "er-empty", x: n.x + 10, y: n.y + HEAD + 14 }, "no key columns"));
+      n.rows.forEach(function (r, i) {
+        var ty = n.y + HEAD + i * ROW + 14;
+        a.appendChild(sv("text", { class: "er-col er-text" + (r.pk ? " er-pk" : ""), x: n.x + 10, y: ty }, r.name));
+        var xr = n.x + n.w - 8;
+        if (r.kind === "out") {
+          var cw = r.chipW;
+          var ca = sv("g", { class: "er-chiplink" });
+          ca.appendChild(sv("title", null, r.name + " references " + r.fk));
+          ca.appendChild(sv("rect", { class: "er-chip", x: xr - cw, y: ty - 11, width: cw, height: 15, rx: 7, fill: "var(--chip-bg)" }));
+          ca.appendChild(sv("text", { class: "er-chip-t er-text", x: xr - cw / 2, y: ty, "text-anchor": "middle" }, r.chipText));
+          (function (target) {
+            ca.addEventListener("click", function (ev) {
+              ev.preventDefault(); ev.stopPropagation();
+              scrollNext = true;
+              if (location.hash === "#" + target) { go(target, { scroll: true }); scrollNext = false; }
+              else location.hash = target;
+            });
+          })(r.fk.replace(".", "-"));
+          a.appendChild(ca);
+          xr -= cw + 6;
+        } else if (r.kind === "in" || r.kind === "self") {
+          a.appendChild(sv("text", { class: "er-tag", x: xr, y: ty, "text-anchor": "end" }, "FK"));
+          xr -= 24;
+        }
+        if (r.pk) a.appendChild(sv("text", { class: "er-tag", x: xr, y: ty, "text-anchor": "end" }, "PK"));
+      });
+      a.addEventListener("click", function () {
+        var id = n.s + "-" + n.n;
+        scrollNext = true;
+        if (location.hash === "#" + id) { go(id, { scroll: true }); scrollNext = false; }
+      });
+      a.addEventListener("mouseenter", function () { hl(n.key, true); });
+      a.addEventListener("mouseleave", function () { hl(n.key, false); });
+      a.addEventListener("focus", function () { hl(n.key, true); });
+      a.addEventListener("blur", function () { hl(n.key, false); });
+      gNodes.appendChild(a);
+    });
+    return { svg: svg, edges: edges.length + loops.length, chips: chips, nodes: nodes.length };
+  }
+
+  var tabsEl = document.getElementById("tabs");
+  var panelEl = document.getElementById("dom-panel");
+  var built = {};
+  var activeDom = null;
+
+  function selectDomain(id, focus) {
+    var d = DOMAINS.filter(function (x) { return x.id === id; })[0] || DOMAINS[0];
+    activeDom = d;
+    try { localStorage.setItem("cem-atlas-tab", d.id); } catch (e) {}
+    Array.prototype.forEach.call(tabsEl.children, function (b) {
+      var on = b.getAttribute("data-dom") === d.id;
+      b.setAttribute("aria-selected", on ? "true" : "false");
+      b.setAttribute("tabindex", on ? "0" : "-1");
+      if (on && focus) b.focus();
+    });
+    panelEl.textContent = "";
+    panelEl.setAttribute("aria-labelledby", "tab-" + d.id);
+    var res = built[d.id] || (built[d.id] = buildER(d));
+    var head = h("div", { class: "dom-head" }, [h("h3", { text: d.name }), h("p", { text: d.note })]);
+    panelEl.appendChild(head);
+    panelEl.appendChild(h("p", { class: "dom-facts num", text: res.nodes + " tables, " + res.edges + " foreign keys drawn as lines, " + res.chips + " foreign keys to other domains shown as chips." }));
+    var lg = h("div", { class: "legend", "aria-label": "Schema colors" });
+    SCHEMA_ORDER.forEach(function (s) { lg.appendChild(h("span", null, [h("i", { class: "sw " + s }), s])); });
+    panelEl.appendChild(lg);
+    var wrap = h("div", { class: "scroll er-wrap", style: "margin-top:10px" });
+    wrap.appendChild(res.svg);
+    panelEl.appendChild(wrap);
+  }
+
+  DOMAINS.forEach(function (d, i) {
+    var b = h("button", { class: "tab", type: "button", role: "tab", id: "tab-" + d.id, "data-dom": d.id, "aria-selected": "false", tabindex: "-1" });
+    b.appendChild(document.createTextNode(d.name));
+    b.appendChild(h("span", { class: "cnt", text: String(d.keys.length) }));
+    b.addEventListener("click", function () { selectDomain(d.id, false); });
+    b.addEventListener("keydown", function (ev) {
+      var idx = DOMAINS.indexOf(activeDom), ni = -1;
+      if (ev.key === "ArrowRight") ni = (idx + 1) % DOMAINS.length;
+      else if (ev.key === "ArrowLeft") ni = (idx - 1 + DOMAINS.length) % DOMAINS.length;
+      else if (ev.key === "Home") ni = 0;
+      else if (ev.key === "End") ni = DOMAINS.length - 1;
+      if (ni >= 0) { ev.preventDefault(); selectDomain(DOMAINS[ni].id, true); }
+    });
+    tabsEl.appendChild(b);
+  });
+
+  var saved = null;
+  try { saved = localStorage.getItem("cem-atlas-tab"); } catch (e) {}
+  selectDomain(saved || DOMAINS[0].id, false);
+
+  /* ---------- start ---------- */
+  renderList();
+  var startId = "";
+  try { startId = decodeURIComponent(location.hash.replace(/^#/, "")); } catch (e) {}
+  go(objs[startId] ? startId : "core-customer", { scroll: false });
+})();
+</script>
