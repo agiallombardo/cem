@@ -48,8 +48,8 @@ BEGIN
     RAISE EXCEPTION 'CEM accepts writes only from a UTC session; this session is in %', current_setting('TimeZone')
       USING HINT = 'SET timezone = ''UTC'' on the connection or the role.';
   END IF;
-  IF current_setting('DateStyle') NOT LIKE 'ISO%' THEN
-    RAISE EXCEPTION 'CEM accepts writes only from a session with an ISO DateStyle; this session has %', current_setting('DateStyle')
+  IF current_setting('DateStyle') <> 'ISO, MDY' THEN
+    RAISE EXCEPTION 'CEM accepts writes only from a session with DateStyle ISO, MDY (one fixed day/month order); this session has %', current_setting('DateStyle')
       USING HINT = 'SET datestyle = ''ISO, MDY'' on the connection or the role.';
   END IF;
   RETURN NULL;
@@ -110,8 +110,10 @@ END $$;
 
 -- Creates missing yearly partitions: UTC year bounds, named <table>_YYYY. There are no default partitions: a
 -- row for a year with no partition is rejected at insert, so loaders check the partition range first and
--- record misfits in landing.rejected_row. Each year is attempted on its own; if ANY year fails the call
--- raises at the end, so the scheduler (pg_cron) records the run as failed. Schedule it daily, one statement
+-- record misfits in landing.rejected_row. Each year is attempted on its own and the years that were created are
+-- kept: a year that fails is named in a WARNING and the call still returns the count made, so one bad year
+-- never rolls back the others. The alarm is core.v_partition_horizon (below_minimum), not this call's status.
+-- Schedule it daily, one statement
 -- per table, as the table owner. The lock timeout belongs to the function (SET clause below), so it never
 -- leaks into the caller's transaction. Each new partition gets the UTC guard trigger (statement triggers
 -- on a parent do not reach its partitions).
@@ -153,7 +155,7 @@ BEGIN
     END;
   END LOOP;
   IF v_failed <> '' THEN
-    RAISE EXCEPTION 'partition creation failed for:%', v_failed;
+    RAISE WARNING 'partition creation failed for:%', v_failed;
   END IF;
   RETURN v_made;
 END $$;
@@ -563,6 +565,9 @@ CREATE TABLE core.identity_link (
 CREATE INDEX identity_link_identity_idx ON core.identity_link (source_identity_id, valid_to DESC NULLS FIRST)
   WHERE link_status = 'confirmed';
 CREATE INDEX identity_link_customer_idx ON core.identity_link (customer_id) WHERE link_status = 'confirmed';
+-- A retried loader batch cannot propose the same customer twice for one identity.
+CREATE UNIQUE INDEX identity_link_open_proposal_uq ON core.identity_link (source_identity_id, customer_id)
+  WHERE link_status = 'proposed' AND valid_to IS NULL;
 CREATE INDEX identity_link_queue_idx ON core.identity_link (confidence DESC, identity_link_id)
   WHERE link_status = 'proposed';
 CREATE TRIGGER identity_link_audit AFTER INSERT OR UPDATE OR DELETE ON core.identity_link
@@ -711,6 +716,9 @@ CREATE FUNCTION core.identity_allocation_share_check() RETURNS trigger
 LANGUAGE plpgsql AS $$
 DECLARE v_day date; v_total numeric;
 BEGIN
+  -- Serialize checks per identity: a concurrent transaction's commit-time check waits here, then sees our
+  -- committed rows, so two sessions cannot each pass and together exceed 1.
+  PERFORM pg_advisory_xact_lock(NEW.source_identity_id);
   FOR v_day IN
     SELECT NEW.valid_from
     UNION
@@ -1143,6 +1151,10 @@ END $$;
 CREATE FUNCTION core.ticket_propagate_chain() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
+  IF current_setting('cem.chain_walk', true) = 'on' THEN   -- our own update below: it already covers every descendant
+    RETURN NULL;
+  END IF;
+  PERFORM set_config('cem.chain_walk', 'on', true);
   WITH RECURSIVE down AS (
     SELECT t.ticket_id, NEW.chain_root_ticket_id AS root, NEW.chain_depth + 1 AS depth
     FROM core.ticket t WHERE t.migrated_from_ticket_id = NEW.ticket_id
@@ -1153,6 +1165,7 @@ BEGIN
   )
   UPDATE core.ticket t SET chain_root_ticket_id = d.root, chain_depth = d.depth
   FROM down d WHERE t.ticket_id = d.ticket_id;
+  PERFORM set_config('cem.chain_walk', 'off', true);
   RETURN NULL;
 END $$;
 CREATE TRIGGER ticket_chain_set_ins BEFORE INSERT ON core.ticket
@@ -1630,16 +1643,17 @@ CREATE TABLE landing.load_batch (
   load_kind        text NOT NULL CHECK (load_kind IN ('delta','full_compare','backfill')),
   status           text NOT NULL DEFAULT 'running' CHECK (status IN ('running','succeeded','failed')),
   started_at       timestamptz NOT NULL DEFAULT now(),
-  finished_at      timestamptz,
+  finished_at      timestamptz,                     -- NULL exactly while running
   rows_received    bigint NOT NULL DEFAULT 0,
   rows_changed     bigint NOT NULL DEFAULT 0,
   rows_rejected    bigint NOT NULL DEFAULT 0,
   watermark_to     text,                            -- cursor reached by this batch
   error            text,
+  CHECK ((status = 'running') = (finished_at IS NULL)),
   FOREIGN KEY (source_system_id, entity) REFERENCES landing.feed (source_system_id, entity)
 );
 CREATE INDEX load_batch_source_idx ON landing.load_batch (source_system_id, entity, started_at DESC);
-CREATE INDEX load_batch_success_idx ON landing.load_batch (source_system_id, entity, finished_at DESC)
+CREATE INDEX load_batch_success_idx ON landing.load_batch (source_system_id, entity, finished_at DESC NULLS LAST)
   WHERE status = 'succeeded';
 
 -- Where each feed left off.
@@ -3229,7 +3243,7 @@ WITH today AS (
 )
 SELECT t.source_identity_id, 'shares_not_one'::text AS issue, t.share_total, NULL::bigint AS customer_id
 FROM today t
-WHERE t.share_total <> 1
+WHERE abs(1 - t.share_total) >= 0.00001   -- three equal thirds (0.999999) count as one
 UNION ALL
 SELECT a.source_identity_id, 'customer_outside_linked_family', NULL::numeric, a.customer_id
 FROM core.identity_allocation a
@@ -3256,7 +3270,7 @@ LEFT JOIN core.v_identity_last_customer lc ON lc.source_identity_id = d.source_i
 -- fraction; the totals over all customers equal the unallocated totals.
 CREATE VIEW summary.v_ticket_daily_allocated AS
 SELECT d.ticket_daily_id, d.activity_date, d.source_system_id, d.source_identity_id, d.offering_id, d.norm_class, d.norm_severity,
-       a.customer_id, a.share,
+       cr.resolved_customer_id AS customer_id, a.share,
        d.opened_count * a.share AS opened_count,
        d.top_level_opened_count * a.share AS top_level_opened_count,
        d.resolved_count * a.share AS resolved_count,
@@ -3273,6 +3287,7 @@ SELECT d.ticket_daily_id, d.activity_date, d.source_system_id, d.source_identity
 FROM summary.ticket_daily d
 JOIN core.identity_allocation a ON a.source_identity_id = d.source_identity_id
                                AND a.valid_from <= d.activity_date AND (a.valid_to IS NULL OR a.valid_to > d.activity_date)
+JOIN core.v_customer_resolved cr ON cr.customer_id = a.customer_id   -- an allocation naming a merged-away customer follows the merge
 UNION ALL
 SELECT d.ticket_daily_id, d.activity_date, d.source_system_id, d.source_identity_id, d.offering_id, d.norm_class, d.norm_severity,
        lc.customer_id, 1 - r.total AS share,
@@ -3294,11 +3309,11 @@ LEFT JOIN core.v_identity_last_customer lc ON lc.source_identity_id = d.source_i
 CROSS JOIN LATERAL (SELECT COALESCE(sum(a.share), 0) AS total FROM core.identity_allocation a
                     WHERE a.source_identity_id = d.source_identity_id
                       AND a.valid_from <= d.activity_date AND (a.valid_to IS NULL OR a.valid_to > d.activity_date)) r
-WHERE r.total < 1;
+WHERE 1 - r.total >= 0.00001;
 
 CREATE VIEW summary.v_alert_daily_allocated AS
 SELECT d.alert_daily_id, d.activity_date, d.source_system_id, d.source_identity_id, d.offering_id, d.norm_severity,
-       a.customer_id, a.share,
+       cr.resolved_customer_id AS customer_id, a.share,
        d.received_count * a.share AS received_count,
        d.routed_to_customer_count * a.share AS routed_to_customer_count,
        d.excluded_by_rule_count * a.share AS excluded_by_rule_count,
@@ -3309,6 +3324,7 @@ SELECT d.alert_daily_id, d.activity_date, d.source_system_id, d.source_identity_
 FROM summary.alert_daily d
 JOIN core.identity_allocation a ON a.source_identity_id = d.source_identity_id
                                AND a.valid_from <= d.activity_date AND (a.valid_to IS NULL OR a.valid_to > d.activity_date)
+JOIN core.v_customer_resolved cr ON cr.customer_id = a.customer_id   -- an allocation naming a merged-away customer follows the merge
 UNION ALL
 SELECT d.alert_daily_id, d.activity_date, d.source_system_id, d.source_identity_id, d.offering_id, d.norm_severity,
        lc.customer_id, 1 - r.total AS share,
@@ -3324,7 +3340,7 @@ LEFT JOIN core.v_identity_last_customer lc ON lc.source_identity_id = d.source_i
 CROSS JOIN LATERAL (SELECT COALESCE(sum(a.share), 0) AS total FROM core.identity_allocation a
                     WHERE a.source_identity_id = d.source_identity_id
                       AND a.valid_from <= d.activity_date AND (a.valid_to IS NULL OR a.valid_to > d.activity_date)) r
-WHERE r.total < 1;
+WHERE 1 - r.total >= 0.00001;
 
 -- Work waiting for the rollup job, one row per scope and target (an identity, a customer, or everything), with
 -- the earliest day to rebuild from (NULL when any of the rows asks for the whole history), how many queue rows
@@ -3352,14 +3368,21 @@ WHERE d.overage_quantity > 0
                          WHERE summary_table = 'customer_offering_daily' AND status = 'complete');
 
 -- Days in the last 400 that a summary has not completed. A missing day is not a zero day.
+-- A summary that has never been built has no day_state row at all: it is listed once, with day NULL and
+-- never_built true.
 CREATE VIEW summary.v_missing_day AS
-SELECT s.summary_table, g.day::date AS day
+SELECT s.summary_table, g.day::date AS day, false AS never_built
 FROM (VALUES ('ticket_daily'), ('alert_daily'), ('alert_step_daily'),
              ('customer_offering_daily'), ('customer_risk_daily')) AS s(summary_table)
 CROSS JOIN generate_series(core.utc_today() - 400, core.utc_today() - 1, interval '1 day') AS g(day)
 WHERE NOT EXISTS (SELECT 1 FROM summary.day_state ds
                   WHERE ds.summary_table = s.summary_table AND ds.day = g.day::date AND ds.status = 'complete')
-  AND g.day::date >= (SELECT min(day) FROM summary.day_state ds2 WHERE ds2.summary_table = s.summary_table);
+  AND g.day::date >= (SELECT min(day) FROM summary.day_state ds2 WHERE ds2.summary_table = s.summary_table)
+UNION ALL
+SELECT s.summary_table, NULL::date, true
+FROM (VALUES ('ticket_daily'), ('alert_daily'), ('alert_step_daily'),
+             ('customer_offering_daily'), ('customer_risk_daily')) AS s(summary_table)
+WHERE NOT EXISTS (SELECT 1 FROM summary.day_state ds3 WHERE ds3.summary_table = s.summary_table);
 
 -- ---- Operational checks -----------------------------------------------------------------------
 -- Data-quality flags the loader does not reject (dirty source data is kept and surfaced).
@@ -3389,7 +3412,7 @@ WHERE disposition = 'handed_to_person' AND ticket_id IS NULL
   AND disposition_at < now() - interval '1 hour';
 
 -- How many years of partitions exist, counting only the CONTIGUOUS years from the current UTC year forward,
--- so a hole shows up as a short count. below_minimum is true when fewer than 2 are left: alert on it.
+-- so a hole shows up as a short count; a partitioned table with no partitions shows 0. below_minimum is true when fewer than 2 are left: alert on it.
 CREATE VIEW core.v_partition_horizon AS
 WITH part AS (
   SELECT pn.nspname || '.' || p.relname AS partitioned_table, right(c.relname, 4)::int AS yr
@@ -3399,16 +3422,22 @@ WITH part AS (
   JOIN pg_class c ON c.oid = i.inhrelid
   WHERE pn.nspname IN ('core', 'landing') AND p.relkind = 'p' AND c.relname ~ '_[0-9]{4}$'
 ),
+cur AS (SELECT extract(year FROM core.utc_today())::int AS yr),
 grp AS (
-  SELECT partitioned_table, count(*) AS partition_count, max(yr) AS last_year
-  FROM part GROUP BY partitioned_table
-),
-cur AS (SELECT extract(year FROM core.utc_today())::int AS yr)
+  SELECT pn.nspname || '.' || p.relname AS partitioned_table,
+         count(part.yr) AS partition_count, max(part.yr) AS last_year
+  FROM pg_partitioned_table pt
+  JOIN pg_class p ON p.oid = pt.partrelid
+  JOIN pg_namespace pn ON pn.oid = p.relnamespace
+  LEFT JOIN part ON part.partitioned_table = pn.nspname || '.' || p.relname
+  WHERE pn.nspname IN ('core', 'landing')
+  GROUP BY pn.nspname, p.relname
+)
 SELECT g.partitioned_table, g.partition_count, g.last_year,
-       COALESCE((SELECT min(y) FROM generate_series(cur.yr, g.last_year + 1) AS y
+       COALESCE((SELECT min(y) FROM generate_series(cur.yr, COALESCE(g.last_year, cur.yr) + 1) AS y
                  WHERE NOT EXISTS (SELECT 1 FROM part q WHERE q.partitioned_table = g.partitioned_table AND q.yr = y)),
                 cur.yr) - cur.yr AS contiguous_years_ahead,
-       (COALESCE((SELECT min(y) FROM generate_series(cur.yr, g.last_year + 1) AS y
+       (COALESCE((SELECT min(y) FROM generate_series(cur.yr, COALESCE(g.last_year, cur.yr) + 1) AS y
                   WHERE NOT EXISTS (SELECT 1 FROM part q WHERE q.partitioned_table = g.partitioned_table AND q.yr = y)),
                  cur.yr) - cur.yr) < 2 AS below_minimum
 FROM grp g CROSS JOIN cur;
@@ -3440,7 +3469,7 @@ WITH f AS (
                      ORDER BY b.started_at DESC LIMIT 1) lr ON true
   LEFT JOIN LATERAL (SELECT b.started_at, b.finished_at, b.rows_received FROM landing.load_batch b
                      WHERE b.source_system_id = fd.source_system_id AND b.entity = fd.entity AND b.status = 'succeeded'
-                     ORDER BY b.finished_at DESC LIMIT 1) ls ON true
+                     ORDER BY b.finished_at DESC NULLS LAST LIMIT 1) ls ON true
   LEFT JOIN LATERAL (SELECT COALESCE(b.finished_at, b.started_at) AS finished_at, b.error FROM landing.load_batch b
                      WHERE b.source_system_id = fd.source_system_id AND b.entity = fd.entity AND b.status = 'failed'
                      ORDER BY b.started_at DESC LIMIT 1) lf ON true
