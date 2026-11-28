@@ -1,7 +1,21 @@
--- Round 3 regression: run against a fresh database loaded with the revision 6 schema, session in UTC.
+-- Round 3 regression: run against a fresh database loaded with the current schema, session in UTC.
 --   podman exec -i dbarch-pgtest psql -U postgres -d <db> -X -q < round3_regression.sql
--- Each item runs in its own transaction on the shared fixture (base.sql) and is rolled back.
--- Every "ok_*" column must be t. Lines marked ERROR are expected where the echo says so.
+-- Each item builds the same small fixture inline (source systems, offerings, SKUs, one customer and one
+-- identity at the top of the item) in its own transaction and rolls it back.
+-- Every "ok_*" column must be t. Expected failures are asserted through pg_temp.err(), so no ERROR line
+-- is expected in the output.
+-- pg_temp.err(sql): runs sql in a subtransaction that is always rolled back and returns 'SQLSTATE message'
+-- of the error it raised, or 'none' when it did not fail. Expected failures are asserted as ok_* columns.
+CREATE FUNCTION pg_temp.err(p_sql text) RETURNS text LANGUAGE plpgsql AS $$
+BEGIN
+  BEGIN
+    EXECUTE p_sql;
+    RAISE EXCEPTION 'statement did not fail' USING ERRCODE = 'ZZ001';
+  EXCEPTION WHEN OTHERS THEN
+    IF SQLSTATE = 'ZZ001' THEN RETURN 'none'; END IF;
+    RETURN SQLSTATE || ' ' || SQLERRM;
+  END;
+END $$;
 \echo
 \echo ######## item C1
 \set ON_ERROR_ROLLBACK on
@@ -120,9 +134,9 @@ INSERT INTO core.source_identity (source_system_id, source_key) VALUES (:sf,'ID_
 INSERT INTO core.deal (source_system_id, source_key, source_identity_id, norm_stage, close_date) VALUES (:sf,'D_NEST',:ix,'won','2026-01-01') RETURNING deal_id AS dn \gset
 INSERT INTO core.sold_line (deal_id, source_system_id, source_key, sku_id, quantity, start_date, end_date) VALUES (:dn,:sf,'N1',:bx,100,'2026-01-01','2026-12-31'),(:dn,:sf,'N2',:by,100,'2026-01-01','2026-12-31');
 SELECT count(*) = 1 AS ok_reason, max(counted_quantity) = 200 AS ok_sum FROM core.v_deal_review WHERE deal_id=:dn AND offering_id=:oa AND reason='several_bundles_cover_offering';
-\echo 'fixed requires fixed_quantity (EXPECT 2 errors: fixed without number; number without fixed)'
-INSERT INTO core.deal_offering_override (deal_id,offering_id,mode,decided_by) VALUES (:dn,:oa,'fixed','s');
-INSERT INTO core.deal_offering_override (deal_id,offering_id,mode,decided_by,fixed_quantity) VALUES (:dn,:oa,'sum','s',5);
+\echo 'fixed requires fixed_quantity (EXPECT 2 refusals, asserted: fixed without number; number without fixed)'
+SELECT pg_temp.err(format($q$INSERT INTO core.deal_offering_override (deal_id,offering_id,mode,decided_by) VALUES (%s,%s,'fixed','s')$q$, :dn, :oa)) LIKE '23514 %deal_offering_override_check%' AS ok_fixed_needs_number,
+       pg_temp.err(format($q$INSERT INTO core.deal_offering_override (deal_id,offering_id,mode,decided_by,fixed_quantity) VALUES (%s,%s,'sum','s',5)$q$, :dn, :oa)) LIKE '23514 %deal_offering_override_check%' AS ok_number_needs_fixed;
 INSERT INTO core.deal_offering_override (deal_id,offering_id,mode,decided_by,fixed_quantity) VALUES (:dn,:oa,'fixed','s',120);
 SELECT (SELECT count(*) FROM core.v_deal_review WHERE deal_id=:dn AND offering_id=:oa) = 0 AS ok_cleared,
        (SELECT sold_quantity FROM core.sold_quantity_as_of('2026-06-01') WHERE source_identity_id=:ix AND offering_id=:oa) = 120 AS ok_fixed_counted;
@@ -158,7 +172,7 @@ INSERT INTO core.customer (display_name) VALUES ('Acme') RETURNING customer_id A
 INSERT INTO core.source_identity (source_system_id, source_key, source_name, norm_status) VALUES (:sf,'001000000000001AAA','Acme','active') RETURNING source_identity_id AS i1 \gset
 INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, confidence, link_status, decided_by, valid_from)
  VALUES (:i1,:c1,'manual',1,'confirmed','t','2020-01-01');
-\echo '== C4 EXPECT: every listed change queues a row (6 checks all true)'
+\echo '== C4 EXPECT: every listed change queues a row (12 checks, all true)'
 INSERT INTO core.deal (source_system_id, source_key, source_identity_id, norm_stage, close_date) VALUES (:sf,'DQ',:i1,'won','2025-01-01') RETURNING deal_id AS dq \gset
 INSERT INTO core.sold_line (deal_id, source_system_id, source_key, sku_id, quantity, start_date, end_date) VALUES (:dq,:sf,'LQ',:sa,100,'2025-01-01','2026-12-31') RETURNING sold_line_id AS lq \gset
 INSERT INTO core.ticket (source_system_id, source_key, norm_status, opened_at, source_identity_id) VALUES (:ta,'TQ','new','2026-02-01',:i1) RETURNING ticket_id AS tq \gset
@@ -679,10 +693,10 @@ INSERT INTO core.source_identity (source_system_id, source_key, source_name, nor
 INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, confidence, link_status, decided_by, valid_from)
  VALUES (:i1,:c1,'manual',1,'confirmed','t','2020-01-01');
 \echo '== I11 EXPECT: DELETE refused, valid_from move refused, set valid_to allowed once, moving it again refused'
-DELETE FROM core.identity_link WHERE source_identity_id=:i1;
-UPDATE core.identity_link SET valid_from='2019-01-01' WHERE source_identity_id=:i1;
+SELECT pg_temp.err(format($q$DELETE FROM core.identity_link WHERE source_identity_id=%s$q$, :i1)) LIKE 'P0001 a link is never deleted%' AS ok_delete_refused;
+SELECT pg_temp.err(format($q$UPDATE core.identity_link SET valid_from='2019-01-01' WHERE source_identity_id=%s$q$, :i1)) LIKE 'P0001 a link''s start moves only while it is a proposal%' AS ok_valid_from_move_refused;
 UPDATE core.identity_link SET valid_to='2026-02-01' WHERE source_identity_id=:i1;
-UPDATE core.identity_link SET valid_to='2026-03-01' WHERE source_identity_id=:i1;
+SELECT pg_temp.err(format($q$UPDATE core.identity_link SET valid_to='2026-03-01' WHERE source_identity_id=%s$q$, :i1)) LIKE 'P0001 an ended link''s end never moves%' AS ok_valid_to_second_move_refused;
 SELECT count(*) = 1 AS ok_still_one_row, max(valid_to) = '2026-02-01 00:00+00' AS ok_end_kept FROM core.identity_link WHERE source_identity_id=:i1;
 ROLLBACK;
 \echo
@@ -717,16 +731,12 @@ INSERT INTO core.source_identity (source_system_id, source_key, source_name, nor
 INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, confidence, link_status, decided_by, valid_from)
  VALUES (:i1,:c1,'manual',1,'confirmed','t','2020-01-01');
 \echo '== I12 EXPECT: NY refused for insert/update/delete, direct partition insert, GMT/+00/UTC0 accepted, Europe/London refused, DateStyle SQL refused, new partition guarded, no guard missing'
-SET LOCAL timezone = 'America/New_York';
-INSERT INTO core.alert_2026 (received_at, source_system_id, source_key) VALUES ('2026-12-31 23:00',:al,'direct_partition');
-DELETE FROM core.team WHERE false;
-UPDATE core.team SET name = name WHERE false;
-SET LOCAL timezone = 'Europe/London';
-INSERT INTO core.team (code,name) VALUES ('london','x');
-SET LOCAL timezone = 'UTC';
-SET LOCAL datestyle = 'SQL, DMY';
-INSERT INTO core.team (code,name) VALUES ('sqlstyle','x');
-SET LOCAL datestyle = 'ISO, MDY';
+SELECT pg_temp.err(format($q$SET LOCAL timezone = 'America/New_York'; INSERT INTO core.alert_2026 (received_at, source_system_id, source_key) VALUES ('2026-12-31 23:00',%s,'direct_partition')$q$, :al)) LIKE 'P0001 CEM accepts writes only from a UTC session; this session is in America/New_York%' AS ok_ny_insert_refused,
+       pg_temp.err($q$SET LOCAL timezone = 'America/New_York'; INSERT INTO core.team (code,name) VALUES ('ny','x')$q$) LIKE 'P0001 CEM accepts writes only from a UTC session%' AS ok_ny_insert_team_refused,
+       pg_temp.err($q$SET LOCAL timezone = 'America/New_York'; UPDATE core.team SET name = name WHERE false$q$) LIKE 'P0001 CEM accepts writes only from a UTC session%' AS ok_ny_update_refused,
+       pg_temp.err($q$SET LOCAL timezone = 'America/New_York'; DELETE FROM core.team WHERE false$q$) LIKE 'P0001 CEM accepts writes only from a UTC session%' AS ok_ny_delete_refused,
+       pg_temp.err($q$SET LOCAL timezone = 'Europe/London'; INSERT INTO core.team (code,name) VALUES ('london','x')$q$) LIKE 'P0001 CEM accepts writes only from a UTC session; this session is in Europe/London%' AS ok_london_refused,
+       pg_temp.err($q$SET LOCAL datestyle = 'SQL, DMY'; INSERT INTO core.team (code,name) VALUES ('sqlstyle','x')$q$) LIKE 'P0001 CEM accepts writes only from a session with an ISO DateStyle%' AS ok_sql_datestyle_refused;
 SET LOCAL timezone='GMT';    INSERT INTO core.team (code,name) VALUES ('t_gmt','x');
 SET LOCAL timezone='Etc/GMT';INSERT INTO core.team (code,name) VALUES ('t_etcgmt','x');
 SET LOCAL timezone='GMT0';   INSERT INTO core.team (code,name) VALUES ('t_gmt0','x');
@@ -737,7 +747,17 @@ SELECT count(*) = 5 AS ok_alias_zones_accepted FROM core.team WHERE code LIKE 't
 SELECT core.ensure_year_partitions('core.alert'::regclass, 2031, 1);
 SELECT count(*) = 1 AS ok_new_partition_guard FROM pg_trigger WHERE tgrelid='core.alert_2031'::regclass AND tgname='utc_guard';
 SELECT count(*) = 0 AS ok_no_missing_guard FROM core.v_missing_utc_guard;
-SELECT count(*) > 20 AS ok_view_sees_partitions FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='core' AND c.relispartition;
+SAVEPOINT guards_off;
+DO $$ DECLARE r record; BEGIN
+  FOR r IN SELECT inhrelid::regclass AS p FROM pg_inherits WHERE inhparent = 'core.alert'::regclass LOOP
+    EXECUTE format('DROP TRIGGER utc_guard ON %s', r.p);
+  END LOOP;
+END $$;
+SELECT count(*) > 3 AS ok_view_sees_partitions,
+       count(*) = (SELECT count(*) FROM pg_inherits WHERE inhparent = 'core.alert'::regclass) AS ok_view_lists_every_partition,
+       bool_and(table_name LIKE 'core.alert\_%') AS ok_view_lists_only_those
+FROM core.v_missing_utc_guard;
+ROLLBACK TO SAVEPOINT guards_off;
 DROP TRIGGER utc_guard ON core.alert_2026;
 SELECT table_name = 'core.alert_2026' AS ok_view_reports_partition FROM core.v_missing_utc_guard;
 ROLLBACK;
@@ -774,13 +794,13 @@ INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, c
  VALUES (:i1,:c1,'manual',1,'confirmed','t','2020-01-01');
 \echo '== I13 EXPECT: hiding a cost refused; superseding by insert works; TRUNCATE of cost_entry, fin.audit_log, core.audit_log refused'
 INSERT INTO fin.cost_entry (submission_id, cost_category, period_start, period_end, amount, currency, entered_by) VALUES (gen_random_uuid(),'analyst_labor','2026-10-01','2026-11-01',50000,'USD','alice') RETURNING cost_entry_id AS ce \gset
-UPDATE fin.cost_entry SET is_superseded = true WHERE cost_entry_id = :ce;
+SELECT pg_temp.err(format($q$UPDATE fin.cost_entry SET is_superseded = true WHERE cost_entry_id = %s$q$, :ce)) LIKE 'P0001 a cost entry is superseded only by inserting its superseding row%' AS ok_hiding_refused;
 SELECT count(*) = 1 AS ok_still_live FROM fin.cost_entry WHERE NOT is_superseded;
 INSERT INTO fin.cost_entry (submission_id, cost_category, period_start, period_end, amount, currency, entered_by, supersedes_entry_id) VALUES (gen_random_uuid(),'analyst_labor','2026-10-01','2026-11-01',40000,'USD','bob',:ce);
 SELECT (SELECT is_superseded FROM fin.cost_entry WHERE cost_entry_id=:ce) AS ok_old_superseded, (SELECT count(*) FROM fin.cost_entry WHERE NOT is_superseded) = 1 AS ok_one_live;
-TRUNCATE fin.cost_entry CASCADE;
-TRUNCATE fin.audit_log;
-TRUNCATE core.audit_log;
+SELECT pg_temp.err('TRUNCATE fin.cost_entry CASCADE') LIKE 'P0001 fin.cost_entry is never truncated%' AS ok_truncate_cost_refused,
+       pg_temp.err('TRUNCATE fin.audit_log') LIKE 'P0001 fin.audit_log is never truncated%' AS ok_truncate_fin_audit_refused,
+       pg_temp.err('TRUNCATE core.audit_log') LIKE 'P0001 core.audit_log is never truncated%' AS ok_truncate_core_audit_refused;
 SELECT count(*) = 2 AS ok_rows_kept FROM fin.cost_entry;
 ROLLBACK;
 \echo
