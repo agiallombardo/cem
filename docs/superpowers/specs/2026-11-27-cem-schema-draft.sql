@@ -743,8 +743,9 @@ CREATE CONSTRAINT TRIGGER identity_allocation_share_sum AFTER INSERT OR UPDATE O
 --      customer has not cut over, so the successor's records are shadows and the legacy records count;
 --   3. a row applies: the before / after rule above.
 -- A record with no customer reference follows the row for everyone if there is one, otherwise case 2.
--- Applied by core.v_ticket_effective, v_ticket_audit_mode, v_alert_effective and v_health_finding_effective
--- (through core.cutover_window). A measure has no effective view: the summary job must apply this table
+-- Applied by core.v_ticket_live (and so v_ticket_effective), v_ticket_audit_mode, v_alert_effective,
+-- v_health_finding_effective and v_after_cutover_record, through the maintained table
+-- core.cutover_identity_window. A measure has no effective view: the summary job must apply this table
 -- to measure_daily, using the source system of the measure's definition and the measure date.
 CREATE TABLE core.source_cutover (
   source_cutover_id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -2257,10 +2258,57 @@ LANGUAGE sql STABLE AS $$
 $$;
 
 -- ---- Cut-over ---------------------------------------------------------------------------------
--- The source identities each customer-specific row of core.source_cutover covers (with the row's pair, entity and date): those whose last customer is
--- in the row's account family (the top of the family, everything below it, and customers merged into any of
--- them). Built from the handful of rows outwards, so its size follows the rows, not the number of identities.
-CREATE VIEW core.v_cutover_identity AS
+-- The windows are kept in a table, not computed per query. core.cutover_identity_window holds, for every source
+-- identity covered by a customer-specific row of core.source_cutover (a row covers the identities whose last
+-- customer is in the row's account family: the top of the family, everything below it, and customers merged into
+-- any of them), one row per system pair of that entity: the date that applies to the identity. The pair's own
+-- customer row wins (the lowest source_cutover_id if several cover the identity); where none of that pair covers
+-- the identity, the pair's row for everyone applies; where there is none either, the date is 'infinity' (the
+-- customer has not cut over). Identities covered by no customer row have no row here: they follow the pair's row
+-- for everyone, which core.v_cutover_default carries (a handful of rows). core.refresh_cutover_windows() keeps the
+-- table equal to core.v_cutover_window_expected and applies the difference; statement triggers call it when
+-- core.source_cutover changes, and when links or the customer hierarchy change while any cut-over row exists.
+-- core.v_cutover_window_drift lists any disagreement (it must be empty); a nightly refresh is the safety net.
+CREATE TABLE core.cutover_identity_window (
+  entity                     text NOT NULL CHECK (entity IN ('ticket','alert','health_finding','measure')),
+  source_identity_id         bigint NOT NULL REFERENCES core.source_identity,
+  legacy_source_system_id    smallint NOT NULL REFERENCES core.source_system,
+  successor_source_system_id smallint NOT NULL REFERENCES core.source_system,
+  cutover_at                 timestamptz NOT NULL,       -- 'infinity' = this pair has not cut over for the identity
+  PRIMARY KEY (entity, source_identity_id, legacy_source_system_id, successor_source_system_id)
+);
+CREATE INDEX cutover_identity_window_identity_idx ON core.cutover_identity_window (source_identity_id, entity);
+
+-- Every system pair that has any cut-over row, with the row for everyone (NULL = none).
+CREATE VIEW core.v_cutover_pair AS
+SELECT c.entity, c.legacy_source_system_id, c.successor_source_system_id,
+       max(c.cutover_at) FILTER (WHERE c.customer_id IS NULL) AS everyone_cutover_at
+FROM core.source_cutover c
+GROUP BY c.entity, c.legacy_source_system_id, c.successor_source_system_id;
+
+-- The window that applies to a record that no customer row covers (and to a record with no customer reference):
+-- for each system on either side of a pair, the dates outside which its records do not count. Records of the system
+-- dated before shadow_before are shadows (the system is a successor and the record predates the cut-over, or the
+-- customer has not cut over); records dated at or after stop_from are not counted (the system is a legacy system
+-- and the customer has cut over). A system on neither side has no row, so its records are never excluded. A pair
+-- with no rows at all gives no row (case 1 in core.source_cutover).
+CREATE VIEW core.v_cutover_default AS
+SELECT r.entity, r.system_id AS source_system_id, max(r.shadow_before) AS shadow_before, min(r.stop_from) AS stop_from
+FROM (
+  SELECT p.entity, p.successor_source_system_id AS system_id,
+         COALESCE(p.everyone_cutover_at, 'infinity'::timestamptz) AS shadow_before, 'infinity'::timestamptz AS stop_from
+  FROM core.v_cutover_pair p
+  UNION ALL
+  SELECT p.entity, p.legacy_source_system_id, '-infinity'::timestamptz,
+         COALESCE(p.everyone_cutover_at, 'infinity'::timestamptz)
+  FROM core.v_cutover_pair p
+) r
+GROUP BY r.entity, r.system_id;
+
+-- What core.cutover_identity_window should hold, computed from the cut-over rows outwards, so its size follows the
+-- rows, not the number of identities. The recursion goes up from each customer row to the top of its family, then
+-- down through children and merged customers; an identity is covered when its last confirmed link is to one of them.
+CREATE VIEW core.v_cutover_window_expected AS
 WITH RECURSIVE up(source_cutover_id, customer_id, lvl) AS (
   SELECT source_cutover_id, customer_id, 0 FROM core.source_cutover WHERE customer_id IS NOT NULL
   UNION ALL
@@ -2280,168 +2328,314 @@ down(source_cutover_id, customer_id, lvl) AS (
   JOIN core.customer c ON c.merged_into_customer_id = d.customer_id
                        OR (c.parent_customer_id = d.customer_id AND c.merged_into_customer_id IS NULL)
   WHERE d.lvl < 40
-)
-SELECT DISTINCT d.source_cutover_id, sc.entity, sc.legacy_source_system_id, sc.successor_source_system_id,
-       sc.cutover_at, c.source_identity_id
-FROM down d
-JOIN core.source_cutover sc ON sc.source_cutover_id = d.source_cutover_id
-JOIN LATERAL (SELECT x.source_identity_id FROM core.identity_link x
-              WHERE x.customer_id = d.customer_id AND x.link_status = 'confirmed') c ON true
-JOIN LATERAL (SELECT y.customer_id FROM core.identity_link y        -- the identity's last confirmed link
-              WHERE y.source_identity_id = c.source_identity_id AND y.link_status = 'confirmed'
-              ORDER BY y.valid_to DESC NULLS FIRST LIMIT 1) last_link ON true
-WHERE last_link.customer_id = d.customer_id;
+),
+cover AS (      -- identity, pair and the date of the customer row that covers it (lowest id wins)
+  SELECT DISTINCT ON (sc.entity, c.source_identity_id, sc.legacy_source_system_id, sc.successor_source_system_id)
+         sc.entity, c.source_identity_id, sc.legacy_source_system_id AS lg, sc.successor_source_system_id AS su,
+         sc.cutover_at
+  FROM down d
+  JOIN core.source_cutover sc ON sc.source_cutover_id = d.source_cutover_id
+  JOIN LATERAL (SELECT x.source_identity_id FROM core.identity_link x
+                WHERE x.customer_id = d.customer_id AND x.link_status = 'confirmed') c ON true
+  JOIN LATERAL (SELECT y.customer_id FROM core.identity_link y        -- the identity's last confirmed link
+                WHERE y.source_identity_id = c.source_identity_id AND y.link_status = 'confirmed'
+                ORDER BY y.valid_to DESC NULLS FIRST LIMIT 1) last_link ON true
+  WHERE last_link.customer_id = d.customer_id
+  ORDER BY sc.entity, c.source_identity_id, sc.legacy_source_system_id, sc.successor_source_system_id,
+           sc.source_cutover_id
+),
+covered AS (SELECT DISTINCT entity, source_identity_id FROM cover)
+SELECT cv.entity, cv.source_identity_id, p.legacy_source_system_id, p.successor_source_system_id,
+       COALESCE(c.cutover_at, p.everyone_cutover_at, 'infinity'::timestamptz) AS cutover_at
+FROM covered cv
+JOIN core.v_cutover_pair p ON p.entity = cv.entity
+LEFT JOIN cover c ON c.entity = cv.entity AND c.source_identity_id = cv.source_identity_id
+                 AND c.lg = p.legacy_source_system_id AND c.su = p.successor_source_system_id;
 
--- For one entity, each source system that is on either side of a cut-over pair, and each identity: the dates
--- outside which its records do not count. Records of the system dated before shadow_before are shadows (the
--- system is a successor and the record predates the identity's cut-over, or the identity has not cut over);
--- records dated at or after stop_from are not counted (the system is a legacy system and the identity has cut
--- over). A row with source_identity_id NULL is the default for every identity and for records with no customer
--- reference: it follows the row for everyone, or "not cut over" where there is none. An identity covered by a
--- customer-specific row has its own row here. A system on neither side has no row, so its records are never
--- excluded. A pair with no rows at all gives no row (case 1 in core.source_cutover). If two customer rows
--- cover one identity, the lower source_cutover_id wins. It is a plpgsql function on purpose: the planner cannot
--- fold it into the query, so each query resolves the handful of cut-over rows once, as a small set that it joins
--- like a tiny table.
-CREATE FUNCTION core.cutover_window(p_entity text)
-RETURNS TABLE (source_system_id smallint, source_identity_id bigint, shadow_before timestamptz, stop_from timestamptz)
-LANGUAGE plpgsql STABLE PARALLEL SAFE ROWS 20 AS $$
-#variable_conflict use_column
+-- Recomputes the expected set and applies it as a difference (insert new, update changed, delete gone). Returns
+-- the number of rows changed. When anything changed for tickets or alerts, queues a rebuild of ticket_daily or
+-- alert_daily from the earliest completed day, because which records count has changed. Refreshes are serialized
+-- by an advisory lock.
+CREATE FUNCTION core.refresh_cutover_windows() RETURNS integer
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+  v_changed integer; v_ent text[]; v_e text; v_table text; v_scope text; v_day date;
 BEGIN
-  RETURN QUERY
-  WITH pair AS (
-    SELECT DISTINCT c.legacy_source_system_id AS lg, c.successor_source_system_id AS sc
-    FROM core.source_cutover c WHERE c.entity = p_entity
+  PERFORM pg_advisory_xact_lock(hashtext('cem.cutover_identity_window'));
+  WITH want AS MATERIALIZED (
+    SELECT w.entity, w.source_identity_id, w.legacy_source_system_id, w.successor_source_system_id, w.cutover_at
+    FROM core.v_cutover_window_expected w
   ),
-  everyone AS (
-    SELECT c.legacy_source_system_id AS lg, c.successor_source_system_id AS sc, c.cutover_at
-    FROM core.source_cutover c WHERE c.entity = p_entity AND c.customer_id IS NULL
+  diff AS MATERIALIZED (          -- a full join, so the plan does not depend on the table's statistics
+    SELECT COALESCE(w.entity, c.entity) AS entity,
+           COALESCE(w.source_identity_id, c.source_identity_id) AS source_identity_id,
+           COALESCE(w.legacy_source_system_id, c.legacy_source_system_id) AS legacy_source_system_id,
+           COALESCE(w.successor_source_system_id, c.successor_source_system_id) AS successor_source_system_id,
+           w.cutover_at AS new_at, (c.entity IS NULL) AS is_new, (w.entity IS NULL) AS is_gone
+    FROM want w
+    FULL JOIN core.cutover_identity_window c
+           ON c.entity = w.entity AND c.source_identity_id = w.source_identity_id
+          AND c.legacy_source_system_id = w.legacy_source_system_id
+          AND c.successor_source_system_id = w.successor_source_system_id
+    WHERE w.cutover_at IS DISTINCT FROM c.cutover_at
   ),
-  fam AS (
-    SELECT DISTINCT ON (i.legacy_source_system_id, i.successor_source_system_id, i.source_identity_id)
-           i.legacy_source_system_id AS lg, i.successor_source_system_id AS sc, i.source_identity_id, i.cutover_at
-    FROM core.v_cutover_identity i
-    WHERE i.entity = p_entity
-    ORDER BY i.legacy_source_system_id, i.successor_source_system_id, i.source_identity_id, i.source_cutover_id
+  ins AS (
+    INSERT INTO core.cutover_identity_window
+      (entity, source_identity_id, legacy_source_system_id, successor_source_system_id, cutover_at)
+    SELECT d.entity, d.source_identity_id, d.legacy_source_system_id, d.successor_source_system_id, d.new_at
+    FROM diff d WHERE d.is_new
+    RETURNING entity
   ),
-  scoped AS (
-    SELECT f.source_identity_id, f.lg, f.sc, f.cutover_at FROM fam f     -- covered by a customer row of this pair
-    UNION ALL
-    SELECT m.source_identity_id, m.lg, m.sc, e.cutover_at                 -- covered for another pair, not this one
-    FROM (SELECT x.source_identity_id, p.lg, p.sc
-          FROM (SELECT DISTINCT fam.source_identity_id FROM fam) x CROSS JOIN pair p
-          EXCEPT
-          SELECT f.source_identity_id, f.lg, f.sc FROM fam f) m
-    LEFT JOIN everyone e ON e.lg = m.lg AND e.sc = m.sc
-    UNION ALL
-    SELECT NULL::bigint, p.lg, p.sc, e.cutover_at
-    FROM pair p LEFT JOIN everyone e ON e.lg = p.lg AND e.sc = p.sc
+  upd AS (
+    UPDATE core.cutover_identity_window c SET cutover_at = d.new_at
+    FROM diff d
+    WHERE NOT d.is_new AND NOT d.is_gone
+      AND c.entity = d.entity AND c.source_identity_id = d.source_identity_id
+      AND c.legacy_source_system_id = d.legacy_source_system_id
+      AND c.successor_source_system_id = d.successor_source_system_id
+    RETURNING c.entity
+  ),
+  del AS (
+    DELETE FROM core.cutover_identity_window c
+    USING diff d
+    WHERE d.is_gone
+      AND c.entity = d.entity AND c.source_identity_id = d.source_identity_id
+      AND c.legacy_source_system_id = d.legacy_source_system_id
+      AND c.successor_source_system_id = d.successor_source_system_id
+    RETURNING c.entity
   )
-  SELECT r.system_id, r.source_identity_id, max(r.shadow_before), min(r.stop_from)
-  FROM (
-    SELECT sc AS system_id, source_identity_id,
-           COALESCE(cutover_at, 'infinity'::timestamptz) AS shadow_before, 'infinity'::timestamptz AS stop_from
-    FROM scoped
-    UNION ALL
-    SELECT lg, source_identity_id, '-infinity'::timestamptz, COALESCE(cutover_at, 'infinity'::timestamptz)
-    FROM scoped
-  ) r
-  GROUP BY r.system_id, r.source_identity_id;
+  SELECT count(*)::integer, array_agg(DISTINCT x.entity)
+    INTO v_changed, v_ent
+  FROM (SELECT entity FROM ins UNION ALL SELECT entity FROM upd UNION ALL SELECT entity FROM del) x;
+
+  FOREACH v_e IN ARRAY COALESCE(v_ent, ARRAY[]::text[]) LOOP
+    CONTINUE WHEN v_e NOT IN ('ticket', 'alert');
+    v_scope := CASE v_e WHEN 'ticket' THEN 'ticket_day' ELSE 'alert_day' END;
+    v_table := CASE v_e WHEN 'ticket' THEN 'ticket_daily' ELSE 'alert_daily' END;
+    SELECT min(ds.day) INTO v_day FROM summary.day_state ds
+    WHERE ds.summary_table = v_table AND ds.status = 'complete';
+    CONTINUE WHEN v_day IS NULL;          -- nothing has been built yet, so nothing to rebuild
+    INSERT INTO summary.rebuild_queue (scope, from_day, reason)
+    SELECT v_scope, v_day, 'cut-over windows changed (' || v_e || ')'
+    WHERE NOT EXISTS (SELECT 1 FROM summary.rebuild_queue q
+                      WHERE q.scope = v_scope AND q.requested_at = now() AND q.from_day <= v_day);
+  END LOOP;
+  RETURN v_changed;
 END $$;
 
--- The same windows for every entity, for a person to read.
+-- Rows where the table disagrees with a fresh computation. Must be empty.
+CREATE VIEW core.v_cutover_window_drift AS
+SELECT COALESCE(e.entity, c.entity) AS entity, COALESCE(e.source_identity_id, c.source_identity_id) AS source_identity_id,
+       COALESCE(e.legacy_source_system_id, c.legacy_source_system_id) AS legacy_source_system_id,
+       COALESCE(e.successor_source_system_id, c.successor_source_system_id) AS successor_source_system_id,
+       e.cutover_at AS expected_cutover_at, c.cutover_at AS stored_cutover_at
+FROM core.v_cutover_window_expected e
+FULL JOIN core.cutover_identity_window c
+       ON c.entity = e.entity AND c.source_identity_id = e.source_identity_id
+      AND c.legacy_source_system_id = e.legacy_source_system_id
+      AND c.successor_source_system_id = e.successor_source_system_id
+WHERE e.cutover_at IS DISTINCT FROM c.cutover_at;
+
+-- Statement-level triggers. A cut-over row change always refreshes. A link or hierarchy change refreshes only
+-- while any cut-over row exists, and only when it can change coverage: a confirmed link was added, ended or
+-- changed, or a customer's parent in effect or merge target changed.
+CREATE FUNCTION core.cutover_refresh_after_cutover() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+  PERFORM core.refresh_cutover_windows();
+  RETURN NULL;
+END $$;
+CREATE FUNCTION core.cutover_refresh_after_link_insert() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM core.source_cutover) AND EXISTS (SELECT 1 FROM new_rows n WHERE n.link_status = 'confirmed') THEN
+    PERFORM core.refresh_cutover_windows();
+  END IF;
+  RETURN NULL;
+END $$;
+CREATE FUNCTION core.cutover_refresh_after_link_update() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM core.source_cutover)
+     AND EXISTS (SELECT 1 FROM new_rows n JOIN old_rows o ON o.identity_link_id = n.identity_link_id
+                 WHERE (n.link_status = 'confirmed' OR o.link_status = 'confirmed')
+                   AND (n.link_status, n.valid_from, n.valid_to) IS DISTINCT FROM (o.link_status, o.valid_from, o.valid_to)) THEN
+    PERFORM core.refresh_cutover_windows();
+  END IF;
+  RETURN NULL;
+END $$;
+CREATE FUNCTION core.cutover_refresh_after_customer_update() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM core.source_cutover)
+     AND EXISTS (SELECT 1 FROM new_rows n JOIN old_rows o ON o.customer_id = n.customer_id
+                 WHERE (n.parent_customer_id, n.merged_into_customer_id)
+                       IS DISTINCT FROM (o.parent_customer_id, o.merged_into_customer_id)) THEN
+    PERFORM core.refresh_cutover_windows();
+  END IF;
+  RETURN NULL;
+END $$;
+CREATE TRIGGER source_cutover_windows AFTER INSERT OR UPDATE OR DELETE ON core.source_cutover
+  FOR EACH STATEMENT EXECUTE FUNCTION core.cutover_refresh_after_cutover();
+CREATE TRIGGER identity_link_cutover_windows_ins AFTER INSERT ON core.identity_link
+  REFERENCING NEW TABLE AS new_rows
+  FOR EACH STATEMENT EXECUTE FUNCTION core.cutover_refresh_after_link_insert();
+CREATE TRIGGER identity_link_cutover_windows_upd AFTER UPDATE ON core.identity_link
+  REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
+  FOR EACH STATEMENT EXECUTE FUNCTION core.cutover_refresh_after_link_update();
+CREATE TRIGGER customer_cutover_windows_upd AFTER UPDATE ON core.customer
+  REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
+  FOR EACH STATEMENT EXECUTE FUNCTION core.cutover_refresh_after_customer_update();
+
+-- The same windows for a person to read: one row per system and covered identity, plus the default row of each
+-- system (identity NULL), for every entity.
 CREATE VIEW core.v_cutover_window AS
-SELECT e.entity, w.*
-FROM unnest(ARRAY['ticket','alert','health_finding','measure']) AS e(entity)
-CROSS JOIN LATERAL core.cutover_window(e.entity) w;
+SELECT d.entity, d.source_system_id, NULL::bigint AS source_identity_id, d.shadow_before, d.stop_from
+FROM core.v_cutover_default d
+UNION ALL
+SELECT r.entity, r.system_id, r.source_identity_id, max(r.shadow_before), min(r.stop_from)
+FROM (
+  SELECT w.entity, w.source_identity_id, w.successor_source_system_id AS system_id,
+         w.cutover_at AS shadow_before, 'infinity'::timestamptz AS stop_from
+  FROM core.cutover_identity_window w
+  UNION ALL
+  SELECT w.entity, w.source_identity_id, w.legacy_source_system_id, '-infinity'::timestamptz, w.cutover_at
+  FROM core.cutover_identity_window w
+) r
+GROUP BY r.entity, r.source_identity_id, r.system_id;
 
 -- Records dated after a cut-over on the legacy system: not counted anywhere, listed here so someone can look
 -- at what is still being written to the old system. A record_id is the ticket, alert or finding id.
 CREATE VIEW core.v_after_cutover_record AS
 SELECT 'ticket'::text AS entity, t.ticket_id AS record_id, t.source_system_id, t.source_key,
        t.source_identity_id, t.opened_at AS record_at,
-       COALESCE(ov.stop_from, df.stop_from) AS cutover_at
+       COALESCE(t_l.cutover_at, t_d.stop_from) AS cutover_at
 FROM core.ticket t
-LEFT JOIN core.cutover_window('ticket') ov ON ov.source_system_id = t.source_system_id
-                                  AND ov.source_identity_id = t.source_identity_id
-LEFT JOIN core.cutover_window('ticket') df ON df.source_system_id = t.source_system_id
-                                  AND df.source_identity_id IS NULL
-WHERE t.source_deleted_at IS NULL AND t.opened_at >= COALESCE(ov.stop_from, df.stop_from, 'infinity'::timestamptz)
+LEFT JOIN core.v_cutover_default t_d ON t_d.entity = 'ticket' AND t_d.source_system_id = t.source_system_id
+LEFT JOIN core.cutover_identity_window t_s ON t_s.entity = 'ticket' AND t_s.source_identity_id = t.source_identity_id
+                                  AND t_s.successor_source_system_id = t.source_system_id
+                                  AND NOT EXISTS (SELECT 1 FROM core.cutover_identity_window x
+                                                  WHERE x.entity = t_s.entity AND x.source_identity_id = t_s.source_identity_id
+                                                    AND x.successor_source_system_id = t_s.successor_source_system_id
+                                                    AND (x.cutover_at, x.legacy_source_system_id)
+                                                        > (t_s.cutover_at, t_s.legacy_source_system_id))
+LEFT JOIN core.cutover_identity_window t_l ON t_l.entity = 'ticket' AND t_l.source_identity_id = t.source_identity_id
+                                  AND t_l.legacy_source_system_id = t.source_system_id
+                                  AND NOT EXISTS (SELECT 1 FROM core.cutover_identity_window x
+                                                  WHERE x.entity = t_l.entity AND x.source_identity_id = t_l.source_identity_id
+                                                    AND x.legacy_source_system_id = t_l.legacy_source_system_id
+                                                    AND (x.cutover_at, x.successor_source_system_id)
+                                                        < (t_l.cutover_at, t_l.successor_source_system_id))
+WHERE t.source_deleted_at IS NULL AND t.opened_at >= COALESCE(t_l.cutover_at, t_d.stop_from, 'infinity'::timestamptz)
 UNION ALL
 SELECT 'alert', a.alert_id, a.source_system_id, a.source_key, a.source_identity_id, a.received_at,
-       COALESCE(ov.stop_from, df.stop_from)
+       COALESCE(a_l.cutover_at, a_d.stop_from)
 FROM core.alert a
-LEFT JOIN core.cutover_window('alert') ov ON ov.source_system_id = a.source_system_id
-                                  AND ov.source_identity_id = a.source_identity_id
-LEFT JOIN core.cutover_window('alert') df ON df.source_system_id = a.source_system_id
-                                  AND df.source_identity_id IS NULL
-WHERE a.received_at >= COALESCE(ov.stop_from, df.stop_from, 'infinity'::timestamptz)
+LEFT JOIN core.v_cutover_default a_d ON a_d.entity = 'alert' AND a_d.source_system_id = a.source_system_id
+LEFT JOIN core.cutover_identity_window a_s ON a_s.entity = 'alert' AND a_s.source_identity_id = a.source_identity_id
+                                  AND a_s.successor_source_system_id = a.source_system_id
+                                  AND NOT EXISTS (SELECT 1 FROM core.cutover_identity_window x
+                                                  WHERE x.entity = a_s.entity AND x.source_identity_id = a_s.source_identity_id
+                                                    AND x.successor_source_system_id = a_s.successor_source_system_id
+                                                    AND (x.cutover_at, x.legacy_source_system_id)
+                                                        > (a_s.cutover_at, a_s.legacy_source_system_id))
+LEFT JOIN core.cutover_identity_window a_l ON a_l.entity = 'alert' AND a_l.source_identity_id = a.source_identity_id
+                                  AND a_l.legacy_source_system_id = a.source_system_id
+                                  AND NOT EXISTS (SELECT 1 FROM core.cutover_identity_window x
+                                                  WHERE x.entity = a_l.entity AND x.source_identity_id = a_l.source_identity_id
+                                                    AND x.legacy_source_system_id = a_l.legacy_source_system_id
+                                                    AND (x.cutover_at, x.successor_source_system_id)
+                                                        < (a_l.cutover_at, a_l.successor_source_system_id))
+WHERE a.received_at >= COALESCE(a_l.cutover_at, a_d.stop_from, 'infinity'::timestamptz)
 UNION ALL
 SELECT 'health_finding', f.health_finding_id, f.source_system_id, f.source_key, f.source_identity_id, f.detected_at,
-       COALESCE(ov.stop_from, df.stop_from)
+       COALESCE(h_l.cutover_at, h_d.stop_from)
 FROM core.health_finding f
-LEFT JOIN core.cutover_window('health_finding') ov ON ov.source_system_id = f.source_system_id
-                                  AND ov.source_identity_id = f.source_identity_id
-LEFT JOIN core.cutover_window('health_finding') df ON df.source_system_id = f.source_system_id
-                                  AND df.source_identity_id IS NULL
-WHERE f.source_deleted_at IS NULL AND f.detected_at >= COALESCE(ov.stop_from, df.stop_from, 'infinity'::timestamptz);
+LEFT JOIN core.v_cutover_default h_d ON h_d.entity = 'health_finding' AND h_d.source_system_id = f.source_system_id
+LEFT JOIN core.cutover_identity_window h_s ON h_s.entity = 'health_finding' AND h_s.source_identity_id = f.source_identity_id
+                                  AND h_s.successor_source_system_id = f.source_system_id
+                                  AND NOT EXISTS (SELECT 1 FROM core.cutover_identity_window x
+                                                  WHERE x.entity = h_s.entity AND x.source_identity_id = h_s.source_identity_id
+                                                    AND x.successor_source_system_id = h_s.successor_source_system_id
+                                                    AND (x.cutover_at, x.legacy_source_system_id)
+                                                        > (h_s.cutover_at, h_s.legacy_source_system_id))
+LEFT JOIN core.cutover_identity_window h_l ON h_l.entity = 'health_finding' AND h_l.source_identity_id = f.source_identity_id
+                                  AND h_l.legacy_source_system_id = f.source_system_id
+                                  AND NOT EXISTS (SELECT 1 FROM core.cutover_identity_window x
+                                                  WHERE x.entity = h_l.entity AND x.source_identity_id = h_l.source_identity_id
+                                                    AND x.legacy_source_system_id = h_l.legacy_source_system_id
+                                                    AND (x.cutover_at, x.successor_source_system_id)
+                                                        < (h_l.cutover_at, h_l.successor_source_system_id))
+WHERE f.source_deleted_at IS NULL AND f.detected_at >= COALESCE(h_l.cutover_at, h_d.stop_from, 'infinity'::timestamptz);
 
 -- Health findings that count: not deleted in the source and not excluded by a cut-over (date = detected_at).
 CREATE VIEW core.v_health_finding_effective AS
 SELECT f.*
 FROM core.health_finding f
-LEFT JOIN core.cutover_window('health_finding') ov ON ov.source_system_id = f.source_system_id
-                                  AND ov.source_identity_id = f.source_identity_id
-LEFT JOIN core.cutover_window('health_finding') df ON df.source_system_id = f.source_system_id
-                                  AND df.source_identity_id IS NULL
+LEFT JOIN core.v_cutover_default h_d ON h_d.entity = 'health_finding' AND h_d.source_system_id = f.source_system_id
+LEFT JOIN core.cutover_identity_window h_s ON h_s.entity = 'health_finding' AND h_s.source_identity_id = f.source_identity_id
+                                  AND h_s.successor_source_system_id = f.source_system_id
+                                  AND NOT EXISTS (SELECT 1 FROM core.cutover_identity_window x
+                                                  WHERE x.entity = h_s.entity AND x.source_identity_id = h_s.source_identity_id
+                                                    AND x.successor_source_system_id = h_s.successor_source_system_id
+                                                    AND (x.cutover_at, x.legacy_source_system_id)
+                                                        > (h_s.cutover_at, h_s.legacy_source_system_id))
+LEFT JOIN core.cutover_identity_window h_l ON h_l.entity = 'health_finding' AND h_l.source_identity_id = f.source_identity_id
+                                  AND h_l.legacy_source_system_id = f.source_system_id
+                                  AND NOT EXISTS (SELECT 1 FROM core.cutover_identity_window x
+                                                  WHERE x.entity = h_l.entity AND x.source_identity_id = h_l.source_identity_id
+                                                    AND x.legacy_source_system_id = h_l.legacy_source_system_id
+                                                    AND (x.cutover_at, x.successor_source_system_id)
+                                                        < (h_l.cutover_at, h_l.successor_source_system_id))
 WHERE f.source_deleted_at IS NULL
-  AND NOT (f.detected_at < COALESCE(ov.shadow_before, df.shadow_before, '-infinity'::timestamptz)
-           OR f.detected_at >= COALESCE(ov.stop_from, df.stop_from, 'infinity'::timestamptz));
+  AND NOT (f.detected_at < COALESCE(h_s.cutover_at, h_d.shadow_before, '-infinity'::timestamptz)
+           OR f.detected_at >= COALESCE(h_l.cutover_at, h_d.stop_from, 'infinity'::timestamptz));
 
 -- ---- Tickets ----------------------------------------------------------------------------------
 -- Every ticket with is_live: not deleted in the source, not in audit mode, and not excluded by a cut-over
 -- (core.source_cutover: the successor's tickets before its cut-over date, the legacy system's tickets from it on).
--- The cut-over dates are resolved once per query through core.cutover_window, never per ticket.
+-- The cut-over dates come from core.cutover_identity_window by a plain join, never computed per ticket.
 CREATE VIEW core.v_ticket_live AS
 SELECT t.*,
        (t.source_deleted_at IS NULL AND NOT t.is_audit_mode
-        AND NOT (t.opened_at < COALESCE(ov.shadow_before, df.shadow_before, '-infinity'::timestamptz)
-                 OR t.opened_at >= COALESCE(ov.stop_from, df.stop_from, 'infinity'::timestamptz))) AS is_live
+        AND NOT (t.opened_at < COALESCE(t_s.cutover_at, t_d.shadow_before, '-infinity'::timestamptz)
+                 OR t.opened_at >= COALESCE(t_l.cutover_at, t_d.stop_from, 'infinity'::timestamptz))) AS is_live
 FROM core.ticket t
-LEFT JOIN core.cutover_window('ticket') ov ON ov.source_system_id = t.source_system_id
-                                  AND ov.source_identity_id = t.source_identity_id
-LEFT JOIN core.cutover_window('ticket') df ON df.source_system_id = t.source_system_id
-                                  AND df.source_identity_id IS NULL;
+LEFT JOIN core.v_cutover_default t_d ON t_d.entity = 'ticket' AND t_d.source_system_id = t.source_system_id
+LEFT JOIN core.cutover_identity_window t_s ON t_s.entity = 'ticket' AND t_s.source_identity_id = t.source_identity_id
+                                  AND t_s.successor_source_system_id = t.source_system_id
+                                  AND NOT EXISTS (SELECT 1 FROM core.cutover_identity_window x
+                                                  WHERE x.entity = t_s.entity AND x.source_identity_id = t_s.source_identity_id
+                                                    AND x.successor_source_system_id = t_s.successor_source_system_id
+                                                    AND (x.cutover_at, x.legacy_source_system_id)
+                                                        > (t_s.cutover_at, t_s.legacy_source_system_id))
+LEFT JOIN core.cutover_identity_window t_l ON t_l.entity = 'ticket' AND t_l.source_identity_id = t.source_identity_id
+                                  AND t_l.legacy_source_system_id = t.source_system_id
+                                  AND NOT EXISTS (SELECT 1 FROM core.cutover_identity_window x
+                                                  WHERE x.entity = t_l.entity AND x.source_identity_id = t_l.source_identity_id
+                                                    AND x.legacy_source_system_id = t_l.legacy_source_system_id
+                                                    AND (x.cutover_at, x.successor_source_system_id)
+                                                        < (t_l.cutover_at, t_l.successor_source_system_id));
 
--- The live ticket that stands for the migration chain a ticket belongs to: the newest live member, or NULL
--- when no member is live. Used for children of a migrated ticket and for alerts linked to one.
-CREATE FUNCTION core.ticket_chain_head(p_ticket_id bigint) RETURNS bigint
-LANGUAGE sql STABLE AS $$
-  SELECT COALESCE(
-    (SELECT h.ticket_id
-     FROM core.ticket p
-     JOIN core.v_ticket_live h ON h.chain_root_ticket_id = p.chain_root_ticket_id AND h.chain_depth > 0 AND h.is_live
-     WHERE p.ticket_id = p_ticket_id
-     ORDER BY h.chain_depth DESC LIMIT 1),
-    (SELECT r.ticket_id
-     FROM core.ticket p
-     JOIN core.v_ticket_live r ON r.ticket_id = p.chain_root_ticket_id AND r.is_live
-     WHERE p.ticket_id = p_ticket_id))
-$$;
-
--- A child filed under a ticket follows that ticket's migration chain to its live head: the parent itself when
--- it is not part of a chain with more than one member (or when no member is live).
-CREATE FUNCTION core.ticket_effective_parent(p_parent_ticket_id bigint) RETURNS bigint
-LANGUAGE sql STABLE PARALLEL SAFE AS $$
-  SELECT CASE
-    WHEN p_parent_ticket_id IS NULL THEN NULL
-    WHEN EXISTS (SELECT 1 FROM core.ticket p
-                 WHERE p.ticket_id = p_parent_ticket_id
-                   AND (p.chain_depth > 0
-                        OR EXISTS (SELECT 1 FROM core.ticket s WHERE s.migrated_from_ticket_id = p.ticket_id)))
-      THEN COALESCE(core.ticket_chain_head(p_parent_ticket_id), p_parent_ticket_id)
-    ELSE p_parent_ticket_id END
-$$;
+-- The live ticket that stands for each migration chain: the newest live member, one row per chain root (a chain
+-- with no live member has no row). Two branches so a join from a chain root reads an index in each: the later
+-- hops through ticket_chain_idx, the root through its primary key. Used for children of a migrated ticket and for
+-- alerts linked to one; a join to it replaces any per-row lookup.
+CREATE VIEW core.v_ticket_chain_head AS
+SELECT l.chain_root_ticket_id, l.ticket_id AS head_ticket_id
+FROM core.v_ticket_live l
+WHERE l.is_live AND l.chain_depth > 0
+  AND NOT EXISTS (SELECT 1 FROM core.v_ticket_live s
+                  WHERE s.chain_root_ticket_id = l.chain_root_ticket_id
+                    AND s.chain_depth > 0 AND s.chain_depth > l.chain_depth AND s.is_live)
+UNION ALL
+SELECT l.ticket_id, l.ticket_id
+FROM core.v_ticket_live l
+WHERE l.is_live AND l.chain_depth = 0
+  AND NOT EXISTS (SELECT 1 FROM core.v_ticket_live s
+                  WHERE s.chain_root_ticket_id = l.ticket_id AND s.chain_depth > 0 AND s.is_live);
 
 -- The tickets that count. A ticket counts when it is live and no later hop of its migration chain is live,
 -- however many deleted, audit-mode or excluded hops lie in between. So a migrated ticket is counted once, as
@@ -2450,17 +2644,33 @@ $$;
 -- live later hop. The chain is stored on the ticket (chain_root_ticket_id, chain_depth), so there is no
 -- recursion. The first branch is every ticket with no earlier hop (most of them); the second is the later hops,
 -- the only rows that read the rest of their chain. A child filed under any hop of a chain follows that chain's
--- live row (effective_parent_ticket_id). is_live is always true here.
+-- live row (effective_parent_ticket_id: the head of the parent's chain, or the parent itself when no member is
+-- live or the parent is in no chain). Only a child whose parent is in a chain reads core.v_ticket_chain_head,
+-- by an index probe. is_live is always true here.
 CREATE VIEW core.v_ticket_effective AS
 SELECT l.*,
        l.opened_at AS effective_opened_at,
        l.time_worked_seconds AS chain_time_worked_seconds,
        ns.is_open,
-       CASE WHEN l.parent_ticket_id IS NOT NULL THEN core.ticket_effective_parent(l.parent_ticket_id) END
-         AS effective_parent_ticket_id,
+       ep.effective_parent_ticket_id,
        (l.parent_ticket_id IS NULL) AS is_top_level
 FROM core.v_ticket_live l
 JOIN core.norm_status ns ON ns.code = l.norm_status
+LEFT JOIN LATERAL (
+  SELECT CASE WHEN pt.chain_depth > 0
+                OR EXISTS (SELECT 1 FROM core.ticket sx WHERE sx.migrated_from_ticket_id = pt.ticket_id)
+              THEN COALESCE((SELECT m.ticket_id FROM (
+             SELECT l2.ticket_id, l2.chain_depth FROM core.v_ticket_live l2
+             WHERE l2.chain_root_ticket_id = pt.chain_root_ticket_id AND l2.chain_depth > 0 AND l2.is_live
+             UNION ALL
+             SELECT l2.ticket_id, l2.chain_depth FROM core.v_ticket_live l2
+             WHERE l2.ticket_id = pt.chain_root_ticket_id AND l2.is_live) m
+          ORDER BY m.chain_depth DESC LIMIT 1), l.parent_ticket_id)
+              ELSE l.parent_ticket_id END AS effective_parent_ticket_id
+  FROM core.ticket pt
+  WHERE l.parent_ticket_id IS NOT NULL AND pt.ticket_id = l.parent_ticket_id
+  LIMIT 1       -- one probe per child: a query for one customer reads only that customer's rows
+) ep ON true
 WHERE l.is_live AND l.chain_depth = 0
   AND NOT EXISTS (SELECT 1 FROM core.v_ticket_live s
                   WHERE s.chain_root_ticket_id = l.chain_root_ticket_id AND s.chain_depth > 0 AND s.is_live)
@@ -2469,10 +2679,25 @@ SELECT l.*,
        LEAST(ch.first_opened_at, l.opened_at),
        COALESCE(l.time_worked_seconds, 0) + COALESCE(ch.worked, 0),
        ns.is_open,
-       CASE WHEN l.parent_ticket_id IS NOT NULL THEN core.ticket_effective_parent(l.parent_ticket_id) END,
+       ep.effective_parent_ticket_id,
        (l.parent_ticket_id IS NULL)
 FROM core.v_ticket_live l
 JOIN core.norm_status ns ON ns.code = l.norm_status
+LEFT JOIN LATERAL (
+  SELECT CASE WHEN pt.chain_depth > 0
+                OR EXISTS (SELECT 1 FROM core.ticket sx WHERE sx.migrated_from_ticket_id = pt.ticket_id)
+              THEN COALESCE((SELECT m.ticket_id FROM (
+             SELECT l2.ticket_id, l2.chain_depth FROM core.v_ticket_live l2
+             WHERE l2.chain_root_ticket_id = pt.chain_root_ticket_id AND l2.chain_depth > 0 AND l2.is_live
+             UNION ALL
+             SELECT l2.ticket_id, l2.chain_depth FROM core.v_ticket_live l2
+             WHERE l2.ticket_id = pt.chain_root_ticket_id AND l2.is_live) m
+          ORDER BY m.chain_depth DESC LIMIT 1), l.parent_ticket_id)
+              ELSE l.parent_ticket_id END AS effective_parent_ticket_id
+  FROM core.ticket pt
+  WHERE l.parent_ticket_id IS NOT NULL AND pt.ticket_id = l.parent_ticket_id
+  LIMIT 1       -- one probe per child: a query for one customer reads only that customer's rows
+) ep ON true
 CROSS JOIN LATERAL (
   SELECT min(x.opened_at) AS first_opened_at, sum(COALESCE(x.time_worked_seconds, 0))::bigint AS worked
   FROM (SELECT r.opened_at, r.time_worked_seconds FROM core.ticket r WHERE r.ticket_id = l.chain_root_ticket_id
@@ -2498,27 +2723,62 @@ CREATE VIEW core.v_ticket_audit_mode AS
 SELECT t.ticket_id, t.source_system_id, t.source_key, t.source_number, t.source_identity_id,
        t.migrated_from_ticket_id AS legacy_ticket_id, t.opened_at, t.source_status, t.source_url
 FROM core.ticket t
-LEFT JOIN core.cutover_window('ticket') ov ON ov.source_system_id = t.source_system_id
-                                  AND ov.source_identity_id = t.source_identity_id
-LEFT JOIN core.cutover_window('ticket') df ON df.source_system_id = t.source_system_id
-                                  AND df.source_identity_id IS NULL
+LEFT JOIN core.v_cutover_default t_d ON t_d.entity = 'ticket' AND t_d.source_system_id = t.source_system_id
+LEFT JOIN core.cutover_identity_window t_s ON t_s.entity = 'ticket' AND t_s.source_identity_id = t.source_identity_id
+                                  AND t_s.successor_source_system_id = t.source_system_id
+                                  AND NOT EXISTS (SELECT 1 FROM core.cutover_identity_window x
+                                                  WHERE x.entity = t_s.entity AND x.source_identity_id = t_s.source_identity_id
+                                                    AND x.successor_source_system_id = t_s.successor_source_system_id
+                                                    AND (x.cutover_at, x.legacy_source_system_id)
+                                                        > (t_s.cutover_at, t_s.legacy_source_system_id))
+LEFT JOIN core.cutover_identity_window t_l ON t_l.entity = 'ticket' AND t_l.source_identity_id = t.source_identity_id
+                                  AND t_l.legacy_source_system_id = t.source_system_id
+                                  AND NOT EXISTS (SELECT 1 FROM core.cutover_identity_window x
+                                                  WHERE x.entity = t_l.entity AND x.source_identity_id = t_l.source_identity_id
+                                                    AND x.legacy_source_system_id = t_l.legacy_source_system_id
+                                                    AND (x.cutover_at, x.successor_source_system_id)
+                                                        < (t_l.cutover_at, t_l.successor_source_system_id))
 WHERE t.source_deleted_at IS NULL
-  AND (t.is_audit_mode OR t.opened_at < COALESCE(ov.shadow_before, df.shadow_before, '-infinity'::timestamptz));
+  AND (t.is_audit_mode OR t.opened_at < COALESCE(t_s.cutover_at, t_d.shadow_before, '-infinity'::timestamptz));
 
 -- Alerts that count: not excluded by a cut-over (date = received_at). effective_ticket_id is the ticket that
 -- stands for the alert's linked ticket in core.v_ticket_effective: the newest live member of that ticket's
--- migration chain, so an alert linked to a legacy ticket follows it to its successor. NULL when the alert has no
--- ticket or no member of the chain is live. Always filter by received_at: the table is partitioned by time.
+-- migration chain (core.v_ticket_chain_head), so an alert linked to a legacy ticket follows it to its successor.
+-- NULL when the alert has no ticket or no member of the chain is live. Always filter by received_at: the table
+-- is partitioned by time.
 CREATE VIEW core.v_alert_effective AS
 SELECT a.*,
-       CASE WHEN a.ticket_id IS NOT NULL THEN core.ticket_chain_head(a.ticket_id) END AS effective_ticket_id
+       ah.head_ticket_id AS effective_ticket_id
 FROM core.alert a
-LEFT JOIN core.cutover_window('alert') ov ON ov.source_system_id = a.source_system_id
-                                  AND ov.source_identity_id = a.source_identity_id
-LEFT JOIN core.cutover_window('alert') df ON df.source_system_id = a.source_system_id
-                                  AND df.source_identity_id IS NULL
-WHERE NOT (a.received_at < COALESCE(ov.shadow_before, df.shadow_before, '-infinity'::timestamptz)
-           OR a.received_at >= COALESCE(ov.stop_from, df.stop_from, 'infinity'::timestamptz));
+LEFT JOIN core.v_cutover_default a_d ON a_d.entity = 'alert' AND a_d.source_system_id = a.source_system_id
+LEFT JOIN core.cutover_identity_window a_s ON a_s.entity = 'alert' AND a_s.source_identity_id = a.source_identity_id
+                                  AND a_s.successor_source_system_id = a.source_system_id
+                                  AND NOT EXISTS (SELECT 1 FROM core.cutover_identity_window x
+                                                  WHERE x.entity = a_s.entity AND x.source_identity_id = a_s.source_identity_id
+                                                    AND x.successor_source_system_id = a_s.successor_source_system_id
+                                                    AND (x.cutover_at, x.legacy_source_system_id)
+                                                        > (a_s.cutover_at, a_s.legacy_source_system_id))
+LEFT JOIN core.cutover_identity_window a_l ON a_l.entity = 'alert' AND a_l.source_identity_id = a.source_identity_id
+                                  AND a_l.legacy_source_system_id = a.source_system_id
+                                  AND NOT EXISTS (SELECT 1 FROM core.cutover_identity_window x
+                                                  WHERE x.entity = a_l.entity AND x.source_identity_id = a_l.source_identity_id
+                                                    AND x.legacy_source_system_id = a_l.legacy_source_system_id
+                                                    AND (x.cutover_at, x.successor_source_system_id)
+                                                        < (a_l.cutover_at, a_l.successor_source_system_id))
+LEFT JOIN LATERAL (
+  SELECT (SELECT m.ticket_id FROM (
+             SELECT l2.ticket_id, l2.chain_depth FROM core.v_ticket_live l2
+             WHERE l2.chain_root_ticket_id = ap.chain_root_ticket_id AND l2.chain_depth > 0 AND l2.is_live
+             UNION ALL
+             SELECT l2.ticket_id, l2.chain_depth FROM core.v_ticket_live l2
+             WHERE l2.ticket_id = ap.chain_root_ticket_id AND l2.is_live) m
+          ORDER BY m.chain_depth DESC LIMIT 1) AS head_ticket_id
+  FROM core.ticket ap
+  WHERE a.ticket_id IS NOT NULL AND ap.ticket_id = a.ticket_id
+  LIMIT 1
+) ah ON true
+WHERE NOT (a.received_at < COALESCE(a_s.cutover_at, a_d.shadow_before, '-infinity'::timestamptz)
+           OR a.received_at >= COALESCE(a_l.cutover_at, a_d.stop_from, 'infinity'::timestamptz));
 
 -- ---- Deals and quantities ---------------------------------------------------------------------
 -- Each SKU with every SKU down its replacement chain (up to 10 steps); lvl 0 is the SKU itself.
