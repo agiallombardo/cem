@@ -194,7 +194,8 @@ SELECT count(*) = 1 AS ok_unit_conversion FROM summary.rebuild_queue WHERE scope
 DELETE FROM summary.rebuild_queue; UPDATE core.measure_definition SET valid_from='2026-06-01' WHERE code='ep';
 SELECT count(*) = 1 AS ok_measure_definition FROM summary.rebuild_queue WHERE scope='all_sold';
 DELETE FROM summary.rebuild_queue; UPDATE core.ticket SET norm_status='closed' WHERE ticket_id=:tq;
-SELECT count(*) = 1 AS ok_ticket_status, min(from_day) = '2026-02-01' AS ok_from_day FROM summary.rebuild_queue WHERE scope='ticket_day';
+-- P3: a status-only change queues from the current UTC day, not from the day the ticket was opened
+SELECT count(*) = 1 AS ok_ticket_status, min(from_day) = core.utc_today() AS ok_from_day FROM summary.rebuild_queue WHERE scope='ticket_day';
 DELETE FROM summary.rebuild_queue; UPDATE core.ticket SET source_deleted_at=now() WHERE ticket_id=:tq;
 SELECT count(*) = 1 AS ok_ticket_deleted FROM summary.rebuild_queue WHERE scope='ticket_day';
 DELETE FROM summary.rebuild_queue; UPDATE core.ticket SET source_identity_id=NULL WHERE ticket_id=:tq;
