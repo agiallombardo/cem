@@ -55,7 +55,8 @@ BEGIN
   RETURN NULL;
 END $$;
 
--- Refuses TRUNCATE. Attached to the audit logs and the cost table, which are never emptied.
+-- Refuses TRUNCATE. Attached to the audit logs, the cost table, the identity links and the landing change
+-- history (parent and every partition), which are never emptied.
 CREATE FUNCTION core.refuse_truncate() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -116,7 +117,8 @@ END $$;
 -- Schedule it daily, one statement
 -- per table, as the table owner. The lock timeout belongs to the function (SET clause below), so it never
 -- leaks into the caller's transaction. Each new partition gets the UTC guard trigger (statement triggers
--- on a parent do not reach its partitions).
+-- on a parent do not reach its partitions), and each new landing.source_record partition also gets the
+-- no-truncate trigger (the parent's trigger does not fire when a partition is truncated directly).
 CREATE FUNCTION core.ensure_year_partitions(p_parent regclass, p_from_year int, p_years int)
 RETURNS int
 LANGUAGE plpgsql
@@ -149,6 +151,10 @@ BEGIN
                           ELSE lpad((v_year + 1)::text, 4, '0') || '-01-01 00:00:00+00' END);
       EXECUTE format('CREATE OR REPLACE TRIGGER utc_guard BEFORE INSERT OR UPDATE OR DELETE ON %I.%I '
                      'FOR EACH STATEMENT EXECUTE FUNCTION core.require_utc_session()', v_nsp, v_part);
+      IF v_nsp = 'landing' AND v_rel = 'source_record' THEN   -- the change history is never truncated, partition by partition
+        EXECUTE format('CREATE OR REPLACE TRIGGER no_truncate BEFORE TRUNCATE ON %I.%I '
+                       'FOR EACH STATEMENT EXECUTE FUNCTION core.refuse_truncate()', v_nsp, v_part);
+      END IF;
       v_made := v_made + 1;
     EXCEPTION WHEN OTHERS THEN
       v_failed := v_failed || format(' %s (%s)', v_part, SQLERRM);
@@ -254,7 +260,7 @@ CREATE TABLE core.source_system (
   lifecycle                  text NOT NULL DEFAULT 'active' CHECK (lifecycle IN
                                ('planned','active','migrating_out','retired')),
   successor_source_system_id smallint REFERENCES core.source_system,
-  record_url_template        text,                          -- e.g. https://x.service-now.com/incident.do?sys_id={key}
+  record_url_template        text CHECK (record_url_template IS NULL OR record_url_template ~* '^https?://'),   -- e.g. https://x.service-now.com/incident.do?sys_id={key}
   created_at                 timestamptz NOT NULL DEFAULT now(),
   updated_at                 timestamptz NOT NULL DEFAULT now(),
   CHECK (successor_source_system_id IS NULL OR successor_source_system_id <> source_system_id)
@@ -270,8 +276,9 @@ CREATE TRIGGER source_system_cycle_upd BEFORE UPDATE ON core.source_system
 -- Two systems that use the same customer ID. Declared per pair, because a short numeric id that
 -- happens to exist in two unrelated systems must not be treated as a match.
 -- Keys are compared case-insensitively, except for a rule whose keys are Salesforce account ids
--- (key_is_salesforce_id): those are compared in their 18-character form, case-sensitively, so two
--- 15-character ids that differ only by case stay different and a 15-character id meets its 18-character twin.
+-- (key_is_salesforce_id): those are compared in their 18-character form, lower-cased (the 18-character form
+-- is case-insensitive by construction), so a 15-character id meets its 18-character twin in any case, while two
+-- 15-character ids that differ only by case stay different.
 CREATE TABLE core.shared_key_rule (
   source_system_a      smallint NOT NULL REFERENCES core.source_system,
   source_system_b      smallint NOT NULL REFERENCES core.source_system,
@@ -281,6 +288,8 @@ CREATE TABLE core.shared_key_rule (
   CHECK (source_system_a < source_system_b)
 );
 CREATE INDEX shared_key_rule_b_idx ON core.shared_key_rule (source_system_b);
+CREATE TRIGGER shared_key_rule_audit AFTER INSERT OR UPDATE OR DELETE ON core.shared_key_rule
+  FOR EACH ROW EXECUTE FUNCTION core.audit_row('source_system_a', 'source_system_b');
 
 -- Normalized vocabularies (small, CEM-owned; rows are never deleted)
 CREATE TABLE core.norm_status (             -- work items: tickets, alerts, health findings
@@ -385,7 +394,7 @@ CREATE TABLE core.customer (
   source_parent_customer_id   bigint REFERENCES core.customer,   -- what Salesforce says
   parent_is_overridden        boolean NOT NULL DEFAULT false,
   override_parent_customer_id bigint REFERENCES core.customer,   -- what a steward says (NULL = top level)
-  parent_override_origin      text,                              -- who made the override; trigger-set, NULL = no override
+  parent_override_origin      text,                              -- who made the override: 'steward' (default) or 'merge' (written by core.merge_customer); NULL = no override
   parent_customer_id          bigint REFERENCES core.customer,   -- in effect; trigger-maintained
   merged_into_customer_id     bigint REFERENCES core.customer,   -- set only by core.merge_customer()
   onboarded_on                date,
@@ -415,25 +424,32 @@ CREATE INDEX customer_lifecycle_idx ON core.customer (lifecycle_status);
 -- moves the parent), sets the parent in effect, then rejects loops, a merged-away parent, and more than
 -- 10 levels (counting both the ancestors of the new parent and the subtree being moved).
 CREATE FUNCTION core.customer_hierarchy_guard() RETURNS trigger
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
 DECLARE
   v_up int; v_down int := 0; v_cycle boolean;
-  v_in_merge boolean := current_setting('cem.in_merge', true) IS NOT DISTINCT FROM '1';
   v_override_touched boolean := true;   -- the override columns were written by this statement
+  v_origin_written boolean := NEW.parent_override_origin IS NOT NULL;   -- so was the origin (insert: given)
 BEGIN
   IF TG_OP = 'UPDATE' THEN
     v_override_touched := NEW.parent_is_overridden IS DISTINCT FROM OLD.parent_is_overridden
                        OR NEW.override_parent_customer_id IS DISTINCT FROM OLD.override_parent_customer_id;
-    IF NOT v_override_touched AND NOT v_in_merge AND OLD.parent_override_origin = 'merge'
+    v_origin_written := NEW.parent_override_origin IS DISTINCT FROM OLD.parent_override_origin;
+    IF NOT v_override_touched AND NOT v_origin_written AND OLD.parent_override_origin = 'merge'
        AND NEW.source_parent_customer_id IS DISTINCT FROM OLD.source_parent_customer_id THEN
       NEW.parent_is_overridden := false;
       NEW.override_parent_customer_id := NULL;
     END IF;
   END IF;
+  -- The origin is a plain column: 'merge' only when the statement writes it ('steward' otherwise). Nothing
+  -- is authorized by it: a merge-origin override merely gives way to Salesforce, which is the safe direction.
   IF NOT NEW.parent_is_overridden THEN
     NEW.parent_override_origin := NULL;
-  ELSIF v_override_touched THEN
-    NEW.parent_override_origin := CASE WHEN v_in_merge THEN 'merge' ELSE 'steward' END;
+  ELSIF v_origin_written AND NEW.parent_override_origin = 'merge' THEN
+    NULL;
+  ELSIF v_override_touched OR v_origin_written THEN
+    NEW.parent_override_origin := 'steward';
   ELSE
     NEW.parent_override_origin := COALESCE(OLD.parent_override_origin, 'steward');
   END IF;
@@ -497,7 +513,7 @@ CREATE TABLE core.source_identity (
   source_status      text,                          -- verbatim
   norm_status        text NOT NULL DEFAULT 'unknown' REFERENCES core.norm_identity_status,
   source_parent_key  text,                          -- the source's own idea of the parent, verbatim
-  source_url         text,
+  source_url         text CHECK (source_url IS NULL OR source_url ~* '^https?://'),
   attributes         jsonb NOT NULL DEFAULT '{}',   -- rarely-filtered extras only
   first_seen_at      timestamptz NOT NULL DEFAULT now(),
   last_seen_at       timestamptz NOT NULL DEFAULT now(),   -- bumped on every pull; does not move updated_at
@@ -507,6 +523,8 @@ CREATE TABLE core.source_identity (
   UNIQUE (source_system_id, entity_kind, source_key)
 );
 CREATE INDEX source_identity_key_idx ON core.source_identity (lower(source_key));
+-- Salesforce keys compare in 18-character lower-case form (a stored 15-character key is converted): core.lookup_by_any_id.
+CREATE INDEX source_identity_sfkey_idx ON core.source_identity (lower(core.sf_id18(source_key)));
 CREATE INDEX source_identity_name_trgm_idx ON core.source_identity USING gin (source_name gin_trgm_ops)
   WHERE entity_kind <> 'lead';
 CREATE TRIGGER source_identity_updated BEFORE UPDATE ON core.source_identity
@@ -572,11 +590,17 @@ CREATE INDEX identity_link_queue_idx ON core.identity_link (confidence DESC, ide
   WHERE link_status = 'proposed';
 CREATE TRIGGER identity_link_audit AFTER INSERT OR UPDATE OR DELETE ON core.identity_link
   FOR EACH ROW EXECUTE FUNCTION core.audit_row('identity_link_id');
+CREATE TRIGGER identity_link_no_truncate BEFORE TRUNCATE ON core.identity_link
+  FOR EACH STATEMENT EXECUTE FUNCTION core.refuse_truncate();
 
--- Guards: a link cannot be repointed; a merged-away customer holds no current links; a customer can
--- only be marked merged by core.merge_customer().
+-- Guards: a link cannot be repointed; a merged-away customer holds no current links; a customer can only be
+-- marked merged once nothing current points at it any more (no open link, no customer with it as the parent in
+-- effect; a survivor's own Salesforce parent may still name it, its override having taken over), which is the
+-- state core.merge_customer() leaves before it marks. No session setting authorizes any of this.
 CREATE FUNCTION core.merge_guard() RETURNS trigger
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
 BEGIN
   IF TG_TABLE_NAME = 'identity_link' THEN
     IF TG_OP = 'UPDATE' AND (NEW.customer_id <> OLD.customer_id OR NEW.source_identity_id <> OLD.source_identity_id) THEN
@@ -588,8 +612,14 @@ BEGIN
       RAISE EXCEPTION 'customer % was merged away; link to its survivor', NEW.customer_id;
     END IF;
   ELSIF NEW.merged_into_customer_id IS DISTINCT FROM OLD.merged_into_customer_id THEN
-    IF current_setting('cem.in_merge', true) IS DISTINCT FROM '1' THEN
-      RAISE EXCEPTION 'use core.merge_customer() to merge customers';
+    IF OLD.merged_into_customer_id IS NOT NULL OR NEW.merged_into_customer_id IS NULL THEN
+      RAISE EXCEPTION 'a merge is never undone or redirected';
+    END IF;
+    IF EXISTS (SELECT 1 FROM core.identity_link l
+               WHERE l.customer_id = OLD.customer_id AND l.valid_to IS NULL AND l.link_status <> 'rejected')
+       OR EXISTS (SELECT 1 FROM core.customer ch
+                  WHERE ch.parent_customer_id = OLD.customer_id AND ch.customer_id <> OLD.customer_id) THEN
+      RAISE EXCEPTION 'use core.merge_customer() to merge customers: customer % still has current links or child customers', OLD.customer_id;
     END IF;
   END IF;
   RETURN NEW;
@@ -599,14 +629,22 @@ CREATE TRIGGER identity_link_merge_guard BEFORE INSERT OR UPDATE ON core.identit
 
 -- Link history is append-only: a link is never deleted, and once it has ended its end never moves. Its
 -- start may change only while the link is still a proposal (including in the very update that confirms it);
--- once confirmed, the start is frozen. Ending a link (valid_to from NULL to a time) and changing its status
--- stay allowed. Past quantities and rollups are resolved through these dates, so rewriting them rewrites
--- history; a proposal has not been used yet, so correcting its start is safe.
+-- once confirmed, the start is frozen. Status moves one way: proposed -> confirmed or rejected. A confirmed
+-- link stays confirmed (it is ended by valid_to) and a rejected one is final, so history cannot be re-opened
+-- by stepping a link back to proposed, re-dating it and confirming it again, nor hidden by rejecting it. Past
+-- quantities and rollups are resolved through these dates, so rewriting them rewrites history; a proposal has
+-- not been used yet, so correcting its start is safe.
 CREATE FUNCTION core.identity_link_history_guard() RETURNS trigger
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
 BEGIN
   IF TG_OP = 'DELETE' THEN
     RAISE EXCEPTION 'a link is never deleted; end it (set valid_to) or reject it';
+  END IF;
+  IF NEW.link_status IS DISTINCT FROM OLD.link_status AND OLD.link_status <> 'proposed' THEN
+    RAISE EXCEPTION 'a % link stays %; a link''s status moves only from proposed to confirmed or rejected',
+      OLD.link_status, OLD.link_status;
   END IF;
   IF NEW.valid_from IS DISTINCT FROM OLD.valid_from AND OLD.link_status <> 'proposed' THEN
     RAISE EXCEPTION 'a link''s start moves only while it is a proposal; end it and create a new one';
@@ -623,17 +661,24 @@ CREATE TRIGGER customer_merge_guard BEFORE UPDATE ON core.customer
 
 -- The only way to merge a duplicate customer into a survivor. One transaction:
 -- lifts the survivor out from under the duplicate if needed (the lift is a 'merge' override, which
--- gives way to Salesforce the next time its parent changes), moves the duplicate's children and
--- current links to the survivor, then marks the duplicate merged. Ended links and every other
--- reference to the duplicate (costs, service targets, past summaries) are resolved to the survivor
--- when read, through core.v_customer_resolved.
+-- gives way to Salesforce the next time its parent changes; it is skipped when the duplicate itself sits
+-- under the survivor, where there is nothing to lift), moves the duplicate's children and current links to
+-- the survivor, then marks the duplicate merged last: the guard on that mark accepts it only once no current
+-- link and no child still points at the duplicate. A link that has not started yet is ended one microsecond
+-- after its start (the end must be later than the start). Ended links and every other reference to the
+-- duplicate (costs, service targets, past summaries) are resolved to the survivor when read, through
+-- core.v_customer_resolved.
 CREATE FUNCTION core.merge_customer(p_from bigint, p_into bigint, p_actor text)
 RETURNS void
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
 DECLARE
-  v_now  timestamptz := clock_timestamp();
-  v_from core.customer; v_into core.customer;
-  v_below boolean;
+  v_now        timestamptz := clock_timestamp();
+  v_from       core.customer; v_into core.customer;
+  v_into_below boolean;      -- the survivor sits under the duplicate
+  v_from_below boolean;      -- the duplicate sits under the survivor
+  v_marked     bigint[];
 BEGIN
   IF p_from = p_into THEN RAISE EXCEPTION 'cannot merge a customer into itself'; END IF;
   SELECT * INTO v_from FROM core.customer WHERE customer_id = p_from FOR UPDATE;
@@ -643,23 +688,45 @@ BEGIN
   IF v_from.merged_into_customer_id IS NOT NULL THEN RAISE EXCEPTION 'customer % is already merged', p_from; END IF;
   IF v_into.merged_into_customer_id IS NOT NULL THEN RAISE EXCEPTION 'customer % was itself merged away', p_into; END IF;
 
-  PERFORM set_config('cem.in_merge', '1', true);
-
-  -- the survivor takes the duplicate's place in the hierarchy when it sits anywhere under it
-  -- (child, grandchild, ...) or has no parent
   WITH RECURSIVE up AS (
     SELECT c.customer_id, c.parent_customer_id, 1 AS lvl FROM core.customer c WHERE c.customer_id = p_into
     UNION ALL
     SELECT c.customer_id, c.parent_customer_id, up.lvl + 1
     FROM core.customer c JOIN up ON c.customer_id = up.parent_customer_id WHERE up.lvl < 20
   )
-  SELECT COALESCE(bool_or(customer_id = p_from), false) INTO v_below FROM up;
-  IF v_below
-     OR (v_into.parent_customer_id IS NULL AND v_from.parent_customer_id IS NOT NULL) THEN
+  SELECT COALESCE(bool_or(customer_id = p_from), false) INTO v_into_below FROM up;
+  WITH RECURSIVE up AS (
+    SELECT c.customer_id, c.parent_customer_id, 1 AS lvl FROM core.customer c WHERE c.customer_id = p_from
+    UNION ALL
+    SELECT c.customer_id, c.parent_customer_id, up.lvl + 1
+    FROM core.customer c JOIN up ON c.customer_id = up.parent_customer_id WHERE up.lvl < 20
+  )
+  SELECT COALESCE(bool_or(customer_id = p_into), false) INTO v_from_below FROM up;
+
+  -- the survivor takes the duplicate's place in the hierarchy when it sits anywhere under it
+  -- (child, grandchild, ...) or has no parent; when the duplicate sits under the survivor, the survivor stays
+  -- where it is (the duplicate's parent is the survivor or one of its descendants)
+  IF NOT v_from_below
+     AND (v_into_below OR (v_into.parent_customer_id IS NULL AND v_from.parent_customer_id IS NOT NULL)) THEN
+    -- an existing merge-origin override is first stepped to 'steward' so that the write below counts as the
+    -- origin being written by this statement
+    UPDATE core.customer SET parent_override_origin = 'steward'
+     WHERE customer_id = p_into AND parent_override_origin = 'merge';
     UPDATE core.customer
-       SET parent_is_overridden = true, override_parent_customer_id = v_from.parent_customer_id
+       SET parent_is_overridden = true, override_parent_customer_id = v_from.parent_customer_id,
+           parent_override_origin = 'merge'
      WHERE customer_id = p_into;
   END IF;
+
+  -- children move to the survivor; a child's merge-origin override is stepped to 'steward' around the move so
+  -- that repointing it is not mistaken for Salesforce moving the parent, then set back
+  WITH stepped AS (
+    UPDATE core.customer SET parent_override_origin = 'steward'
+     WHERE parent_override_origin = 'merge' AND customer_id <> p_into
+       AND (source_parent_customer_id = p_from OR override_parent_customer_id = p_from)
+    RETURNING customer_id
+  )
+  SELECT array_agg(customer_id) INTO v_marked FROM stepped;
   UPDATE core.customer
      SET source_parent_customer_id   = CASE WHEN source_parent_customer_id = p_from THEN p_into
                                             ELSE source_parent_customer_id END,
@@ -667,20 +734,24 @@ BEGIN
                                             ELSE override_parent_customer_id END
    WHERE (source_parent_customer_id = p_from OR override_parent_customer_id = p_from)
      AND customer_id <> p_into;
+  IF v_marked IS NOT NULL THEN
+    UPDATE core.customer SET parent_override_origin = 'merge'
+     WHERE customer_id = ANY (v_marked) AND parent_is_overridden;
+  END IF;
 
   WITH ended AS (
-    UPDATE core.identity_link SET valid_to = v_now
+    UPDATE core.identity_link
+       SET valid_to = GREATEST(v_now, valid_from + interval '1 microsecond')
     WHERE customer_id = p_from AND valid_to IS NULL AND link_status <> 'rejected'
-    RETURNING source_identity_id, confidence, link_status
+    RETURNING source_identity_id, confidence, link_status, valid_to
   )
   INSERT INTO core.identity_link
     (source_identity_id, customer_id, match_method, confidence, link_status, valid_from, decided_by, decided_at, note)
-  SELECT source_identity_id, p_into, 'merge', confidence, link_status, v_now, p_actor, v_now,
+  SELECT source_identity_id, p_into, 'merge', confidence, link_status, valid_to, p_actor, v_now,
          'moved by merge of customer ' || p_from
   FROM ended;
 
   UPDATE core.customer SET merged_into_customer_id = p_into WHERE customer_id = p_from;
-  PERFORM set_config('cem.in_merge', '', true);
 END $$;
 
 -- Splits one source identity across several customers when the source cannot tell the accounts apart (one
@@ -808,6 +879,12 @@ CREATE TABLE core.assignee (
 CREATE INDEX assignee_team_idx ON core.assignee (team_id);
 CREATE TRIGGER assignee_updated BEFORE UPDATE ON core.assignee
   FOR EACH ROW EXECUTE FUNCTION core.set_updated_at();
+-- Audited where a steward decides (team_id) and on delete; a loader refreshing names does not write audit rows.
+CREATE TRIGGER assignee_audit_upd AFTER UPDATE ON core.assignee
+  FOR EACH ROW WHEN (NEW.team_id IS DISTINCT FROM OLD.team_id)
+  EXECUTE FUNCTION core.audit_row('assignee_id');
+CREATE TRIGGER assignee_audit_del AFTER DELETE ON core.assignee
+  FOR EACH ROW EXECUTE FUNCTION core.audit_row('assignee_id');
 
 -- ===========================================================================
 -- CORE: catalog (family = business unit -> offering -> SKU)
@@ -859,6 +936,8 @@ CREATE TABLE core.unit_conversion (
   EXCLUDE USING gist ((COALESCE(offering_id, 0)) WITH =, from_unit_code WITH =, to_unit_code WITH =,
                       daterange(valid_from, valid_to) WITH &&)
 );
+CREATE TRIGGER unit_conversion_audit AFTER INSERT OR UPDATE OR DELETE ON core.unit_conversion
+  FOR EACH ROW EXECUTE FUNCTION core.audit_row('unit_conversion_id');
 INSERT INTO core.unit_conversion (from_unit_code, to_unit_code, factor) VALUES
   ('workstation', 'endpoint', 1), ('server', 'endpoint', 1);
 
@@ -884,6 +963,12 @@ CREATE TABLE core.sku (
 CREATE INDEX sku_replaced_by_idx ON core.sku (replaced_by_sku_id) WHERE replaced_by_sku_id IS NOT NULL;
 CREATE TRIGGER sku_updated BEFORE UPDATE ON core.sku
   FOR EACH ROW EXECUTE FUNCTION core.set_updated_at();
+-- Audited where a steward decides (is_ignored, replaced_by_sku_id) and on delete; loader refreshes are not.
+CREATE TRIGGER sku_audit_upd AFTER UPDATE ON core.sku
+  FOR EACH ROW WHEN ((NEW.is_ignored, NEW.replaced_by_sku_id) IS DISTINCT FROM (OLD.is_ignored, OLD.replaced_by_sku_id))
+  EXECUTE FUNCTION core.audit_row('sku_id');
+CREATE TRIGGER sku_audit_del AFTER DELETE ON core.sku
+  FOR EACH ROW EXECUTE FUNCTION core.audit_row('sku_id');
 CREATE TRIGGER sku_cycle_upd BEFORE UPDATE ON core.sku
   FOR EACH ROW WHEN (NEW.replaced_by_sku_id IS DISTINCT FROM OLD.replaced_by_sku_id)
   EXECUTE FUNCTION core.reject_cycle('sku_id', 'replaced_by_sku_id');
@@ -957,7 +1042,7 @@ CREATE TABLE core.deal (
   close_date         date,
   renews_deal_id     bigint REFERENCES core.deal,  -- the deal this one renews, where the source links them
   parent_deal_id     bigint REFERENCES core.deal,  -- the deal an add-on or amendment attaches to
-  source_url         text,
+  source_url         text CHECK (source_url IS NULL OR source_url ~* '^https?://'),
   source_deleted_at  timestamptz,
   source_updated_at  timestamptz,
   created_at         timestamptz NOT NULL DEFAULT now(),
@@ -993,7 +1078,7 @@ CREATE TABLE core.sold_line (
   start_date        date,                          -- product start
   end_date          date,                          -- product end, inclusive
   source_status     text,
-  source_url        text,
+  source_url        text CHECK (source_url IS NULL OR source_url ~* '^https?://'),
   source_deleted_at timestamptz,
   source_updated_at timestamptz,
   created_at        timestamptz NOT NULL DEFAULT now(),
@@ -1069,7 +1154,7 @@ CREATE TABLE core.ticket (
   source_system_id        smallint NOT NULL REFERENCES core.source_system,
   source_key              text NOT NULL,           -- the source's immutable id
   source_number           text,                    -- the number people quote, e.g. INC0012345
-  source_url              text,
+  source_url              text CHECK (source_url IS NULL OR source_url ~* '^https?://'),
   source_identity_id      bigint REFERENCES core.source_identity,   -- customer as that system knows it
   offering_id             integer REFERENCES core.offering,          -- resolved through core.product_map
   source_product          text,                    -- verbatim, kept even when offering_id resolves
@@ -1154,13 +1239,14 @@ BEGIN
   END IF;
   RETURN NEW;
 END $$;
+-- Passes a changed root and depth down to the later hops. It writes only rows whose root or depth differ, so the
+-- trigger that fires for each updated descendant finds every row already correct and writes nothing: re-pointing a
+-- ticket with 4 later hops costs 5 row updates. No session state is involved.
 CREATE FUNCTION core.ticket_propagate_chain() RETURNS trigger
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
 BEGIN
-  IF current_setting('cem.chain_walk', true) = 'on' THEN   -- our own update below: it already covers every descendant
-    RETURN NULL;
-  END IF;
-  PERFORM set_config('cem.chain_walk', 'on', true);
   WITH RECURSIVE down AS (
     SELECT t.ticket_id, NEW.chain_root_ticket_id AS root, NEW.chain_depth + 1 AS depth
     FROM core.ticket t WHERE t.migrated_from_ticket_id = NEW.ticket_id
@@ -1170,8 +1256,9 @@ BEGIN
     WHERE d.depth <= 21
   )
   UPDATE core.ticket t SET chain_root_ticket_id = d.root, chain_depth = d.depth
-  FROM down d WHERE t.ticket_id = d.ticket_id;
-  PERFORM set_config('cem.chain_walk', 'off', true);
+  FROM down d
+  WHERE t.ticket_id = d.ticket_id
+    AND (t.chain_root_ticket_id, t.chain_depth) IS DISTINCT FROM (d.root, d.depth);
   RETURN NULL;
 END $$;
 CREATE TRIGGER ticket_chain_set_ins BEFORE INSERT ON core.ticket
@@ -1216,6 +1303,8 @@ CREATE TABLE core.sla_policy (
 CREATE INDEX sla_policy_customer_idx ON core.sla_policy (customer_id) WHERE customer_id IS NOT NULL;
 CREATE TRIGGER sla_policy_updated BEFORE UPDATE ON core.sla_policy
   FOR EACH ROW EXECUTE FUNCTION core.set_updated_at();
+CREATE TRIGGER sla_policy_audit AFTER INSERT OR UPDATE OR DELETE ON core.sla_policy
+  FOR EACH ROW EXECUTE FUNCTION core.audit_row('sla_policy_id');
 
 CREATE TABLE core.ticket_sla_result (
   ticket_id       bigint NOT NULL REFERENCES core.ticket,
@@ -1258,7 +1347,7 @@ CREATE TABLE core.automation_rule (
   source_identity_id    bigint REFERENCES core.source_identity,   -- the customer, for customer-scoped rules
   migrated_from_rule_id bigint REFERENCES core.automation_rule,   -- the same rule on the old platform
   is_active             boolean NOT NULL DEFAULT true,
-  source_url            text,
+  source_url            text CHECK (source_url IS NULL OR source_url ~* '^https?://'),
   source_updated_at     timestamptz,
   updated_at            timestamptz NOT NULL DEFAULT now(),
   UNIQUE (source_system_id, source_key),
@@ -1283,7 +1372,7 @@ CREATE TABLE core.alert (
   received_at         timestamptz NOT NULL,
   source_system_id    smallint NOT NULL REFERENCES core.source_system,
   source_key          text NOT NULL,
-  source_url          text,
+  source_url          text CHECK (source_url IS NULL OR source_url ~* '^https?://'),
   source_identity_id  bigint REFERENCES core.source_identity,
   offering_id         integer REFERENCES core.offering,
   source_product      text,
@@ -1392,7 +1481,7 @@ CREATE TABLE core.health_finding (
   health_finding_id        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   source_system_id         smallint NOT NULL REFERENCES core.source_system,
   source_key               text NOT NULL,
-  source_url               text,
+  source_url               text CHECK (source_url IS NULL OR source_url ~* '^https?://'),
   source_identity_id       bigint REFERENCES core.source_identity,
   offering_id              integer REFERENCES core.offering,
   source_product           text,
@@ -1463,7 +1552,7 @@ CREATE TABLE core.journey_event (
   source_identity_id bigint NOT NULL REFERENCES core.source_identity,
   offering_id        integer REFERENCES core.offering,
   channel            text,                          -- campaign, landing page or channel label
-  source_url         text,
+  source_url         text CHECK (source_url IS NULL OR source_url ~* '^https?://'),
   attributes         jsonb NOT NULL DEFAULT '{}',
   loaded_at          timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (journey_event_id, occurred_at),
@@ -1499,6 +1588,8 @@ CREATE TABLE fin.sold_line_price (
 );
 CREATE TRIGGER sold_line_price_updated BEFORE UPDATE ON fin.sold_line_price
   FOR EACH ROW EXECUTE FUNCTION core.set_updated_at();
+CREATE TRIGGER sold_line_price_audit AFTER INSERT OR UPDATE OR DELETE ON fin.sold_line_price
+  FOR EACH ROW EXECUTE FUNCTION core.audit_row('sold_line_id');
 
 CREATE TABLE fin.fx_rate (
   currency          char(3) NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
@@ -1506,6 +1597,8 @@ CREATE TABLE fin.fx_rate (
   rate_to_reporting numeric(18,8) NOT NULL CHECK (rate_to_reporting > 0),
   PRIMARY KEY (currency, rate_date)
 );
+CREATE TRIGGER fx_rate_audit AFTER INSERT OR UPDATE OR DELETE ON fin.fx_rate
+  FOR EACH ROW EXECUTE FUNCTION core.audit_row('currency', 'rate_date');
 
 CREATE TABLE fin.cost_category (
   code       text PRIMARY KEY,
@@ -1574,32 +1667,45 @@ CREATE INDEX cost_entry_team_idx ON fin.cost_entry (team_id) WHERE team_id IS NO
 CREATE INDEX cost_entry_category_idx ON fin.cost_entry (cost_category, period_start);
 
 CREATE FUNCTION fin.cost_entry_guard() RETURNS trigger
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
 BEGIN
   IF TG_OP = 'DELETE' THEN
     RAISE EXCEPTION 'cost entries are never deleted; enter a superseding row';
   ELSIF TG_OP = 'INSERT' THEN
     NEW.is_superseded := false;
-    IF NEW.supersedes_entry_id IS NOT NULL THEN
-      PERFORM set_config('cem.in_supersede', '1', true);
-      UPDATE fin.cost_entry SET is_superseded = true WHERE cost_entry_id = NEW.supersedes_entry_id;
-      PERFORM set_config('cem.in_supersede', '', true);
-    END IF;
     RETURN NEW;
   END IF;
-  -- UPDATE: only the superseded flag may change, only to true, and only while a superseding row is being inserted
+  -- UPDATE: only the superseded flag may change, only to true, and only for a row that a superseding row
+  -- already points at. The flag is set by fin.cost_entry_mark_superseded() right after that row is inserted;
+  -- no session setting can authorize it, so a cost cannot be hidden without a replacement.
   IF (to_jsonb(NEW) - 'is_superseded') IS DISTINCT FROM (to_jsonb(OLD) - 'is_superseded')
      OR (OLD.is_superseded AND NOT NEW.is_superseded) THEN
     RAISE EXCEPTION 'cost entries are immutable; enter a superseding row';
   END IF;
   IF NEW.is_superseded AND NOT OLD.is_superseded
-     AND current_setting('cem.in_supersede', true) IS DISTINCT FROM '1' THEN
+     AND NOT EXISTS (SELECT 1 FROM fin.cost_entry s WHERE s.supersedes_entry_id = NEW.cost_entry_id) THEN
     RAISE EXCEPTION 'a cost entry is superseded only by inserting its superseding row';
   END IF;
   RETURN NEW;
 END $$;
 CREATE TRIGGER cost_entry_guard BEFORE INSERT OR UPDATE OR DELETE ON fin.cost_entry
   FOR EACH ROW EXECUTE FUNCTION fin.cost_entry_guard();
+-- Marks the row a new entry supersedes. Runs after the insert, so the superseding row exists when the guard
+-- above checks the flag change.
+CREATE FUNCTION fin.cost_entry_mark_superseded() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
+BEGIN
+  UPDATE fin.cost_entry SET is_superseded = true
+  WHERE cost_entry_id = NEW.supersedes_entry_id AND NOT is_superseded;
+  RETURN NULL;
+END $$;
+CREATE TRIGGER cost_entry_mark_superseded AFTER INSERT ON fin.cost_entry
+  FOR EACH ROW WHEN (NEW.supersedes_entry_id IS NOT NULL)
+  EXECUTE FUNCTION fin.cost_entry_mark_superseded();
 CREATE TRIGGER cost_entry_audit AFTER INSERT OR UPDATE ON fin.cost_entry
   FOR EACH ROW EXECUTE FUNCTION core.audit_row('cost_entry_id');
 CREATE TRIGGER cost_entry_no_truncate BEFORE TRUNCATE ON fin.cost_entry
@@ -1702,6 +1808,11 @@ CREATE INDEX source_record_key_idx ON landing.source_record
   (source_system_id, entity, source_key, received_at DESC);
 CREATE INDEX source_record_batch_idx ON landing.source_record (load_batch_id);
 CREATE INDEX source_record_received_brin ON landing.source_record USING brin (received_at);   -- time-range scans
+
+-- The change history is never truncated (parent here; each partition gets its own trigger from
+-- core.ensure_year_partitions, and the bootstrap block at the end of this file covers the existing ones).
+CREATE TRIGGER source_record_no_truncate BEFORE TRUNCATE ON landing.source_record
+  FOR EACH STATEMENT EXECUTE FUNCTION core.refuse_truncate();
 
 -- Rows a loader could not place (no partition for their year, failed constraint). Never silent.
 CREATE TABLE landing.rejected_row (
@@ -2209,18 +2320,20 @@ SELECT customer_id, root_customer_id, depth, path FROM t;
 
 -- ---- Identity discovery -----------------------------------------------------------------------
 -- Undirected edges between identities: a resolved cross-reference, or the same key in two systems
--- that are declared to share keys. A rule flagged key_is_salesforce_id matches on the 18-character form,
--- case-sensitively; any other rule matches case-insensitively.
+-- that are declared to share keys. A rule flagged key_is_salesforce_id matches on the 18-character form: a
+-- 15-character key is converted first (in its original case, which is where its checksum comes from) and the
+-- result is lower-cased, so an id stored in any case meets its twin, while two 15-character ids that differ
+-- only by case stay apart (their checksums differ). Any other rule matches case-insensitively.
 CREATE VIEW core.v_identity_edge AS
-WITH sf_a AS (        -- the identities on each side of a Salesforce-id rule, keys in 18-character form
+WITH sf_a AS (        -- the identities on each side of a Salesforce-id rule, keys in 18-character form, lower-cased
   SELECT r.source_system_b AS rule_b, i1.source_identity_id,
-         CASE WHEN length(i1.source_key) = 15 THEN core.sf_id18(i1.source_key) ELSE i1.source_key END AS key18
+         lower(CASE WHEN length(i1.source_key) = 15 THEN core.sf_id18(i1.source_key) ELSE i1.source_key END) AS key18
   FROM core.shared_key_rule r JOIN core.source_identity i1 ON i1.source_system_id = r.source_system_a
   WHERE r.key_is_salesforce_id
 ),
 sf_b AS (
   SELECT i2.source_system_id, i2.source_identity_id,
-         CASE WHEN length(i2.source_key) = 15 THEN core.sf_id18(i2.source_key) ELSE i2.source_key END AS key18
+         lower(CASE WHEN length(i2.source_key) = 15 THEN core.sf_id18(i2.source_key) ELSE i2.source_key END) AS key18
   FROM core.source_identity i2
   WHERE i2.source_system_id IN (SELECT r.source_system_b FROM core.shared_key_rule r WHERE r.key_is_salesforce_id)
 ),
@@ -2324,8 +2437,9 @@ WHERE g.customer_count <> 1 OR m.customer_id IS NULL;
 
 -- Look up by ANY id from ANY system: returns every identity of the customer that id belongs to.
 -- If the id's link was ended (an offboarded customer), the last customer is used and flagged.
--- Salesforce ids (source system code 'salesforce') match in their 18-character form, case-sensitively,
--- so a 15-character id finds its 18-character twin and two ids that differ only by case stay apart.
+-- Salesforce ids (source system code 'salesforce') match as lower(core.sf_id18(id)) on both sides, stored
+-- 15-character keys included: a 15-character id finds its 18-character twin in any case, and two 15-character
+-- ids that differ only by case stay apart (the checksum differs). Served by source_identity_sfkey_idx.
 -- Keys in every other system match case-insensitively.
 CREATE FUNCTION core.lookup_by_any_id(p_key text)
 RETURNS TABLE (customer_id bigint, customer_name text, lifecycle_status text,
@@ -2337,8 +2451,11 @@ LANGUAGE sql STABLE AS $$
     SELECT si.source_identity_id
     FROM core.source_identity si
     JOIN core.source_system hs ON hs.source_system_id = si.source_system_id
-    WHERE lower(si.source_key) IN (lower(p_key), lower(core.sf_id18(p_key)))
-      AND (hs.code <> 'salesforce' OR si.source_key = core.sf_id18(p_key))
+    WHERE (lower(si.source_key) IN (lower(p_key), lower(core.sf_id18(p_key)))      -- candidates: both indexes, one scan
+           OR lower(core.sf_id18(si.source_key)) = lower(core.sf_id18(p_key)))
+      AND CASE WHEN hs.code = 'salesforce'
+               THEN lower(core.sf_id18(si.source_key)) = lower(core.sf_id18(p_key))
+               ELSE lower(si.source_key) IN (lower(p_key), lower(core.sf_id18(p_key))) END
   ),
   last_link AS (       -- the most recent confirmed link of each hit identity
     SELECT DISTINCT ON (l.source_identity_id) l.source_identity_id, l.customer_id
@@ -3730,6 +3847,22 @@ BEGIN
   LOOP
     EXECUTE format('CREATE OR REPLACE TRIGGER utc_guard BEFORE INSERT OR UPDATE OR DELETE ON %I.%I '
                    'FOR EACH STATEMENT EXECUTE FUNCTION core.require_utc_session()', r.nspname, r.relname);
+  END LOOP;
+END $$;
+
+-- No-truncate trigger on the partitions that exist now (the parent's trigger does not fire when a partition
+-- is truncated directly).
+DO $$
+DECLARE r record;
+BEGIN
+  FOR r IN
+    SELECT n.nspname, c.relname
+    FROM pg_inherits i
+    JOIN pg_class c ON c.oid = i.inhrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE i.inhparent = 'landing.source_record'::regclass
+  LOOP
+    EXECUTE format('CREATE OR REPLACE TRIGGER no_truncate BEFORE TRUNCATE ON %I.%I '
+                   'FOR EACH STATEMENT EXECUTE FUNCTION core.refuse_truncate()', r.nspname, r.relname);
   END LOOP;
 END $$;
 
