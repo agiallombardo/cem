@@ -2904,8 +2904,9 @@ LEFT JOIN core.cutover_identity_window t_l ON t_l.entity = 'ticket' AND t_l.sour
 
 -- The live ticket that stands for each migration chain: the newest live member, one row per chain root (a chain
 -- with no live member has no row). Two branches so a join from a chain root reads an index in each: the later
--- hops through ticket_chain_idx, the root through its primary key. Used for children of a migrated ticket and for
--- alerts linked to one; a join to it replaces any per-row lookup.
+-- hops through ticket_chain_idx, the root through its primary key. For bulk readers such as the summary job.
+-- core.v_ticket_effective and core.v_alert_effective do not join it: they find the head of one chain with an
+-- inline index probe of core.v_ticket_live, which was measured far faster for one customer or one day.
 CREATE VIEW core.v_ticket_chain_head AS
 SELECT l.chain_root_ticket_id, l.ticket_id AS head_ticket_id
 FROM core.v_ticket_live l
@@ -2928,8 +2929,8 @@ WHERE l.is_live AND l.chain_depth = 0
 -- recursion. The first branch is every ticket with no earlier hop (most of them); the second is the later hops,
 -- the only rows that read the rest of their chain. A child filed under any hop of a chain follows that chain's
 -- live row (effective_parent_ticket_id: the head of the parent's chain, or the parent itself when no member is
--- live or the parent is in no chain). Only a child whose parent is in a chain reads core.v_ticket_chain_head,
--- by an index probe. is_live is always true here.
+-- live or the parent is in no chain). Only a child whose parent is in a chain looks the head up, by an
+-- inline index probe of core.v_ticket_live. is_live is always true here.
 CREATE VIEW core.v_ticket_effective AS
 SELECT l.*,
        l.opened_at AS effective_opened_at,
@@ -3026,7 +3027,7 @@ WHERE t.source_deleted_at IS NULL
 
 -- Alerts that count: not excluded by a cut-over (date = received_at). effective_ticket_id is the ticket that
 -- stands for the alert's linked ticket in core.v_ticket_effective: the newest live member of that ticket's
--- migration chain (core.v_ticket_chain_head), so an alert linked to a legacy ticket follows it to its successor.
+-- migration chain (found by an inline index probe), so an alert linked to a legacy ticket follows it to its successor.
 -- NULL when the alert has no ticket or no member of the chain is live. Always filter by received_at: the table
 -- is partitioned by time.
 CREATE VIEW core.v_alert_effective AS

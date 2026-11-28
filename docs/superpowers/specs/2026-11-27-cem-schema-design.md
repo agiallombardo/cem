@@ -758,7 +758,7 @@ consistency, bugs, edge cases), again without the design reasoning.
 | 3 (revision 4) | Blocker, 5 critical, 16 important, 4 minor. Three of the four minor findings were fixed in revision 6; the fourth (alerts following a migrated ticket) in revision 7 | Fix first, 3 critical, 7 important, 5 minor; no architecture change |
 | Pre-push (revision 7) | Consistency: concerns. Bugs: concerns. Edge cases: concerns | Security: concerns. Performance: blocker, with 1 critical |
 
-The pre-push review gave 40 findings in all: 1 critical, 15 important and 24 minor. Revision 8 applies them.
+The pre-push review gave 40 findings in all: 1 critical, 18 important and 21 minor. Revision 8 applies them.
 
 **Round 2 findings and what revision 3 did**
 
