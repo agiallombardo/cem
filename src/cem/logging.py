@@ -1,6 +1,6 @@
 """structlog configuration: one-line JSON events, UTC timestamps, deploy context on every event.
 
-Rules (see skills/logging-best-practices): constant message plus fields; never log payloads,
+Rules (logging best practices): constant message plus fields; never log payloads,
 SQL parameters, query strings or secrets. Exceptions are reduced to value-free fields by
 :func:`error_fields`; :func:`redact_processor` is the last-line backstop before rendering.
 """
@@ -113,7 +113,7 @@ def safe_exception_fields(_logger: object, _method: str, event_dict: EventDict) 
 
 
 # ---- redaction backstop -----------------------------------------------------------------------
-# Key matching ported from skills/logging-best-practices/scripts/redact_keys.py.
+# Key matching ported from the logging best-practices redaction helper.
 
 _ALWAYS = {"ssn", "passport", "national", "government", "iban", "dob", "mrn"}
 _ALWAYS_PHRASES = [

@@ -62,13 +62,19 @@ _INSERT_JOB = text(
     "ON CONFLICT (source_system_id, entity, lane) WHERE status IN ('queued','running','paused') "
     "DO NOTHING RETURNING job_id"
 )
+# FOR NO KEY UPDATE, not FOR UPDATE: the lock only has to serialise two enqueuers of one lane (they
+# conflict with each other and with the worker's gate, which holds the same mode) and fence a
+# concurrent merge; nothing here changes a key column, so blocking FOR KEY SHARE (the foreign-key
+# checks of ingest_checkpoint / ingest_job_control inserts) is unneeded. When the lane has no
+# active row nothing is locked: the partial unique index and ON CONFLICT DO NOTHING in _INSERT_JOB
+# decide, and the loop in ``enqueue`` re-reads.
 _ACTIVE_IN_LANE = text(
     "SELECT job_id, kind, status, start_watermark, window_from, window_to, params, "
     "EXISTS (SELECT 1 FROM landing.ingest_checkpoint c WHERE c.job_id = ingest_job.job_id) "
     "AS has_checkpoint FROM landing.ingest_job "
     "WHERE source_system_id = :ssid AND entity = :entity AND lane = "
     "(CASE WHEN CAST(:kind AS text) IN ('scheduled','manual') THEN 'delta' ELSE CAST(:kind AS text) END) "
-    "AND status IN ('queued','running','paused') FOR UPDATE"
+    "AND status IN ('queued','running','paused') FOR NO KEY UPDATE"
 )
 # The original requester stays; only an equivalent request ever gets here (see plan_enqueue).
 _MERGE = text(
@@ -95,6 +101,16 @@ _CLAIM = text(
     "started_at = COALESCE(started_at, now()) "  # claiming costs no attempt
     "WHERE job_id IN (SELECT j.job_id " + _DUE + " "
     "AND j.source_system_id = (SELECT source_system_id FROM anchor) "
+    "ORDER BY j.priority DESC, j.not_before, j.job_id FOR UPDATE OF j SKIP LOCKED LIMIT :n) "
+    f"RETURNING {_RETURNING}"
+)
+# Refill: more due jobs of the SAME source system into places freed in a running bundle (the worker
+# slot keeps its owner). Same filters and order as _CLAIM; no anchor, the system is given.
+_CLAIM_SAME_SYSTEM = text(
+    "UPDATE landing.ingest_job SET status = 'running', lease_owner = :owner, "
+    "lease_until = now() + make_interval(secs => CAST(:lease_s AS double precision)), "
+    "started_at = COALESCE(started_at, now()) "
+    "WHERE job_id IN (SELECT j.job_id " + _DUE + " AND j.source_system_id = :ssid "
     "ORDER BY j.priority DESC, j.not_before, j.job_id FOR UPDATE OF j SKIP LOCKED LIMIT :n) "
     f"RETURNING {_RETURNING}"
 )
@@ -185,7 +201,7 @@ _REQUEUE = text(
     "attempts = attempts + 1, lease_owner = NULL, lease_until = NULL, "
     "not_before = now() + make_interval(secs => CAST(:delay_s AS double precision)), "
     "last_error = :error, " + _APPLY_REQUEST + " "
-    "WHERE job_id IN (SELECT job_id FROM old)"
+    "WHERE job_id IN (SELECT job_id FROM old) RETURNING job_id"
 )
 # Shutdown / feed paused before the run started: nothing ran, nothing is counted.
 _RELEASE = text(
@@ -201,17 +217,28 @@ _RELEASE_RETURNING = text(
     "WHERE job_id IN (SELECT job_id FROM old) RETURNING job_id"
 )
 _CLOSE_CANCELLED_BATCHES = text(
-    # clock_timestamp(): see _CLOSE_DEAD_BATCHES.
-    "UPDATE landing.load_batch SET status = 'failed', finished_at = clock_timestamp(), "
+    # clock_timestamp(): see _CLOSE_DEAD_BATCHES. 'stopped', not 'failed': a shutdown is not a
+    # failure of the feed and must not count in v_feed_health.consecutive_failures.
+    "UPDATE landing.load_batch SET status = 'stopped', finished_at = clock_timestamp(), "
     "error = 'worker shutdown' WHERE status = 'running' AND load_batch_id IN "
     "(SELECT jb.load_batch_id FROM landing.ingest_job_batch jb WHERE jb.job_id = :job_id)"
+)
+# A failed run (requeue or fail): any batch of the job still 'running' is closed 'failed' in the
+# same transaction. The runner closes its own batch, but after a lost commit acknowledgement (a
+# backfill chunk roll or a full_compare restart closes one batch and opens the next in one commit)
+# it can hold the OLD batch id and never close the new one.
+_CLOSE_FAILED_RUN_BATCHES = text(
+    "UPDATE landing.load_batch SET status = 'failed', finished_at = clock_timestamp(), "
+    "error = 'run failed before the batch was closed' WHERE status = 'running' AND "
+    "load_batch_id IN (SELECT jb.load_batch_id FROM landing.ingest_job_batch jb "
+    "WHERE jb.job_id = :job_id)"
 )
 _FAIL = text(
     "WITH " + _OLD_OWNED + _DROPPED.format(when="") + "UPDATE landing.ingest_job SET "
     "status = 'failed', attempts = attempts + 1, lease_owner = NULL, lease_until = NULL, "
     "control_request = NULL, control_requested_by = NULL, last_error = :error, "
     "finished_at = clock_timestamp() "
-    "WHERE job_id IN (SELECT job_id FROM old)"
+    "WHERE job_id IN (SELECT job_id FROM old) RETURNING job_id"
 )
 # A cancel replacing a pending pause: the pause is logged as 'dropped' first.
 _DROP_PAUSE = text(
@@ -437,14 +464,19 @@ class JobStore:
             await self.conn.execute(_CLOSE_DEAD_BATCHES, {"ids": ids})
         return ids
 
-    async def claim(self, owner: str, lease_s: float, limit: int) -> list[JobRow]:
+    async def claim(
+        self, owner: str, lease_s: float, limit: int, source_system_id: int | None = None
+    ) -> list[JobRow]:
         """Claim up to ``limit`` due jobs of ONE source system (a bundle), highest priority first.
-        Jobs of a disabled, retired or paused feed are skipped; claiming costs no attempt."""
-        rows = (
-            (await self.conn.execute(_CLAIM, {"owner": owner, "lease_s": lease_s, "n": limit}))
-            .mappings()
-            .all()
-        )
+        Jobs of a disabled, retired or paused feed are skipped; claiming costs no attempt.
+        ``source_system_id`` (a refill of a running bundle) restricts the claim to that system."""
+        params: dict[str, Any] = {"owner": owner, "lease_s": lease_s, "n": limit}
+        if source_system_id is not None:
+            statement = _CLAIM_SAME_SYSTEM
+            params["ssid"] = source_system_id
+        else:
+            statement = _CLAIM
+        rows = (await self.conn.execute(statement, params)).mappings().all()
         jobs = [JobRow.from_mapping(r) for r in rows]
         return sorted(jobs, key=lambda j: (-j.priority, j.job_id))
 
@@ -458,10 +490,16 @@ class JobStore:
         return {int(r[0]) for r in rows}
 
     async def requeue(self, job_id: int, owner: str, delay_s: float, error: str | None) -> None:
-        """A failed run, to retry after ``delay_s`` (database clock): costs an attempt."""
-        await self.conn.execute(
-            _REQUEUE, {"job_id": job_id, "owner": owner, "delay_s": delay_s, "error": error}
-        )
+        """A failed run, to retry after ``delay_s`` (database clock): costs an attempt. Only when
+        that matched (we still own the job), and in the same transaction, every load batch of the
+        job still 'running' is closed 'failed'."""
+        matched = (
+            await self.conn.execute(
+                _REQUEUE, {"job_id": job_id, "owner": owner, "delay_s": delay_s, "error": error}
+            )
+        ).first()
+        if matched is not None:
+            await self.conn.execute(_CLOSE_FAILED_RUN_BATCHES, {"job_id": job_id})
 
     async def release(self, job_id: int, owner: str) -> None:
         """Give back a claimed job that never ran: queued again, nothing counted."""
@@ -470,7 +508,7 @@ class JobStore:
     async def release_after_cancel(self, job_id: int, owner: str) -> bool:
         """Shutdown release of a cancelled run, in ONE transaction: release the job (owner-fenced,
         costs no attempt) and, only if that matched, close every still-'running' load batch linked
-        to it as 'failed' ('worker shutdown'). The runner closes its own batch while unwinding, but
+        to it as 'stopped' ('worker shutdown'). The runner closes its own batch while unwinding, but
         that close can fail or be cut short (or the cancel can land during a backfill chunk roll),
         and a released job must never leave a batch 'running' forever. Returns whether the release
         matched (False: we no longer own the job; nothing is touched)."""
@@ -484,8 +522,14 @@ class JobStore:
 
     async def fail(self, job_id: int, owner: str, error: str | None) -> None:
         """End a job this worker owns as 'failed' (costs an attempt). A pending pause / cancel
-        request is logged as 'dropped'; ``finished_at`` is the database clock."""
-        await self.conn.execute(_FAIL, {"job_id": job_id, "owner": owner, "error": error})
+        request is logged as 'dropped'; ``finished_at`` is the database clock. Only when that matched,
+        and in the same transaction, every load batch of the job still 'running' is closed 'failed'
+        (see ``requeue``)."""
+        matched = (
+            await self.conn.execute(_FAIL, {"job_id": job_id, "owner": owner, "error": error})
+        ).first()
+        if matched is not None:
+            await self.conn.execute(_CLOSE_FAILED_RUN_BATCHES, {"job_id": job_id})
 
     # ---- control -----------------------------------------------------------------------------
 

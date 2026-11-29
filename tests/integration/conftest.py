@@ -151,3 +151,9 @@ def pages_script(pages: list[Page]) -> Callable[[FetchContext], Page]:
         return pages[index]
 
     return script
+
+
+async def ensure_shadow_partition(conn: Any, job_id: int) -> None:
+    """Create the ``landing.shadow_record`` partition of a running shadow job (what the shadow run
+    does at its start); a test that inserts shadow rows by hand needs it first."""
+    await conn.execute(text("SELECT landing.shadow_partition_ensure(:j)"), {"j": job_id})

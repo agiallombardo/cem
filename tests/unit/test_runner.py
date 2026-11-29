@@ -379,6 +379,26 @@ async def test_backfill_walks_the_window_in_chunks_and_never_moves_the_cursor() 
     assert world.checkpoints[1].window_cursor == START + 3 * DAY
 
 
+async def test_page_cap_is_per_backfill_chunk_not_per_run() -> None:
+    """An 800-day backfill of 1-day chunks of a few pages must not fail at the cap just because the
+    total is large: the count restarts when the next window begins."""
+    world = World()
+    loader = WindowedLoader(pages_per_window=3)
+    result = await run_job(
+        loader, _backfill_job(6), world.uow(), SESSION, max_pages=3
+    )  # 6 chunks x 3 pages = 18 pages in all, never more than 3 in one chunk
+    assert result.status == "succeeded" and len(loader.seen) == 18
+
+
+async def test_page_cap_still_stops_one_endless_backfill_chunk() -> None:
+    world = World()
+    result = await run_job(
+        WindowedLoader(pages_per_window=10**6), _backfill_job(2), world.uow(), SESSION, max_pages=4
+    )
+    assert result.status == "failed" and not result.retryable
+    assert "4 pages in one backfill chunk" in str(result.error)
+
+
 async def test_backfill_last_chunk_is_clipped_to_the_window() -> None:
     world = World()
     loader = WindowedLoader()
@@ -447,6 +467,39 @@ async def test_shadow_writes_only_hashes_and_no_batch_or_cursor() -> None:
     assert world.shadow[0].payload_hash == payload_hash({"v": 1})
     assert world.shadow[0].projection_hash == payload_hash({"v": 1})  # loader declares a projection
     assert world.ended == ["succeeded"]
+
+
+async def test_shadow_run_ensures_its_partition_in_its_own_transaction_before_the_first_page() -> (
+    None
+):
+    world = World()
+    result = await run(world, PagedLoader([[rec("a")], [rec("b")]]), make_job("shadow", job_id=41))
+    assert result.status == "succeeded"
+    assert world.shadow_partitions == [41]  # once, not per page
+    events = world.events
+    ensure = next(i for i, e in enumerate(events) if e.endswith(":ensure_shadow_partition:41"))
+    first_page = next(i for i, e in enumerate(events) if e.endswith(":shadow:['a']"))
+    assert ensure < first_page
+    assert events[ensure].split(":")[0] != events[first_page].split(":")[0]  # its own transaction
+    # a delta run needs no partition
+    other = World()
+    await run(other, PagedLoader([[rec("a")]]), make_job("scheduled"))
+    assert other.shadow_partitions == []
+
+
+async def test_a_shadow_write_without_its_partition_fails_the_run_instead_of_vanishing() -> None:
+    """The fake refuses a shadow write (SQLSTATE 23514, no constraint name) when no partition was
+    ensured, like the database; the run fails (and is retried, which ensures the partition again)."""
+    world = World()
+
+    class NoEnsure(list[int]):
+        def append(self, item: int) -> None:  # the ensure step does nothing
+            return None
+
+    world.shadow_partitions = NoEnsure()
+    result = await run(world, PagedLoader([[rec("a"), rec("b")]]), make_job("shadow", job_id=42))
+    assert result.status == "failed" and "23514" in str(result.error)
+    assert world.shadow == []
 
 
 async def test_shadow_counts_but_does_not_store_rejects() -> None:
@@ -537,7 +590,7 @@ async def test_one_control_read_per_page_transaction() -> None:
 
 @pytest.mark.parametrize("exc", [KeyboardInterrupt(), asyncio.CancelledError()])
 @pytest.mark.parametrize("with_job", [True, False])
-async def test_interruption_closes_the_open_batch_failed_and_reraises(
+async def test_interruption_closes_the_open_batch_and_reraises(
     exc: BaseException, with_job: bool
 ) -> None:
     world = World()
@@ -550,8 +603,13 @@ async def test_interruption_closes_the_open_batch_failed_and_reraises(
     with pytest.raises(type(exc)):
         await run(world, loader, make_job() if with_job else None)
 
-    assert world.batches[1]["status"] == "failed"
-    assert world.batches[1]["error"] == f"{type(exc).__name__}: run interrupted"
+    if isinstance(exc, asyncio.CancelledError):
+        # a shutdown / cancel is not a failure of the feed: 'stopped' (v_feed_health.consecutive_failures)
+        assert world.batches[1]["status"] == "stopped"
+        assert world.batches[1]["error"] == "run cancelled"
+    else:
+        assert world.batches[1]["status"] == "failed"
+        assert world.batches[1]["error"] == f"{type(exc).__name__}: run interrupted"
     assert world.batches[1]["received"] == 1
     assert world.ended == []  # the job is not ended by us: its lease will expire and be reclaimed
 
@@ -664,29 +722,78 @@ async def test_several_bad_rows_are_all_rejected_with_one_reject_insert() -> Non
     assert sum(1 for e in world.events if ":reject:" in e) == 1  # one multi-row insert
 
 
-async def test_every_row_failing_with_one_sqlstate_fails_the_batch_instead_of_rejecting() -> None:
+async def test_a_missing_partition_fails_the_run_non_retryably_before_bisecting() -> None:
     world = World()
     world.fail_keys = {"a": "23514", "b": "23514", "c": "23514"}
     result = await run(world, PagedLoader([[rec("a"), rec("b"), rec("c")]]))
 
-    assert result.status == "failed" and result.retryable
+    assert result.status == "failed" and not result.retryable  # the same write would fail again
     assert "23514" in str(result.error) and "systemic" in str(result.error)
     assert world.rejects == [] and world.written == []
+    assert world.write_calls == 1  # the whole-chunk attempt was the probe: no bisecting
     assert world.batches[1]["status"] == "failed"
 
 
-async def test_rows_failing_with_different_sqlstates_are_rejected() -> None:
+async def test_a_missing_partition_is_systemic_even_for_a_single_row() -> None:
+    """The last chunk of a page can hold one valid row: it must not be silently rejected (and the
+    cursor advanced) because the 'every row failed' rule needs two."""
     world = World()
-    world.fail_keys = {"a": "23514", "b": "22021"}
+    world.fail_keys = {"a": "23514"}
+    result = await run(world, PagedLoader([[rec("a")]]))
+    assert result.status == "failed" and not result.retryable
+    assert world.rejects == []
+
+
+async def test_a_check_constraint_violation_of_one_row_is_a_reject() -> None:
+    world = World()
+    world.fail_keys = {"a": "23514/some_check"}  # 23514 WITH a constraint name: the row's own
+    result = await run(world, PagedLoader([[rec("a")]]))
+    assert result.status == "succeeded" and result.rows_rejected == 1
+
+
+@pytest.mark.parametrize("sqlstate", ["22P05", "22P02", "22021"])
+async def test_class_22_value_errors_are_row_errors_even_when_every_row_has_them(
+    sqlstate: str,
+) -> None:
+    """A last chunk of two rows that both carry a NUL / bad escape in a payload string is two bad
+    rows, not a broken database: the run succeeds and the rows are rejected."""
+    world = World()
+    world.fail_keys = {"a": sqlstate, "b": sqlstate}
     result = await run(world, PagedLoader([[rec("a"), rec("b")]]))
     assert result.status == "succeeded" and result.rows_rejected == 2
 
 
-async def test_a_single_failing_row_is_a_reject_not_a_systemic_error() -> None:
+async def test_every_row_failing_with_one_other_sqlstate_is_systemic_and_non_retryable() -> None:
     world = World()
-    world.fail_keys = {"a": "23514"}
-    result = await run(world, PagedLoader([[rec("a")]]))
+    world.fail_keys = {"a": "23505", "b": "23505", "c": "23505"}
+    result = await run(world, PagedLoader([[rec("a"), rec("b"), rec("c")]]))
+    assert result.status == "failed" and not result.retryable
+    assert "23505" in str(result.error) and "systemic" in str(result.error)
+    assert world.rejects == [] and world.written == []
+
+
+async def test_rows_failing_with_different_sqlstates_are_rejected() -> None:
+    world = World()
+    world.fail_keys = {"a": "23505", "b": "22021"}
+    result = await run(world, PagedLoader([[rec("a"), rec("b")]]))
+    assert result.status == "succeeded" and result.rows_rejected == 2
+
+
+async def test_a_unicode_encode_error_from_the_driver_is_a_row_error() -> None:
+    world = World()
+    world.fail_keys = {"a": "ENCODE"}  # the fake raises UnicodeEncodeError, as psycopg does
+    result = await run(world, PagedLoader([[rec("ok"), rec("a")]]))
     assert result.status == "succeeded" and result.rows_rejected == 1
+    assert [w.record.source_key for w in world.written] == ["ok"]
+
+
+async def test_a_lone_surrogate_in_a_source_key_is_rejected_by_prepare_row_and_not_seen() -> None:
+    from cem.ingestion.runner import _seen_keys
+
+    with pytest.raises(ValueError, match="UTF-8"):
+        prepare_row(SourceRecord("a\ud83d", {"v": 1}))
+    page = Page([rec("ok"), rec("bad\ud83d")], rejects=[SourceReject("also\ud83dbad", "x")])
+    assert _seen_keys(page) == ["ok"]
 
 
 async def test_nul_in_a_source_key_is_rejected_by_prepare_row_and_in_shadow() -> None:

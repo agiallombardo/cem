@@ -60,6 +60,12 @@ def create_app(settings: Settings | None = None, *, configure_logs: bool = True)
             environment=settings.environment,
         )
     log = structlog.get_logger(__name__)
+    if not settings.api_key_entries:
+        log.warning(
+            "no_api_keys_configured",
+            hint="CEM_API_KEYS is empty: every authenticated call is refused (401); set "
+            "name:scope:secret entries",
+        )
     for key in settings.api_key_entries.values():
         if key.legacy:
             log.warning(

@@ -21,6 +21,7 @@ from cem.ingestion.errors import ShadowPurgedError
 from cem.ingestion.jobs import JobStore
 from cem.ingestion.parity_store import ParityRunRow, ParityStore, Side
 from cem.ingestion.runner import _verdict
+from cem.ingestion.scheduler import purge_shadow
 from cem.ingestion.service import ParitySpec, SideSpec, _resolve_side, start_job
 from cem.ingestion.store import LandingStore, sql_unit_of_work
 from tests.integration.conftest import Feed, register_feed
@@ -28,9 +29,8 @@ from tests.integration.test_retention_db import _count, _shadow_job
 
 pytestmark = pytest.mark.integration
 
-_PURGE_CALL = text(
-    "SELECT deleted, job_id, last_key FROM landing.purge_shadow_records("
-    "make_interval(days => 30), :b, :j, :k)"
+_PURGE_BEGIN = text(
+    "SELECT job_id, state FROM landing.shadow_purge_begin(make_interval(days => 30), :j)"
 )
 _INSERT_PARITY = text(
     "INSERT INTO landing.parity_run (job_id, left_source_system_id, left_entity, "
@@ -40,14 +40,15 @@ _INSERT_PARITY = text(
 
 
 async def _open_purge_call(
-    engine: AsyncEngine, job_id: int, batch: int, after_key: str | None = None
-) -> tuple[AsyncConnection, tuple[int, int | None, str | None]]:
-    """A purge call whose transaction stays open (uncommitted): returns the connection and result."""
+    engine: AsyncEngine, job_id: int
+) -> tuple[AsyncConnection, tuple[int, str]]:
+    """Step 1 of the purge (``shadow_purge_begin``) whose transaction stays open (uncommitted): it
+    holds the job row lock. Returns the connection and ``(job_id, partition state)``."""
     conn = await engine.connect()
     await conn.begin()
     await apply_session_settings(conn, "scheduler")
-    row = (await conn.execute(_PURGE_CALL, {"b": batch, "j": job_id, "k": after_key})).one()
-    return conn, (int(row[0]), row[1], row[2])
+    row = (await conn.execute(_PURGE_BEGIN, {"j": job_id})).one()
+    return conn, (int(row[0]), str(row[1]))
 
 
 async def _pid(conn: AsyncConnection) -> int:
@@ -116,8 +117,8 @@ async def test_parity_run_waits_for_an_in_flight_purge_and_is_then_refused(
     shadow = await _shadow_job(engine, left, age_days=50, keys=6)
     pj = await _parity_job(engine, left)
 
-    purge_conn, (deleted, got_job, last_key) = await _open_purge_call(engine, shadow, batch=2)
-    assert (deleted, got_job) == (2, shadow) and last_key is not None  # mid-purge, uncommitted
+    purge_conn, (got_job, state) = await _open_purge_call(engine, shadow)
+    assert (got_job, state) == (shadow, "attached")  # begun, uncommitted
     try:
         task = asyncio.ensure_future(_insert_parity_run(engine, pj, left, right, shadow))
         # The run must wait on the purge's row lock, not commit against a half-purged job. Note
@@ -146,10 +147,10 @@ async def test_parity_run_is_refused_after_a_purge_started_even_unfinished(
     left, right = await register_feed(engine), await register_feed(engine)
     shadow = await _shadow_job(engine, left, age_days=50, keys=6)
     pj = await _parity_job(engine, left)
-    conn, (_, _, last_key) = await _open_purge_call(engine, shadow, batch=2)
+    conn, (got_job, _) = await _open_purge_call(engine, shadow)
     await conn.commit()
     await conn.close()
-    assert last_key is not None
+    assert got_job == shadow  # begun and committed, but the partition was not dropped
     assert (
         await _count(
             engine,
@@ -167,55 +168,46 @@ async def test_parity_run_is_refused_after_a_purge_started_even_unfinished(
             await _resolve_side(conn2, SideSpec(shadow_job_id=shadow))
 
 
-async def test_two_concurrent_purgers_never_stamp_a_job_with_rows_left(engine: AsyncEngine) -> None:
-    """I-C2: caller B, concurrent with A on the same job, must not stamp it while rows remain."""
+async def test_two_concurrent_purgers_never_take_the_same_job_and_never_stamp_early(
+    engine: AsyncEngine,
+) -> None:
+    """I-C2: caller B, concurrent with A (whose begin transaction holds the job), skips A's job (it
+    takes another due job or none) and nothing is stamped before the partition is gone."""
     feed = await register_feed(engine)
     shadow = await _shadow_job(engine, feed, age_days=50, keys=6)
-    a_conn, (a_deleted, _, a_last) = await _open_purge_call(engine, shadow, batch=2)
-    assert a_deleted == 2 and a_last is not None
+    a_conn, (a_job, _) = await _open_purge_call(engine, shadow)
+    assert a_job == shadow
 
-    async def caller_b() -> tuple[int, int | None, str | None]:
+    async def caller_b() -> list[tuple[int, str]]:
         async with transaction(engine, "scheduler") as conn:
-            row = (await conn.execute(_PURGE_CALL, {"b": 2, "j": shadow, "k": None})).one()
-        return int(row[0]), row[1], row[2]
+            rows = (await conn.execute(_PURGE_BEGIN, {"j": shadow})).all()
+        return [(int(r[0]), str(r[1])) for r in rows]
 
     b_task = asyncio.ensure_future(caller_b())
-    # pre-fix: B blocks on A's deleted rows; post-fix: B skips the locked job and returns. Wait for
-    # whichever happens (never a fixed sleep), then let A commit.
-    await _blocked_by(engine, await _pid(a_conn), b_task)
+    # B must not block on A (SKIP LOCKED) and must not get A's job.
+    assert await b_task == []
     await a_conn.commit()
     await a_conn.close()
-    await b_task
 
-    remaining = await _count(
-        engine, "SELECT count(*) FROM landing.shadow_record WHERE job_id = :j", j=shadow
+    stamped = (
+        "SELECT count(*) FROM landing.ingest_job WHERE job_id = :j AND shadow_purged_at IS NOT NULL"
     )
-    stamped = await _count(
-        engine,
-        "SELECT count(*) FROM landing.ingest_job WHERE job_id = :j AND shadow_purged_at IS NOT NULL",
-        j=shadow,
+    assert await _count(engine, stamped, j=shadow) == 0  # begin alone stamps nothing
+    assert (
+        await _count(
+            engine, "SELECT count(*) FROM landing.shadow_record WHERE job_id = :j", j=shadow
+        )
+        == 6
     )
-    assert not (stamped and remaining), f"stamped as purged with {remaining} rows left"
 
-    # repeated calls (the scheduler loop, restarting from no key) finish the job
-    for _ in range(10):
-        async with transaction(engine, "scheduler") as conn:
-            row = (await conn.execute(_PURGE_CALL, {"b": 2, "j": shadow, "k": None})).one()
-        if row[1] is None:
-            break
+    # the purge, resumed by the next caller (the job is still due), finishes it
+    await purge_shadow(engine, 30)
+    assert await _count(engine, stamped, j=shadow) == 1
     assert (
         await _count(
             engine, "SELECT count(*) FROM landing.shadow_record WHERE job_id = :j", j=shadow
         )
         == 0
-    )
-    assert (
-        await _count(
-            engine,
-            "SELECT count(*) FROM landing.ingest_job WHERE job_id = :j AND shadow_purged_at IS NOT NULL",
-            j=shadow,
-        )
-        == 1
     )
 
 
@@ -226,8 +218,8 @@ async def test_a_parity_start_that_waits_on_a_purge_is_refused_as_shadow_purged(
     purge's row lock, then the trigger refuses: that is ShadowPurgedError (API 409), not a 500."""
     left, right = await register_feed(engine), await register_feed(engine)
     shadow = await _shadow_job(engine, left, age_days=50, keys=6)
-    purge_conn, (deleted, got_job, _) = await _open_purge_call(engine, shadow, batch=2)
-    assert (deleted, got_job) == (2, shadow)
+    purge_conn, (got_job, _) = await _open_purge_call(engine, shadow)
+    assert got_job == shadow
     try:
         task = asyncio.ensure_future(
             start_job(
@@ -274,8 +266,8 @@ async def test_side_check_waits_for_an_in_flight_purge_batch_then_refuses(
         "payload_hash",
         None,
     )
-    purge_conn, (deleted, _, _) = await _open_purge_call(engine, shadow, batch=2)
-    assert deleted == 2
+    purge_conn, (got_job, _) = await _open_purge_call(engine, shadow)
+    assert got_job == shadow
 
     async def check() -> None:
         async with transaction(engine, "parity:test") as conn:
@@ -478,7 +470,7 @@ async def test_purge_refuses_to_run_outside_read_committed(engine: AsyncEngine) 
             await conn.execute(text("SELECT current_setting('transaction_isolation')"))
         ).scalar_one() == "repeatable read"
         with pytest.raises(DBAPIError, match="READ COMMITTED"):
-            await conn.execute(_PURGE_CALL, {"b": 2, "j": shadow, "k": None})
+            await conn.execute(_PURGE_BEGIN, {"j": shadow})
         await conn.rollback()
     # A sanity check only: the refusal above is the test; this just shows the rows are untouched.
     assert (

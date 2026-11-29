@@ -1,27 +1,52 @@
 -- 0003 stopped runs — approved by the owner 2026-11-28; designed with the database-architect skill.
 -- Design record: docs/superpowers/specs/2026-11-28-ingest-control-schema.md, section 9.
 --
+-- NOT YET DEPLOYED: edited in place during the 2026-11-29 cold-review rounds. Any development
+-- database that applied an earlier copy must be recreated (alembic sees the revision as applied
+-- and would keep the old view and CHECK). After the first deployment, changes ship as new
+-- migrations only.
+--
+-- Deploy order: migrate 0003 first, then deploy the code that writes 'stopped'. Every reader of
+-- landing.v_feed_health.last_run_status must accept 'stopped'. Once a 'stopped' row exists, going
+-- back is a forward fix only (README "Deploying migrations").
+--
 -- Changes two baseline (0001) objects, so that a paused or cancelled run, or a backfill, no longer
 -- makes a feed look current:
 --   1. landing.load_batch.status gains 'stopped': a run segment ended on purpose (pause or cancel)
 --      before it reached the end of its data. It is neither a success nor a failure.
---   2. landing.v_feed_health counts only non-backfill 'succeeded' runs as the feed's last success.
+--   2. landing.v_feed_health counts only non-backfill 'succeeded' runs as the feed's last success,
+--      newest finished_at first with NULLS LAST (a row without finished_at never wins), served by the
+--      new partial index load_batch_last_success_idx.
 --      'stopped' runs already fall outside both the success and the failure lookups. A stopped run is
 --      still the feed's last run (last_run_status = 'stopped'), and still counts in the 24-hour row
 --      totals. landing.v_late_feed reads v_feed_health and needs no change (same columns).
 --
--- Locks (live table): DROP/ADD of the CHECK takes ACCESS EXCLUSIVE on landing.load_batch for an
--- instant (NOT VALID skips the scan); VALIDATE then scans under SHARE UPDATE EXCLUSIVE, which does
--- not block loaders. lock_timeout bounds the wait. Widening the allowed set cannot fail validation.
--- CREATE OR REPLACE VIEW keeps the column list, so dependent views and grants are untouched.
+-- Locks (live table): DROP/ADD of the CHECK takes ACCESS EXCLUSIVE on landing.load_batch, held
+-- until this file's transaction commits (one transaction per migration, migrations/env.py): loaders
+-- wait for the rest of this file. NOT VALID skips the scan, so that is the view replacement and the
+-- index build only. CREATE INDEX (not CONCURRENTLY) takes SHARE on load_batch for its build; the
+-- table holds one row per run (thousands, not millions), so the build is short. VALIDATE runs in
+-- migrations/versions/0003_stopped_runs.py AFTER this transaction committed, in its own
+-- (autocommit) step, under SHARE UPDATE EXCLUSIVE only, which does not block loaders. lock_timeout
+-- bounds the waits. Widening the allowed set cannot fail validation. CREATE OR REPLACE VIEW keeps
+-- the column list, so dependent views and grants are untouched.
 -- No BEGIN/COMMIT: migrations/versions/0003_stopped_runs.py runs this inside Alembic's transaction.
+--
+-- Re-runnable: if this transaction committed but the wrapper's VALIDATE step failed, Alembic is
+-- still at 0002 and runs this file again; every statement is a no-op or a replacement the second
+-- time (DROP CONSTRAINT IF EXISTS, CREATE INDEX IF NOT EXISTS, CREATE OR REPLACE VIEW).
 
 SET LOCAL lock_timeout = '5s';
 
-ALTER TABLE landing.load_batch DROP CONSTRAINT load_batch_status_check;
+ALTER TABLE landing.load_batch DROP CONSTRAINT IF EXISTS load_batch_status_check;
+-- NOT VALID: VALIDATE runs in migrations/versions/0003_stopped_runs.py (autocommit, after this commits).
 ALTER TABLE landing.load_batch ADD CONSTRAINT load_batch_status_check
   CHECK (status IN ('running','succeeded','failed','stopped')) NOT VALID;
-ALTER TABLE landing.load_batch VALIDATE CONSTRAINT load_batch_status_check;
+
+-- The feed's last success (v_feed_health below): non-backfill succeeded runs, newest finished first.
+CREATE INDEX IF NOT EXISTS load_batch_last_success_idx
+  ON landing.load_batch (source_system_id, entity, finished_at DESC NULLS LAST)
+  WHERE status = 'succeeded' AND load_kind <> 'backfill';
 
 COMMENT ON COLUMN landing.load_batch.status IS
   'running | succeeded | failed | stopped (0003: ended by pause or cancel before the end of its data; neither success nor failure)';
@@ -50,7 +75,7 @@ WITH f AS (
   LEFT JOIN LATERAL (SELECT b.started_at, b.finished_at, b.rows_received FROM landing.load_batch b
                      WHERE b.source_system_id = fd.source_system_id AND b.entity = fd.entity AND b.status = 'succeeded'
                        AND b.load_kind <> 'backfill'      -- 0003: a backfill does not make a feed current
-                     ORDER BY b.finished_at DESC LIMIT 1) ls ON true
+                     ORDER BY b.finished_at DESC NULLS LAST LIMIT 1) ls ON true
   LEFT JOIN LATERAL (SELECT COALESCE(b.finished_at, b.started_at) AS finished_at, b.error FROM landing.load_batch b
                      WHERE b.source_system_id = fd.source_system_id AND b.entity = fd.entity AND b.status = 'failed'
                      ORDER BY b.started_at DESC LIMIT 1) lf ON true

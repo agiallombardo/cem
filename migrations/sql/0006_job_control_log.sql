@@ -15,7 +15,9 @@
 -- row is refused, like the other job history tables.
 --
 -- New table only; no existing object is altered. Locks: the FK to landing.ingest_job takes SHARE ROW
--- EXCLUSIVE for an instant. No BEGIN/COMMIT: the Alembic runner owns the transaction.
+-- EXCLUSIVE on it, held until this migration's transaction commits (one transaction per migration,
+-- migrations/env.py): job writers (claims, gates, heartbeats) wait for the rest of this short file.
+-- No BEGIN/COMMIT: the Alembic runner owns the transaction.
 
 SET LOCAL lock_timeout = '5s';
 
@@ -48,7 +50,7 @@ CREATE INDEX ingest_job_control_actor_idx ON landing.ingest_job_control (actor, 
 
 -- Append-only: rows are never changed or removed.
 CREATE FUNCTION landing.refuse_update() RETURNS trigger
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
   RAISE EXCEPTION 'rows of %.% are append-only and cannot be changed', TG_TABLE_SCHEMA, TG_TABLE_NAME;
 END $$;

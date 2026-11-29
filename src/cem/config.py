@@ -135,13 +135,17 @@ class Settings(BaseSettings):
     ingest_api_max_priority: int = Field(100, ge=1)  # callers cannot outrank scheduled deltas (100)
     ingest_max_pages_per_run: int = Field(
         100_000, ge=1
-    )  # a run that pages past this fails (source loop guard)
+    )  # per backfill chunk / full_compare pass: a run that pages past this fails (loop guard)
     # full_compare: the sweep refuses to mark more than this share of a feed's live records deleted in
     # one run (a broken or empty source listing must never wipe a feed). Raise it for a planned purge.
     ingest_full_compare_max_delete_ratio: float = Field(0.2, gt=0, le=1)
     ingest_full_compare_sweep_batch: int = Field(10_000, ge=1)  # current keys scanned per sweep txn
     # full_compare: a pass that would mark at most this many keys deleted is allowed whatever the share
     ingest_full_compare_always_allow: int = Field(0, ge=0)
+    # parity: most differences one run stores in landing.parity_diff (kept forever). A run that finds
+    # more stops 'failed' with parity_run.truncated = true (a bad key map must not write tens of
+    # millions of permanent rows).
+    ingest_parity_max_diffs: int = Field(1_000_000, ge=1)
     ingest_retry_base_s: float = Field(30.0, gt=0)
     ingest_retry_max_s: float = Field(3600.0, gt=0)
     ingest_source_max_concurrency: int = Field(
@@ -157,13 +161,14 @@ class Settings(BaseSettings):
     ingest_source_limits: dict[str, SourceLimit] = Field(default_factory=dict)
     ingest_http_timeout_s: float = Field(30.0, gt=0)
     # On SIGTERM a worker lets running jobs finish their current page for this long, then cancels
-    # them (the open page rolls back; the lease expires and the job is reclaimed from its checkpoint).
+    # them (the open page rolls back; the worker releases the job at once, no attempt spent, and it
+    # resumes from its last committed page; only if that release fails does the lease expire and
+    # a reclaim, which costs an attempt, take it).
     ingest_shutdown_grace_s: float = Field(30.0, ge=0)
 
     # Shadow hashes are purged this many days after the shadow job finishes (owner ruling: 30; the
     # database refuses less). Job history itself is kept forever.
     shadow_retention_days: int = Field(30, ge=30)
-    shadow_purge_batch: int = Field(50_000, ge=1)
 
     # Template loader only (cem.ingestion.sources.example_http).
     example_http_url: str | None = None

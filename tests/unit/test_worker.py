@@ -579,6 +579,117 @@ async def test_a_bundle_is_one_source_system_up_to_bundle_max(
     assert [n for _, n in db.claims if n] == [2, 1, 1]
 
 
+async def test_a_finished_job_is_replaced_by_more_due_jobs_of_the_same_system(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One long job must not leave the bundle's other places idle: as the short ones end, more due
+    jobs of the same source system are claimed into their places, never above bundle_max."""
+    db = FakeJobDB()
+    db.add(1, source_system="salesforce", priority=300)  # the long one
+    for i in (2, 3, 4, 5):
+        db.add(i, source_system="salesforce")
+    db.add(
+        6, source_system="servicenow", source_system_id=20, priority=1
+    )  # another system: not a refill candidate
+    release = asyncio.Event()
+    in_flight = peak = 0
+    finished_while_long_runs: list[int] = []
+
+    async def fn(job: JobRow) -> RunResult:
+        nonlocal in_flight, peak
+        in_flight += 1
+        peak = max(peak, in_flight)
+        try:
+            if job.job_id == 1:
+                await release.wait()
+            else:
+                await asyncio.sleep(0.01)
+                finished_while_long_runs.append(job.job_id)
+                db.jobs[job.job_id].status = "succeeded"
+                if len(finished_while_long_runs) == 4:
+                    release.set()
+            return ok()
+        finally:
+            in_flight -= 1
+
+    ran = stub_execute(monkeypatch, fn)
+    await asyncio.wait_for(
+        make_worker(db, settings=settings(ingest_bundle_max=2)).run(once=True), 5
+    )
+    # 1 + 2 claimed first; 3, 4, 5 refilled one place at a time while job 1 was still running
+    assert sorted(finished_while_long_runs[:4]) == [2, 3, 4, 5] and ran[:2] == [1, 2]
+    assert peak == 2  # never above ingest_bundle_max
+    assert [n for _, n in db.claims][:4] == [2, 1, 1, 1]
+    assert ran.index(6) > ran.index(5)  # the other system waited for its own bundle
+
+
+async def test_no_refill_once_the_worker_is_stopping(monkeypatch: pytest.MonkeyPatch) -> None:
+    db = FakeJobDB()
+    for i in (1, 2, 3):
+        db.add(i)
+    stop = asyncio.Event()
+
+    async def fn(job: JobRow) -> RunResult:
+        stop.set()
+        db.jobs[job.job_id].status = "succeeded"
+        return ok()
+
+    ran = stub_execute(monkeypatch, fn)
+    await make_worker(db, settings=settings(ingest_bundle_max=1)).run(stop=stop)
+    assert ran == [1] and db.status(2) == "queued"  # nothing was claimed after the stop
+
+
+async def test_a_refill_claim_error_is_logged_and_does_not_end_the_bundle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = FakeJobDB()
+    for i in (1, 2):
+        db.add(i)
+    stop = asyncio.Event()
+
+    async def fn(job: JobRow) -> RunResult:
+        if job.job_id == 1:
+            db.fail_ops["claim"] = ConnectionError("db blip")  # the refill after job 1 fails
+        else:
+            stop.set()
+        db.jobs[job.job_id].status = "succeeded"
+        return ok()
+
+    ran = stub_execute(monkeypatch, fn)
+    with captured() as events:
+        await asyncio.wait_for(
+            make_worker(db, settings=settings(ingest_bundle_max=1)).run(stop=stop), 3
+        )
+    assert ran == [1, 2]  # job 2 came from the slot's own next claim
+    assert any(e["event"] == "claim_failed" and e.get("refill") for e in events)
+
+
+async def test_heartbeat_does_not_mark_a_job_that_ended_during_the_await_as_lost() -> None:
+    from contextlib import asynccontextmanager, suppress
+
+    w = make_worker(FakeJobDB(), settings=settings(ingest_heartbeat_s=0.001))
+    active = {1}
+
+    class Store:
+        async def heartbeat(self, owner: str, ids: list[int], lease_s: float) -> set[int]:
+            active.discard(1)  # the job ended (and left ``active``) while the renewal was awaited
+            return set()  # ... so the renewal does not list it
+
+    @asynccontextmanager
+    async def jobs(owner: str) -> Any:
+        yield Store()
+
+    w._jobs = jobs  # type: ignore[assignment]
+    cancelled: list[int] = []
+    w._cancel = lambda tasks, job_id: cancelled.append(job_id)  # type: ignore[method-assign,assignment]
+    task = asyncio.create_task(w._heartbeat("w:0", active, {}))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with suppress(asyncio.CancelledError):
+        await task
+    assert w._lost == set() and cancelled == []
+
+
 async def test_a_claim_error_does_not_kill_the_slot(monkeypatch: pytest.MonkeyPatch) -> None:
     db = FakeJobDB()
     db.add(1)

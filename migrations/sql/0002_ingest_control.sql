@@ -14,8 +14,13 @@
 -- Conventions follow 0001: identity keys, timestamptz in UTC, text + CHECK enums, set_updated_at,
 -- and the statement-level utc_guard on every table (checked by core.v_missing_utc_guard).
 -- Locks: every statement creates a new, empty table. The foreign keys to landing.feed,
--- landing.load_batch and core.source_system take SHARE ROW EXCLUSIVE on those tables for an instant;
--- lock_timeout bounds the wait.
+-- landing.load_batch and core.source_system take SHARE ROW EXCLUSIVE on those tables, and that lock
+-- is held until this migration's transaction commits (migrations/env.py runs one transaction per
+-- migration): writers of landing.feed and landing.load_batch wait for the rest of this file, which
+-- creates empty objects only and is quick. lock_timeout bounds the wait for the locks.
+--
+-- Search path: every function here pins SET search_path = pg_catalog, pg_temp and qualifies the
+-- objects it uses (a caller's search_path cannot redirect it to a planted object).
 -- No BEGIN/COMMIT here: migrations/versions/0002_ingest_control.py runs this inside Alembic's transaction.
 
 SET LOCAL lock_timeout = '5s';
@@ -74,7 +79,7 @@ FOR EACH ROW EXECUTE FUNCTION core.set_updated_at();
 -- A finished job is history: its status cannot change again. A retry puts a running job back to
 -- queued with a later not_before; it never reopens a terminal row.
 CREATE FUNCTION landing.ingest_job_refuse_reopen() RETURNS trigger
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
   IF OLD.status IN ('succeeded','failed','cancelled') AND NEW.status IS DISTINCT FROM OLD.status THEN
     RAISE EXCEPTION 'ingest job % is % and cannot become %', OLD.job_id, OLD.status, NEW.status;
@@ -88,26 +93,34 @@ FOR EACH ROW EXECUTE FUNCTION landing.ingest_job_refuse_reopen();
 -- One active job per feed and lane: enforces coalescing and stops the scheduler double-queuing.
 CREATE UNIQUE INDEX ingest_job_active_uq ON landing.ingest_job (source_system_id, entity, lane)
   WHERE status IN ('queued','running','paused');
--- Worker claim, any source: queued and due, highest priority first, oldest first.
+-- Worker claim, any source: queued and due, highest priority first, oldest first (the claim's
+-- anchor row: ORDER BY priority DESC, not_before, job_id in cem.ingestion.jobs._CLAIM).
 CREATE INDEX ingest_job_claim_idx ON landing.ingest_job (priority DESC, not_before, job_id)
   WHERE status = 'queued';
 -- Worker claim of a bundle: queued jobs of one source system.
 CREATE INDEX ingest_job_claim_source_idx ON landing.ingest_job (source_system_id, priority DESC, not_before, job_id)
   WHERE status = 'queued';
--- Lease recovery: running jobs whose lease has lapsed.
-CREATE INDEX ingest_job_lease_idx ON landing.ingest_job (lease_until) WHERE status = 'running';
+-- Lease recovery: the running jobs (few), filtered on lease_until. lease_until is not indexed, so a
+-- heartbeat that only moves it is a HOT update.
+CREATE INDEX ingest_job_lease_idx ON landing.ingest_job (job_id) WHERE status = 'running';
 -- Job history of a feed, newest first (API list, scheduler "last run" checks). Also serves the feed FK.
 CREATE INDEX ingest_job_feed_idx ON landing.ingest_job (source_system_id, entity, created_at DESC, job_id DESC);
--- All jobs newest first with a status filter (API list, status summary).
+-- All jobs newest first with a status filter (API list, status summary). Not partial: the API list
+-- filters on any status, terminal ones included.
 CREATE INDEX ingest_job_status_idx ON landing.ingest_job (status, created_at DESC, job_id DESC);
+-- The API list without a status filter (PG17 has no skip scan, so the indexes above cannot serve
+-- it): all jobs, one kind, or one source system, newest first.
+CREATE INDEX ingest_job_created_idx ON landing.ingest_job (created_at DESC, job_id DESC);
+CREATE INDEX ingest_job_kind_idx ON landing.ingest_job (kind, created_at DESC, job_id DESC);
+CREATE INDEX ingest_job_source_idx ON landing.ingest_job (source_system_id, created_at DESC, job_id DESC);
 -- Shadow jobs whose hashes are still held, oldest finished first (shadow purge).
 CREATE INDEX ingest_job_shadow_purge_idx ON landing.ingest_job (finished_at, job_id)
   WHERE kind = 'shadow' AND finished_at IS NOT NULL AND shadow_purged_at IS NULL;
 
 -- Job history is kept forever (owner, 2026-11-28): jobs, their batch links and parity results are
--- never deleted or truncated. Only shadow_record is purged (see landing.purge_shadow_records).
+-- never deleted or truncated. Only shadow_record is purged (partition drop, migration 0005).
 CREATE FUNCTION landing.refuse_delete() RETURNS trigger
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
   RAISE EXCEPTION 'rows of %.% are kept forever and cannot be deleted', TG_TABLE_SCHEMA, TG_TABLE_NAME;
 END $$;
@@ -116,7 +129,7 @@ END $$;
 CREATE TABLE landing.ingest_job_batch (
   load_batch_id bigint PRIMARY KEY REFERENCES landing.load_batch,
   job_id        bigint NOT NULL REFERENCES landing.ingest_job,
-  segment       smallint NOT NULL CHECK (segment >= 1),   -- 1 for the first run, 2 after the first resume ...
+  segment       integer  NOT NULL CHECK (segment >= 1),   -- 1 for the first run, 2 after the first resume ...
   UNIQUE (job_id, segment)                                -- also serves the job_id FK
 );
 
@@ -140,15 +153,72 @@ FOR EACH ROW EXECUTE FUNCTION core.set_updated_at();
 -- ---- shadow runs ------------------------------------------------------------------------------
 -- A shadow job fetches and hashes a feed but writes nothing to landing or core. This holds what it saw.
 -- Keys and hashes only. projection_hash is the hash of the loader's parity projection, when it has one.
+--
+-- Partitioned LIST (job_id), one partition per shadow job (landing.shadow_record_j<job_id>), so
+-- retention is DETACH PARTITION CONCURRENTLY + DROP TABLE instead of a batched DELETE of tens of
+-- millions of rows (design doc section 13). There is NO DEFAULT partition (DETACH ... CONCURRENTLY
+-- errors while one exists), and NO foreign key to ingest_job: a partition clones the FK, and
+-- attaching or dropping a partition with an FK takes SHARE ROW EXCLUSIVE on landing.ingest_job, the
+-- hottest table (it would block every heartbeat, claim and page update while it waits). Integrity
+-- instead: partitions are created only by landing.shadow_partition_ensure for an existing shadow
+-- job, ingest_job rows are never deleted (keep_forever), and a partition holds only its own job_id.
+-- A row of a job without a partition fails with SQLSTATE 23514 ("no partition of relation found").
 CREATE TABLE landing.shadow_record (
-  job_id          bigint NOT NULL REFERENCES landing.ingest_job,
+  job_id          bigint NOT NULL,                 -- no FK: see above
   source_key      text NOT NULL,
   payload_hash    bytea NOT NULL,
   projection_hash bytea,
   is_deleted      boolean NOT NULL DEFAULT false,
   seen_at         timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (job_id, source_key)                 -- also serves "all keys of a shadow run", ordered
-);
+) PARTITION BY LIST (job_id);
+
+-- Creates (idempotently) the partition of one running shadow job. The shadow run calls it in its own
+-- short transaction before the first page. CREATE TABLE standalone + CHECK + ATTACH PARTITION: ATTACH
+-- takes SHARE UPDATE EXCLUSIVE on the parent (readers and writers of other partitions go on) and
+-- skips the validation scan thanks to the CHECK, where CREATE TABLE ... PARTITION OF would take
+-- ACCESS EXCLUSIVE on the parent. The function-level lock_timeout bounds the wait (behind a running
+-- DETACH ... CONCURRENTLY, say): a timeout is a transient, retryable failure of the run. A
+-- transaction-level advisory lock (no session state: pooler-safe) serializes two callers for one job.
+CREATE FUNCTION landing.shadow_partition_ensure(p_job_id bigint) RETURNS void
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp SET lock_timeout = '5s' AS $$
+DECLARE
+  v_name text;
+  v_rel  regclass;
+BEGIN
+  IF p_job_id IS NULL OR NOT EXISTS (SELECT 1 FROM landing.ingest_job j
+                                     WHERE j.job_id = p_job_id AND j.kind = 'shadow'
+                                       AND j.finished_at IS NULL) THEN
+    RAISE EXCEPTION 'job % is not a running shadow job: no shadow_record partition is created for it', p_job_id;
+  END IF;
+  v_name := format('shadow_record_j%s', p_job_id);
+  PERFORM pg_advisory_xact_lock(hashtextextended('landing.shadow_partition_ensure:' || p_job_id, 0));
+
+  v_rel := to_regclass(format('landing.%I', v_name));
+  IF v_rel IS NOT NULL AND EXISTS (SELECT 1 FROM pg_inherits i
+                                   WHERE i.inhrelid = v_rel
+                                     AND i.inhparent = 'landing.shadow_record'::regclass) THEN
+    RETURN;   -- attached already
+  END IF;
+
+  -- Not attached: create what is missing (a standalone table left by an earlier attempt is reused).
+  IF v_rel IS NULL THEN
+    EXECUTE format('CREATE TABLE landing.%I (LIKE landing.shadow_record INCLUDING DEFAULTS INCLUDING INDEXES)', v_name);
+    v_rel := to_regclass(format('landing.%I', v_name));
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = v_rel AND conname = v_name || '_job_id_chk') THEN
+    EXECUTE format('ALTER TABLE landing.%I ADD CONSTRAINT %I CHECK (job_id = %s)', v_name, v_name || '_job_id_chk', p_job_id);
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = v_rel AND tgname = 'utc_guard') THEN
+    EXECUTE format('CREATE TRIGGER utc_guard BEFORE INSERT OR UPDATE OR DELETE ON landing.%I '
+                   'FOR EACH STATEMENT EXECUTE FUNCTION core.require_utc_session()', v_name);
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = v_rel AND tgname = 'refuse_truncate') THEN
+    EXECUTE format('CREATE TRIGGER refuse_truncate BEFORE TRUNCATE ON landing.%I '
+                   'FOR EACH STATEMENT EXECUTE FUNCTION core.refuse_truncate()', v_name);
+  END IF;
+  EXECUTE format('ALTER TABLE landing.shadow_record ATTACH PARTITION landing.%I FOR VALUES IN (%s)', v_name, p_job_id);
+END $$;
 
 -- ---- parity ---------------------------------------------------------------------------------------
 -- One comparison of two sides. A side is either a feed's current landing state or a shadow job.
@@ -170,6 +240,9 @@ CREATE TABLE landing.parity_run (
   missing_right           bigint NOT NULL DEFAULT 0 CHECK (missing_right >= 0),
   differing               bigint NOT NULL DEFAULT 0 CHECK (differing >= 0),
   error                   text,
+  -- The run stopped at CEM_INGEST_PARITY_MAX_DIFFS: parity_diff holds only the first diffs found
+  -- (the run is 'failed'; its counts are those of the slices committed before it stopped).
+  truncated               boolean NOT NULL DEFAULT false,
   started_at              timestamptz NOT NULL DEFAULT now(),
   finished_at             timestamptz,
   FOREIGN KEY (left_source_system_id, left_entity)   REFERENCES landing.feed (source_system_id, entity),
@@ -233,8 +306,9 @@ CREATE TABLE landing.parity_slice (
 
 -- Scratch for parity through a named key map: each left key with the right key the map gives it.
 -- Loaded in batches across transactions, so a run is resumable; then diffed in key-range slices like
--- the identity path. UNLOGGED: it is rebuilt from the left side if lost (crash or failover), and it
--- is deleted when its run ends. Keys and hashes only.
+-- the identity path. UNLOGGED: it is rebuilt from the left side if lost (crash or failover). The
+-- pairs of a run that ended are deleted in key batches (landing.purge_parity_pairs, driven by the
+-- worker right after the run and by the daily maintenance), never in one statement. Keys and hashes only.
 CREATE UNLOGGED TABLE landing.parity_pair (
   parity_id  bigint NOT NULL,                       -- no FK: unlogged tables cannot reference logged ones
   left_key   text   NOT NULL,
@@ -242,23 +316,92 @@ CREATE UNLOGGED TABLE landing.parity_pair (
   left_hash  bytea  NOT NULL,
   PRIMARY KEY (parity_id, left_key)
 );
--- A key map must be one-to-one: two left keys mapped to one right key are refused here.
+-- A key map must be one-to-one: two left keys mapped to one right key are refused here. Also serves
+-- the compare slices, which are right-key ranges (a range scan of this index per slice).
 CREATE UNIQUE INDEX parity_pair_right_uq ON landing.parity_pair (parity_id, right_key) WHERE right_key IS NOT NULL;
+-- Left keys the map has no right key for (all missing_right), sliced in left-key ranges.
+CREATE INDEX parity_pair_unmapped_idx ON landing.parity_pair (parity_id, left_key) WHERE right_key IS NULL;
 
 -- A parity run cannot outlive its job: when a parity job reaches a terminal status while its run is
 -- still 'running' (cancelled while queued or paused, failed by lease reclaim, or ended without
--- finishing the compare), the run is closed 'failed' in the same transaction. Its scratch pairs go.
+-- finishing the compare), the run is closed 'failed' in the same transaction. Its scratch pairs are
+-- NOT deleted here (this fires inside claim and cancel transactions; a run may hold tens of millions
+-- of pairs): landing.purge_parity_pairs removes the pairs of closed runs in key batches.
 CREATE FUNCTION landing.parity_close_with_job() RETURNS trigger
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
   UPDATE landing.parity_run
   SET status = 'failed', finished_at = now(),
       error = COALESCE(error, 'parity job ended ' || NEW.status || ' before the comparison finished')
   WHERE job_id = NEW.job_id AND status = 'running';
-  DELETE FROM landing.parity_pair p
-  USING landing.parity_run r
-  WHERE r.job_id = NEW.job_id AND p.parity_id = r.parity_id;
   RETURN NULL;
+END $$;
+
+-- ---- parity scratch purge ------------------------------------------------------------------------
+-- Deletes up to p_batch pairs of ONE closed run (status 'completed' or 'failed'; a running run keeps
+-- its pairs, it may resume) in left-key order after p_after_key and returns (deleted, parity_id,
+-- last_key): the calling contract of landing.purge_full_compare_seen. Pass parity_id and last_key
+-- back while last_key is not NULL; stop when parity_id is NULL. Driven from the pair table (a loose
+-- index scan over its distinct parity ids), not from parity_run, which grows forever.
+CREATE FUNCTION landing.purge_parity_pairs(p_batch integer DEFAULT 50000,
+                                           p_parity_id bigint DEFAULT NULL,
+                                           p_after_key text DEFAULT NULL)
+RETURNS TABLE (deleted bigint, parity_id bigint, last_key text)
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+  v_run   bigint;
+  v_hi    text;
+  v_count bigint;
+BEGIN
+  IF p_batch < 1 THEN
+    RAISE EXCEPTION 'p_batch must be positive';
+  END IF;
+
+  WITH RECURSIVE held(parity_id) AS (
+    SELECT min(x.parity_id) FROM landing.parity_pair x
+    WHERE p_parity_id IS NULL OR x.parity_id = p_parity_id
+    UNION ALL
+    SELECT (SELECT min(x.parity_id) FROM landing.parity_pair x
+            WHERE x.parity_id > h.parity_id AND p_parity_id IS NULL)
+    FROM held h WHERE h.parity_id IS NOT NULL
+  )
+  SELECT h.parity_id INTO v_run
+  FROM held h
+  JOIN landing.parity_run r ON r.parity_id = h.parity_id
+  WHERE r.status <> 'running'
+  ORDER BY h.parity_id
+  LIMIT 1;
+
+  IF v_run IS NULL THEN
+    IF p_parity_id IS NOT NULL THEN
+      -- The named run has nothing left (its last batch drained exactly), or is still running:
+      -- report it finished so the caller moves on instead of reading "nothing due".
+      RETURN QUERY SELECT 0::bigint, p_parity_id, NULL::text;
+    ELSE
+      RETURN QUERY SELECT 0::bigint, NULL::bigint, NULL::text;
+    END IF;
+    RETURN;
+  END IF;
+
+  SELECT max(k.left_key) INTO v_hi
+  FROM (SELECT x.left_key FROM landing.parity_pair x
+        WHERE x.parity_id = v_run AND (p_after_key IS NULL OR x.left_key > p_after_key)
+        ORDER BY x.left_key LIMIT p_batch) k;
+
+  IF v_hi IS NULL THEN
+    v_count := 0;
+  ELSE
+    DELETE FROM landing.parity_pair x
+    WHERE x.parity_id = v_run AND (p_after_key IS NULL OR x.left_key > p_after_key)
+      AND x.left_key <= v_hi;
+    GET DIAGNOSTICS v_count = ROW_COUNT;
+  END IF;
+
+  IF v_count < p_batch THEN
+    RETURN QUERY SELECT v_count, v_run, NULL::text;
+  ELSE
+    RETURN QUERY SELECT v_count, v_run, v_hi;
+  END IF;
 END $$;
 
 CREATE TRIGGER parity_close_with_job AFTER UPDATE OF status ON landing.ingest_job
@@ -268,76 +411,14 @@ WHEN (NEW.kind = 'parity' AND NEW.status IN ('succeeded','failed','cancelled')
 EXECUTE FUNCTION landing.parity_close_with_job();
 
 -- ---- shadow purge ------------------------------------------------------------------------------
--- Shadow hashes are scratch: kept 30 days after their shadow job finishes, then deleted (owner,
--- 2026-11-28). Parity results survive the purge: parity_diff holds its own keys and hashes.
---
--- One call deletes at most p_batch rows of ONE job, in key order, starting after p_after_key, and
--- returns (deleted, job_id, last_key). The caller passes job_id and last_key back on the next call,
--- so no call re-walks index entries an earlier call deleted (they stay in the index until vacuum).
--- With p_job_id NULL the function picks the oldest due job. When a call deletes fewer than p_batch
--- rows the job is finished: it is stamped shadow_purged_at, after which it can no longer be a parity
--- side, and the next call (p_job_id NULL) moves on. deleted = 0 with job_id NULL means nothing is due.
--- Rows of a job that a running parity run still reads are skipped until that run ends.
-CREATE FUNCTION landing.purge_shadow_records(p_keep      interval DEFAULT interval '30 days',
-                                             p_batch     integer  DEFAULT 50000,
-                                             p_job_id    bigint   DEFAULT NULL,
-                                             p_after_key text     DEFAULT NULL)
-RETURNS TABLE (deleted bigint, job_id bigint, last_key text)
-LANGUAGE plpgsql AS $$
-DECLARE
-  v_job   bigint;
-  v_hi    text;
-  v_count bigint;
-BEGIN
-  IF p_keep < interval '30 days' THEN
-    RAISE EXCEPTION 'shadow records are kept at least 30 days; % asked', p_keep;
-  END IF;
-  IF p_batch < 1 THEN
-    RAISE EXCEPTION 'p_batch must be positive';
-  END IF;
-
-  SELECT j.job_id INTO v_job
-  FROM landing.ingest_job j
-  WHERE j.kind = 'shadow' AND j.finished_at IS NOT NULL AND j.shadow_purged_at IS NULL
-    AND j.finished_at < now() - p_keep
-    AND (p_job_id IS NULL OR j.job_id = p_job_id)
-    AND NOT EXISTS (SELECT 1 FROM landing.parity_run p
-                    WHERE p.status = 'running'
-                      AND j.job_id IN (p.left_shadow_job_id, p.right_shadow_job_id))
-  ORDER BY j.finished_at, j.job_id
-  LIMIT 1;
-
-  IF v_job IS NULL THEN
-    RETURN QUERY SELECT 0::bigint, NULL::bigint, NULL::text;
-    RETURN;
-  END IF;
-
-  -- Upper bound of this batch: the p_batch-th key after p_after_key (index range scan from there).
-  SELECT max(k.source_key) INTO v_hi
-  FROM (SELECT r.source_key FROM landing.shadow_record r
-        WHERE r.job_id = v_job AND (p_after_key IS NULL OR r.source_key > p_after_key)
-        ORDER BY r.source_key LIMIT p_batch) k;
-
-  IF v_hi IS NULL THEN
-    v_count := 0;
-  ELSE
-    DELETE FROM landing.shadow_record r
-    WHERE r.job_id = v_job AND (p_after_key IS NULL OR r.source_key > p_after_key)
-      AND r.source_key <= v_hi;
-    GET DIAGNOSTICS v_count = ROW_COUNT;
-  END IF;
-
-  IF v_count < p_batch THEN
-    UPDATE landing.ingest_job SET shadow_purged_at = now() WHERE ingest_job.job_id = v_job;
-    RETURN QUERY SELECT v_count, v_job, NULL::text;   -- job done; caller continues with p_job_id NULL
-  ELSE
-    RETURN QUERY SELECT v_count, v_job, v_hi;
-  END IF;
-END $$;
+-- Shadow hashes are scratch: kept 30 days after their shadow job finishes, then dropped (owner,
+-- 2026-11-28). The purge is DETACH PARTITION CONCURRENTLY + DROP TABLE of the job's partition, in
+-- three steps driven by the caller (migration 0005: landing.shadow_purge_begin, the DETACH statement,
+-- landing.shadow_purge_finish). Parity results survive the purge: parity_diff holds its own keys and hashes.
 
 -- A parity run cannot start against a shadow job whose hashes were purged.
 CREATE FUNCTION landing.parity_refuse_purged_shadow() RETURNS trigger
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
   IF EXISTS (SELECT 1 FROM landing.ingest_job j
              WHERE j.job_id IN (NEW.left_shadow_job_id, NEW.right_shadow_job_id)

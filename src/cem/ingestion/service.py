@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import MutableMapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from cem.config import get_settings
 from cem.db.transaction import transaction
 from cem.ingestion.errors import (
+    FeedDisabledError,
     FeedNotRegisteredError,
     InvalidJobRequestError,
     JobBusyError,
@@ -37,6 +38,9 @@ REQUESTABLE_KINDS = ("manual", "backfill", "shadow", "parity")
 MAX_NAME_LENGTH = 100  # key map names, source system codes and entities in a request
 #: A control call that finds the job's row locked by a worker's page transaction waits up to the
 #: store's 2 s lock timeout per try; it is tried this many times (about 6 s) before ``job_busy``.
+#: A backfill window lies between these bounds (a far-off bound would overflow chunking).
+MIN_WINDOW = datetime(1970, 1, 1, tzinfo=UTC)
+MAX_WINDOW_AHEAD = timedelta(days=366)
 CONTROL_TRIES = 3
 CONTROL_RETRY_PAUSE_S = 0.25
 
@@ -45,7 +49,6 @@ _SHADOW_JOB = text(
     "FROM landing.ingest_job j "
     "WHERE j.job_id = :job_id AND j.kind = 'shadow'"
 )
-_SOURCE_SYSTEM_ID = text("SELECT source_system_id FROM core.source_system WHERE code = :code")
 _PAUSE_FEED = text(
     "UPDATE landing.feed SET is_enabled = CASE WHEN CAST(:until AS timestamptz) IS NULL THEN false "
     "ELSE is_enabled END, paused_until = COALESCE(:until, paused_until) "
@@ -113,12 +116,14 @@ async def _resolve_side(conn: AsyncConnection, spec: SideSpec) -> Side:
         return Side(int(row[0]), str(row[1]), spec.shadow_job_id)
     if not spec.source_system or not spec.entity:
         raise InvalidJobRequestError("a current-state side needs source_system and entity")
-    ssid = (
-        await conn.execute(_SOURCE_SYSTEM_ID, {"code": spec.source_system})
-    ).scalar_one_or_none()
-    if ssid is None:
-        raise FeedNotRegisteredError(f"unknown source system {_clip(spec.source_system)!r}")
-    return Side(int(ssid), spec.entity, None)
+    # The side must be a registered feed (not only a known source system): the parity_run FKs to
+    # landing.feed would otherwise fail as a 500 database_error.
+    feed = await LandingStore(conn).find_feed(spec.source_system, spec.entity)
+    if feed is None:
+        raise FeedNotRegisteredError(
+            f"no landing.feed row for {_clip(spec.source_system)}/{_clip(spec.entity)}"
+        )
+    return Side(feed.source_system_id, feed.entity, None)
 
 
 def validate_request(
@@ -131,8 +136,10 @@ def validate_request(
     priority: int | None = None,
     max_backfill_days: int | None = None,
     max_priority: int | None = None,
+    now: datetime | None = None,
 ) -> None:
-    """Pure request validation (also unit-tested). The caps are the settings' values; None = no cap."""
+    """Pure request validation (also unit-tested). The caps are the settings' values; None = no cap.
+    ``now`` (default: the clock) bounds how far ahead a backfill window may reach."""
     if kind not in REQUESTABLE_KINDS:
         raise InvalidJobRequestError(f"kind must be one of {REQUESTABLE_KINDS}")
     if kind == "backfill":
@@ -142,6 +149,11 @@ def validate_request(
             raise InvalidJobRequestError("window bounds must carry a UTC offset")
         if window_from >= window_to:
             raise InvalidJobRequestError("window_from must be before window_to")
+        # Bounded so that chunking (``next_window``) can never overflow datetime.
+        if window_from < MIN_WINDOW:
+            raise InvalidJobRequestError("window_from must not be before 1970-01-01")
+        if window_to > (now or datetime.now(UTC)) + MAX_WINDOW_AHEAD:
+            raise InvalidJobRequestError("window_to must not be more than 366 days ahead")
         if max_backfill_days is not None and window_to - window_from > timedelta(
             days=max_backfill_days
         ):
@@ -212,7 +224,7 @@ async def start_job(
     window_from: datetime | None = None,
     window_to: datetime | None = None,
     priority: int | None = None,
-    max_attempts: int = 5,
+    max_attempts: int | None = None,
     parity: ParitySpec | None = None,
 ) -> StartResult:
     """Enqueue a manual / backfill / shadow / parity job.
@@ -220,6 +232,15 @@ async def start_job(
     An equivalent request coalesces into the feed's active job in the lane; a different one makes
     ``JobStore.enqueue`` raise ``ConflictingActiveJobError`` (409), which propagates. The parity run
     is created only when a NEW job was created.
+
+    A feed that is switched off (``is_enabled`` false) or retired is refused with
+    ``FeedDisabledError`` (409 ``feed_disabled``): no worker would ever claim the job. A timed pause
+    (``paused_until`` in the future) is accepted: the job waits in the queue until the pause ends.
+    ``max_attempts`` defaults to the ``CEM_INGEST_MAX_ATTEMPTS`` setting.
+
+    For a parity job the top-level feed is the LEFT side's feed: a current-state left side must be
+    that feed, and a shadow left side must be a shadow job of that feed (422 otherwise), so the job
+    is queued, coalesced and listed in the lane of the feed it really reads.
     """
     _check_length("source_system", source_system)
     _check_length("entity", entity)
@@ -250,6 +271,11 @@ async def start_job(
             raise FeedNotRegisteredError(
                 f"no landing.feed row for {_clip(source_system)}/{_clip(entity)}"
             )
+        if not feed.is_enabled or feed.retired_at is not None:
+            raise FeedDisabledError(
+                f"feed {_clip(source_system)}/{_clip(entity)} is "
+                f"{'retired' if feed.retired_at is not None else 'switched off'}"
+            )
         if full_compare and feed.lands_in != "landing":
             # The runner refuses it too (the job would fail on its first run); refuse it up front.
             raise InvalidJobRequestError(
@@ -260,6 +286,10 @@ async def start_job(
         if parity is not None:
             left = await _resolve_side(conn, parity.left)
             right = await _resolve_side(conn, parity.right)
+            if (left.source_system_id, left.entity) != (feed.source_system_id, feed.entity):
+                raise InvalidJobRequestError(
+                    "parity.left must be the job's feed (source_system/entity) or a shadow job of it"
+                )
             if (
                 left.shadow_job_id is None
                 and right.shadow_job_id is None
@@ -275,7 +305,7 @@ async def start_job(
             start_watermark=start_watermark,
             window_from=window_from,
             window_to=window_to,
-            max_attempts=max_attempts,
+            max_attempts=max_attempts if max_attempts is not None else settings.ingest_max_attempts,
             params=_parity_params(left, right, parity) if parity is not None else None,
         )
         if parity is not None and result.created:

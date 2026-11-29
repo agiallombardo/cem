@@ -4,7 +4,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Path, Query, Request, Response
 
-from cem.api.auth import OperateReadCaller, WriteCaller, read_caller
+from cem.api.auth import OperateReadCaller, ReadCaller, WriteCaller, read_caller
 from cem.api.deps import EngineDep, ReadConn
 from cem.api.errors import ApiError
 from cem.api.middleware import request_log
@@ -143,12 +143,12 @@ async def start_job(
 
 @router.get(
     "/jobs",
-    dependencies=reads,
     summary="List jobs, newest first",
     responses=errors(*AUTHED, 422),
 )
 async def list_jobs(
     conn: ReadConn,
+    caller: ReadCaller,
     status: JobStatus | None = None,
     kind: JobKind | None = None,
     source_system: Annotated[str | None, Query(min_length=1, max_length=MAX_NAME_LENGTH)] = None,
@@ -158,11 +158,13 @@ async def list_jobs(
 ) -> JobPage:
     """Keyset-paged on ``(created_at DESC, job_id DESC)``: pass ``next_cursor`` back as ``cursor``
     until it is null. The list is stable while jobs are added (new jobs appear before the first
-    page, never inside a later one)."""
+    page, never inside a later one). ``requested_by`` is null unless the key has the operate
+    scope."""
     try:
         return await repo.list_jobs(
             conn, status=status, kind=kind, source_system=source_system, entity=entity,
             limit=limit, cursor=cursor,
+            include_actor=caller.scope == "operate",
         )  # fmt: skip
     except InvalidCursorError:
         raise _bad_cursor() from None
@@ -170,12 +172,12 @@ async def list_jobs(
 
 @router.get(
     "/jobs/{job_id}",
-    dependencies=reads,
     summary="One job with its checkpoint progress",
     responses=errors(*AUTHED, 404, 422, s404=_JOB_404),
 )
-async def get_job(job_id: int, conn: ReadConn) -> JobOut:
-    job = await repo.get_job(conn, job_id)
+async def get_job(job_id: int, conn: ReadConn, caller: ReadCaller) -> JobOut:
+    """``requested_by`` is null unless the key has the operate scope."""
+    job = await repo.get_job(conn, job_id, include_actor=caller.scope == "operate")
     if job is None:
         raise JobNotFoundError(f"job {job_id} not found")
     return job

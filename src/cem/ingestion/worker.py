@@ -6,6 +6,12 @@
   concurrency cap (``SessionPool``, per process); loaders with the same ``bundle_key`` share one
   HTTP client. Bundles are formed by the claim SQL (one anchor source system, priority order,
   ``ingest_bundle_max``), not in Python.
+* Refill: when a job of a bundle ends (and the worker is not stopping) its place is offered to more
+  due jobs of the SAME source system, up to ``ingest_bundle_max`` running at once, so one long job
+  (a multi-day backfill, a full_compare sweep) does not leave the slot's other places idle until the
+  whole bundle ends. The places never exceed ``ingest_bundle_max``, which is what
+  ``check_pool_size`` sized the connections for, and the source's rate and concurrency limits stay
+  in the shared ``SessionPool``.
 * A failed run is retried with exponential backoff + jitter (``not_before``) until ``max_attempts``
   failed attempts. An attempt is counted when a run ends in error or a lease is reclaimed (a crash);
   claiming, pause/resume, shutdown release and a switched-off feed cost nothing. All lease and
@@ -21,7 +27,7 @@
   requeued, and running jobs get ``ingest_shutdown_grace_s`` to finish before being cancelled. A
   cancelled job's open page rolls back (the checkpoint is the last committed page) and the runner
   closes its load batch while unwinding; the worker then releases the job (owner-fenced, no attempt)
-  and, in the same transaction, closes any load batch of the job still 'running' ('failed', 'worker
+  and, in the same transaction, closes any load batch of the job still 'running' ('stopped', 'worker
   shutdown': the runner's own close can fail or be cut short), so it is claimable at once. If that
   release fails, the lease expires and the next claim reclaims it.
 """
@@ -85,7 +91,9 @@ class JobsPort(Protocol):
     """The slice of ``JobStore`` the worker uses (a seam for tests)."""
 
     async def reclaim_expired(self) -> list[int]: ...
-    async def claim(self, owner: str, lease_s: float, limit: int) -> list[JobRow]: ...
+    async def claim(
+        self, owner: str, lease_s: float, limit: int, source_system_id: int | None = None
+    ) -> list[JobRow]: ...
     async def heartbeat(self, owner: str, job_ids: Sequence[int], lease_s: float) -> set[int]: ...
     async def requeue(self, job_id: int, owner: str, delay_s: float, error: str | None) -> None: ...
     async def fail(self, job_id: int, owner: str, error: str | None) -> None: ...
@@ -174,10 +182,13 @@ class Worker:
                         error_code=ERR_LEASE_EXPIRED,
                     )
                     for job_id in ids:
-                        self._cancel_lost(tasks, job_id)
+                        if job_id in active:
+                            self._cancel_lost(tasks, job_id)
                 continue
             last_ok = self._clock()
-            for lost in set(ids) - alive:
+            # Only a job still running after the await: one that ended (or was released) meanwhile
+            # is not lost, and must not poison ``_lost`` for a later job with the same id.
+            for lost in (set(ids) - alive) & active:
                 log.warning("lease_not_renewed", job_id=lost, error_code=ERR_LEASE_NOT_RENEWED)
                 self._cancel_lost(tasks, lost)
 
@@ -200,12 +211,36 @@ class Worker:
         for job_id in list(tasks):
             self._cancel(tasks, job_id)
 
+    async def _refill(self, owner: str, source_system_id: int, free: int) -> list[JobRow]:
+        """Claim up to ``free`` more due jobs of ``source_system_id`` for the places a finished job
+        left. A database blip is logged and means no refill now: the slot claims again when the
+        bundle ends, and another job's end tries again."""
+        try:
+            async with self._jobs(owner) as store:
+                return await store.claim(
+                    owner, self.settings.ingest_lease_s, free, source_system_id=source_system_id
+                )
+        except Exception as exc:
+            log.error(
+                "claim_failed",
+                worker=self.worker_id,
+                lease_owner=owner,
+                refill=True,
+                **error_fields(exc, error_code=ERR_CLAIM_FAILED),
+                exc_info=exc,
+            )
+            return []
+
     async def run_bundle(
         self, owner: str, jobs: list[JobRow], stop: asyncio.Event | None = None
     ) -> None:
-        """Run the claimed jobs concurrently. One job's failure never touches its siblings."""
+        """Run the claimed jobs concurrently; as one ends, refill its place with more due jobs of
+        the same source system (see the module docstring). One job's failure never touches its
+        siblings. Returns when no job is left running."""
         active = {j.job_id for j in jobs}
         tasks: dict[int, asyncio.Task[None]] = {}
+        running: set[asyncio.Task[None]] = set()
+        source_system_id = jobs[0].source_system_id
         beat = asyncio.create_task(self._heartbeat(owner, active, tasks))
         guard = asyncio.create_task(self._stop_after_grace(stop, tasks)) if stop else None
         log.info(
@@ -215,11 +250,42 @@ class Worker:
             job_ids=sorted(active),
             source_system=jobs[0].source_system,
         )
+
+        def spawn(j: JobRow) -> None:
+            task = asyncio.create_task(self._run_one(owner, j, active, stop))
+            tasks[j.job_id] = task
+            running.add(task)
+
         try:
             for j in jobs:
-                tasks[j.job_id] = asyncio.create_task(self._run_one(owner, j, active, stop))
-            await asyncio.gather(*tasks.values(), return_exceptions=True)
+                spawn(j)
+            while running:
+                finished, _ = await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
+                running -= finished
+                for task in finished:
+                    if not task.cancelled():
+                        task.exception()  # retrieved: _run_one already logged it
+                free = self.settings.ingest_bundle_max - len(running)
+                if free <= 0 or (stop is not None and stop.is_set()):
+                    continue
+                more = await self._refill(owner, source_system_id, free)
+                if more:
+                    # Registered before any of them runs, so the heartbeat renews them at once.
+                    active.update(j.job_id for j in more)
+                    log.info(
+                        "bundle_refilled",
+                        worker=self.worker_id,
+                        lease_owner=owner,
+                        job_ids=sorted(j.job_id for j in more),
+                        source_system=more[0].source_system,
+                    )
+                    for j in more:
+                        spawn(j)
         finally:
+            for task in running:  # the bundle itself was cancelled: cancel its jobs too
+                task.cancel()
+            if running:
+                await asyncio.gather(*running, return_exceptions=True)
             for t in (beat, guard):
                 if t is not None:
                     t.cancel()
@@ -271,8 +337,8 @@ class Worker:
                 self._lost.discard(job.job_id)
                 self._log_completed(out, started)
 
-    # ``outcome`` uses the logging standard's shared enum (skills/logging-best-practices), the same
-    # values request and audit events use; ``result`` keeps the job-specific detail.
+    # ``outcome`` uses the logging standard's shared enum (see cem.logging), the same values
+    # request and audit events use; ``result`` keeps the job-specific detail.
     _SHARED_OUTCOME: ClassVar[Mapping[str, str]] = {
         "succeeded": "success",
         "failed": "failure",

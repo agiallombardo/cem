@@ -191,6 +191,47 @@ async def test_claim_takes_due_jobs_of_one_source_system_by_priority(
     assert await _claim(engine, "w3") == []  # the delayed job is not due
 
 
+async def test_claim_restricted_to_a_source_system_refills_a_running_bundle(
+    engine: AsyncEngine, quiet_queue: None
+) -> None:
+    """P4: a freed place of a running bundle is refilled with due jobs of the SAME source system,
+    whatever else is due, in priority order, within the limit, with the same lease owner."""
+    a1 = await register_feed(engine, "account")
+    a2 = await register_feed(engine, "deal", code=a1.code)
+    a3 = await register_feed(engine, "ticket", code=a1.code)
+    b = await register_feed(engine)
+    first = await _enqueue(engine, a1, "scheduled", priority=50)
+    low = await _enqueue(engine, a2, "scheduled", priority=10)
+    high = await _enqueue(engine, a3, "scheduled", priority=90)
+    other = await _enqueue(engine, b, "scheduled", priority=999)  # most urgent, another system
+    async with transaction(engine, "worker:w1") as conn:
+        got = await JobStore(conn).claim("w1", 300, 1, source_system_id=a1.source_system_id)
+    assert [j.job_id for j in got] == [high.job_id]  # priority order inside the system
+    async with transaction(engine, "worker:w1") as conn:
+        got = await JobStore(conn).claim("w1", 300, 5, source_system_id=a1.source_system_id)
+    assert [j.job_id for j in got] == [first.job_id, low.job_id]
+    assert {j.lease_owner for j in got} == {"w1"} and {j.attempts for j in got} == {0}
+    async with transaction(engine, "worker:w1") as conn:
+        again = await JobStore(conn).claim("w1", 300, 5, source_system_id=a1.source_system_id)
+    assert again == []
+    assert (await _row(engine, other.job_id))["status"] == "queued"  # never touched
+
+
+async def test_refill_claim_skips_jobs_of_a_disabled_feed(
+    engine: AsyncEngine, quiet_queue: None
+) -> None:
+    feed = await register_feed(engine)
+    await _enqueue(engine, feed)
+    async with transaction(engine, "test") as conn:
+        await conn.execute(
+            text("UPDATE landing.feed SET is_enabled = false WHERE source_system_id = :s"),
+            {"s": feed.source_system_id},
+        )
+    async with transaction(engine, "worker:w1") as conn:
+        got = await JobStore(conn).claim("w1", 300, 5, source_system_id=feed.source_system_id)
+    assert got == []
+
+
 async def test_claim_limit_is_honoured(engine: AsyncEngine, quiet_queue: None) -> None:
     f1 = await register_feed(engine, "account")
     f2 = await register_feed(engine, "deal", code=f1.code)

@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Literal
 
-from pydantic import AwareDatetime, BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
 
 from cem.schemas.types import (
     CompareMode,
@@ -51,7 +51,11 @@ class JobOut(BaseModel):
         None, description="A pause or cancel asked of a running job, honoured between pages."
     )
     priority: int
-    requested_by: str = Field(description="Audit actor, 'app/person' (or 'scheduler').")
+    requested_by: str | None = Field(
+        None,
+        description="Audit actor, 'app/person' (or 'scheduler'). Null for read-scope keys: the "
+        "people who acted are shown to operate-scope callers only.",
+    )
     start_watermark: str | None = None
     window_from: datetime | None = None
     window_to: datetime | None = None
@@ -111,6 +115,8 @@ class JobPage(BaseModel):
 class SideIn(BaseModel):
     """A parity side: a feed's current landing state, or the shadow record of a job."""
 
+    model_config = ConfigDict(extra="forbid")
+
     source_system: str | None = Field(
         None, max_length=100, description="Current-state side: the feed's source system."
     )
@@ -123,6 +129,8 @@ class SideIn(BaseModel):
 
 
 class ParityIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     left: SideIn
     right: SideIn
     compare_mode: CompareMode = Field(
@@ -135,6 +143,8 @@ class ParityIn(BaseModel):
 
 
 class JobCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     kind: RequestableJobKind = Field(examples=["backfill"])
     source_system: str = Field(
         min_length=1,
@@ -186,12 +196,21 @@ class IngestStatus(BaseModel):
 
 
 class FeedPause(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     until: AwareDatetime | None = Field(
         None,
-        description="Pause until this time (with a UTC offset). Omit to switch the feed off "
-        "until it is resumed.",
+        description="Pause until this time (with a UTC offset, in the future). Omit to switch the "
+        "feed off until it is resumed.",
         examples=["2026-12-01T00:00:00Z"],
     )
+
+    @field_validator("until")
+    @classmethod
+    def _in_the_future(cls, value: datetime | None) -> datetime | None:
+        if value is not None and value <= datetime.now(UTC):
+            raise ValueError("until must be in the future")
+        return value
 
 
 class ParityRunOut(BaseModel):
@@ -212,6 +231,12 @@ class ParityRunOut(BaseModel):
     missing_left: int
     missing_right: int
     differing: int
+    truncated: bool = Field(
+        False,
+        description="The run found more differences than CEM_INGEST_PARITY_MAX_DIFFS and stopped "
+        "(status failed): only the first diffs found are stored, and the counts are those of the "
+        "part compared before it stopped (lower bounds).",
+    )
     error: str | None = None
     started_at: datetime
     finished_at: datetime | None = None

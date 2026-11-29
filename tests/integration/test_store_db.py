@@ -427,10 +427,83 @@ async def test_every_row_failing_with_the_same_sqlstate_fails_the_batch(
         scripted_loader(feed, lambda ctx: Page(records)), engine, session=make_session()
     )
     assert result.status == "failed" and "23514" in str(result.error)
+    assert not result.retryable  # the same write would fail again: no retry loop
     n = "SELECT count(*) FROM landing.rejected_row WHERE source_system_id = :s"
     assert await _scalar(engine, n, s=feed.source_system_id) == 0  # not rejected row by row
     st = "SELECT status FROM landing.load_batch WHERE load_batch_id = :i"
     assert await _scalar(engine, st, i=result.load_batch_id) == "failed"
+
+
+async def test_a_missing_partition_is_systemic_even_for_one_row(
+    engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """E2(b): the last chunk can hold a single valid row; it must abort the run, not be rejected
+    while the cursor advances over skipped data."""
+    from cem.ingestion.store import LandingStore
+
+    original = LandingStore.write_records
+
+    async def old_received_at(self, feed, batch_id, rows, received_at, **kw):  # type: ignore[no-untyped-def]
+        return await original(self, feed, batch_id, rows, datetime(2024, 6, 1, tzinfo=UTC), **kw)
+
+    monkeypatch.setattr(LandingStore, "write_records", old_received_at)
+    feed = await register_feed(engine)
+    result = await run_loader(
+        scripted_loader(feed, lambda ctx: Page([SourceRecord("only", {"v": 1})])),
+        engine,
+        session=make_session(),
+    )
+    assert result.status == "failed" and not result.retryable and "23514" in str(result.error)
+    n = "SELECT count(*) FROM landing.rejected_row WHERE source_system_id = :s"
+    assert await _scalar(engine, n, s=feed.source_system_id) == 0
+    cur = "SELECT count(*) FROM landing.source_cursor WHERE source_system_id = :s"
+    assert await _scalar(engine, cur, s=feed.source_system_id) == 0  # the cursor did not advance
+
+
+async def test_a_chunk_where_every_row_has_a_bad_payload_string_is_rejected_not_systemic(
+    engine: AsyncEngine,
+) -> None:
+    """E2(a): two rows that both carry NUL / a lone-surrogate escape in a payload string fail with
+    class 22 (22P05 / 22P02): their own value, whatever the chunk size."""
+    feed = await register_feed(engine)
+    records = [
+        SourceRecord("a", {"v": "nul\u0000"}),
+        SourceRecord("b", {"v": "lone\ud83d"}),
+    ]
+    result = await run_loader(
+        scripted_loader(feed, lambda ctx: Page(records)), engine, session=make_session()
+    )
+    assert (result.status, result.rows_changed, result.rows_rejected) == ("succeeded", 0, 2)
+
+
+async def test_a_lone_surrogate_in_a_source_key_is_rejected_with_a_null_key(
+    engine: AsyncEngine,
+) -> None:
+    """E1: psycopg cannot encode a lone surrogate (a bare UnicodeEncodeError, not a DataError);
+    the row is rejected up front and its key stored as NULL, so the feed is not stuck."""
+    from cem.ingestion.base import SourceReject
+    from cem.ingestion.store import Reject
+
+    feed = await register_feed(engine)
+    page = Page(
+        [SourceRecord("ok", {"v": 1}), SourceRecord("bad\ud83d", {"v": 2})],
+        rejects=[SourceReject("also\ud83dbad", "source refused the item")],
+    )
+    result = await run_loader(
+        scripted_loader(feed, lambda ctx: page), engine, session=make_session()
+    )
+    assert (result.status, result.rows_changed, result.rows_rejected) == ("succeeded", 1, 2)
+    sql = "SELECT count(*) FROM landing.rejected_row WHERE source_system_id = :s AND source_key IS NULL"
+    assert await _scalar(engine, sql, s=feed.source_system_id) == 2
+
+    # and the store copes with such a key and reason handed to it directly (one-row fallback too)
+    info = await _feed_info(engine, feed)
+    async with sql_unit_of_work(engine)("test") as store:
+        batch_id = await store.start_batch(info, "delta")
+        await store.reject(
+            info, batch_id, [Reject("x\ud800y", "why\ud800", None), Reject("fine", "r", None)]
+        )
+    assert await _scalar(engine, sql, s=feed.source_system_id) == 3
 
 
 async def test_a_nul_in_a_source_key_is_rejected_and_stored_with_a_null_key(

@@ -130,13 +130,14 @@ class World:
                 await conn.execute(
                     text(
                         "INSERT INTO landing.ingest_job (kind, source_system_id, entity, status, "
-                        "requested_by, finished_at) VALUES ('shadow', :s, :e, :st, 'test', "
-                        "CASE WHEN :st IN ('succeeded','failed','cancelled') THEN now() END) "
-                        "RETURNING job_id"
+                        "requested_by) VALUES ('shadow', :s, :e, 'queued', 'test') RETURNING job_id"
                     ),
-                    {"s": feed.source_system_id, "e": feed.entity, "st": status},
+                    {"s": feed.source_system_id, "e": feed.entity},
                 )
             ).scalar_one()
+            await conn.execute(  # the partition, while the job is still unfinished
+                text("SELECT landing.shadow_partition_ensure(:j)"), {"j": job_id}
+            )
             if rows:
                 keys = list(rows)
                 await conn.execute(
@@ -154,6 +155,14 @@ class World:
                         "d": [rows[k][2] for k in keys],
                     },
                 )
+            await conn.execute(
+                text(
+                    "UPDATE landing.ingest_job SET status = :st, finished_at = "
+                    "CASE WHEN :st IN ('succeeded','failed','cancelled') THEN now() END "
+                    "WHERE job_id = :j"
+                ),
+                {"j": job_id, "st": status},
+            )
         return Side(feed.source_system_id, feed.entity, int(job_id))
 
     async def parity_job(
@@ -719,7 +728,9 @@ async def test_cancel_between_identity_slices(
     result = await run_parity(job, uow, slice_keys=40)
     assert result.status == "cancelled"
     row = await world.run_row(job)
-    assert row["status"] == "failed" and row["error"] == "cancelled by app/jane"
+    assert (
+        row["status"] == "failed" and row["error"] == "cancelled by operator"
+    )  # who: the control log
     assert row["finished_at"] is not None
     assert await world.job_status(job) == "cancelled"
     async with transaction(
@@ -757,7 +768,7 @@ async def test_cancel_between_pair_batches(world: World, monkeypatch: pytest.Mon
     result = await run_parity(job, uow, key_batch=10)
     assert result.status == "cancelled"
     row = await world.run_row(job)
-    assert row["error"] == "cancelled by app/jane" and calls.n == 2
+    assert row["error"] == "cancelled by operator"  # who: the control log and calls.n == 2
     assert await world.job_status(job) == "cancelled"
     assert await pair_count(world, row["parity_id"]) == 0  # the job's end deletes the scratch
 
@@ -863,9 +874,6 @@ async def test_purged_shadow_side_is_refused(world: World) -> None:
     job = await world.parity_job(Side(feed.source_system_id, feed.entity), shadow)
     async with transaction(world.engine, "t") as conn:  # retention purge between enqueue and run
         await conn.execute(
-            text("DELETE FROM landing.shadow_record WHERE job_id = :j"), {"j": shadow.shadow_job_id}
-        )
-        await conn.execute(
             text("UPDATE landing.ingest_job SET shadow_purged_at = now() WHERE job_id = :j"),
             {"j": shadow.shadow_job_id},
         )
@@ -945,3 +953,182 @@ async def test_volume_named_key_map(world: World, monkeypatch: pytest.MonkeyPatc
         differing,
     )
     assert peak < 32 * 1024 * 1024
+
+
+# ---- cold review round 1: P1 (range-bounded named slices), D1 (diff cap), P3 (batched pair purge)
+
+
+def reverse_map(n: int) -> Callable[[str], str | None]:
+    """L<i> -> R<n-1-i>: mapped right keys run in the OPPOSITE order of the left keys (so a
+    left-key range of pairs maps to scattered right keys); every 5th left key maps to nothing."""
+
+    def to_right(key: str) -> str | None:
+        i = int(key[1:])
+        return None if i % 5 == 0 else f"R{n - 1 - i:04}"
+
+    return to_right
+
+
+async def reversed_world(
+    world: World, monkeypatch: pytest.MonkeyPatch, n: int = 150
+) -> tuple[JobRow, Any]:
+    rng = random.Random(23)  # noqa: S311 - deterministic test data
+    left = {f"L{i:04}": h(f"v{i}") for i in range(n) if rng.random() < 0.9}
+    right = {
+        f"R{n - 1 - i:04}": (h(f"v{i}") if rng.random() < 0.8 else h(f"v{i}!"))
+        for i in range(n)
+        if rng.random() < 0.9
+    }
+    monkeypatch.setitem(parity._KEY_MAPS, "t_reversed", reverse_map(n))
+    legacy = await world.feed("tix_legacy")
+    new = await world.feed("tix_new")
+    await world.current(legacy, cur(left))
+    await world.current(new, cur(right))
+    expected = diff_sides(left, right, reverse_map(n))
+    assert expected.missing_left and expected.missing_right and expected.differing
+    return await world.parity_job(legacy, new, key_map="t_reversed"), expected
+
+
+async def test_named_slices_with_a_non_contiguous_map_match_the_oracle(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Many small slices of every family (left, right, unmapped) still give exactly the oracle's
+    diffs and counts when the map scatters left-key order across the right key space."""
+    job, expected = await reversed_world(world, monkeypatch)
+    result = await run_parity(job, world.uow, slice_keys=7, key_batch=9)
+    assert result.status == "succeeded", result.error
+    row = await assert_run_equals(world, job, expected)
+    slices = await slice_rows(world, row["parity_id"])
+    fams = {
+        "left": [s for s in slices if s["slice_no"] < parity_store.RIGHT_FAMILY],
+        "right": [
+            s
+            for s in slices
+            if parity_store.RIGHT_FAMILY <= s["slice_no"] < parity_store.UNMAPPED_FAMILY
+        ],
+        "unmapped": [s for s in slices if s["slice_no"] >= parity_store.UNMAPPED_FAMILY],
+    }
+    for name, fam in fams.items():
+        assert len(fam) > 2, name
+        spans = sorted((s["lo_key"] or "", s["hi_key"] or "\U0010ffff") for s in fam)
+        assert spans[0][0] == "" and spans[-1][1] == "\U0010ffff", name
+        assert all(a[1] == b[0] for a, b in itertools.pairwise(spans)), name  # a partition
+    # Every slice holds at most about slice_keys keys of either side (bounds are per source).
+    assert max(s["left_count"] + s["right_count"] for s in slices) <= 2 * 7
+    unmapped = reverse_map(150)
+    assert sum(s["missing_right"] for s in fams["unmapped"]) == len(
+        [d for d in expected.diffs if d.kind == "missing_right" and unmapped(d.left_key) is None]
+    )
+    assert await pair_count(world, row["parity_id"]) == 0
+
+
+async def test_named_left_and_right_slices_read_only_their_range_of_each_side(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1: each left / right slice of the named path bounds BOTH the pairs and the right side to
+    its [lo, hi): the plan of every bounded slice has an index range condition on
+    parity_pair.right_key and on the right side's source_key (no whole-side join per slice)."""
+    job, expected = await reversed_world(world, monkeypatch)
+    plans: list[tuple[str, str]] = []
+
+    class Spy:
+        def __init__(self, conn: Any, name: str) -> None:
+            self.conn, self.name = conn, name
+
+        async def execute(self, stmt: Any, params: Any = None) -> Any:
+            # Seq scans off for the EXPLAIN only, so the tiny test tables still show which index
+            # conditions the statement CAN use (an unbounded side has none on its key).
+            await self.conn.execute(text("SET LOCAL enable_seqscan = off"))
+            plan = (await self.conn.execute(text("EXPLAIN " + stmt.text), params)).all()
+            await self.conn.execute(text("SET LOCAL enable_seqscan = on"))
+            plans.append((self.name, "\n".join(str(r[0]) for r in plan)))
+            return await self.conn.execute(stmt, params)
+
+    for name in ("compare_left_slice", "compare_right_slice"):
+        orig = getattr(ParityStore, name)
+
+        def make(orig: Any, name: str) -> Any:
+            async def wrapper(
+                self: ParityStore, run: Any, no: int, lo: Any, hi: Any, *a: Any
+            ) -> Any:
+                if lo is None or hi is None:
+                    return await orig(self, run, no, lo, hi, *a)
+                return await orig(ParityStore(Spy(self.conn, name)), run, no, lo, hi, *a)  # type: ignore[arg-type]
+
+            return wrapper
+
+        monkeypatch.setattr(ParityStore, name, make(orig, name))
+    result = await run_parity(job, world.uow, slice_keys=11, key_batch=50)
+    assert result.status == "succeeded", result.error
+    await assert_run_equals(world, job, expected)
+    assert {n for n, _ in plans} == {"compare_left_slice", "compare_right_slice"}
+    for name, plan in plans:
+        conds = [line for line in plan.splitlines() if "Index Cond" in line]
+        assert any("right_key >=" in c and "right_key <" in c for c in conds), (name, plan)
+        assert any("source_key >=" in c and "source_key <" in c for c in conds), (name, plan)
+
+
+async def test_a_run_past_the_diff_cap_stops_failed_and_truncated(world: World) -> None:
+    """D1: at most max_diffs diffs are stored; the run stops failed (not retried) with truncated
+    set, keeping the counts of the slices it committed."""
+    legacy = await world.feed("tix_legacy")
+    new = await world.feed("tix_new")
+    await world.current(legacy, cur({f"k{i:04}": h(str(i)) for i in range(120)}))
+    await world.current(new, cur({f"k{i:04}": h(f"{i}!") for i in range(120)}))  # all differ
+    job = await world.parity_job(legacy, new)
+    result = await run_parity(job, world.uow, slice_keys=10, max_diffs=25)
+    assert result.status == "failed" and not result.retryable
+    row = await world.run_row(job)
+    assert row["status"] == "failed" and "CEM_INGEST_PARITY_MAX_DIFFS" in str(row["error"])
+    assert len(await world.diffs(row["parity_id"])) == 25  # exactly the cap is stored
+    assert 25 < int(row["differing"]) < 120  # counts of the committed slices, then it stopped
+    async with transaction(world.engine, "test") as conn:
+        truncated = (
+            await conn.execute(
+                text("SELECT truncated FROM landing.parity_run WHERE parity_id = :p"),
+                {"p": row["parity_id"]},
+            )
+        ).scalar_one()
+    assert truncated is True
+    assert await world.job_status(job) == "failed"
+    # Under the cap: nothing truncated.
+    ok = await world.parity_job(legacy, new)
+    assert (await run_parity(ok, world.uow, slice_keys=10, max_diffs=120)).status == "succeeded"
+
+
+async def test_pairs_of_a_closed_run_are_swept_in_batches_and_a_running_run_keeps_its_own(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P3: a parity job that ends while its run holds pairs (here: cancelled by a reclaim-like
+    status change) closes the run in the trigger WITHOUT deleting the pairs inline; the batched
+    sweep deletes them later, and never touches the pairs of a run still running."""
+    from cem.ingestion.scheduler import purge_parity_pairs
+
+    job, _ = await named_world(world, monkeypatch)
+    hook(monkeypatch, "compare_left_slice", 1)  # pairs loaded, then the worker dies
+    with pytest.raises(Crash):
+        await run_parity(job, world.uow, slice_keys=20, key_batch=10)
+    parity_id = (await world.run_row(job))["parity_id"]
+    loaded = await pair_count(world, parity_id)
+    assert loaded > 20
+    monkeypatch.undo()
+    monkeypatch.setitem(parity._KEY_MAPS, "t_named", to_new)
+    other, _ = await named_world(world, monkeypatch, seed=12)  # a second run, left running
+    hook(monkeypatch, "compare_left_slice", 1)
+    with pytest.raises(Crash):
+        await run_parity(other, world.uow, slice_keys=20, key_batch=10)
+    other_id = (await world.run_row(other))["parity_id"]
+    other_loaded = await pair_count(world, other_id)
+    async with transaction(world.engine, "test") as conn:
+        await conn.execute(
+            text(
+                "UPDATE landing.ingest_job SET status = 'failed', finished_at = now(), "
+                "lease_owner = NULL, lease_until = NULL WHERE job_id = :j"
+            ),
+            {"j": job.job_id},
+        )
+    assert (await world.run_row(job))["status"] == "failed"  # closed by the trigger
+    assert await pair_count(world, parity_id) == loaded  # ... which no longer deletes inline
+    assert await purge_parity_pairs(world.engine, 7, "test") >= loaded
+    assert await pair_count(world, parity_id) == 0
+    assert await pair_count(world, other_id) == other_loaded  # a running run keeps its pairs

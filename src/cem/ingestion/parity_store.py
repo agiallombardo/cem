@@ -7,16 +7,28 @@ is honoured between units. Two paths, chosen by the run's key map:
 * Identity keys (``key_map`` NULL): a FULL OUTER JOIN of the two sides in key-range slices.
 * Named key map (a Python function): left keys are streamed in keyset-paged batches, mapped in
   Python and loaded into ``landing.parity_pair`` (UNLOGGED scratch, unique right key per run: that
-  index enforces a one-to-one map), one transaction per batch. Then two families of slices:
-  LEFT slices (key ranges of the pairs, joined to the right side: missing_right / hash_differs) and
-  RIGHT slices (key ranges of the right side that no pair points at: missing_left). Right slices
-  are numbered from ``RIGHT_FAMILY`` so the two families share ``landing.parity_slice``.
+  index enforces a one-to-one map), one transaction per batch. Then three families of slices, all
+  sharing ``landing.parity_slice`` (numbered from 0, ``RIGHT_FAMILY`` and ``UNMAPPED_FAMILY``):
+  LEFT slices (ranges of the MAPPED right key: pairs joined to the right side, missing_right /
+  hash_differs), RIGHT slices (ranges of the right key: right keys no pair points at, missing_left)
+  and UNMAPPED slices (left-key ranges of the pairs the map gave no right key: missing_right). A
+  left or right slice bounds BOTH the pairs (``parity_pair_right_uq`` range scan) and the right side
+  to the same [lo, hi), so every slice reads only its own range of each side.
+
+Slices are planned one at a time: each slice's transaction first finds its upper bound (the key
+``slice_keys`` rows after its lower bound, on each source, the smallest of them), so no transaction
+walks or counts a whole side, and a slice holds at most about ``slice_keys`` keys of either side.
 
 Counts are per slice. A slice inserts its diffs AND its ``parity_slice`` row (left/right counts,
 matched, missing, differing) in ONE statement, hence one snapshot: matched can never go negative and
 concurrent writers cannot make a key count twice. The run's totals are the sums over its slices; a
 resumed run skips ranges that already have a slice row and re-plans only the uncovered gaps. There
 is no end-of-run recount.
+
+Stored diffs are capped per run (``CEM_INGEST_PARITY_MAX_DIFFS``): a slice stores at most the room
+left, and a run that finds more stops ``failed`` with ``truncated`` set (its counts are those of the
+committed slices). Scratch pairs of an ended run are deleted in key batches across transactions
+(``landing.purge_parity_pairs``), right after the run and by the daily maintenance sweep.
 
 Only keys and hashes are read or written, never payload content. Failure text stored on a run is
 value-free (see :func:`describe_failure`).
@@ -39,6 +51,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
+from cem.config import get_settings
 from cem.ingestion.errors import (
     IngestError,
     InvalidJobRequestError,
@@ -56,7 +69,10 @@ log = structlog.get_logger(__name__)
 SLICE_KEYS = 250_000  # target keys per slice (one transaction each)
 KEY_BATCH = 10_000  # left keys per transaction while loading the named key-map pairs
 RIGHT_FAMILY = 1_000_000_000  # slice_no base of the right-side slices on the named path
+UNMAPPED_FAMILY = 2_000_000_000  # slice_no base of the unmapped-pair slices on the named path
+FAMILY_END = 2_147_483_647  # exclusive end of the last family (slice_no is an integer)
 PAIR_UNIQUE_INDEX = "parity_pair_right_uq"
+PAIR_PURGE_BATCH = 50_000  # pairs deleted per transaction when a run's scratch is cleared
 
 _CREATE_RUN = text(
     "INSERT INTO landing.parity_run (job_id, left_source_system_id, left_entity, left_shadow_job_id, "
@@ -85,6 +101,15 @@ _FINISH_RUN = text(
     "UPDATE landing.parity_run SET status = :status, finished_at = now(), matched = :matched, "
     "missing_left = :missing_left, missing_right = :missing_right, differing = :differing, "
     "error = :error WHERE parity_id = :parity_id AND status = 'running'"
+)
+_MARK_TRUNCATED = text(
+    "UPDATE landing.parity_run SET truncated = true WHERE parity_id = :parity_id"
+)
+# Diffs found by the committed slices: all of them are stored, because the run stops at the first
+# slice that overflows the cap.
+_DIFF_TOTAL = text(
+    "SELECT COALESCE(sum(missing_left + missing_right + differing), 0) "
+    "FROM landing.parity_slice WHERE parity_id = :parity_id"
 )
 # The per-unit gate: FOR NO KEY UPDATE, held to commit (a reclaim SKIP LOCKs the row, a control
 # request gives up on it). Zero rows = the job is no longer ours. A SELECT, so a gate per slice or
@@ -120,15 +145,32 @@ _INSERT_SLICE = (
 _PAIR_STATE = text(
     "SELECT count(*), max(left_key) FROM landing.parity_pair WHERE parity_id = :parity_id"
 )
-_PAIR_CLEAR = text("DELETE FROM landing.parity_pair WHERE parity_id = :parity_id")
+# One keyset batch of a RUNNING run's pairs (a resume that found them stale); the pairs of an ended
+# run go through landing.purge_parity_pairs instead.
+_PAIR_DELETE_BATCH = text(
+    "WITH d AS (DELETE FROM landing.parity_pair WHERE parity_id = :parity_id AND left_key IN ("
+    "SELECT left_key FROM landing.parity_pair WHERE parity_id = :parity_id "
+    "AND (CAST(:after AS text) IS NULL OR left_key > CAST(:after AS text)) "
+    "ORDER BY left_key LIMIT :n) RETURNING left_key) SELECT count(*), max(left_key) FROM d"
+)
+_PAIR_PURGE = text(
+    "SELECT deleted, parity_id, last_key FROM landing.purge_parity_pairs(:batch, :parity_id, :after_key)"
+)
 _PAIR_LOAD = text(
     "INSERT INTO landing.parity_pair (parity_id, left_key, right_key, left_hash) "
     "SELECT :parity_id, t.lk, t.rk, t.lh FROM unnest("
     "CAST(:lk AS text[]), CAST(:rk AS text[]), CAST(:lh AS bytea[])) AS t(lk, rk, lh)"
 )
 _PAIR_ANALYZE = text("ANALYZE landing.parity_pair")
-_PAIR_SQL = (
-    "SELECT left_key AS k, left_hash AS h FROM landing.parity_pair WHERE parity_id = :parity_id"
+# Mapped pairs keyed by their RIGHT key (parity_pair_right_uq), and unmapped pairs by their left key
+# (parity_pair_unmapped_idx): the key spaces the named path slices.
+_PAIR_MAPPED_SQL = (
+    "SELECT right_key AS k, left_hash AS h FROM landing.parity_pair "
+    "WHERE parity_id = :parity_id AND right_key IS NOT NULL"
+)
+_PAIR_UNMAPPED_SQL = (
+    "SELECT left_key AS k, left_hash AS h FROM landing.parity_pair "
+    "WHERE parity_id = :parity_id AND right_key IS NULL"
 )
 
 Range = tuple[str | None, str | None]  # [lo, hi); None = unbounded
@@ -137,6 +179,10 @@ Range = tuple[str | None, str | None]  # [lo, hi); None = unbounded
 class ParityFailure(Exception):
     """A parity run cannot complete. The message is fixed text (never a key or a value): it is
     stored on the run and the job."""
+
+
+class ParityDiffCapError(ParityFailure):
+    """The run found more differences than ``CEM_INGEST_PARITY_MAX_DIFFS``: it stops, truncated."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -370,69 +416,35 @@ class ParityStore:
         )
         return int(row.scalar_one())
 
-    async def count_side(self, side: Side, prefix: str, mode: str) -> int:
-        sql, params = _side_sql(side, prefix, mode)
-        return int(
-            (await self.conn.execute(text(f"SELECT count(*) FROM ({sql}) s"), params)).scalar_one()
-        )
-
-    async def plan_ranges(
+    async def next_bound(
         self,
         sources: Sequence[tuple[str, dict[str, Any]]],
         lo: str | None,
         hi: str | None,
         slice_keys: int,
-    ) -> list[Range]:
-        """Key-range slices that partition [lo, hi), each holding about ``slice_keys`` keys of the
-        LARGEST of ``sources`` (each a (k, h) SELECT and its parameters). Boundaries come from
-        index-ordered OFFSET scans, so each slice then reads a contiguous index range."""
-        slice_keys = max(slice_keys, 2)
-        where = _range_sql(lo, hi)
-        bounds_params: dict[str, Any] = {}
-        if lo is not None:
-            bounds_params["lo"] = lo
-        if hi is not None:
-            bounds_params["hi"] = hi
-        best: tuple[str, dict[str, Any]] | None = None
-        best_n = -1
-        for sql, params in sources:
-            n = int(
-                (
-                    await self.conn.execute(
-                        text(f"SELECT count(*) FROM ({sql}) s{where}"), {**params, **bounds_params}
-                    )
-                ).scalar_one()
-            )
-            if n > best_n:
-                best, best_n = (sql, params), n
-        bounds: list[str] = []
-        if best is not None and best_n > slice_keys:
-            sql, params = best
-            after: str | None = None
-            while True:
-                clauses: list[str] = []
-                p = {**params, "off": slice_keys - 1}
-                if after is not None:
-                    clauses.append("k > :after")
-                    p["after"] = after
-                elif lo is not None:
-                    clauses.append("k >= :lo")
-                    p["lo"] = lo
-                if hi is not None:
-                    clauses.append("k < :hi")
-                    p["hi"] = hi
-                cond = " WHERE " + " AND ".join(clauses) if clauses else ""
-                row = (
-                    await self.conn.execute(
-                        text(f"SELECT k FROM ({sql}) s{cond} ORDER BY k OFFSET :off LIMIT 1"), p
-                    )
-                ).first()
-                if row is None:
-                    break
-                after = str(row[0])
-                bounds.append(after)
-        edges: list[str | None] = [lo, *bounds, hi]
-        return list(itertools.pairwise(edges))
+    ) -> str | None:
+        """The upper bound of the slice starting at ``lo`` inside [lo, hi): on each of ``sources``
+        (a (k, h) SELECT and its parameters) the key ``slice_keys`` - 1 rows after ``lo`` (an index
+        range scan of that many keys), the smallest of them (compared by the database, in its
+        collation). None = every source has fewer keys left before ``hi``: the slice runs to ``hi``.
+        The bound is always above ``lo`` (keys are unique per source and the offset is >= 1)."""
+        clauses = _range_clauses(lo, hi)
+        cond = " WHERE " + " AND ".join(clauses) if clauses else ""
+        params: dict[str, Any] = {"off": max(slice_keys, 2) - 1, "lo": lo, "hi": hi}
+        probes: list[str] = []
+        for sql, source_params in sources:
+            probes.append(f"(SELECT k FROM ({sql}) s{cond} ORDER BY k OFFSET :off LIMIT 1)")
+            params.update(source_params)
+        row = (
+            await self.conn.execute(text(f"SELECT LEAST({', '.join(probes)})"), params)
+        ).scalar_one()
+        return None if row is None else str(row)
+
+    async def diff_total(self, parity_id: int) -> int:
+        return int((await self.conn.execute(_DIFF_TOTAL, {"parity_id": parity_id})).scalar_one())
+
+    async def mark_truncated(self, parity_id: int) -> None:
+        await self.conn.execute(_MARK_TRUNCATED, {"parity_id": parity_id})
 
     def left_source(self, run: ParityRunRow) -> tuple[str, dict[str, Any]]:
         return _side_sql(run.left, "l_", run.compare_mode)
@@ -441,16 +453,21 @@ class ParityStore:
         return _side_sql(run.right, "r_", run.compare_mode)
 
     @staticmethod
-    def pair_source(run: ParityRunRow) -> tuple[str, dict[str, Any]]:
-        return _PAIR_SQL, {"parity_id": run.parity_id}
+    def mapped_pair_source(run: ParityRunRow) -> tuple[str, dict[str, Any]]:
+        return _PAIR_MAPPED_SQL, {"parity_id": run.parity_id}
+
+    @staticmethod
+    def unmapped_pair_source(run: ParityRunRow) -> tuple[str, dict[str, Any]]:
+        return _PAIR_UNMAPPED_SQL, {"parity_id": run.parity_id}
 
     # ---- identity path -----------------------------------------------------------------------
 
     async def compare_slice(
-        self, run: ParityRunRow, slice_no: int, lo: str | None, hi: str | None
+        self, run: ParityRunRow, slice_no: int, lo: str | None, hi: str | None, room: int
     ) -> None:
         """Diff one key range [lo, hi) of both sides AND record its counts: one statement, so one
-        snapshot, and (with the caller's transaction) diffs and slice row commit together."""
+        snapshot, and (with the caller's transaction) diffs and slice row commit together. At most
+        ``room`` diffs are stored; the counts count them all."""
         lsql, lparams = self.left_source(run)
         rsql, rparams = self.right_source(run)
         where = _range_sql(lo, hi)
@@ -462,7 +479,7 @@ class ParityStore:
             "ins AS (" + _INSERT_DIFF + "SELECT :parity_id, "
             "CASE WHEN rk IS NULL THEN 'missing_right' WHEN lk IS NULL THEN 'missing_left' "
             "ELSE 'hash_differs' END, lk, rk, lh, rh FROM j "
-            "WHERE lk IS NULL OR rk IS NULL OR lh <> rh RETURNING 1) "
+            "WHERE lk IS NULL OR rk IS NULL OR lh <> rh LIMIT :room RETURNING 1) "
             + _INSERT_SLICE
             + "SELECT :parity_id, :slice_no, CAST(:lo AS text), CAST(:hi AS text), "
             "count(lk), count(rk), "
@@ -480,6 +497,7 @@ class ParityStore:
                 "slice_no": slice_no,
                 "lo": lo,
                 "hi": hi,
+                "room": room,
             },
         )
 
@@ -500,8 +518,27 @@ class ParityStore:
             ).scalar_one()
         )
 
-    async def clear_pairs(self, parity_id: int) -> None:
-        await self.conn.execute(_PAIR_CLEAR, {"parity_id": parity_id})
+    async def delete_pair_batch(
+        self, parity_id: int, after: str | None, n: int
+    ) -> tuple[int, str | None]:
+        """Delete the next ``n`` pairs of a run after left key ``after``: (deleted, last key)."""
+        row = (
+            await self.conn.execute(
+                _PAIR_DELETE_BATCH, {"parity_id": parity_id, "after": after, "n": n}
+            )
+        ).one()
+        return int(row[0]), row[1]
+
+    async def purge_pairs_batch(
+        self, parity_id: int, after: str | None, n: int
+    ) -> tuple[int, int | None, str | None]:
+        """One call of ``landing.purge_parity_pairs`` for an ENDED run (a running run keeps them)."""
+        row = (
+            await self.conn.execute(
+                _PAIR_PURGE, {"batch": n, "parity_id": parity_id, "after_key": after}
+            )
+        ).one()
+        return int(row[0]), row[1], row[2]
 
     async def analyze_pairs(self) -> None:
         await self.conn.execute(_PAIR_ANALYZE)
@@ -544,19 +581,23 @@ class ParityStore:
         )
 
     async def compare_left_slice(
-        self, run: ParityRunRow, slice_no: int, lo: str | None, hi: str | None
+        self, run: ParityRunRow, slice_no: int, lo: str | None, hi: str | None, room: int
     ) -> None:
-        """Named path, left key range [lo, hi): pairs joined to the right side (missing_right,
-        hash_differs), with the slice row, in one statement."""
+        """Named path, MAPPED right-key range [lo, hi): pairs joined to the right side
+        (missing_right, hash_differs), with the slice row, in one statement. Both the pairs and the
+        right side are bounded to [lo, hi), so each is one index range scan."""
         rsql, rparams = self.right_source(run)
-        extra = "".join(f" AND {c}" for c in _range_clauses(lo, hi, "left_key"))
+        extra = "".join(f" AND {c}" for c in _range_clauses(lo, hi, "right_key"))
+        where = _range_sql(lo, hi)
         stmt = text(
             "WITH p AS MATERIALIZED (SELECT left_key AS lk, right_key AS pk, left_hash AS lh "
-            f"FROM landing.parity_pair WHERE parity_id = :parity_id{extra}), j AS MATERIALIZED (SELECT p.lk AS lk, r.k AS rk, p.lh AS lh, r.h AS rh "
-            f"FROM p LEFT JOIN ({rsql}) r ON r.k = p.pk), "
+            "FROM landing.parity_pair WHERE parity_id = :parity_id AND right_key IS NOT NULL"
+            f"{extra}), r AS MATERIALIZED (SELECT k, h FROM ({rsql}) s{where}), "
+            "j AS MATERIALIZED (SELECT p.lk AS lk, r.k AS rk, p.lh AS lh, r.h AS rh "
+            "FROM p LEFT JOIN r ON r.k = p.pk), "
             "ins AS (" + _INSERT_DIFF + "SELECT :parity_id, "
             "CASE WHEN rk IS NULL THEN 'missing_right' ELSE 'hash_differs' END, lk, rk, lh, rh "
-            "FROM j WHERE rk IS NULL OR lh <> rh RETURNING 1) "
+            "FROM j WHERE rk IS NULL OR lh <> rh LIMIT :room RETURNING 1) "
             + _INSERT_SLICE
             + "SELECT :parity_id, :slice_no, CAST(:lo AS text), CAST(:hi AS text), count(*), 0, "
             "count(*) FILTER (WHERE rk IS NOT NULL AND NOT COALESCE(lh <> rh, false)), 0, "
@@ -565,35 +606,70 @@ class ParityStore:
         )
         await self.conn.execute(
             stmt,
-            {**rparams, "parity_id": run.parity_id, "slice_no": slice_no, "lo": lo, "hi": hi},
-        )
+            {
+                **rparams, "parity_id": run.parity_id, "slice_no": slice_no, "lo": lo, "hi": hi,
+                "room": room,
+            },
+        )  # fmt: skip
 
     async def compare_right_slice(
-        self, run: ParityRunRow, slice_no: int, lo: str | None, hi: str | None
+        self, run: ParityRunRow, slice_no: int, lo: str | None, hi: str | None, room: int
     ) -> None:
-        """Named path, right key range [lo, hi): right keys no pair points at (missing_left)."""
+        """Named path, right key range [lo, hi): right keys no pair points at (missing_left). The
+        pairs are bounded to the same range of their right key."""
         rsql, rparams = self.right_source(run)
         where = _range_sql(lo, hi)
+        extra = "".join(f" AND {c}" for c in _range_clauses(lo, hi, "p.right_key"))
         stmt = text(
             f"WITH r AS MATERIALIZED (SELECT k, h FROM ({rsql}) s{where}), "
             "j AS MATERIALIZED (SELECT r.k AS rk, r.h AS rh, (p.right_key IS NULL) AS missing "
             "FROM r LEFT JOIN landing.parity_pair p "
-            "ON p.parity_id = :parity_id AND p.right_key = r.k), "
+            f"ON p.parity_id = :parity_id AND p.right_key = r.k{extra}), "
             "ins AS (" + _INSERT_DIFF + "SELECT :parity_id, 'missing_left', NULL, rk, NULL, rh "
-            "FROM j WHERE missing RETURNING 1) "
+            "FROM j WHERE missing LIMIT :room RETURNING 1) "
             + _INSERT_SLICE
             + "SELECT :parity_id, :slice_no, CAST(:lo AS text), CAST(:hi AS text), 0, count(*), 0, "
             "count(*) FILTER (WHERE missing), 0, 0 FROM j"
         )
         await self.conn.execute(
             stmt,
-            {**rparams, "parity_id": run.parity_id, "slice_no": slice_no, "lo": lo, "hi": hi},
+            {
+                **rparams, "parity_id": run.parity_id, "slice_no": slice_no, "lo": lo, "hi": hi,
+                "room": room,
+            },
+        )  # fmt: skip
+
+    async def compare_unmapped_slice(
+        self, run: ParityRunRow, slice_no: int, lo: str | None, hi: str | None, room: int
+    ) -> None:
+        """Named path, left-key range [lo, hi) of the pairs the map gave no right key: every one is
+        missing_right (``parity_pair_unmapped_idx`` range scan)."""
+        extra = "".join(f" AND {c}" for c in _range_clauses(lo, hi, "left_key"))
+        stmt = text(
+            "WITH p AS MATERIALIZED (SELECT left_key AS lk, left_hash AS lh FROM landing.parity_pair "
+            f"WHERE parity_id = :parity_id AND right_key IS NULL{extra}), "
+            "ins AS (" + _INSERT_DIFF + "SELECT :parity_id, 'missing_right', lk, NULL, lh, NULL "
+            "FROM p LIMIT :room RETURNING 1) "
+            + _INSERT_SLICE
+            + "SELECT :parity_id, :slice_no, CAST(:lo AS text), CAST(:hi AS text), count(*), 0, 0, "
+            "0, count(*), 0 FROM p"
+        )
+        await self.conn.execute(
+            stmt,
+            {"parity_id": run.parity_id, "slice_no": slice_no, "lo": lo, "hi": hi, "room": room},
         )
 
 
 # ---- executor --------------------------------------------------------------------------------
 
-SliceFn = Callable[[ParityStore, int, str | None, str | None], Awaitable[None]]
+SliceFn = Callable[[ParityStore, int, str | None, str | None, int], Awaitable[None]]
+SourcesFn = Callable[[ParityStore], Sequence[tuple[str, dict[str, Any]]]]
+
+#: The failures that are deliberate refusals of this run's configuration (missing key map, no
+#: projection, purged or unfinished shadow, a map that is not one-to-one, the diff cap): retrying
+#: cannot help, so the run and the job are closed. Anything else (a dropped connection, a deadlock,
+#: a statement timeout) is transient: the job is retried and resumes from the committed slices.
+_DELIBERATE = (ParityFailure, IngestError)
 
 
 def _stopped(status: str) -> RunResult:
@@ -603,64 +679,87 @@ def _stopped(status: str) -> RunResult:
 async def _gate(
     store: LandingStore, ps: ParityStore, job: JobRow, owner: str, parity_id: int
 ) -> str:
-    """Between units: honour a cancel (run closed failed 'cancelled by <actor>', job cancelled) or
-    stop on a lost lease without writing anything. Returns 'continue' | 'cancelled' | 'lost'."""
+    """Between units: honour a cancel (run closed failed 'cancelled by operator', job cancelled) or
+    stop on a lost lease without writing anything. Returns 'continue' | 'cancelled' | 'lost'.
+    Who cancelled is in the control log only: the run's error text is served to read-scope callers."""
     verdict, requester = await ps.job_gate(job.job_id, owner)
     if verdict == "continue":
         return "continue"
     if verdict == "lost":
         return "lost"
-    reason = (
-        f"cancelled by {requester or 'unknown'}"  # the actor is validated (<= 200), never clipped
-    )
     # The operator's cancel request is applied now: log it (actor = who asked) before it is cleared.
     await record_control(ps.conn, job.job_id, "cancel", "honoured", requester or "unknown")
-    await ps.finish_run(parity_id, status="failed", error=reason)
+    await ps.finish_run(parity_id, status="failed", error="cancelled by operator")
     await store.end_job(job.job_id, owner, "cancelled", None)
     return "cancelled"
 
 
-async def _run_slices(
+async def _run_family(
     unit_of_work: UnitOfWork,
     actor: str,
     job: JobRow,
     owner: str,
     parity_id: int,
-    ranges: Sequence[tuple[int, str | None, str | None]],
+    family: tuple[int, int],
+    sources: SourcesFn,
     do_slice: SliceFn,
+    slice_keys: int,
+    max_diffs: int,
 ) -> str:
-    """One transaction per slice: gate first (cancel / lost), then the slice. 'continue' = done."""
-    for slice_no, lo, hi in ranges:
+    """Run (or resume) one family of slices (slice numbers in [family[0], family[1])): the gaps left
+    by committed slices, re-planned afresh (a resume never depends on an earlier plan, which live
+    data may have shifted), one transaction per slice: gate first (cancel / lost), then the slice's
+    upper bound, then the slice. 'continue' = the family is done. Raises ``ParityDiffCapError`` after
+    committing the slice that took the run past ``max_diffs`` (the run is marked truncated)."""
+    lo_no, hi_no = family
+    async with unit_of_work(actor) as store:  # a small read of the run's own slice rows
+        ps = ParityStore(store.conn)
+        gaps = uncovered(await ps.done_ranges(parity_id, lo_no, hi_no))
+        number = await ps.next_slice_no(parity_id, lo_no, hi_no)
+    for gap_lo, gap_hi in gaps:
+        lo = gap_lo
+        while True:
+            if number >= hi_no:
+                raise ParityFailure("a parity run has more slices than its numbering allows")
+            async with unit_of_work(actor) as store:
+                ps = ParityStore(store.conn)
+                verdict = await _gate(store, ps, job, owner, parity_id)
+                if verdict != "continue":
+                    return verdict
+                bound = await ps.next_bound(sources(ps), lo, gap_hi, slice_keys)
+                hi = bound if bound is not None else gap_hi
+                stored = await ps.diff_total(parity_id)
+                await do_slice(ps, number, lo, hi, max(max_diffs - stored, 0))
+                truncated = await ps.diff_total(parity_id) > max_diffs
+                if truncated:
+                    await ps.mark_truncated(parity_id)
+            number += 1
+            if truncated:
+                raise ParityDiffCapError(
+                    f"the run found more than {max_diffs} differences (CEM_INGEST_PARITY_MAX_DIFFS); "
+                    "the stored diffs are truncated"
+                )
+            if bound is None:
+                break
+            lo = bound
+    return "continue"
+
+
+async def _clear_stale_pairs(
+    unit_of_work: UnitOfWork, actor: str, job: JobRow, owner: str, parity_id: int, batch: int
+) -> str:
+    """Delete a running run's pairs in key batches, one gated transaction each."""
+    after: str | None = None
+    while True:
         async with unit_of_work(actor) as store:
             ps = ParityStore(store.conn)
             verdict = await _gate(store, ps, job, owner, parity_id)
             if verdict != "continue":
                 return verdict
-            await do_slice(ps, slice_no, lo, hi)
-    return "continue"
-
-
-async def _plan_family(
-    unit_of_work: UnitOfWork,
-    actor: str,
-    parity_id: int,
-    lo_no: int,
-    hi_no: int,
-    sources: Callable[[ParityStore], Sequence[tuple[str, dict[str, Any]]]],
-    slice_keys: int,
-) -> list[tuple[int, str | None, str | None]]:
-    """Slices still to do for one family: the gaps left by committed slices, planned afresh (so a
-    resume never depends on the boundaries of an earlier plan, which live data may have shifted)."""
-    async with unit_of_work(actor) as store:
-        ps = ParityStore(store.conn)
-        gaps = uncovered(await ps.done_ranges(parity_id, lo_no, hi_no))
-        number = await ps.next_slice_no(parity_id, lo_no, hi_no)
-        planned: list[tuple[int, str | None, str | None]] = []
-        for glo, ghi in gaps:
-            for lo, hi in await ps.plan_ranges(sources(ps), glo, ghi, slice_keys):
-                planned.append((number, lo, hi))
-                number += 1
-        return planned
+            deleted, last = await ps.delete_pair_batch(parity_id, after, batch)
+        if deleted < batch or last is None:
+            return "continue"
+        after = last
 
 
 async def _load_pairs(
@@ -674,13 +773,18 @@ async def _load_pairs(
 ) -> str:
     """Load (key, mapped key, hash) pairs, one transaction per batch, after the last loaded key.
     Pairs the UNLOGGED table lost in a crash (count differs from the left keys up to the last
-    loaded one) are discarded and the load starts again."""
+    loaded one) are discarded (in key batches) and the load starts again."""
     async with unit_of_work(actor) as store:
         ps = ParityStore(store.conn)
         n, after = await ps.pair_state(run.parity_id)
-        if n and (after is None or await ps.count_left_upto(run, after) != n):
-            await ps.clear_pairs(run.parity_id)
-            after = None
+        stale = bool(n) and (after is None or await ps.count_left_upto(run, after) != n)
+    if stale:
+        verdict = await _clear_stale_pairs(
+            unit_of_work, actor, job, owner, run.parity_id, PAIR_PURGE_BATCH
+        )
+        if verdict != "continue":
+            return verdict
+        after = None
     while True:
         try:
             async with unit_of_work(actor) as store:
@@ -700,10 +804,45 @@ async def _load_pairs(
             raise
 
 
+async def purge_run_pairs(
+    unit_of_work: UnitOfWork, actor: str, parity_id: int, batch: int = PAIR_PURGE_BATCH
+) -> int:
+    """Delete the scratch pairs of one ENDED run in key batches, one transaction per batch
+    (``landing.purge_parity_pairs`` refuses a running run). Best effort: on an error the rest is
+    left to the daily maintenance sweep. Returns the pairs deleted."""
+    total = 0
+    after: str | None = None
+    try:
+        while True:
+            async with unit_of_work(actor) as store:
+                deleted, got, last = await ParityStore(store.conn).purge_pairs_batch(
+                    parity_id, after, batch
+                )
+            total += deleted
+            if got is None or last is None:
+                return total
+            after = last
+    except Exception as exc:
+        log.warning(
+            "parity_pairs_purge_deferred",
+            parity_id=parity_id,
+            rows_purged=total,
+            **error_fields(exc, error_code="parity_pairs_purge_failed"),
+        )
+        return total
+
+
 async def _execute(
-    job: JobRow, unit_of_work: UnitOfWork, actor: str, owner: str, slice_keys: int, key_batch: int
-) -> tuple[str, Counts | None]:
-    """Run (or resume) the comparison. Returns ('succeeded', counts) or ('cancelled' | 'lost', None)."""
+    job: JobRow,
+    unit_of_work: UnitOfWork,
+    actor: str,
+    owner: str,
+    slice_keys: int,
+    key_batch: int,
+    max_diffs: int,
+) -> tuple[str, Counts | None, ParityRunRow]:
+    """Run (or resume) the comparison. Returns ('succeeded', counts, run) or ('cancelled' | 'lost',
+    None, run)."""
     async with unit_of_work(actor) as store:
         ps = ParityStore(store.conn)
         run = await ps.get_run(job.job_id)
@@ -713,7 +852,7 @@ async def _execute(
             raise ParityFailure("the parity run is already closed")
         verdict = await _gate(store, ps, job, owner, run.parity_id)
         if verdict != "continue":
-            return verdict, None
+            return verdict, None, run
         key_map = None
         if run.key_map:
             try:
@@ -723,62 +862,65 @@ async def _execute(
         await ps.assert_sides_usable(run)
         await ps.begin_run(run.parity_id)
 
-    if key_map is None:
-        ranges = await _plan_family(
-            unit_of_work, actor, run.parity_id, 0, RIGHT_FAMILY,
-            lambda ps: [ps.left_source(run), ps.right_source(run)], slice_keys,
+    async def family(fam: tuple[int, int], sources: SourcesFn, do_slice: SliceFn) -> str:
+        return await _run_family(
+            unit_of_work, actor, job, owner, run.parity_id, fam, sources, do_slice,
+            slice_keys, max_diffs,
         )  # fmt: skip
 
-        async def identity(ps: ParityStore, no: int, lo: str | None, hi: str | None) -> None:
-            await ps.compare_slice(run, no, lo, hi)
+    if key_map is None:
 
-        outcome = await _run_slices(
-            unit_of_work, actor, job, owner, run.parity_id, ranges, identity
+        async def identity(
+            ps: ParityStore, no: int, lo: str | None, hi: str | None, room: int
+        ) -> None:
+            await ps.compare_slice(run, no, lo, hi, room)
+
+        outcome = await family(
+            (0, RIGHT_FAMILY), lambda ps: [ps.left_source(run), ps.right_source(run)], identity
         )
         if outcome != "continue":
-            return outcome, None
+            return outcome, None, run
     else:
         outcome = await _load_pairs(unit_of_work, actor, job, owner, run, key_map, key_batch)
         if outcome != "continue":
-            return outcome, None
+            return outcome, None, run
         async with unit_of_work(actor) as store:
             await ParityStore(store.conn).analyze_pairs()
 
-        async def left(ps: ParityStore, no: int, lo: str | None, hi: str | None) -> None:
-            await ps.compare_left_slice(run, no, lo, hi)
+        async def left(ps: ParityStore, no: int, lo: str | None, hi: str | None, room: int) -> None:
+            await ps.compare_left_slice(run, no, lo, hi, room)
 
-        async def right(ps: ParityStore, no: int, lo: str | None, hi: str | None) -> None:
-            await ps.compare_right_slice(run, no, lo, hi)
+        async def right(
+            ps: ParityStore, no: int, lo: str | None, hi: str | None, room: int
+        ) -> None:
+            await ps.compare_right_slice(run, no, lo, hi, room)
 
-        left_ranges = await _plan_family(
-            unit_of_work, actor, run.parity_id, 0, RIGHT_FAMILY,
-            lambda ps: [ps.pair_source(run)], slice_keys,
-        )  # fmt: skip
-        outcome = await _run_slices(
-            unit_of_work, actor, job, owner, run.parity_id, left_ranges, left
-        )
-        if outcome != "continue":
-            return outcome, None
-        right_ranges = await _plan_family(
-            unit_of_work, actor, run.parity_id, RIGHT_FAMILY, 2_000_000_000,
-            lambda ps: [ps.right_source(run)], slice_keys,
-        )  # fmt: skip
-        outcome = await _run_slices(
-            unit_of_work, actor, job, owner, run.parity_id, right_ranges, right
-        )
-        if outcome != "continue":
-            return outcome, None
+        async def unmapped(
+            ps: ParityStore, no: int, lo: str | None, hi: str | None, room: int
+        ) -> None:
+            await ps.compare_unmapped_slice(run, no, lo, hi, room)
+
+        # Left and right slices walk the same key space (the right key): each bound is the
+        # smaller of the mapped pairs' and the right side's.
+        both: SourcesFn = lambda ps: [ps.mapped_pair_source(run), ps.right_source(run)]  # noqa: E731
+        for fam, sources, do_slice in (
+            ((0, RIGHT_FAMILY), both, left),
+            ((RIGHT_FAMILY, UNMAPPED_FAMILY), both, right),
+            ((UNMAPPED_FAMILY, FAMILY_END), lambda ps: [ps.unmapped_pair_source(run)], unmapped),
+        ):
+            outcome = await family(fam, sources, do_slice)
+            if outcome != "continue":
+                return outcome, None, run
 
     async with unit_of_work(actor) as store:  # finish: totals are the sums over the slices
         ps = ParityStore(store.conn)
         verdict = await _gate(store, ps, job, owner, run.parity_id)
         if verdict != "continue":
-            return verdict, None
+            return verdict, None, run
         counts = await ps.totals(run.parity_id)
-        await ps.clear_pairs(run.parity_id)
         await ps.finish_run(run.parity_id, status="completed", counts=counts)
         await store.end_job(job.job_id, owner, "succeeded", None)
-    return "succeeded", counts
+    return "succeeded", counts, run
 
 
 async def run_parity(
@@ -787,42 +929,63 @@ async def run_parity(
     *,
     slice_keys: int = SLICE_KEYS,
     key_batch: int = KEY_BATCH,
+    max_diffs: int | None = None,
 ) -> RunResult:
     """Execute (or resume) a parity job in SQL and store the summary and the diffs.
 
-    A parity failure is a configuration problem (missing key map, no projection, purged or unfinished
-    shadow, a map that is not one-to-one), not a flaky source, so it is not retried: the run and the
-    job are closed as failed with a value-free reason. A crash (process death) leaves the job's lease
-    to expire; the reclaimed job resumes from the committed slices / loaded pairs.
+    A deliberate refusal (missing key map, no projection, purged or unfinished shadow, a map that is
+    not one-to-one, more diffs than ``max_diffs`` = ``CEM_INGEST_PARITY_MAX_DIFFS``) is a
+    configuration problem, not a flaky source, so it is not retried: the run and the job are closed
+    as failed with a value-free reason. Any other error (connection lost, deadlock, timeout) closes
+    nothing and returns ``retryable=True``: the worker backs off and requeues the job, which resumes
+    from the committed slices / loaded pairs. A crash (process death) leaves the job's lease to
+    expire; the reclaimed job resumes the same way. The scratch pairs of a run that ended here are
+    deleted right after it, in key batches.
     """
     actor = f"parity:{job.job_id}"
     blog = log.bind(job_id=job.job_id, kind="parity", attempt=job.attempts + 1)
     owner = job.lease_owner or ""
+    cap = max_diffs if max_diffs is not None else get_settings().ingest_parity_max_diffs
     started = time.monotonic()
     blog.info("parity_started")
     try:
-        outcome, counts = await _execute(job, unit_of_work, actor, owner, slice_keys, key_batch)
+        outcome, counts, run = await _execute(
+            job, unit_of_work, actor, owner, slice_keys, key_batch, cap
+        )
     except Exception as exc:
         error = describe_failure(exc)
+        deliberate = isinstance(exc, _DELIBERATE)
         code = "parity_failure" if isinstance(exc, ParityFailure) else None
         blog.error(
             "parity_failed",
             duration_ms=round((time.monotonic() - started) * 1000),
+            retryable=not deliberate,
             exc_info=exc,
             **error_fields(exc, error_code=code),
         )
+        if not deliberate:  # transient: close nothing; the worker retries and the run resumes
+            return RunResult(None, "failed", 0, 0, 0, None, error, retryable=True)
         async with unit_of_work(actor) as store:
             ps = ParityStore(store.conn)
-            run = await ps.get_run(job.job_id)
+            failed_run = await ps.get_run(job.job_id)
             verdict, _ = await ps.job_gate(job.job_id, owner)
             if verdict == "lost":
                 return _stopped("lost")  # no longer ours: write nothing
-            if run is not None:
-                await ps.finish_run(run.parity_id, status="failed", error=error)
+            if failed_run is not None:
+                kept = (
+                    await ps.totals(failed_run.parity_id)
+                    if isinstance(exc, ParityDiffCapError)
+                    else None
+                )
+                await ps.finish_run(failed_run.parity_id, status="failed", counts=kept, error=error)
             # JobStore.fail, not end_job: the run failed, so it costs an attempt (like every failed
             # run), and a pending pause / cancel request is logged as 'dropped'.
             await JobStore(store.conn).fail(job.job_id, owner, error)
+        if failed_run is not None and failed_run.key_map:
+            await purge_run_pairs(unit_of_work, actor, failed_run.parity_id)
         return RunResult(None, "failed", 0, 0, 0, None, error, retryable=False)
+    if outcome != "lost" and run.key_map:
+        await purge_run_pairs(unit_of_work, actor, run.parity_id)
     if counts is None:
         blog.info(
             "parity_stopped",

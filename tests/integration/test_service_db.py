@@ -15,6 +15,7 @@ from cem.db.transaction import transaction
 from cem.ingestion import registry
 from cem.ingestion.errors import (
     ConflictingActiveJobError,
+    FeedDisabledError,
     FeedNotRegisteredError,
     InvalidJobRequestError,
     JobNotFoundError,
@@ -419,3 +420,113 @@ async def test_request_caps_and_length_bounds(engine: AsyncEngine) -> None:
         assert long_name not in str(info.value) and len(str(info.value)) < 200
     with pytest.raises(InvalidJobRequestError, match="entity is longer"):
         await start_job(engine, "jane", kind="manual", source_system=feed.code, entity=long_name)
+
+
+# ---- cold review round 1: U1, U5, B2, U3 ------------------------------------------------------
+
+
+async def _job_max_attempts(engine: AsyncEngine, job_id: int) -> int:
+    async with transaction(engine, "test") as conn:
+        return int(
+            (
+                await conn.execute(
+                    text("SELECT max_attempts FROM landing.ingest_job WHERE job_id = :j"),
+                    {"j": job_id},
+                )
+            ).scalar_one()
+        )
+
+
+async def test_a_switched_off_or_retired_feed_refuses_a_job_but_a_timed_pause_does_not(
+    engine: AsyncEngine,
+) -> None:
+    """U1: no worker claims a job of a switched-off or retired feed, so it is refused up front
+    (409 feed_disabled) instead of sitting queued forever. A timed pause only delays the job."""
+    feed = await register_feed(engine)
+    _loader_for(feed)
+    await pause_feed(engine, "jane", feed.code, feed.entity, None)  # switched off
+    with pytest.raises(FeedDisabledError, match="switched off"):
+        await start_job(engine, "jane", kind="manual", source_system=feed.code, entity=feed.entity)
+    shadow = await _shadow_job(engine, feed)
+    with pytest.raises(FeedDisabledError):
+        await start_job(
+            engine, "jane", kind="parity", source_system=feed.code, entity=feed.entity,
+            parity=_parity(feed, shadow),
+        )  # fmt: skip
+    await resume_feed(engine, "jane", feed.code, feed.entity)
+    await pause_feed(engine, "jane", feed.code, feed.entity, datetime.now(UTC) + timedelta(hours=1))
+    started = await start_job(
+        engine, "jane", kind="manual", source_system=feed.code, entity=feed.entity
+    )
+    assert started.created and started.status == "queued"
+    retired = await register_feed(engine)
+    _loader_for(retired)
+    async with transaction(engine, "test") as conn:
+        await conn.execute(
+            text(
+                "UPDATE landing.feed SET retired_at = now() "
+                "WHERE source_system_id = :s AND entity = :e"
+            ),
+            {"s": retired.source_system_id, "e": retired.entity},
+        )
+    with pytest.raises(FeedDisabledError, match="retired"):
+        await start_job(
+            engine, "jane", kind="manual", source_system=retired.code, entity=retired.entity
+        )
+
+
+async def test_max_attempts_defaults_to_the_setting(
+    engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """U5: a job started without max_attempts (the API route passes none) takes
+    CEM_INGEST_MAX_ATTEMPTS, not a hard-coded 5."""
+    from cem.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "ingest_max_attempts", 9)
+    feed = await register_feed(engine)
+    _loader_for(feed)
+    started = await start_job(
+        engine, "jane", kind="manual", source_system=feed.code, entity=feed.entity
+    )
+    assert await _job_max_attempts(engine, started.job_id) == 9
+    other = await register_feed(engine)
+    _loader_for(other)
+    explicit = await start_job(
+        engine, "jane", kind="manual", source_system=other.code, entity=other.entity,
+        max_attempts=2,
+    )  # fmt: skip
+    assert await _job_max_attempts(engine, explicit.job_id) == 2
+
+
+async def test_a_parity_side_must_be_a_registered_feed(engine: AsyncEngine) -> None:
+    """B2: a right side of a known source system but an unregistered entity is a 404
+    feed_not_registered, not the parity_run FK's IntegrityError (500)."""
+    feed = await register_feed(engine)
+    with pytest.raises(FeedNotRegisteredError, match="no_such_entity"):
+        await start_job(
+            engine, "jane", kind="parity", source_system=feed.code, entity=feed.entity,
+            parity=ParitySpec(SideSpec(feed.code, feed.entity), SideSpec(feed.code, "no_such_entity")),
+        )  # fmt: skip
+    assert await _parity_runs(engine, feed) == 0
+
+
+async def test_parity_left_must_be_the_jobs_feed(engine: AsyncEngine) -> None:
+    """U3: the job is queued in the lane of its top-level feed, so the left side must be that feed
+    (current state) or a shadow job of it; anything else is 422."""
+    a = await register_feed(engine)
+    b = await register_feed(engine)
+    c = await register_feed(engine)
+    shadow_b = await _shadow_job(engine, b)
+    for left in (SideSpec(b.code, b.entity), SideSpec(shadow_job_id=shadow_b)):
+        with pytest.raises(InvalidJobRequestError, match=r"parity\.left"):
+            await start_job(
+                engine, "jane", kind="parity", source_system=a.code, entity=a.entity,
+                parity=ParitySpec(left, SideSpec(c.code, c.entity)),
+            )  # fmt: skip
+    assert await _parity_runs(engine, a) == 0
+    shadow_a = await _shadow_job(engine, a)
+    ok = await start_job(
+        engine, "jane", kind="parity", source_system=a.code, entity=a.entity,
+        parity=ParitySpec(SideSpec(shadow_job_id=shadow_a), SideSpec(c.code, c.entity)),
+    )  # fmt: skip
+    assert ok.created and await _parity_runs(engine, a) == 1

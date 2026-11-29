@@ -1,7 +1,9 @@
 """``cem`` command line: serve the API, run loaders and the job queue, apply migrations.
 
 Exit codes: 0 ok; 1 a run failed (or a confirmation was declined); 2 bad input or configuration;
-3 the database is unavailable; 4 transient, try again (``job_busy``: a worker holds the job's row,
+3 the database is unavailable (cannot connect, timed out; ``database_unavailable``: retry later);
+a database error that is not an availability problem (a failing migration, a missing table, a
+refused statement) exits 1 as ``database_error``; 4 transient, try again (``job_busy``: a worker holds the job's row,
 see ``cem ingest pause``).
 """
 
@@ -30,6 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from cem import __version__
 from cem.audit_actor import person_problem
 from cem.config import Settings, get_settings_or_exit
+from cem.db.errors import is_db_unavailable
 from cem.ingestion.errors import IngestError, JobBusyError
 from cem.ingestion.jobs import ControlAction
 from cem.logging import configure_logging, error_fields
@@ -215,6 +218,24 @@ def _db_unavailable(exc: BaseException, daemon: str | None = None) -> typer.Exit
     return typer.Exit(EXIT_DB_UNAVAILABLE)
 
 
+def _db_error(exc: BaseException, daemon: str | None = None) -> typer.Exit:
+    """Exit 1 for a database error that is not an availability problem (retrying will not help)."""
+    typer.echo(f"error: database_error: {type(exc).__name__}", err=True)
+    fields = error_fields(exc, error_code="database_error")
+    if daemon:
+        log.critical(f"{daemon}_crashed", **fields, exc_info=exc)
+    else:
+        log.error("database_error", **fields, exc_info=exc)
+    return typer.Exit(EXIT_FAILED)
+
+
+def _db_failure(exc: BaseException, daemon: str | None = None) -> typer.Exit:
+    """The same classification as the API: unreachable or timed out -> exit 3, else exit 1."""
+    if isinstance(exc, OSError) or is_db_unavailable(exc):
+        return _db_unavailable(exc, daemon)
+    return _db_error(exc, daemon)
+
+
 def _with_engine[T](
     settings: Settings, fn: Callable[[AsyncEngine], Awaitable[T]], *, daemon: str | None = None
 ) -> T:
@@ -249,7 +270,7 @@ def _with_engine[T](
         raise
     except (SQLAlchemyError, OSError) as exc:
         # Class name only: the message can carry the connection URL or SQL parameters.
-        raise _db_unavailable(exc, daemon) from exc
+        raise _db_failure(exc, daemon) from exc
     except Exception as exc:
         if daemon is None:
             raise
@@ -662,14 +683,18 @@ def ingest_controls(
 
 @ingest_app.command("purge-seen")
 def ingest_purge_seen(actor: ActorOpt = None) -> None:
-    """Purge the scratch keys of finished full_compare runs (a paused job keeps them)."""
-    from cem.ingestion.scheduler import purge_full_compare_seen
+    """Purge the scratch keys of finished full_compare runs (a paused job keeps them) and the
+    scratch key pairs of ended parity runs (a running run keeps them)."""
+    from cem.ingestion.scheduler import PURGE_BATCH, purge_full_compare_seen, purge_parity_pairs
 
     settings = _setup()
 
     async def _go(engine: AsyncEngine) -> None:
-        n = await purge_full_compare_seen(engine, settings.shadow_purge_batch, _actor(actor))
+        who = _actor(actor)
+        n = await purge_full_compare_seen(engine, PURGE_BATCH, who)
         typer.echo(f"purged {n} full_compare seen keys")
+        pairs = await purge_parity_pairs(engine, PURGE_BATCH, who)
+        typer.echo(f"purged {pairs} parity scratch pairs")
 
     _with_engine(settings, _go)
 
@@ -681,19 +706,16 @@ def ingest_purge_shadow(
     ),
     actor: ActorOpt = None,
 ) -> None:
-    """Purge shadow hashes older than the retention (job history is kept forever)."""
+    """Drop the shadow hashes of shadow jobs finished more than the retention ago: detach and drop
+    each job's partition (job history is kept forever). Safe to re-run; it resumes an interrupted
+    purge."""
     from cem.ingestion.scheduler import purge_shadow
 
     settings = _setup()
 
     async def _go(engine: AsyncEngine) -> None:
-        n = await purge_shadow(
-            engine,
-            days or settings.shadow_retention_days,
-            settings.shadow_purge_batch,
-            _actor(actor),
-        )
-        typer.echo(f"purged {n} shadow rows")
+        n = await purge_shadow(engine, days or settings.shadow_retention_days, _actor(actor))
+        typer.echo(f"purged about {n} shadow rows")
 
     _with_engine(settings, _go)
 
@@ -753,11 +775,17 @@ def db_upgrade(revision: str = typer.Argument("head", help="Target revision.")) 
     """Apply migrations (alembic upgrade)."""
     from alembic import command
     from alembic.config import Config
+    from alembic.util import CommandError
 
     settings = get_settings_or_exit()  # a bad configuration exits 2 here, before alembic reads it
     _configure(settings, SERVICE_CLI)
     cfg = Config(str(_alembic_ini()))
     try:
         command.upgrade(cfg, revision)
+    except CommandError as exc:
+        # Alembic's own refusal (unknown revision, multiple heads, ...): its message names
+        # revisions, never the connection URL or a value.
+        typer.echo(f"error: migration_error: {exc}", err=True)
+        raise typer.Exit(EXIT_BAD_INPUT) from exc
     except (SQLAlchemyError, OSError) as exc:
-        raise _db_unavailable(exc) from exc
+        raise _db_failure(exc) from exc

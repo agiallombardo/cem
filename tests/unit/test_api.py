@@ -210,6 +210,21 @@ def test_empty_api_keys_refuse_everything() -> None:
         assert c.get(LOOKUP, params={"key": "x"}, headers=auth()).status_code == 401
 
 
+def test_empty_api_keys_log_a_startup_warning(log_capture: Callable[..., LogCapture]) -> None:
+    from cem.config import Settings
+    from cem.main import create_app
+
+    cap = log_capture("INFO")
+    create_app(Settings(_env_file=None, api_keys=""), configure_logs=False)  # type: ignore[call-arg]
+    assert [e["message"] for e in cap.events] == ["no_api_keys_configured"]
+    cap = log_capture("INFO")
+    create_app(  # a configured key: no warning
+        Settings(_env_file=None, api_keys=f"a:read:{'z' * 20}"),
+        configure_logs=False,  # type: ignore[call-arg]
+    )
+    assert cap.events == []
+
+
 # ---- error shape ------------------------------------------------------------------------------
 
 

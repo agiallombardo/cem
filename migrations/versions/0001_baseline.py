@@ -1,7 +1,7 @@
 """Baseline: the whole hub schema, from migrations/sql/0001_baseline.sql.
 
 The file is the reviewed hub schema (design doc docs/superpowers/specs/2026-11-27-cem-schema-design.md,
-revision 6), copied from docs/superpowers/specs/2026-11-27-cem-schema-draft.sql on 2026-11-28. The
+revision 7), copied from docs/superpowers/specs/2026-11-27-cem-schema-draft.sql on 2026-11-28. The
 draft has moved on since (cut-over windows); per the owner (2026-11-28) those changes ship as a later
 migration once approved, never by editing this file. It is executed as raw SQL through the DBAPI connection (psycopg runs a parameterless multi-statement
 string with the simple query protocol, so the $$ function bodies and '%' in messages are safe).

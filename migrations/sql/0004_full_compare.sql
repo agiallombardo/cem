@@ -14,12 +14,17 @@
 -- is marked and stops counting).
 --
 -- Seen keys are UNLOGGED scratch (tens of millions of keys per run; no WAL). A crash or failover
--- empties them. landing.full_compare_state is LOGGED and holds the exact number of keys recorded, so
--- the runner detects the loss (count mismatch) and restarts the run from its first page instead of
+-- empties them whole. The pass writes a sentinel seen key '' in its first page's transaction (a
+-- restart deletes it first); landing.full_compare_state is LOGGED and holds the number of keys
+-- recorded. seen_count > 0 with no sentinel row left means the seen set was lost, so the runner (and
+-- every sweep slice, see landing.full_compare_sweep) restarts the run from its first page instead of
 -- sweeping with an incomplete seen set, which would mark live records deleted.
 --
 -- New tables only; no existing object is altered. Locks: FKs to landing.ingest_job take SHARE ROW
--- EXCLUSIVE for an instant. No BEGIN/COMMIT: the Alembic runner owns the transaction.
+-- EXCLUSIVE on it, held until this migration's transaction commits (one transaction per migration,
+-- migrations/env.py); the file creates empty objects only, so that is brief. Every plpgsql function
+-- pins SET search_path = pg_catalog, pg_temp; landing.empty_payload_hash is the one documented
+-- exception (see there). No BEGIN/COMMIT: the Alembic runner owns the transaction.
 
 SET LOCAL lock_timeout = '5s';
 
@@ -53,8 +58,11 @@ CREATE UNLOGGED TABLE landing.full_compare_seen (
 -- The deleted version's payload: an empty object. Its hash equals the Python side's
 -- payload_hash({}) (sha256 of the canonical JSON '{}'), so a source that later reports the record as
 -- deleted with an empty payload is recognised as unchanged, and a record that comes back differs.
+-- Deliberately NOT pinned: a SET clause stops inlining, and inlined this IMMUTABLE constant folds
+-- into the sweep's UPDATE / INSERT once instead of being called per row. It references only
+-- schema-qualified pg_catalog functions, so the caller's search_path cannot redirect it.
 CREATE FUNCTION landing.empty_payload_hash() RETURNS bytea
-LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT sha256(convert_to('{}', 'UTF8')) $$;
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT pg_catalog.sha256(pg_catalog.convert_to('{}', 'UTF8')) $$;
 
 -- ---- sweep start: how much would be marked -----------------------------------------------------
 -- live: current keys of the feed not deleted and last received before the run began.
@@ -63,7 +71,7 @@ LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT sha256(convert_to('{}', 'UTF8'
 CREATE FUNCTION landing.full_compare_candidates(p_job_id bigint, p_source_system_id smallint,
                                                 p_entity text, p_started_before timestamptz)
 RETURNS TABLE (live bigint, missing bigint)
-LANGUAGE sql STABLE AS $$
+LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
   SELECT count(*),
          count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM landing.full_compare_seen s
                                             WHERE s.job_id = p_job_id AND s.source_key = c.source_key))
@@ -93,7 +101,7 @@ CREATE FUNCTION landing.full_compare_sweep(p_job_id bigint, p_source_system_id s
                                            p_max_delete_ratio numeric DEFAULT 0.2,  -- = setting default
                                            p_always_allow bigint DEFAULT 0)
 RETURNS TABLE (marked bigint, scanned bigint, last_key text)
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
   v_last    text;
   v_scanned bigint;
@@ -177,13 +185,13 @@ END $$;
 -- Seen keys are needed only until the sweep ends. Deletes up to p_batch seen keys of one job whose
 -- state is 'done' or whose job is finished (succeeded, failed, cancelled), in key order after
 -- p_after_key, and returns (deleted, job_id, last_key) — the same calling contract as
--- landing.purge_shadow_records: pass job_id and last_key back while last_key is not NULL; stop when
+-- landing.purge_parity_pairs: pass job_id and last_key back while last_key is not NULL; stop when
 -- job_id is NULL. A job still queued, running or paused keeps its keys (it may resume).
 CREATE FUNCTION landing.purge_full_compare_seen(p_batch integer DEFAULT 50000,
                                                 p_job_id bigint DEFAULT NULL,
                                                 p_after_key text DEFAULT NULL)
 RETURNS TABLE (deleted bigint, job_id bigint, last_key text)
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
   v_job   bigint;
   v_hi    text;

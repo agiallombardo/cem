@@ -76,6 +76,22 @@ def test_backfill_requires_an_ordered_aware_window() -> None:
         validate_request("backfill", None, datetime(2026, 1, 1), datetime(2026, 1, 2), None)
 
 
+def test_backfill_window_is_bounded_so_chunking_cannot_overflow() -> None:
+    now = datetime(2026, 11, 29, tzinfo=UTC)
+    ok_to = now + timedelta(days=366)
+    validate_request("backfill", None, now, ok_to, None, now=now)
+    with pytest.raises(InvalidJobRequestError, match="366 days ahead"):
+        validate_request("backfill", None, now, ok_to + timedelta(seconds=1), None, now=now)
+    with pytest.raises(InvalidJobRequestError, match="1970"):
+        validate_request(
+            "backfill", None, datetime(1969, 12, 31, tzinfo=UTC), datetime(1970, 1, 2, tzinfo=UTC),
+            None, now=now,
+        )  # fmt: skip
+    far = datetime(9999, 12, 30, tzinfo=UTC)  # chunking near datetime.max would overflow
+    with pytest.raises(InvalidJobRequestError):
+        validate_request("backfill", None, far - timedelta(days=1), far, None)
+
+
 def test_window_and_start_watermark_only_where_allowed() -> None:
     with pytest.raises(InvalidJobRequestError):
         validate_request("manual", None, T0, T0 + timedelta(days=1), None)

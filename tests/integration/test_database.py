@@ -140,3 +140,105 @@ async def test_views_and_lookup_are_queryable(engine: AsyncEngine) -> None:
             conn, status=None, kind=None, source_system=None, entity=None, limit=10
         )
         assert isinstance(listed.items, list)
+
+
+# ---- search paths (cold review round 1, R1; the check of tests/schema/round5_paths.sql S1) -----
+
+# Baseline (0001, deployed, never edited) plpgsql functions that do not pin their search path yet.
+# Main's schema draft revision 8 pins them; they ship with migration 0007 (cut-over windows and the
+# search-path pins), which is not part of this branch. Remove each name here when 0007 lands.
+_BASELINE_UNPINNED_UNTIL_0007 = frozenset(
+    {
+        # plpgsql
+        "core.analyze_partitioned_parents", "core.audit_row", "core.customer_hierarchy_guard",
+        "core.cutover_window", "core.ensure_year_partitions", "core.identity_allocation_share_check",
+        "core.identity_link_history_guard", "core.merge_customer", "core.merge_guard",
+        "core.queue_rebuild", "core.refuse_truncate", "core.reject_cycle",
+        "core.require_utc_session", "core.set_updated_at", "core.ticket_propagate_chain",
+        "core.ticket_set_chain", "core.touch_updated_at", "fin.cost_entry_guard",
+        # sql (not inlined ones: revision 8 pins them)
+        "core.ticket_chain_head", "core.ticket_chain_start", "core.ticket_effective_parent",
+    }
+)  # fmt: skip
+# SQL functions that stay unpinned on purpose: a SET clause stops inlining. Each qualifies the
+# objects it uses. The core ones are the baseline's (round5_paths.sql); the landing one is 0004's.
+_INLINED_SQL_FUNCTIONS = frozenset(
+    {
+        "core.utc_today", "core.sf_id18", "core.deal_quantity", "core.sold_line_offering_as_of",
+        "core.sold_quantity_as_of", "core.lookup_by_any_id", "landing.empty_payload_hash",
+    }
+)  # fmt: skip
+_UNPINNED = text(
+    "SELECT n.nspname || '.' || p.proname FROM pg_proc p "
+    "JOIN pg_namespace n ON n.oid = p.pronamespace JOIN pg_language l ON l.oid = p.prolang "
+    "WHERE n.nspname IN ('core', 'fin', 'landing', 'summary') AND l.lanname = :lang "
+    "AND p.prokind = 'f' "
+    "AND NOT (COALESCE(p.proconfig, ARRAY[]::text[]) @> ARRAY['search_path=pg_catalog, pg_temp']) "
+    "ORDER BY 1"
+)
+
+
+async def test_every_function_pins_its_search_path_except_known_exceptions(
+    engine: AsyncEngine,
+) -> None:
+    """Every plpgsql function of core, fin, landing and summary carries SET search_path =
+    pg_catalog, pg_temp (so a caller's search_path cannot redirect it to a planted object). The
+    only exceptions are listed above: baseline functions fixed by 0007, and inlined SQL functions."""
+    async with transaction(engine, "test") as conn:
+        plpgsql = {r[0] for r in (await conn.execute(_UNPINNED, {"lang": "plpgsql"})).all()}
+        sql = {r[0] for r in (await conn.execute(_UNPINNED, {"lang": "sql"})).all()}
+        inlined_with_set = (
+            await conn.execute(
+                text(
+                    "SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
+                    "WHERE n.nspname || '.' || p.proname = ANY(:names) AND p.proconfig IS NOT NULL"
+                ),
+                {"names": sorted(_INLINED_SQL_FUNCTIONS)},
+            )
+        ).scalar_one()
+    assert plpgsql - _BASELINE_UNPINNED_UNTIL_0007 == set()
+    assert not any(name.startswith("landing.") for name in plpgsql)  # every ingest function pinned
+    assert sql - _INLINED_SQL_FUNCTIONS - _BASELINE_UNPINNED_UNTIL_0007 == set()
+    assert inlined_with_set == 0  # an inlined function with a SET clause would no longer inline
+
+
+async def test_not_valid_checks_were_validated_after_their_migration_committed(
+    engine: AsyncEngine,
+) -> None:
+    """R2: 0003 and 0005 add their CHECK NOT VALID and VALIDATE it in an autocommit step after the
+    migration's own transaction committed; the end state is a validated constraint."""
+    async with transaction(engine, "test") as conn:
+        rows = dict(
+            (
+                await conn.execute(
+                    text(
+                        "SELECT conname, convalidated FROM pg_constraint WHERE conname IN "
+                        "('load_batch_status_check', 'ingest_job_shadow_purge_started_at_check')"
+                    )
+                )
+            ).all()
+        )
+    assert rows == {
+        "load_batch_status_check": True,
+        "ingest_job_shadow_purge_started_at_check": True,
+    }
+
+
+@pytest.mark.parametrize(
+    ("where", "index"),
+    [
+        ("", "ingest_job_created_idx"),
+        ("WHERE kind = 'manual' ", "ingest_job_kind_idx"),
+        ("WHERE source_system_id = 1 ", "ingest_job_source_idx"),
+    ],
+)
+async def test_the_job_list_without_a_status_filter_reads_an_ordered_index(
+    engine: AsyncEngine, where: str, index: str
+) -> None:
+    """P6: the API job list (newest first) with no filter, kind only or source system only walks an
+    index in its ORDER BY, with no sort of the whole (kept forever) table."""
+    sql = f"EXPLAIN SELECT job_id FROM landing.ingest_job {where}ORDER BY created_at DESC, job_id DESC LIMIT 51"  # noqa: S608 - fixed test strings
+    async with transaction(engine, "test") as conn:
+        await conn.execute(text("SET LOCAL enable_seqscan = off"))
+        plan = "\n".join(str(r[0]) for r in (await conn.execute(text(sql))).all())
+    assert index in plan and "Sort" not in plan, plan

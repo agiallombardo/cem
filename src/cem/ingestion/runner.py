@@ -15,8 +15,12 @@
    possibly older version (see ``LandingStore.write_records``).
 4. Bad rows (naive timestamp, NUL in a key, unsupported type, no partition, constraint) go to
    ``landing.rejected_row``. A chunk is written in one SAVEPOINT; on a row error it is split in
-   halves recursively (a savepoint per half) until single bad rows are found. If EVERY row of a chunk
-   fails with the same SQLSTATE the error is systemic (a missing partition): the batch fails instead.
+   halves recursively (a savepoint per half) until single bad rows are found. Errors are classified
+   by SQLSTATE: class 22 (data exceptions: a NUL or lone-surrogate escape in a payload string, an
+   out-of-range value) is always the row's own, even when every row of a small chunk has it; a
+   missing partition (23514 without a constraint name) is systemic even for one row; and if EVERY row
+   of a chunk (of at least two) fails with the same other SQLSTATE that is systemic too. A systemic
+   error fails the run NON-retryably (the same write would fail again), before any bisecting.
 5. Each page's landing writes and its ``ingest_checkpoint`` commit in ONE transaction, so a crash
    resumes at the last committed page; the hash comparison is the safety net against duplicates.
    Done marker: a delta checkpoint with ``pages_done > 0`` and no ``page_token`` means the last page
@@ -39,7 +43,10 @@
    close, the cursor and the job end when the lease is gone. Any exit, including cancellation and
    KeyboardInterrupt, closes the open batch 'failed' in a fresh transaction before it propagates.
 9. A source that loops (the same ``next_page_token`` it was called with) or pages past
-   ``settings.ingest_max_pages_per_run`` fails the run non-retryably.
+   ``settings.ingest_max_pages_per_run`` fails the run non-retryably. The page count is per
+   backfill CHUNK (it restarts when the next window begins) and per full_compare PASS (it restarts
+   with a restarted pass), so an 800-day backfill is not capped by its total; a full_compare over
+   more than ``ingest_max_pages_per_run * page size`` keys needs the cap raised.
 10. ``full_compare`` (scheduled/manual jobs only; a backfill job of such a loader is a plain backfill):
     every key the source returns, including deleted and rejected ones, is written to
     ``landing.full_compare_seen`` in the page's transaction (``seen_count`` in the state row counts
@@ -89,6 +96,8 @@ from cem.ingestion.store import (
     Reject,
     UnitOfWork,
     WriteRow,
+    is_systemic_write_error,
+    is_utf8_encodable,
     sql_unit_of_work,
     sqlstate_of,
 )
@@ -233,6 +242,8 @@ def prepare_row(record: SourceRecord, projection: Projection | None = None) -> W
         raise ValueError(f"source_key is longer than {MAX_SOURCE_KEY_LENGTH} characters")
     if "\x00" in record.source_key:
         raise ValueError("source_key contains a NUL character")
+    if not is_utf8_encodable(record.source_key):
+        raise ValueError("source_key is not valid UTF-8 text (a lone surrogate)")
     if not isinstance(record.payload, dict):
         raise TypeError("payload is not a dict")
     updated = record.source_updated_at
@@ -293,13 +304,24 @@ async def _write_bisect(
     store: LandingStore, rows: Sequence[WriteRow], writer: Writer
 ) -> tuple[int, list[Reject]]:
     """Write ``rows`` in one SAVEPOINT; on a row error split in halves and recurse (a savepoint per
-    half), so k bad rows cost O(k log n) savepoints, not n. A single failing row is rejected."""
+    half), so k bad rows cost O(k log n) savepoints, not n. A single failing row is rejected.
+
+    The first attempt (the whole chunk) is also the probe for a systemic refusal: a missing
+    partition aborts the run at once, before any bisecting. A ``UnicodeEncodeError`` raised by the
+    driver while dumping a value (a lone surrogate) is the row's own error like a ``DataError``."""
     if not rows:
         return 0, []
     try:
         async with store.savepoint():
             return await writer(rows), []
-    except ROW_ERRORS as exc:
+    except (*ROW_ERRORS, UnicodeEncodeError) as exc:
+        if is_systemic_write_error(exc):
+            raise RunAbortedError(
+                f"the database refused the write for a reason that is not the row's "
+                f"(systemic): {describe_error(exc)}",
+                retryable=False,
+                code="systemic_write_error",
+            ) from exc
         if len(rows) == 1:
             row = rows[0]
             return 0, [Reject(_key_of(row.record), describe_error(exc), _reject_payload(row.record), sqlstate_of(exc))]  # fmt: skip
@@ -334,10 +356,13 @@ async def _process_chunk(
     changed, row_rejects = await _write_bisect(store, valid, writer)
     if len(valid) >= 2 and len(row_rejects) == len(valid):
         states = {r.sqlstate for r in row_rejects}
-        if len(states) == 1 and None not in states:
+        # Class 22 is always the row's own value (a payload full of NULs is a bad payload, not a
+        # broken database); any other SQLSTATE shared by every row points at the write itself.
+        if len(states) == 1 and None not in states and not str(next(iter(states))).startswith("22"):
             raise RunAbortedError(
                 f"every one of {len(valid)} rows in a chunk failed with SQLSTATE {states.pop()} "
                 f"(systemic, not bad rows): {row_rejects[0].reason}",
+                retryable=False,
                 code="systemic_write_error",
             )
     rejects.extend(row_rejects)
@@ -432,15 +457,21 @@ class _Counts:
 
 
 async def _close_failed(
-    uow: UnitOfWork, actor: str, batch_id: int | None, counts: _Counts, error: str
+    uow: UnitOfWork,
+    actor: str,
+    batch_id: int | None,
+    counts: _Counts,
+    error: str,
+    status: str = "failed",
 ) -> None:
-    """Close our own still-running batch as failed, in a fresh transaction (guarded update)."""
+    """Close our own still-running batch (``failed``; ``stopped`` for a shutdown or cancel, which
+    is not a failure of the feed) in a fresh transaction (guarded update)."""
     if batch_id is None:
         return
     async with uow(actor) as store:
         await store.finish_batch(
             batch_id,
-            status="failed",
+            status=status,
             received=counts.b_received,
             changed=counts.b_changed,
             rejected=counts.b_rejected,
@@ -460,6 +491,7 @@ def _seen_keys(page: Page) -> list[str]:
         and k.strip()  # an empty key is never stored (and is the pass's sentinel)
         and len(k) <= MAX_SOURCE_KEY_LENGTH  # too long for the seen table's key; never lands either
         and "\x00" not in k
+        and is_utf8_encodable(k)  # a lone surrogate cannot be sent to the database
     ]
 
 
@@ -641,6 +673,7 @@ async def run_job(
     lost = RunResult(None, "lost", 0, 0, 0, None, None, False)
 
     needs_restart = False
+    restarted_in_run = False  # a pass restart happened in this run (the run-start one counts)
     async with uow(actor) as store:
         feed = await store.find_feed(loader.source_system, loader.entity)
         if feed is None:
@@ -703,6 +736,7 @@ async def run_job(
         )
         if restarted == "restart":
             cp, done, fc_phase = Checkpoint(), False, "paging"
+            restarted_in_run = True  # a second restart in this run is refused (_fc_tail)
             async with uow(actor) as store:
                 verdict = await _verdict(store, job.job_id, owner)
                 if verdict == "continue":
@@ -714,6 +748,12 @@ async def run_job(
             blog.warning("load_lost", outcome="cancelled", reason="lease_lost", load_batch_id=None,
                          duration_ms=took(), attempt=attempt)  # fmt: skip
             return lost
+    if kind == "shadow" and job is not None and verdict == "continue" and not done:
+        # The job's shadow_record partition, in its own short transaction before the first page (DDL
+        # stays out of the page transactions). Idempotent: a resumed run finds it. A lock timeout
+        # here is transient, so it is left to the usual retry of a failed run.
+        async with uow(actor) as store:
+            await store.ensure_shadow_partition(job.job_id)
     # The 'running' batch row is committed here, before any data moves.
     blog = blog.bind(load_batch_id=batch_id)
     blog.info("load_started", lands_in=feed.lands_in, resumed=cp.pages_done > 0, attempt=attempt)
@@ -728,7 +768,6 @@ async def run_job(
     counts = _Counts()
     pages_run = 0
     tail_done = not fc or fc_phase == "done"  # the full_compare sweep has nothing left to do
-    restarted_in_run = False
     try:
         while verdict == "continue" and not (done and tail_done):
             if done:
@@ -781,8 +820,8 @@ async def run_job(
                 w_from, w_to = window
             if pages_run >= max_pages:
                 raise RunAbortedError(
-                    f"run stopped after {pages_run} pages (ingest_max_pages_per_run); "
-                    "the source may be looping",
+                    f"run stopped after {pages_run} pages in one backfill chunk or full_compare "
+                    "pass (ingest_max_pages_per_run); the source may be looping",
                     retryable=False,
                     code="page_cap",
                 )
@@ -867,6 +906,8 @@ async def run_job(
                 "rows_rejected": page_rejected, "last_page": last_page,
             }  # fmt: skip
             blog.debug("page_committed", **fields)
+            if more_chunks:
+                pages_run = 0  # the page cap is per chunk: the next window starts counting again
             if end_of_work or cp.pages_done % PROGRESS_EVERY_PAGES == 0:
                 blog.info(
                     "load_progress", pages=cp.pages_done, rows_received=counts.received,
@@ -964,9 +1005,10 @@ async def run_job(
         # A CancelledError arriving while this handler awaits (the close below, or fail_job) is not
         # caught by the BaseException clause that follows (it handles the try body only): the batch
         # may stay 'running' and a non-retryable job is not failed. That is deliberate and covered
-        # by the worker: a cancelled job is released through JobStore.release_after_cancel, which
-        # closes every still-running batch of the job and queues it again at no cost, so the
-        # failure is simply re-run (and re-fails the same way) on the next claim.
+        # by the worker: a cancelled job is released through JobStore.release_after_cancel (no
+        # attempt; it closes every still-running batch of the job 'stopped'), and a failed run that
+        # the worker requeues or fails closes them 'failed' (JobStore.requeue / fail), so no batch
+        # stays 'running'; the job is simply re-run (and re-fails the same way) on the next claim.
         error = describe_error(exc)
         retryable = bool(getattr(exc, "retryable", True))
         blog.error(
@@ -999,7 +1041,15 @@ async def run_job(
                 **error_fields(exc, error_code=_error_code(exc)), exc_info=exc,
             )  # fmt: skip
         try:
-            await _close_failed(uow, actor, batch_id, counts, describe_error(exc))
+            cancelled = isinstance(exc, asyncio.CancelledError)
+            await _close_failed(
+                uow,
+                actor,
+                batch_id,
+                counts,
+                "run cancelled" if cancelled else describe_error(exc),
+                status="stopped" if cancelled else "failed",
+            )
         except Exception as close_exc:
             blog.error(
                 "batch_close_failed",

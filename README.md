@@ -23,8 +23,8 @@ CLI   ->  cem.cli                      ->  service / ingestion     ->  SQL
   - `runner`: runs a loader page by page; owns the feed check, the `load_batch` row, change detection, rejects, checkpoints and the cursor.
   - `store`: the landing-layer SQL behind the runner.
   - `jobs`: the job queue (`landing.ingest_job`): enqueue, claim, lease, retry, pause, resume, cancel.
-  - `scheduler`: enqueues a job for every due feed and runs the daily shadow purge.
-  - `worker`: claims bundles of jobs and runs them.
+  - `scheduler`: enqueues a job for every due feed; the daily purges (shadow hashes, full_compare seen keys, parity pairs) run as a task of their own, so ticks never wait for them.
+  - `worker`: claims bundles of jobs and runs them, refilling a place as soon as a job of the bundle ends.
   - `parity` / `parity_store`: compares two sides and records the differences.
   - `service`: operator actions shared by the API and the CLI.
 
@@ -109,7 +109,11 @@ Interactive OpenAPI docs (`/docs`, `/redoc`, schema at `/openapi.json`) are serv
 | GET | `/ingest/parity/{parity_id}/diffs` | A parity run's differences, paged |
 
 POST routes need the `operate` scope and `X-CEM-Actor`. Feed pause and resume return the feed's current
-state (`is_enabled`, `paused_until`, `health`).
+state (`is_enabled`, `paused_until`, `health`). Request bodies are strict: an unknown field (a typo such as
+`untill`) is 422 `validation_error`, never silently ignored; `until` on a feed pause must be in the future.
+`requested_by` (who started a job, `<app>/<person>`) is shown to `operate` keys only: in `GET /ingest/jobs` and
+`GET /ingest/jobs/{job_id}` it is `null` for a `read` key (the people who acted are not shown to read-only
+callers, as with the controls route). A backfill window must lie between 1970-01-01 and 366 days ahead.
 
 **Pagination.** `GET /ingest/jobs`, the parity diffs and a job's controls are keyset-paged: `limit` (at most
 500) and an opaque `cursor`. Pass the response's `next_cursor` back as `cursor` until it is null. Jobs order
@@ -120,6 +124,9 @@ FIRST page (default limit) with `next_cursor`: a client that wants the whole his
 **Errors.** Every failure is `{"error": {"code", "message", "request_id"}}`. A 422 adds `fields` (the
 failing request fields, never their values). 409 `conflicting_active_job` adds `active_job_id`. Other
 409 codes: `invalid_job_state`, `job_busy`, `feed_disabled`, `shadow_purged`, `shadow_not_ready`.
+`POST /ingest/jobs` answers 409 `feed_disabled` for a feed that is switched off or retired (no worker would
+ever claim the job); a feed paused until a time (`paused_until`) accepts it, and the job waits queued until
+the pause ends. A parity side that is not a registered feed is 404 `feed_not_registered`.
 `job_busy` is transient: a worker's page transaction holds the job's row, so a pause, resume or cancel could
 not take it. The call is retried for about 6 seconds (3 tries) before it gives up; the answer is 409
 `job_busy` with a `Retry-After` header, and the request may simply be sent again. Only the last try writes
@@ -141,13 +148,13 @@ backfill 10 (higher runs first).
 `scheduled` job for every feed that is enabled, not retired, not paused, has a registered loader, has no
 active delta job, and whose last successful `load_batch` is older than the feed's `expected_interval`
 (or that never loaded). A partial unique index makes a double enqueue impossible, even with two schedulers.
-Once per UTC day the scheduler also runs the shadow purge (see Retention).
+Once per UTC day the scheduler also runs the shadow purge and the scratch sweeps (see Retention).
 
 **Workers, leases and retries.** `cem ingest worker` claims due jobs with `FOR UPDATE SKIP LOCKED` and
 a lease (`CEM_INGEST_LEASE_S`) that a heartbeat renews every `CEM_INGEST_HEARTBEAT_S`. A job whose lease
 expires (crashed worker) is reclaimed. A failed run is requeued with exponential backoff and jitter
-(`CEM_INGEST_RETRY_BASE_S`, capped at `CEM_INGEST_RETRY_MAX_S`) until `CEM_INGEST_MAX_ATTEMPTS`, then it is
-`failed`. Terminal states (succeeded, failed, cancelled) are final.
+(`CEM_INGEST_RETRY_BASE_S`, capped at `CEM_INGEST_RETRY_MAX_S`) until `CEM_INGEST_MAX_ATTEMPTS` (the default
+for every job, however it was started), then it is `failed`. Terminal states (succeeded, failed, cancelled) are final.
 
 **Coalescing.** Starting a job while the feed already has an active job in that lane never creates a
 second one. Only an *equivalent* request is merged: a queued job absorbs it (priority bumped), a running
@@ -165,12 +172,25 @@ On SIGTERM a worker lets running jobs finish their current page for `CEM_INGEST_
 the open page rolls back, the batch is closed and the job is released at once (back to `queued`, no attempt
 counted) to resume from its checkpoint. If the release itself fails, the lease expires and the job is reclaimed. `CEM_INGEST_HEARTBEAT_S` must be at most `CEM_INGEST_LEASE_S / 3`. Loaders that declare the same `bundle_key` share one
 HTTP client (auth, connection pool); a loader without one gets its own. `cem ingest worker --concurrency N` runs N bundles at once.
+When a job of a bundle ends, its place is refilled at once with more due jobs of the same source system (never
+more than `CEM_INGEST_BUNDLE_MAX` at a time, so the connection sizing below still holds): one long job (a
+multi-day backfill, a full_compare sweep) does not leave the other places idle until the whole bundle ends. A
+shutdown or cancel closes a load batch `stopped`, not `failed`, so it does not count as a failed run; a run
+that fails and is requeued (or ends failed) also closes any batch of the job still `running`.
 
 **Pages, checkpoints, cursor.** The runner calls `fetch_page` repeatedly. Each page's landing writes
 and its `landing.ingest_checkpoint` commit in one transaction, so a crash resumes at the last committed
 page (possibly in another process). Records are hashed (sha256 of canonical JSON); a row is written
-only when its hash differs from `landing.source_record_current`. Bad rows (naive timestamp, no
-partition, constraint) go to `landing.rejected_row`. Every real load opens a `landing.load_batch`.
+only when its hash differs from `landing.source_record_current`. Bad rows (naive timestamp, a
+key with a NUL or a lone surrogate, a payload string the database refuses, a constraint) go to
+`landing.rejected_row` (a key that cannot be stored is stored as NULL). Errors are classified by SQLSTATE: a
+data exception (class 22) is always the row's own, even when every row of a small chunk has it; a missing
+partition, or every row of a chunk failing with one other SQLSTATE, is systemic and fails the run
+non-retryably (the same write would fail again) instead of rejecting rows and moving the cursor on.
+**Page cap.** `CEM_INGEST_MAX_PAGES_PER_RUN` (default 100000) fails a run that pages past it (a source that
+never ends). It is counted per backfill chunk (it restarts when the next window begins) and per full_compare
+pass, not over the whole job; raise it for a full_compare over more than pages x page size keys.
+Every real load opens a `landing.load_batch`.
 `landing.source_cursor` advances only when a `scheduled` or `manual` job finishes; backfill and shadow never move it.
 
 **Backfill.** Needs `window_from` (inclusive) and `window_to` (exclusive), both with a UTC offset. The
@@ -242,6 +262,13 @@ A side is a feed's current landing state or a shadow job.
   registered with `@register_key_map("name")` in `cem.ingestion.parity` that translates a left key to a right key (or `None`).
   A key map must be one-to-one; if two left keys map to one right key the run fails.
 - A feed's current state cannot be compared with itself.
+- The job's `source_system` / `entity` is the LEFT feed: `parity.left` must be that feed's current state or a
+  shadow job of that feed (422 `invalid_job_request` otherwise).
+- A run stores at most `CEM_INGEST_PARITY_MAX_DIFFS` (default 1,000,000) differences. A run that finds more
+  stops `failed` with `truncated: true`: the stored diffs are the first ones found and the counts are those of
+  the part compared. A configuration failure (key map, projection, shadow side, the cap) is not retried; a
+  transient one (connection lost, deadlock, timeout) is retried with backoff and resumes from the committed
+  slices. A cancelled run's error reads `cancelled by operator`; who cancelled is in the job's control log.
 
 **Operating from the CLI.** `cem ingest` commands: `list`, `run`, `scheduler`, `worker`, `start`,
 `parity`, `jobs`, `status`, `pause`, `resume`, `cancel`, `controls`, `purge-shadow`, `purge-seen`, `feed-pause`, `feed-resume`
@@ -256,7 +283,7 @@ Write commands take `--actor` (the person); the audit actor is `cli/<person>`, d
 
 **Exit codes.** 0 ok; 1 a run failed (or a confirmation was declined); 2 bad input or configuration
 (including `invalid_cursor`, a bad `--actor`, a missing `CEM_ENVIRONMENT` and domain refusals such as
-`conflicting_active_job`); 3 the database is unavailable (`error: database_unavailable: <class>`); 4 transient,
+`conflicting_active_job`); 3 the database is unavailable: cannot connect, timed out (`error: database_unavailable: <class>`; the API's 503 rule); any other database error (a failing migration, a missing table, a refused statement) exits 1 as `error: database_error: <class>`; `cem db upgrade` also exits 2 as `error: migration_error: ...` on an Alembic refusal such as an unknown revision; 4 transient,
 try again (`job_busy`: a worker holds the job's row; `pause`, `resume` and `cancel` retried for about 6 seconds first). `cem ingest worker` also exits 2 when
 `CEM_DB_POOL_SIZE + CEM_DB_MAX_OVERFLOW` is below `concurrency * (CEM_INGEST_BUNDLE_MAX + 1) + 1`
 (defaults 10 + 10 allow `--concurrency` up to 3).
@@ -264,13 +291,22 @@ try again (`job_busy`: a worker holds the job's row; `pause`, `resume` and `canc
 ## Retention
 
 - **Shadow hashes** are purged `CEM_SHADOW_RETENTION_DAYS` (default 30) after their shadow job finishes.
-  The setting has a minimum of 30 and the database function `landing.purge_shadow_records()` refuses less.
-  The scheduler runs it daily; `cem ingest purge-shadow` runs it by hand. Each call to
-  `landing.purge_shadow_records()` deletes at most `CEM_SHADOW_PURGE_BATCH` rows (one transaction) and
-  returns where it stopped; the caller loops, handing the last key back, until no job is left to purge.
+  The setting has a minimum of 30 and the database function `landing.shadow_purge_begin()` refuses less.
+  `landing.shadow_record` is partitioned by job: each shadow run creates its own partition at its start
+  (`landing.shadow_partition_ensure()`), so the purge drops a partition instead of deleting rows. The
+  scheduler runs the purge daily as a task of its own; `cem ingest purge-shadow` runs it by hand. For each
+  due job it takes three steps: `landing.shadow_purge_begin()` (marks the purge started; from then on no
+  parity run can use the job), one autocommit `ALTER TABLE landing.shadow_record DETACH PARTITION ...
+  CONCURRENTLY` (it waits for older snapshots, and blocks no row read or write), and
+  `landing.shadow_purge_finish()` (drops the table, stamps the job). Each step resumes from the catalog
+  state, so an interrupted purge is finished by the next run. The purge needs the database role that
+  owns the `landing` schema, which is the role the application connects as.
   A purged shadow job can no longer be a parity side; a parity result is unaffected because `parity_diff` keeps its own keys and hashes.
 - **full_compare seen keys** are removed once their run is finished, by the same daily maintenance
   (`landing.purge_full_compare_seen()`, `cem ingest purge-seen`). The state row stays with the job history.
+- **Parity scratch pairs** (named key maps) are removed in key batches once their run ended: by the worker
+  right after the run, and by the same daily maintenance and `cem ingest purge-seen` for what is left (a run
+  closed by a lease reclaim or a cancel). `landing.purge_parity_pairs()` never touches a running run.
 - **Job history and parity results are kept forever.** The database refuses DELETE and TRUNCATE on
   `ingest_job`, `ingest_job_batch`, `parity_run` and `parity_diff`.
 
@@ -311,7 +347,7 @@ Writing the loader: copy `src/cem/ingestion/sources/example_http.py` and subclas
 
 ## Logging
 
-Follows `skills/logging-best-practices`. Every process (`cem-api`, `cem-worker`, `cem-scheduler`, `cem-cli`) logs
+Logging conventions: see `src/cem/logging.py`. Every process (`cem-api`, `cem-worker`, `cem-scheduler`, `cem-cli`) logs
 one-line JSON events (`CEM_LOG_JSON=false` for a console renderer) with `timestamp` (UTC), `level`, `message`
 (constant) and the deploy context `service`, `version`, `environment`, `instance` (`host:pid`).
 
@@ -344,7 +380,7 @@ Prerequisites: [uv](https://docs.astral.sh/uv/), Python 3.12+, and podman or doc
 `make db-up CONTAINER=podman` (needs a compose provider such as podman-compose; or `COMPOSE=podman-compose`).
 
 ```
-cp .env.example .env     # then edit
+cp .env.example .env     # then edit: UNCOMMENT and set CEM_API_KEYS (empty = every call is refused)
 make install             # uv sync
 make db-up               # start PostgreSQL 17 on localhost:5432 (user, password and database: cem)
 make db-migrate          # uv run cem db upgrade
@@ -363,7 +399,21 @@ schemas are dropped) and its name must end in `_test`. `make test-integration` s
 
 **Migrations.** `uv run cem db upgrade [REVISION]` (default `head`) runs Alembic against `CEM_DATABASE_URL`, using the
 `alembic.ini` next to the package (never one in the current directory).
-Deploy a migration before the worker and scheduler code that uses it. Downgrades are not implemented.
+Deploy a migration before the worker and scheduler code that uses it. See "Deploying migrations".
+
+### Deploying migrations
+
+- **Back up first.** Take a backup or note a point-in-time-restore (PITR) point right before `cem db upgrade`.
+- **Forward-fix only.** Downgrades are not supported (every revision's `downgrade` raises, except 0005's,
+  which is kept for development use). To go back, restore the backup / PITR point, or ship a new migration
+  that fixes forward.
+- **One transaction per migration.** Each revision commits on its own (`migrations/env.py`), so its locks are
+  released when it commits; a failure rolls back that revision only, and the ones before it stay applied.
+- **0003 deploy order.** Migrate 0003 first, then deploy the code that writes the `stopped` batch status.
+  Every reader of `landing.v_feed_health.last_run_status` must accept `stopped`. Once a `stopped` row exists,
+  only a forward fix goes back.
+- **A hub whose baseline was loaded with psql** (not through Alembic) has no `alembic_version` row: mark it
+  with `uv run alembic stamp 0001` once (from the repository root, `CEM_DATABASE_URL` set), then `cem db upgrade` applies 0002 onwards.
 
 Run the background processes in separate shells: `uv run cem ingest scheduler` and `uv run cem ingest worker`.
 
@@ -379,7 +429,8 @@ src/cem/
   schemas/        Pydantic request and response models
   cli.py config.py logging.py main.py
 migrations/
-  sql/            numbered SQL migrations (0001 baseline, 0002 ingest control)
+  sql/            numbered SQL migrations (0001 baseline, 0002 ingest control, 0003 stopped runs,
+                  0004 full_compare, 0005 purge / parity locks, 0006 job control log)
   versions/       Alembic revisions that apply them
   env.py
 tests/
@@ -387,5 +438,4 @@ tests/
   integration/    needs CEM_TEST_DATABASE_URL
   schema/         SQL regression and smoke scripts
 docs/superpowers/specs/   design documents and the schema draft
-skills/                   project skills for agents
 ```

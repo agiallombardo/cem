@@ -19,7 +19,7 @@ from cem.ingestion.jobs import JobStore
 from cem.ingestion.runner import RunResult, prepare_row, run_job
 from cem.ingestion.service import control_job
 from cem.ingestion.store import JobRow, sql_unit_of_work
-from cem.ingestion.worker import Worker
+from cem.ingestion.worker import Worker, _JobOutcome
 from tests.integration.conftest import (
     Feed,
     ScriptedLoader,
@@ -440,6 +440,14 @@ async def test_shadow_run_writes_only_shadow_records(
     assert shadow == [("a0", 32, True), ("a1", 32, True), ("a2", 32, True), ("b0", 32, True)]
     row = await _job(engine, job.job_id)
     assert row["status"] == "succeeded" and row["finished_at"] is not None
+    # the run created the job's partition itself, before the first page (no partition, no rows)
+    partition = await _rows(
+        engine,
+        "SELECT count(*) FROM pg_inherits WHERE inhrelid = to_regclass(:n) "
+        "AND inhparent = 'landing.shadow_record'::regclass",
+        n=f"landing.shadow_record_j{job.job_id}",
+    )
+    assert partition == [(1,)]
     linked = await _rows(
         engine, "SELECT count(*) FROM landing.ingest_job_batch WHERE job_id = :j", j=job.job_id
     )
@@ -525,7 +533,7 @@ async def test_backfill_closes_each_chunks_batch_and_a_pause_leaves_a_stopped_on
     assert running == [(0,)]  # a backfill never leaves a batch 'running' behind
 
 
-async def test_interrupted_run_closes_its_batch_failed(
+async def test_interrupted_run_closes_its_batch_stopped_not_failed(
     engine: AsyncEngine, quiet_queue: None
 ) -> None:
     import asyncio
@@ -546,7 +554,15 @@ async def test_interrupted_run_closes_its_batch_failed(
         "JOIN landing.load_batch b USING (load_batch_id) WHERE jb.job_id = :j",
         j=job.job_id,
     )
-    assert rows == [("failed", "CancelledError: run interrupted", 2)]
+    # a shutdown or cancel is not a failure of the feed
+    assert rows == [("stopped", "run cancelled", 2)]
+    health = await _rows(
+        engine,
+        "SELECT last_run_status, consecutive_failures, health FROM landing.v_feed_health "
+        "WHERE source_system = :s AND entity = :e",
+        s=feed.code, e=feed.entity,
+    )  # fmt: skip
+    assert health[0][:2] == ("stopped", 0) and health[0][2] != "stuck"
 
 
 # ---- the final transaction acts on the fresh gate ----------------------------------------------------
@@ -654,8 +670,8 @@ async def _assert_released_with_no_running_batch(
     engine: AsyncEngine, job: JobRow, feed: Feed
 ) -> None:
     """The worker's shutdown release after a cancelled run: a queued job, no attempt spent, and every
-    batch the job opened is closed (the ones the runner could not close are 'failed', 'worker
-    shutdown')."""
+    batch the job opened is closed (the ones the runner could not close are 'stopped', 'worker
+    shutdown': a shutdown is not a failure of the feed)."""
     stuck = await _rows(
         engine,
         "SELECT b.load_batch_id FROM landing.ingest_job_batch jb "
@@ -673,7 +689,7 @@ async def _assert_released_with_no_running_batch(
         j=job.job_id,
     )
     assert all(status != "running" for status, _, _ in after)
-    assert any((s, e, f) == ("failed", "worker shutdown", True) for s, e, f in after), (
+    assert any((s, e, f) == ("stopped", "worker shutdown", True) for s, e, f in after), (
         after
     )  # the stuck batch(es)
 
@@ -772,6 +788,87 @@ async def test_release_after_cancel_when_the_cancel_landed_on_the_backfill_chunk
     )
     assert segs == [(1, "succeeded"), (2, "running")], segs
     await _assert_released_with_no_running_batch(engine, job, feed)
+
+
+async def _lost_ack_on_the_chunk_roll(engine: AsyncEngine, feed: Feed) -> tuple[JobRow, RunResult]:
+    """The chunk-roll page commits (the next batch is open and linked) but the acknowledgement is
+    lost: the runner sees an error, holds the OLD batch id, and returns failed/retryable."""
+    job = await _enqueue_and_claim(
+        engine,
+        feed,
+        "backfill",
+        window_from=datetime(2025, 5, 1, tzinfo=UTC),
+        window_to=datetime(2025, 5, 4, tzinfo=UTC),
+    )
+    loader = scripted_loader(
+        feed,
+        lambda ctx: Page([SourceRecord(f"d{ctx.window_from.day}", {"d": 1})]),  # type: ignore[union-attr]
+    )
+
+    async def lost_ack() -> None:
+        raise ConnectionError("commit acknowledgement lost")
+
+    result = await _run_with_hook_after_tx(engine, loader, job, ROLL_TX, lost_ack)
+    assert result.status == "failed" and result.retryable
+    segs = await _rows(
+        engine,
+        "SELECT jb.segment, b.status FROM landing.ingest_job_batch jb "
+        "JOIN landing.load_batch b USING (load_batch_id) WHERE jb.job_id = :j ORDER BY 1",
+        j=job.job_id,
+    )
+    assert segs == [(1, "succeeded"), (2, "running")], segs  # the orphan: nothing closed it
+    return job, result
+
+
+async def _batch_states(engine: AsyncEngine, job: JobRow) -> list[tuple[Any, ...]]:
+    return await _rows(
+        engine,
+        "SELECT jb.segment, b.status FROM landing.ingest_job_batch jb "
+        "JOIN landing.load_batch b USING (load_batch_id) WHERE jb.job_id = :j ORDER BY 1",
+        j=job.job_id,
+    )
+
+
+async def test_requeue_closes_a_batch_the_runner_lost_track_of(
+    engine: AsyncEngine, quiet_queue: None
+) -> None:
+    """E3: a lost commit acknowledgement leaves the NEXT batch 'running' (v_feed_health would show
+    'stuck' forever); the requeue of the failed run closes it in the same transaction."""
+    feed = await register_feed(engine)
+    job, result = await _lost_ack_on_the_chunk_roll(engine, feed)
+    await _worker(engine)._retry_or_fail("t", job, result.error, _JobOutcome())
+    assert (await _job(engine, job.job_id))["status"] == "queued"
+    assert await _batch_states(engine, job) == [(1, "succeeded"), (2, "failed")]
+    stuck = await _rows(
+        engine,
+        "SELECT health FROM landing.v_feed_health WHERE source_system = :s AND entity = :e",
+        s=feed.code, e=feed.entity,
+    )  # fmt: skip
+    assert stuck != [("stuck",)]
+
+
+async def test_fail_closes_a_batch_the_runner_lost_track_of(
+    engine: AsyncEngine, quiet_queue: None
+) -> None:
+    feed = await register_feed(engine)
+    job, _ = await _lost_ack_on_the_chunk_roll(engine, feed)
+    async with transaction(engine, "worker:t") as conn:
+        await JobStore(conn).fail(job.job_id, "t", "gave up")
+    assert (await _job(engine, job.job_id))["status"] == "failed"
+    assert await _batch_states(engine, job) == [(1, "succeeded"), (2, "failed")]
+
+
+async def test_requeue_and_fail_by_a_non_owner_close_nothing(
+    engine: AsyncEngine, quiet_queue: None
+) -> None:
+    """Owner-fenced: the batches of a job somebody else holds are left alone."""
+    feed = await register_feed(engine)
+    job, _ = await _lost_ack_on_the_chunk_roll(engine, feed)
+    async with transaction(engine, "worker:other") as conn:
+        await JobStore(conn).requeue(job.job_id, "someone-else", 1.0, "x")
+        await JobStore(conn).fail(job.job_id, "someone-else", "x")
+    assert (await _job(engine, job.job_id))["status"] == "running"
+    assert await _batch_states(engine, job) == [(1, "succeeded"), (2, "running")]
 
 
 async def test_release_after_cancel_is_fenced_by_the_owner(

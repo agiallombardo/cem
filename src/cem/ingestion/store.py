@@ -24,6 +24,34 @@ from cem.ingestion.base import Loader, SourceRecord
 ROW_ERRORS = (IntegrityError, DataError)
 
 
+def is_systemic_write_error(exc: BaseException) -> bool:
+    """True for a database refusal that is not about the row's own value, so that bisecting the
+    chunk cannot help and the run must stop: a row that finds no partition (SQLSTATE 23514 raised
+    by partition routing, which carries no constraint name, unlike a CHECK constraint of the
+    table). ``received_at`` is one value for the whole chunk, so one such row means all of them.
+    Class 22 (data exceptions: NUL, an invalid escape, a value out of range) is the opposite: always
+    the row's own value, even when every row of a small chunk has it."""
+    if sqlstate_of(exc) != "23514":
+        return False
+    orig = getattr(exc, "orig", None) or exc
+    return not getattr(getattr(orig, "diag", None), "constraint_name", None)
+
+
+def utf8_safe(text_value: str) -> str:
+    """``text_value`` without NUL and without lone surrogates (what a text column cannot hold and
+    psycopg cannot encode): both are replaced, so a reason or key can always be stored."""
+    return text_value.replace("\x00", "").encode("utf-8", "replace").decode("utf-8")
+
+
+def is_utf8_encodable(text_value: str) -> bool:
+    """False for a string with a lone surrogate (it cannot be sent to the database as UTF-8)."""
+    try:
+        text_value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def sqlstate_of(exc: BaseException) -> str | None:
     """The five-character SQLSTATE of a driver error (or of the error a SQLAlchemy one wraps)."""
     orig = getattr(exc, "orig", None) or exc
@@ -116,6 +144,7 @@ _UPSERT_SHADOW = text(
     "ON CONFLICT (job_id, source_key) DO UPDATE SET payload_hash = EXCLUDED.payload_hash, "
     "projection_hash = EXCLUDED.projection_hash, is_deleted = EXCLUDED.is_deleted"
 )
+_ENSURE_SHADOW_PARTITION = text("SELECT landing.shadow_partition_ensure(:job_id)")
 _LOAD_CHECKPOINT = text(
     "SELECT page_token, watermark, window_cursor, pages_done, rows_done "
     "FROM landing.ingest_checkpoint WHERE job_id = :job_id"
@@ -503,7 +532,10 @@ class LandingStore:
         if not rows:
             return 0
         common = {"ssid": feed.source_system_id, "entity": feed.entity, "received_at": received_at}
-        latest = {r.record.source_key: r for r in rows}  # last version wins inside one statement
+        # Last version wins inside one statement. Keys in sorted order: two lanes upserting
+        # overlapping keys then take their row locks in the same order (no deadlock).
+        last = {r.record.source_key: r for r in rows}
+        latest = {k: last[k] for k in sorted(last)}
         current_args = {
             **common,
             "keys": list(latest),
@@ -544,6 +576,12 @@ class LandingStore:
             },
         )
         return int(result.rowcount)
+
+    async def ensure_shadow_partition(self, job_id: int) -> None:
+        """Create (idempotently) the partition ``landing.shadow_record_j<job_id>`` of a running shadow
+        job. Must run, in its own short transaction, before the job's first page: a row of a job
+        without a partition fails with SQLSTATE 23514, which the runner treats as systemic."""
+        await self.conn.execute(_ENSURE_SHADOW_PARTITION, {"job_id": job_id})
 
     async def write_shadow(self, job_id: int, rows: Sequence[WriteRow]) -> int:
         """Shadow run: keys and hashes only. Nothing reaches source_record*, core or the cursor."""
@@ -807,14 +845,20 @@ class LandingStore:
         """Record rows nobody could place, in ONE multi-row insert (its own savepoint). Only if that
         insert fails (a payload jsonb refuses) does it retry row by row, then without the payload.
 
-        A source key with a NUL character is stored as NULL (text columns cannot hold NUL) and NUL is
-        dropped from the reason, so a rejected row can always be recorded."""
+        A source key with a NUL character or a lone surrogate (not valid UTF-8) is stored as NULL
+        (text columns cannot hold either) and both are dropped from the reason, so a rejected row can
+        always be recorded."""
         if not rejects:
             return
         clean = [
             Reject(
-                None if (r.source_key is not None and "\x00" in r.source_key) else r.source_key,
-                r.reason.replace("\x00", ""),
+                None
+                if (
+                    r.source_key is not None
+                    and ("\x00" in r.source_key or not is_utf8_encodable(r.source_key))
+                )
+                else r.source_key,
+                utf8_safe(r.reason),
                 r.payload_json,
             )
             for r in rejects
@@ -837,7 +881,7 @@ class LandingStore:
                     },
                 )
             return
-        except ROW_ERRORS:
+        except (*ROW_ERRORS, UnicodeEncodeError):
             pass
         for item in clean:
             params = {
@@ -849,7 +893,7 @@ class LandingStore:
             try:
                 async with self.savepoint():
                     await self.conn.execute(_INSERT_REJECT, params)
-            except ROW_ERRORS:
+            except (*ROW_ERRORS, UnicodeEncodeError):
                 async with self.savepoint():
                     await self.conn.execute(_INSERT_REJECT, {**params, "payload": None})
 

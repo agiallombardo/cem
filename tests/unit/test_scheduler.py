@@ -121,6 +121,8 @@ class Harness:
         monkeypatch.setattr(scheduler, "tick", self._tick)
         monkeypatch.setattr(scheduler, "purge_shadow", self._purge)
         monkeypatch.setattr(scheduler, "purge_full_compare_seen", self._purge_seen)
+        monkeypatch.setattr(scheduler, "purge_parity_pairs", self._purge_pairs)
+        self.pair_purges = 0
         self.seen_purges = 0
         self.seen_errors: dict[int, Exception] = {}
 
@@ -130,7 +132,9 @@ class Harness:
     async def _tick(self, engine: Any, settings: Settings, now: datetime | None = None) -> int:
         self.ticks += 1
         if self.ticks >= self.limit:
-            self.stop.set()
+            # One loop step later, so the maintenance task this pass starts runs before the
+            # scheduler sees the stop and cancels it (maintenance is a task of its own).
+            asyncio.get_running_loop().call_soon(self.stop.set)
         if err := self.tick_errors.get(self.ticks):
             raise err
         return 0
@@ -141,7 +145,11 @@ class Harness:
             raise err
         return 0
 
-    async def _purge(self, engine: Any, days: int, batch: int) -> int:
+    async def _purge_pairs(self, engine: Any, batch: int) -> int:
+        self.pair_purges += 1
+        return 0
+
+    async def _purge(self, engine: Any, days: int) -> int:
         self.purge_calls += 1
         if err := self.purge_errors.get(self.purge_calls):
             raise err
@@ -172,10 +180,10 @@ async def test_maintenance_runs_once_per_utc_day(monkeypatch: pytest.MonkeyPatch
 
 
 async def test_purge_args_come_from_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    seen: list[tuple[int, int]] = []
+    seen: list[int] = []
 
-    async def purge(engine: Any, days: int, batch: int) -> int:
-        seen.append((days, batch))
+    async def purge(engine: Any, days: int) -> int:
+        seen.append(days)
         return 0
 
     h = Harness(monkeypatch, ticks=1)
@@ -184,13 +192,13 @@ async def test_purge_args_come_from_settings(monkeypatch: pytest.MonkeyPatch) ->
     await asyncio.wait_for(
         scheduler.run_scheduler(
             None,
-            cfg(shadow_retention_days=45, shadow_purge_batch=123),
+            cfg(shadow_retention_days=45),
             stop=stop,
             clock=h.clock,  # type: ignore[arg-type]
         ),
         2,
     )
-    assert seen == [(45, 123)]
+    assert seen == [45]
 
 
 async def test_a_failed_tick_does_not_stop_the_loop_or_the_purge(
@@ -237,41 +245,108 @@ async def test_stop_before_start_does_nothing(monkeypatch: pytest.MonkeyPatch) -
 # ---- purge_shadow ---------------------------------------------------------------------------
 
 
-async def test_purge_shadow_walks_jobs_by_job_id_and_last_key(
+class _ShadowDb:
+    """Fakes the three steps: ``begin`` rows come from ``due``; the autocommit statements and the
+    finish calls are recorded in order."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, due: list[tuple[int, str]]) -> None:
+        self.due = due
+        self.events: list[tuple[str, Any]] = []
+        self.opened = 0
+        db = self
+
+        class Conn:
+            async def execute(self, stmt: Any, p: dict[str, Any] | None = None) -> Any:
+                sql = str(stmt)
+                if "shadow_purge_begin" in sql:
+                    db.events.append(("begin", p))
+                    row = db.due.pop(0) if db.due else None
+                    return SimpleNamespace(first=lambda: row)
+                if "shadow_purge_finish" in sql:
+                    db.events.append(("finish", p))
+                    return SimpleNamespace(scalar_one=lambda: 1_000)
+                db.events.append(("autocommit", sql))
+                return SimpleNamespace()
+
+        @asynccontextmanager
+        async def tx(engine: Any, actor: str) -> AsyncIterator[Conn]:
+            db.opened += 1
+            db.events.append(("tx", actor))
+            yield Conn()
+
+        class Auto:
+            @asynccontextmanager
+            async def connect(self) -> AsyncIterator[Conn]:
+                yield Conn()
+
+        class Engine:
+            def execution_options(self, **kw: Any) -> Auto:
+                db.events.append(("options", kw))
+                return Auto()
+
+        self.engine = Engine()
+        monkeypatch.setattr(scheduler, "transaction", tx)
+
+    def steps(self) -> list[str]:
+        return [e[0] for e in self.events if e[0] in ("begin", "autocommit", "finish")]
+
+
+async def test_purge_shadow_runs_the_three_steps_for_each_due_job_until_none_is_due(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """(deleted, job_id, last_key): pass job+key back while last_key is set; when it is NULL the
-    next call has no job; stop on a NULL job_id."""
-    results = [
-        (50_000, 7, "k50000"),  # job 7, more to come
-        (120, 7, None),  # job 7 done
-        (3, 9, None),  # job 9 done in one call
-        (0, None, None),  # nothing due
+    db = _ShadowDb(
+        monkeypatch, [(7, "attached"), (9, "detach_pending"), (11, "detached"), (12, "absent")]
+    )
+    total = await scheduler.purge_shadow(db.engine, 30)  # type: ignore[arg-type]
+    assert total == 4_000
+    assert db.steps() == [
+        "begin", "autocommit", "finish",  # attached: DETACH CONCURRENTLY
+        "begin", "autocommit", "finish",  # detach_pending: FINALIZE
+        "begin", "finish",  # detached: nothing to detach
+        "begin", "finish",  # absent: nothing to detach
+        "begin",  # nothing due
+    ]  # fmt: skip
+    statements = [e[1] for e in db.events if e[0] == "autocommit"]
+    assert statements == [
+        "ALTER TABLE landing.shadow_record DETACH PARTITION landing.shadow_record_j7 CONCURRENTLY",
+        "ALTER TABLE landing.shadow_record DETACH PARTITION landing.shadow_record_j9 FINALIZE",
     ]
-    opened = 0
-    params: list[dict[str, Any]] = []
+    assert ("options", {"isolation_level": "AUTOCOMMIT"}) in db.events
+    assert next(e[1] for e in db.events if e[0] == "begin") == {"d": 30}
+    assert [e[1] for e in db.events if e[0] == "finish"] == [
+        {"job_id": 7}, {"job_id": 9}, {"job_id": 11}, {"job_id": 12},
+    ]  # fmt: skip
 
-    class Conn:
-        async def execute(self, stmt: Any, p: dict[str, Any]) -> Any:
-            params.append(p)
-            return SimpleNamespace(one=lambda: results.pop(0))
 
-    @asynccontextmanager
-    async def tx(engine: Any, actor: str) -> AsyncIterator[Conn]:
-        nonlocal opened
-        opened += 1  # one transaction per call, so each batch commits on its own
-        yield Conn()
+async def test_purge_shadow_with_nothing_due_does_no_detach(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = _ShadowDb(monkeypatch, [])
+    assert await scheduler.purge_shadow(db.engine, 45) == 0  # type: ignore[arg-type]
+    assert db.steps() == ["begin"]
 
-    monkeypatch.setattr(scheduler, "transaction", tx)
-    assert await scheduler.purge_shadow(None, 30, 50_000) == 50_123  # type: ignore[arg-type]
-    assert opened == 4
-    assert [(p["job_id"], p["after_key"]) for p in params] == [
-        (None, None),
-        (7, "k50000"),
-        (None, None),
-        (None, None),
-    ]
-    assert params[0]["d"] == 30 and params[0]["batch"] == 50_000
+
+async def test_purge_shadow_stops_at_a_failed_detach_and_the_job_stays_unstamped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed DETACH raises (the maintenance logs it and retries the day): no finish call, so the
+    job is not stamped; the next run's begin finds it again and resumes."""
+    db = _ShadowDb(monkeypatch, [(7, "attached"), (9, "attached")])
+
+    class Boom(Exception):
+        pass
+
+    class Auto:
+        def connect(self) -> Any:
+            raise Boom("lock timeout")
+
+    class Engine:
+        def execution_options(self, **kw: Any) -> Any:
+            return Auto()
+
+    with pytest.raises(Boom):
+        await scheduler.purge_shadow(Engine(), 30)  # type: ignore[arg-type]
+    assert db.steps() == ["begin"]
 
 
 async def test_seen_key_purge_runs_with_the_shadow_purge_and_fails_independently(
@@ -282,6 +357,60 @@ async def test_seen_key_purge_runs_with_the_shadow_purge_and_fails_independently
     await h.run()
     # the shadow purge ran although the seen purge failed; the day is retried, both ran again
     assert (h.purges, h.seen_purges) == (2, 2)
+    assert h.pair_purges == 2  # the parity pair sweep runs in the same maintenance pass
+
+
+async def test_ticks_keep_running_while_maintenance_works_and_it_runs_one_at_a_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = Harness(monkeypatch, ticks=5)
+    release = asyncio.Event()
+    started = 0
+    active = 0
+    overlapped = False
+
+    async def slow_purge(engine: Any, days: int) -> int:
+        nonlocal started, active, overlapped
+        started += 1
+        active += 1
+        overlapped = overlapped or active > 1
+        await release.wait()
+        active -= 1
+        return 0
+
+    monkeypatch.setattr(scheduler, "purge_shadow", slow_purge)
+    orig = h._tick
+
+    async def tick(engine: Any, settings: Settings, now: datetime | None = None) -> int:
+        n = await orig(engine, settings, now)
+        if h.ticks == 4:
+            release.set()  # the purge finishes only after several ticks went by
+        return n
+
+    monkeypatch.setattr(scheduler, "tick", tick)
+    await h.run()
+    assert h.ticks == 5  # ticks were not held up by the purge
+    assert started == 1 and not overlapped  # one maintenance run at a time
+
+
+async def test_maintenance_is_cancelled_cleanly_when_the_scheduler_stops(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = Harness(monkeypatch, ticks=2)
+    cancelled = False
+
+    async def never_ending(engine: Any, days: int) -> int:
+        nonlocal cancelled
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        return 0
+
+    monkeypatch.setattr(scheduler, "purge_shadow", never_ending)
+    await h.run()  # returns (no hang) although the purge never ends
+    assert cancelled and h.ticks == 2
 
 
 # ---- logging --------------------------------------------------------------------------------
@@ -328,15 +457,19 @@ async def test_the_purge_actor_is_recorded_not_always_the_scheduler(
 
     class Conn:
         async def execute(self, stmt: Any, p: dict[str, Any]) -> Any:
-            return SimpleNamespace(one=lambda: (0, None, None))
+            return SimpleNamespace(one=lambda: (0, None, None), first=lambda: None)
 
     @asynccontextmanager
     async def tx(engine: Any, actor: str) -> AsyncIterator[Conn]:
         actors.append(actor)
         yield Conn()
 
+    class Engine:
+        def execution_options(self, **kw: Any) -> Any:
+            raise AssertionError("nothing is due: no autocommit connection is needed")
+
     monkeypatch.setattr(scheduler, "transaction", tx)
-    await scheduler.purge_shadow(None, 30, 10, "cli/jane")  # type: ignore[arg-type]
+    await scheduler.purge_shadow(Engine(), 30, "cli/jane")  # type: ignore[arg-type]
     await scheduler.purge_full_compare_seen(None, 10, "cli/jane")  # type: ignore[arg-type]
-    await scheduler.purge_shadow(None, 30, 10)  # type: ignore[arg-type]
+    await scheduler.purge_shadow(Engine(), 30)  # type: ignore[arg-type]
     assert actors == ["cli/jane", "cli/jane", "scheduler"]

@@ -44,11 +44,13 @@ def make_job(kind: str = "manual", **kw: Any) -> JobRow:
 class FakePgError(Exception):
     """A driver error carrying a SQLSTATE, like psycopg's."""
 
-    def __init__(self, message: str, sqlstate: str) -> None:
+    def __init__(self, message: str, sqlstate: str, constraint_name: str | None = None) -> None:
         super().__init__(message)
         self.sqlstate = sqlstate
         # psycopg's server errors carry the server's fields in ``diag``
-        self.diag = SimpleNamespace(sqlstate=sqlstate, message_primary=message)
+        self.diag = SimpleNamespace(
+            sqlstate=sqlstate, message_primary=message, constraint_name=constraint_name
+        )
 
 
 class FakeSavepoint:
@@ -155,9 +157,13 @@ class FakeStore:
                 raise IntegrityError("INSERT", {}, Exception("no partition of relation found"))
             if key == "down":
                 raise OperationalError("INSERT", {}, Exception("connection lost"))
+            if w.fail_keys.get(key) == "ENCODE":
+                raise UnicodeEncodeError("utf-8", "\ud83d", 0, 1, "surrogates not allowed")
             if key in w.fail_keys:
+                # "23514" (no constraint name: partition routing) or "23514/some_check"
+                state, _, constraint = w.fail_keys[key].partition("/")
                 raise IntegrityError(
-                    "INSERT", {}, FakePgError("no partition found", w.fail_keys[key])
+                    "INSERT", {}, FakePgError("no partition found", state, constraint or None)
                 )
         latest = {r.record.source_key: r for r in rows}
         written: list[WriteRow] = []
@@ -183,7 +189,15 @@ class FakeStore:
         self._log(f"write:{[r.record.source_key for r in written]}")
         return len(written)
 
+    async def ensure_shadow_partition(self, job_id: int) -> None:
+        self.world.shadow_partitions.append(job_id)
+        self._log(f"ensure_shadow_partition:{job_id}")
+
     async def write_shadow(self, job_id: int, rows: Sequence[WriteRow]) -> int:
+        if job_id not in self.world.shadow_partitions:
+            raise IntegrityError(
+                "INSERT", {}, FakePgError("no partition of relation found for row", "23514", None)
+            )
         self.ops.append(lambda: self.world.shadow.extend(rows))
         self._log(f"shadow:{[r.record.source_key for r in rows]}")
         return len(rows)
@@ -335,6 +349,7 @@ class World:
         self.current: dict[str, tuple[bytes, bool]] = {}
         self.written: list[WriteRow] = []
         self.shadow: list[WriteRow] = []
+        self.shadow_partitions: list[int] = []
         self.rejects: list[Reject] = []
         self.events: list[str] = []
         self.batches: dict[int, dict[str, Any]] = {}

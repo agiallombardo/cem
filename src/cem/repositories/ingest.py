@@ -45,7 +45,8 @@ _PARITY_SELECT = (
     "SELECT p.parity_id, p.job_id, p.status, p.compare_mode, p.key_map, "
     "ls.code AS left_source_system, p.left_entity, p.left_shadow_job_id, "
     "rs.code AS right_source_system, p.right_entity, p.right_shadow_job_id, "
-    "p.matched, p.missing_left, p.missing_right, p.differing, p.error, p.started_at, p.finished_at "
+    "p.matched, p.missing_left, p.missing_right, p.differing, p.truncated, p.error, p.started_at, "
+    "p.finished_at "
     "FROM landing.parity_run p "
     "JOIN core.source_system ls ON ls.source_system_id = p.left_source_system_id "
     "JOIN core.source_system rs ON rs.source_system_id = p.right_source_system_id "
@@ -58,16 +59,21 @@ _GET_PARITY = text(_PARITY_SELECT + "WHERE p.parity_id = :parity_id")
 _GET_PARITY_BY_JOB = text(_PARITY_SELECT + "WHERE p.job_id = :job_id")
 
 
-def _job_out(row: Any) -> JobOut:
+def _job_out(row: Any, include_actor: bool = True) -> JobOut:
     data = dict(row)
+    if not include_actor:
+        data["requested_by"] = None
     parts = {k.removeprefix("fc_"): data.pop(k) for k in [k for k in data if k.startswith("fc_")]}
     data["full_compare"] = parts if parts.get("phase") is not None else None
     return JobOut.model_validate(data)
 
 
-async def get_job(conn: AsyncConnection, job_id: int) -> JobOut | None:
+async def get_job(
+    conn: AsyncConnection, job_id: int, *, include_actor: bool = True
+) -> JobOut | None:
+    """``include_actor=False`` (read-scope callers) blanks ``requested_by``."""
     row = (await conn.execute(_GET_JOB, {"job_id": job_id})).mappings().first()
-    return _job_out(row) if row else None
+    return _job_out(row, include_actor) if row else None
 
 
 async def list_job_controls(
@@ -100,11 +106,13 @@ async def list_jobs(
     entity: str | None = None,
     limit: int = 50,
     cursor: str | None = None,
+    include_actor: bool = True,
 ) -> JobPage:
     """Newest first, keyset-paged on ``(created_at DESC, job_id DESC)``.
 
-    The ORDER BY matches ``ingest_job_status_idx`` (status filter) and ``ingest_job_feed_idx``
-    (source system + entity). Filters are added only when set, so the planner sees plain equality
+    The ORDER BY matches ``ingest_job_status_idx`` (status filter), ``ingest_job_feed_idx``
+    (source system + entity), ``ingest_job_kind_idx`` (kind), ``ingest_job_source_idx`` (source
+    system alone) and ``ingest_job_created_idx`` (no filter). Filters are added only when set, so the planner sees plain equality
     predicates. A bad ``cursor`` raises ``InvalidCursorError``.
     """
     where: list[str] = []
@@ -124,7 +132,7 @@ async def list_jobs(
     sql = _JOB_SELECT + (f"WHERE {' AND '.join(where)} " if where else "")
     sql += "ORDER BY j.created_at DESC, j.job_id DESC LIMIT :limit"
     rows = (await conn.execute(text(sql), params)).mappings().all()
-    jobs = [_job_out(r) for r in rows]
+    jobs = [_job_out(r, include_actor) for r in rows]
     more = len(jobs) > limit
     jobs = jobs[:limit]
     next_cursor = encode_job_cursor(jobs[-1].created_at, jobs[-1].job_id) if more else None

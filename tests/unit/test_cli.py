@@ -8,7 +8,7 @@ from typing import Any, get_args
 
 import pytest
 import typer
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError
 from structlog.testing import capture_logs
 from typer.testing import CliRunner
 
@@ -239,6 +239,44 @@ def test_db_upgrade_database_down_is_exit_3(monkeypatch: pytest.MonkeyPatch) -> 
     assert r.exit_code == 3 and "secret-host" not in r.output
 
 
+def test_non_availability_db_error_is_exit_1_database_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for exc in (
+        ProgrammingError("SELECT secret", {"p": "SECRET-PARAM"}, Exception("undefined table")),
+        IntegrityError("INSERT secret", {"p": "SECRET-PARAM"}, Exception("duplicate")),
+    ):
+        _use_engine(monkeypatch, _Engine(error=exc))
+        r = runner.invoke(cli.app, ["ingest", "status"])
+        assert r.exit_code == 1
+        assert r.stderr.strip() == f"error: database_error: {type(exc).__name__}"
+        assert "SECRET" not in r.output
+
+
+def test_db_upgrade_failing_migration_is_exit_1_not_3(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(cfg: Any, rev: str) -> None:
+        raise ProgrammingError("x", {}, Exception("secret-host"))
+
+    monkeypatch.setattr("alembic.command.upgrade", boom)
+    r = runner.invoke(cli.app, ["db", "upgrade"])
+    assert r.exit_code == 1 and "database_error: ProgrammingError" in r.stderr
+    assert "secret-host" not in r.output
+
+
+def test_db_upgrade_alembic_command_error_is_a_clean_exit_2(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from alembic.util import CommandError
+
+    def boom(cfg: Any, rev: str) -> None:
+        raise CommandError("Can't locate revision identified by 'nope'")
+
+    monkeypatch.setattr("alembic.command.upgrade", boom)
+    r = runner.invoke(cli.app, ["db", "upgrade", "nope"])
+    assert r.exit_code == 2 and "migration_error" in r.stderr
+    assert "Traceback" not in r.output
+
+
 def test_worker_pool_too_small_is_exit_2(monkeypatch: pytest.MonkeyPatch) -> None:
     _use_engine(monkeypatch, _Engine())
     r = runner.invoke(cli.app, ["ingest", "worker", "--concurrency", "9", "--once"])
@@ -269,10 +307,15 @@ def test_purge_seen_command_reports_the_count(monkeypatch: pytest.MonkeyPatch) -
     async def fake(engine: Any, batch: int, actor: str) -> int:
         return 12
 
+    async def fake_pairs(engine: Any, batch: int, actor: str) -> int:
+        return 7
+
     monkeypatch.setattr("cem.ingestion.scheduler.purge_full_compare_seen", fake)
+    monkeypatch.setattr("cem.ingestion.scheduler.purge_parity_pairs", fake_pairs)
     _use_engine(monkeypatch, _Engine())
     result = runner.invoke(cli.app, ["ingest", "purge-seen"])
     assert result.exit_code == 0 and "purged 12 full_compare seen keys" in result.output
+    assert "purged 7 parity scratch pairs" in result.output
 
 
 # ---- logging --------------------------------------------------------------------------------
@@ -412,7 +455,7 @@ def test_purge_commands_record_the_person_not_the_scheduler(
 ) -> None:
     actors: list[str] = []
 
-    async def purge_shadow(engine: Any, days: int, batch: int, actor: str = "scheduler") -> int:
+    async def purge_shadow(engine: Any, days: int, actor: str = "scheduler") -> int:
         actors.append(actor)
         return 0
 
@@ -421,12 +464,20 @@ def test_purge_commands_record_the_person_not_the_scheduler(
         return 0
 
     monkeypatch.setattr("cem.ingestion.scheduler.purge_shadow", purge_shadow)
+    pair_actors: list[str] = []
+
+    async def purge_pairs(engine: Any, batch: int, actor: str = "scheduler") -> int:
+        pair_actors.append(actor)
+        return 0
+
     monkeypatch.setattr("cem.ingestion.scheduler.purge_full_compare_seen", purge_seen)
+    monkeypatch.setattr("cem.ingestion.scheduler.purge_parity_pairs", purge_pairs)
     _use_engine(monkeypatch, _Engine())
     for argv in (["purge-shadow", "--actor", "jane"], ["purge-seen", "--actor", "cli/jane"],
                  ["purge-shadow"], ["purge-seen"]):  # fmt: skip
         assert runner.invoke(cli.app, ["ingest", *argv]).exit_code == 0, argv
     assert actors == ["cli/jane", "cli/jane", f"cli/{cli._USER}", f"cli/{cli._USER}"]
+    assert pair_actors == ["cli/jane", f"cli/{cli._USER}"]  # purge-seen also sweeps parity pairs
 
 
 def _control_rows(n: int) -> list[dict[str, Any]]:

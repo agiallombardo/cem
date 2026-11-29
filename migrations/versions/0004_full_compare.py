@@ -19,6 +19,13 @@ depends_on: str | Sequence[str] | None = None
 
 SQL_FILE = Path(__file__).resolve().parent.parent / "sql" / "0004_full_compare.sql"
 
+# Forward-fix policy (README "Deploying migrations"): no downgrade. Take a backup / PITR point before
+# the upgrade; to go back, restore it or ship a new migration that fixes forward.
+FORWARD_FIX_ONLY = (
+    "forward-fix only: restore the pre-upgrade backup / PITR point or ship a new migration "
+    "(README, 'Deploying migrations')"
+)
+
 
 def upgrade() -> None:
     raw = op.get_bind().connection.driver_connection
@@ -27,4 +34,4 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    raise NotImplementedError("never rolled back: nothing is dropped")
+    raise NotImplementedError(FORWARD_FIX_ONLY)

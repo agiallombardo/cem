@@ -84,7 +84,9 @@ class FakeJobStore:
         self.db._maybe_raise("reclaim")
         return []
 
-    async def claim(self, owner: str, lease_s: float, limit: int) -> list[JobRow]:
+    async def claim(
+        self, owner: str, lease_s: float, limit: int, source_system_id: int | None = None
+    ) -> list[JobRow]:
         db = self.db
         db._maybe_raise("claim")
         now = db.now()
@@ -98,6 +100,11 @@ class FakeJobStore:
         if not due:
             db.claims.append((owner, 0))
             return []
+        if source_system_id is not None:  # a refill: only this system
+            due = [r for r in due if r.row.source_system_id == source_system_id]
+            if not due:
+                db.claims.append((owner, 0))
+                return []
         system = due[0].row.source_system
         out: list[JobRow] = []
         for r in [r for r in due if r.row.source_system == system][:limit]:

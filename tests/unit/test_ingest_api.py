@@ -245,6 +245,57 @@ def test_job_carries_parity_id_and_joins_parity_run(
     assert "LEFT JOIN landing.parity_run pr ON pr.job_id = j.job_id" in fake_engine.conn.calls[1][0]
 
 
+def test_read_scope_callers_get_no_requested_by_operate_callers_keep_it(
+    client: TestClient, fake_engine: FakeEngine
+) -> None:
+    fake_engine.conn.script = {"FROM landing.ingest_job j": [_job_row(5, requested_by="ui/jane")]}
+    # operate scope (the default key): the actor is shown, in the list and on one job
+    assert client.get(JOBS, headers=auth()).json()["items"][0]["requested_by"] == "ui/jane"
+    assert client.get(f"{JOBS}/5", headers=auth()).json()["requested_by"] == "ui/jane"
+    # read scope: the field stays, its value is null
+    page = client.get(JOBS, headers=auth(READ_KEY)).json()
+    assert page["items"][0]["requested_by"] is None
+    one = client.get(f"{JOBS}/5", headers=auth(READ_KEY))
+    assert one.status_code == 200 and one.json()["requested_by"] is None
+    assert (
+        "ui/jane" not in one.text and "ui/jane" not in client.get(JOBS, headers=auth(READ_KEY)).text
+    )
+
+
+def test_unknown_request_fields_are_422_not_silently_dropped(
+    client: TestClient, fake_engine: FakeEngine
+) -> None:
+    # the typo that used to switch a feed off for good
+    r = client.post(
+        "/api/v1/feeds/sf/account/pause",
+        json={"untill": "2999-01-01T00:00:00Z"},
+        headers=auth(actor="jane"),
+    )
+    assert r.status_code == 422 and "body.untill" in r.json()["error"]["fields"]
+    assert "2999" not in r.text and fake_engine.conn.calls == []
+    base = {"kind": "manual", "source_system": "example_http", "entity": "items"}
+    for extra in ({"start_watermak": "x"}, {"priorty": 5}):
+        r = client.post(JOBS, json={**base, **extra}, headers=auth(actor="jane"))
+        assert r.status_code == 422 and r.json()["error"]["code"] == "validation_error"
+    side = {"source_system": "sf", "entity": "account"}
+    nested = {**base, "kind": "parity", "parity": {"left": side, "right": {**side, "entty": "x"}}}
+    assert client.post(JOBS, json=nested, headers=auth(actor="jane")).status_code == 422
+    nested = {**base, "kind": "parity", "parity": {"left": side, "right": side, "mode": "x"}}
+    assert client.post(JOBS, json=nested, headers=auth(actor="jane")).status_code == 422
+
+
+def test_feed_pause_until_must_be_in_the_future(
+    client: TestClient, fake_engine: FakeEngine
+) -> None:
+    r = client.post(
+        "/api/v1/feeds/sf/account/pause",
+        json={"until": "2020-01-01T00:00:00Z"},
+        headers=auth(actor="jane"),
+    )
+    assert r.status_code == 422 and "body.until" in r.json()["error"]["fields"]
+    assert fake_engine.conn.calls == []
+
+
 PARITY_ROW = {
     "parity_id": 77, "job_id": 5, "status": "completed", "compare_mode": "payload_hash",
     "key_map": None, "left_source_system": "sf", "left_entity": "account",

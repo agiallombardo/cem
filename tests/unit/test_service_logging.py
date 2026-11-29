@@ -125,7 +125,7 @@ async def test_start_job_logs_job_enqueued_with_the_request_id_but_not_in_params
         def __init__(self, conn: Any) -> None: ...
 
         async def find_feed(self, ss: str, entity: str) -> Any:
-            return SimpleNamespace(source_system_id=1)
+            return SimpleNamespace(source_system_id=1, is_enabled=True, retired_at=None)
 
     monkeypatch.setattr(service, "LandingStore", Landing)
     with capture_logs() as events:
@@ -161,7 +161,7 @@ async def test_start_watermark_is_refused_for_a_full_compare_loader(
         def __init__(self, conn: Any) -> None: ...
 
         async def find_feed(self, ss: str, entity: str) -> Any:
-            return SimpleNamespace(source_system_id=1)
+            return SimpleNamespace(source_system_id=1, is_enabled=True, retired_at=None)
 
     monkeypatch.setattr(service, "LandingStore", Landing)
 
@@ -254,7 +254,9 @@ async def test_a_full_compare_loader_needs_a_landing_feed(
         def __init__(self, conn: Any) -> None: ...
 
         async def find_feed(self, ss: str, entity: str) -> Any:
-            return SimpleNamespace(source_system_id=1, lands_in=lands_in)
+            return SimpleNamespace(
+                source_system_id=1, lands_in=lands_in, is_enabled=True, retired_at=None
+            )
 
     monkeypatch.setattr(service, "LandingStore", Landing)
 

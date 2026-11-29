@@ -14,11 +14,11 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError, SQLAlchemyError
-from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+from sqlalchemy.exc import SQLAlchemyError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from cem.api.middleware import request_log
+from cem.db.errors import is_db_unavailable
 from cem.ingestion.errors import IngestError
 from cem.logging import error_fields
 
@@ -111,9 +111,7 @@ async def _validation_error(request: Request, exc: Exception) -> JSONResponse:
 
 
 async def _database_error(request: Request, exc: Exception) -> JSONResponse:
-    unavailable = isinstance(exc, OperationalError | InterfaceError | PoolTimeoutError)
-    if isinstance(exc, DBAPIError) and exc.connection_invalidated:
-        unavailable = True
+    unavailable = is_db_unavailable(exc)
     # Types, SQLSTATE and frames only: str(exc) would carry the statement and its parameters.
     code = "database_unavailable" if unavailable else "database_error"
     fields = request_log(request)

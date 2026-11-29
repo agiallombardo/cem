@@ -255,8 +255,10 @@ async def test_parity_started_and_finished_are_logged_with_durations(
         left_total=5, right_total=4, matched=3, missing_left=1, missing_right=2, differing=1
     )
 
-    async def ok(*args: object) -> tuple[str, object]:
-        return "succeeded", counts
+    from types import SimpleNamespace
+
+    async def ok(*args: object) -> tuple[str, object, object]:
+        return "succeeded", counts, SimpleNamespace(parity_id=1, key_map=None)
 
     monkeypatch.setattr(parity_store, "_execute", ok)
     with capture_logs() as events:
@@ -270,3 +272,70 @@ async def test_parity_started_and_finished_are_logged_with_durations(
         0,
     )
     assert finished["duration_ms"] >= 0
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [ConnectionResetError("server closed the connection"), TimeoutError(), RuntimeError("40P01")],
+)
+async def test_a_transient_parity_error_is_retryable_and_closes_nothing(
+    monkeypatch: pytest.MonkeyPatch, exc: Exception
+) -> None:
+    """A dropped connection, a deadlock or a timeout is not a configuration failure: the run stays
+    open and the job is not ended, so the worker's backoff requeues it and it resumes."""
+    from cem.ingestion import parity_store
+    from tests.unit.fakes import make_job
+
+    async def boom(*args: object) -> None:
+        raise exc
+
+    writes: list[str] = []
+
+    class _Recording(_FakeParityStore):
+        async def finish_run(self, *args: object, **kwargs: object) -> None:
+            writes.append("finish_run")
+
+    class _FakeJobStore:
+        def __init__(self, conn: object) -> None: ...
+
+        async def fail(self, *args: object) -> None:
+            writes.append("fail")
+
+    def no_uow(actor: str):  # type: ignore[no-untyped-def]
+        writes.append("transaction")
+        return _fake_uow(actor)
+
+    monkeypatch.setattr(parity_store, "_execute", boom)
+    monkeypatch.setattr(parity_store, "ParityStore", _Recording)
+    monkeypatch.setattr(parity_store, "JobStore", _FakeJobStore)
+    result = await parity_store.run_parity(make_job(job_id=9, kind="parity"), no_uow)
+    assert result.status == "failed" and result.retryable
+    assert result.error == f"{type(exc).__name__}: parity run failed"  # value-free text
+    assert writes == []  # no transaction opened: nothing closed, nothing failed
+
+
+@pytest.mark.parametrize(
+    "exc_name", ["ShadowNotReadyError", "ShadowPurgedError", "InvalidJobRequestError"]
+)
+async def test_a_deliberate_refusal_is_not_retried(
+    monkeypatch: pytest.MonkeyPatch, exc_name: str
+) -> None:
+    from cem.ingestion import errors, parity_store
+    from tests.unit.fakes import make_job
+
+    async def boom(*args: object) -> None:
+        raise getattr(errors, exc_name)("refused")
+
+    failed: list[int] = []
+
+    class _FakeJobStore:
+        def __init__(self, conn: object) -> None: ...
+
+        async def fail(self, job_id: int, *args: object) -> None:
+            failed.append(job_id)
+
+    monkeypatch.setattr(parity_store, "_execute", boom)
+    monkeypatch.setattr(parity_store, "ParityStore", _FakeParityStore)
+    monkeypatch.setattr(parity_store, "JobStore", _FakeJobStore)
+    result = await parity_store.run_parity(make_job(job_id=9, kind="parity"), _fake_uow)
+    assert result.status == "failed" and not result.retryable and failed == [9]
