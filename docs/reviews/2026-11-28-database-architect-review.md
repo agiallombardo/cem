@@ -1,12 +1,14 @@
 # CEM database review: database-architect skill
 
-Date: 2026-11-28 · Reviewer: the `database-architect` skill, run as three parallel reviewers · Mode: read-only. Nothing in the repo was changed except this file.
+Date: 2026-11-28 · Reviewer: the `database-architect` skill, run as three parallel reviewers · Mode: read-only. No existing file was changed; the review added only this file (it was committed together with the `database-architect` skill itself).
+
+> **Status at commit time (2026-11-29).** This is a point-in-time review of design rev 7 and an uncommitted working tree, so line numbers refer to that tree, not to `main`. Since then, rev 9 on `main` has addressed H-C1 (rebuild queue keyed per transaction: `core.queue_rebuild()`, `summary.claim_rebuild()`), H-I1 (cut-over windows refresh once at commit), H-I3 (`jit = off` in the design doc §11.1), H-I4 (the `cem.in_supersede` / `cem.in_merge` flags were removed) and H-I5 (audit triggers added). H-I2 was handled by documenting the write access and its exposure, the second of the two fixes offered. The `migrations/` and `src/cem/` paths cited below are not on `main`; they live on the branch `feat/api-ingest-framework`, where I-C1, I-C2 and I-C3 are fixed (migration 0005) and the remaining migration and ingest findings are being worked on.
 
 ## Scope and method
 
 | Area | Files | Method |
 |---|---|---|
-| Hub schema | `docs/superpowers/specs/2026-11-27-cem-schema-design.md` (rev 7) and `…-cem-schema-draft.sql` (**working tree, with uncommitted edits in progress**) | Built on PG17 as a non-superuser owner with 5k customers, 512k tickets and 2M alert rows. Two-session concurrency tests. `EXPLAIN ANALYZE` on the stated access paths. |
+| Hub schema | `docs/superpowers/specs/2026-11-27-cem-schema-design.md` (rev 7) and `…-cem-schema-draft.sql` (**working tree, with uncommitted edits in progress**; line numbers below refer to that tree) | Built on PG17 as a non-superuser owner with 5k customers, 512k tickets and 2M alert rows. Two-session concurrency tests. `EXPLAIN ANALYZE` on the stated access paths. |
 | Migrations | `migrations/sql/0001–0003`, `migrations/versions/*.py`, `migrations/env.py` | Applied 0001, seeded 5M `load_batch` rows, then applied 0002 and 0003. Measured locks from a second session (`pg_locks`), checked for rewrites (`relfilenode`), and wrote and ran the downgrades by hand. |
 | Ingest control | `2026-11-28-ingest-control-schema.md`, 0002/0003, and the real queries in `src/cem/` | Loaded 1M `ingest_job` and 6M `shadow_record` rows. Ran `EXPLAIN ANALYZE` on every claim, heartbeat, reclaim, list, parity and purge query. Ran claim, purge, parity and control races across two or three sessions. |
 
@@ -18,7 +20,7 @@ Everything ran on PostgreSQL 17.12 in throwaway containers, all of them now stop
 
 | # | Where | Finding | Evidence | Fix |
 |---|---|---|---|---|
-| H-C1 | draft.sql ~1909–1933 (rebuild-queue dedupe, ticket and cut-over branches) | **A summary rebuild can be lost silently.** The trigger skips queueing when an unprocessed row from *another* transaction covers the day. The job then claims that row and rebuilds with a snapshot that doesn't include the loader's change. | Session A updated a ticket, which queued 0 rows. Session B's rebuild saw the old status. After A committed: ticket `resolved`, 0 pending rebuild rows, summary stale. This breaks the "nothing fails silently" anti-goal. | Dedupe only within the same transaction (`requested_at = now()`, as the identity and `all_sold` branches already do) and let `v_rebuild_pending` coalesce. Or: writers take an advisory lock in shared mode and the job takes it exclusively before claiming. |
+| H-C1 | draft.sql ~1909–1933 in the reviewed tree (the rebuild-queue dedupe in the queueing trigger functions, now `core.queue_rebuild()` and its ticket and cut-over branches) | **A summary rebuild can be lost silently.** The trigger skips queueing when an unprocessed row from *another* transaction covers the day. The job then claims that row and rebuilds with a snapshot that doesn't include the loader's change. | Session A updated a ticket, which queued 0 rows. Session B's rebuild saw the old status. After A committed: ticket `resolved`, 0 pending rebuild rows, summary stale. This breaks the "nothing fails silently" anti-goal. | Dedupe only within the same transaction (`requested_at = now()`, as the identity and `all_sold` branches already do) and let `v_rebuild_pending` coalesce. Or: writers take an advisory lock in shared mode and the job takes it exclusively before claiming. |
 | I-C1 | 0002 `purge_shadow_records` (:294–346); `service.py:85-99`; `parity_store.py:301-317` | **A parity run can start against a half-purged shadow job, and its bogus diffs are then kept forever.** `shadow_purged_at` is stamped only after the last batch, and nothing serializes purge with parity. | A parity run committed against a job during its purge, and the trigger accepted it. The job ended up unstamped with 150k keys gone, which would produce about 150k permanent `missing_*` diffs. | Lock the eligible job with `FOR UPDATE SKIP LOCKED`, and mark "purge started" before the first delete. The parity trigger reads the shadow jobs `FOR SHARE` and refuses a job whose purge has started. Apply the same check in `_resolve_side` / `assert_sides_usable`. |
 | I-C2 | 0002 :325-327; `scheduler.py:34-59`, `cli.py:508-523` | **Two concurrent purges stamp a job "purged" while most of its rows remain, and those rows are never purged.** | Caller B deleted 0 rows because it waited on A, then stamped the job, since 0 < batch size. The result was `stamped=t` with 1.45M rows left, and the job dropped out of the purge index. | Use the same `FOR UPDATE SKIP LOCKED`. Decide "done" with `NOT EXISTS (… source_key > v_hi)`, not with `v_count < p_batch`. |
 | I-C3 | heartbeat `jobs.py:125-136`; gate `parity_store.py:84-87`; `store.py:124-127` | **Long parity runs lose their lease to their own heartbeat.** The heartbeat's `FOR NO KEY UPDATE SKIP LOCKED` skips the row while the worker's own `FOR SHARE` gate is held. `_STILL_OURS` still says "ours", the lease lapses, reclaim takes the job in a gap, and attempts climb until the job fails. | With 0.3 s gate transactions back to back (the length of a 250k-key slice), 0 of 10 heartbeats renewed the lease. | Renew the lease inside the gate: replace the `FOR SHARE` select with `UPDATE … SET lease_until = now()+… WHERE job_id=… AND lease_owner=… AND status='running' RETURNING …`. Also have `_STILL_OURS` require `lease_until > now()`. |
@@ -116,7 +118,7 @@ Everything ran on PostgreSQL 17.12 in throwaway containers, all of them now stop
 - **PII:** the owner's call, but there is no erasure path and the audit log copies rows.
 
 **Partly disagree:**
-- money (H-Minor)
+- money (see Minor › Money and audit)
 - uniqueness (case-sensitivity, alert key)
 - history/audit (H-I5)
 - concurrency (H-C1, H-I1, allocation lock)
@@ -164,6 +166,9 @@ Everything ran on PostgreSQL 17.12 in throwaway containers, all of them now stop
     | 50k purge batch | 20–37 ms |
 
 ## Linter notes (feedback on the skill's linter)
+
+All four defects below were fixed in `ddl_lint.py` before this review was committed, and are pinned by the Round4 tests I1–I4 in `scripts/tests/run_tests.py`. They are kept as a record of what the run found.
+
 - **False positives:**
   - It doesn't recognise `SET LOCAL lock_timeout` in Alembic-wrapped files that have no explicit `BEGIN`.
   - It doesn't count an `EXCLUDE USING gist` whose leading column is the FK as an index for that FK.

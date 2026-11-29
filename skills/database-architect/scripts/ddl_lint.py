@@ -2,13 +2,28 @@
 """Static lint for PostgreSQL DDL / migration files.
 
 Usage: python3 -I ddl_lint.py [--strict] [--no-implicit-txn] [--] schema.sql [more.sql ...]
+       python3 -I ddl_lint.py [options] -        (a path of `-` reads SQL from stdin, reported as <stdin>)
        python3 -I ddl_lint.py -h | --help
+
+Output: one line per finding, `path:LINE: LEVEL [table] message`, where LINE is the first line of the
+statement the finding comes from (a merged repeat reads `(×N, lines 11,12,13)`), then a per-file
+summary, then (with more than one file) a `total:` line. Findings go to stdout; `cannot read` errors
+go to stderr.
+
+Levels: ERROR is for failures that are certain whatever the data or server version (CONCURRENTLY inside
+an explicit transaction, a UNIQUE/PRIMARY KEY missing the partition key, CREATE INDEX CONCURRENTLY on a
+partitioned table, unterminated literals/comments). WARN is for lock/rewrite hazards and for findings
+that rest on a guess (money inferred from a column name, NOT NULL without DEFAULT on a table that may be
+empty, a primary key that a later file may add, a NOT VALID foreign key that PG18 accepts); WARN can be
+silenced with a pragma, and --strict makes it fail the build. INFO never affects the exit code.
 
 Exit codes:
   0  no ERROR findings (and, with --strict, no WARN findings); also -h/--help
   1  at least one ERROR finding (with --strict: ERROR or WARN)
-  2  usage error (no files, unknown option), or at least one file could not be read
-     (takes precedence over 1)
+  2  usage error (no files, unknown option), or at least one file could not be read — including a
+     file that is not UTF-8 text (UTF-16/32 with a BOM is decoded; NUL bytes or invalid UTF-8 are
+     refused, never linted lossily); takes precedence over 1
+Input is read as UTF-8 (BOM optional); CRLF and lone CR line ends are treated as LF.
 
 Transactions: a file with no explicit BEGIN / START TRANSACTION / COMMIT / END is assumed to run
 inside ONE implicit transaction, because migration tools (Alembic, Rails, Django, Flyway) wrap
@@ -60,14 +75,15 @@ def tokenize(sql):
     """Split SQL into statements in one linear pass.
 
     Returns (statements, notes):
-      statements - list of (src, masked, pragma)
+      statements - list of (src, masked, pragma, line)
         src    - comments removed, whitespace collapsed, literals kept verbatim
         masked - same, but string and dollar-quoted bodies emptied ('' / $$ $$),
                  so keyword searches never look inside literals or function bodies
         pragma - the reason of a `-- ddl-lint: ignore <reason>` comment line that
                  sits on the line immediately before the statement's first line (or
                  on its own line inside the statement), else None
-      notes - [(level, message)] tokenizer-level problems (unterminated literal or
+        line   - 1-based line of the statement's first token
+      notes - [(level, message, line)] tokenizer-level problems (unterminated literal or
               comment, malformed pragma)
     Understands '...' ('' escapes), E'...' (backslash escapes), "..." identifiers,
     $tag$...$tag$, -- and nested /* */ comments, psql \\meta lines (\\g* ends a
@@ -89,9 +105,9 @@ def tokenize(sql):
         lc[0] = pos
         return lc[1]
 
-    def note(level, msg):
+    def note(level, msg, ln=None):
         if len(notes) < MAX_NOTES:
-            notes.append((level, msg))
+            notes.append((level, msg, ln))
         else:
             extra[0] += 1
 
@@ -104,7 +120,7 @@ def tokenize(sql):
             if ln == pl[0] + 1:
                 pend[0] = pl[1]
             else:
-                note("WARN", f"line {pl[0]}: pragma not adjacent to a statement; suppresses nothing — put `-- ddl-lint: ignore <reason>` on the line immediately before it")
+                note("WARN", "pragma not adjacent to a statement; suppresses nothing — put `-- ddl-lint: ignore <reason>` on the line immediately before it", pl[0])
             pl[0] = None
 
     def space():
@@ -118,7 +134,7 @@ def tokenize(sql):
         msk.clear()
         at[0] = None
         if m:
-            out.append((s, m, pend[0]))
+            out.append((s, m, pend[0], st_line[0]))
             pend[0] = None
         return m
 
@@ -163,26 +179,26 @@ def tokenize(sql):
                 raw_reason = pm.group(1)
                 reason = raw_reason.strip()
                 if not own:
-                    note("WARN", f"line {line_of(i)}: pragma must be on its own line before the statement; a trailing `-- ddl-lint: ignore` suppresses nothing")
+                    note("WARN", "pragma must be on its own line before the statement; a trailing `-- ddl-lint: ignore` suppresses nothing", line_of(i))
                 elif raw_reason.startswith("["):
-                    note("WARN", f"line {line_of(i)}: scoped pragma not supported; use `-- ddl-lint: ignore <reason>` (suppresses nothing)")
+                    note("WARN", "scoped pragma not supported; use `-- ddl-lint: ignore <reason>` (suppresses nothing)", line_of(i))
                 elif not reason:
-                    note("WARN", f"line {line_of(i)}: `-- ddl-lint: ignore` has no reason, so it suppresses nothing — write `-- ddl-lint: ignore <reason>`")
+                    note("WARN", "`-- ddl-lint: ignore` has no reason, so it suppresses nothing — write `-- ddl-lint: ignore <reason>`", line_of(i))
                 elif src:  # inside a multi-line statement: applies to that statement
                     pend[0] = reason
                 else:
                     if pl[0] is not None:
-                        note("WARN", f"line {pl[0]}: pragma not adjacent to a statement; suppresses nothing — put `-- ddl-lint: ignore <reason>` on the line immediately before it")
+                        note("WARN", "pragma not adjacent to a statement; suppresses nothing — put `-- ddl-lint: ignore <reason>` on the line immediately before it", pl[0])
                     pl[0], pl[1] = line_of(i), reason
             i = j
             space()
         elif c == "/" and sql.startswith("/*", i):
-            depth, j, start = 0, i, i
+            depth, j, cstart = 0, i, i
             while True:
                 m = _COMMENT_EDGE.search(sql, j)
                 if not m:
                     if depth > 0:
-                        note("ERROR", f"unterminated block comment starting line {line_of(start)}; rest not checked")
+                        note("ERROR", f"unterminated block comment starting line {line_of(cstart)}; rest not checked", line_of(cstart))
                     j = n
                     break
                 depth += 1 if m.group() == "/*" else -1
@@ -197,7 +213,7 @@ def tokenize(sql):
             e_str = bool(prev) and prev in "eE" and (i < 2 or not (sql[i - 2].isalnum() or sql[i - 2] in "_$"))
             m = (_E_STR if e_str else _STD_STR).match(sql, i + 1)
             if not m:
-                note("ERROR", f"unterminated string literal starting line {line_of(i)}; rest not checked")
+                note("ERROR", f"unterminated string literal starting line {line_of(i)}; rest not checked", line_of(i))
             j = m.end() if m else n
             src.append(sql[i:j])
             msk.append("''")
@@ -208,7 +224,7 @@ def tokenize(sql):
             while True:
                 k = sql.find('"', j)
                 if k < 0:
-                    note("ERROR", f"unterminated quoted identifier starting line {line_of(i)}; rest not checked")
+                    note("ERROR", f"unterminated quoted identifier starting line {line_of(i)}; rest not checked", line_of(i))
                     j = n
                     break
                 if sql.startswith('""', k):
@@ -227,7 +243,7 @@ def tokenize(sql):
                 tag = m.group()
                 k = sql.find(tag, m.end())
                 if k < 0:
-                    note("ERROR", f"unterminated dollar-quoted string ({tag}) starting line {line_of(i)}; rest not checked")
+                    note("ERROR", f"unterminated dollar-quoted string ({tag}) starting line {line_of(i)}; rest not checked", line_of(i))
                 j = n if k < 0 else k + len(tag)
                 src.append(sql[i:j])
                 msk.append("$$ $$")
@@ -247,7 +263,7 @@ def tokenize(sql):
             if _COPY_STDIN.match(m):  # psql COPY data follows until a line "\."
                 k = sql.find("\n\\.", i)
                 if k < 0:
-                    note("INFO", f"COPY data runs to EOF starting line {line_of(i) + 1}; rest not checked")
+                    note("INFO", f"COPY data runs to EOF starting line {line_of(i) + 1}; rest not checked", line_of(i) + 1)
                 i = n if k < 0 else k + 3
         elif c == "\\":  # psql meta-command: runs to end of line
             j = sql.find("\n", i)
@@ -258,11 +274,11 @@ def tokenize(sql):
             if cm and not cm.group(1):  # \copy ... from stdin: inline data until "\."
                 k = sql.find("\n\\.", j)
                 if k < 0:
-                    note("INFO", f"COPY data runs to EOF starting line {line_of(i) + 1}; rest not checked")
+                    note("INFO", f"COPY data runs to EOF starting line {line_of(i) + 1}; rest not checked", line_of(i) + 1)
                 i = n if k < 0 else k + 3
             else:
                 if cm:  # pstdin reads psql's own stdin: the lines that follow are ordinary script lines
-                    note("INFO", f"line {line_of(i)}: `\\copy … FROM pstdin` reads psql's own stdin, not the lines that follow; they are linted as statements")
+                    note("INFO", "`\\copy … FROM pstdin` reads psql's own stdin, not the lines that follow; they are linted as statements", line_of(i))
                 i = j
         else:
             m = _WORD.match(sql, i)
@@ -272,12 +288,12 @@ def tokenize(sql):
             msk.append(sql[i:j])
             i = j
     if in_atomic_body():
-        note("ERROR", f"unterminated BEGIN ATOMIC body starting line {st_line[0]}; rest not checked")
+        note("ERROR", f"unterminated BEGIN ATOMIC body starting line {st_line[0]}; rest not checked", st_line[0])
     emit()
     if pl[0] is not None:
-        notes.append(("WARN", f"line {pl[0]}: `-- ddl-lint: ignore` is not followed by a statement, so it suppresses nothing"))
+        notes.append(("WARN", "`-- ddl-lint: ignore` is not followed by a statement, so it suppresses nothing", pl[0]))
     if extra[0]:
-        notes.append(("WARN", f"{extra[0]} more tokenizer problem(s) not shown"))
+        notes.append(("WARN", f"{extra[0]} more tokenizer problem(s) not shown", None))
     return out, notes
 
 
@@ -555,9 +571,9 @@ def _bounded(low):
     if re.search(r"\b(limit|between|ctid)\b", low):
         return True
     lower, upper = set(), set()
-    for m in re.finditer(rf"({_COL})\s*{_CMP}", low):  # col > x
+    for m in re.finditer(rf"(?<![\w.])({_COL})\s*{_CMP}", low):  # col > x
         (lower if m.group(2).startswith(">") else upper).add(m.group(1))
-    for m in re.finditer(rf"(?:\d+|''|\$\d+|:\w+)\s*{_CMP}\s*({_COL})", low):  # x < col
+    for m in re.finditer(rf"(?<![\w$:.])(?:\d+|''|\$\d+|:\w+)\s*{_CMP}\s*({_COL})", low):  # x < col
         (lower if m.group(1).startswith("<") else upper).add(m.group(2))
     return bool(lower & upper)
 
@@ -581,38 +597,48 @@ _NND = re.compile(r"\bunique\s+nulls\s+not\s+distinct\b|\bnulls\s+not\s+distinct
 
 
 def lint(sql, implicit_txn=True):
-    """Return ([(level, table, message, count)], suppressed_count, pragma'd_error_count).
+    """Return ([(level, table, message, count, lines)], suppressed_count, pragma'd_error_count).
+
+    `lines` is the sorted list of distinct 1-based source lines (first line of the statement) the finding
+    came from; a merged repeat has count > 1.
 
     A pragma suppresses WARN and INFO findings of its own statement only; an ERROR under a pragma is
     still reported (and counted in the third value)."""
-    findings = {}  # (level, table, msg) -> occurrences
+    findings = {}  # (level, table, msg) -> [occurrences, set of source lines]
     suppressed, nosup = [0], [0]
     cur = [None]  # `-- ddl-lint: ignore` reason of the statement being linted
+    cur_ln = [None]  # first source line of the statement being linted
     sups = {}  # (kind, key) -> pragma reason of the statement that originated a finding reported after the loop
+    origin_ln = {}  # (kind, key) -> source line of that originating statement
 
     def rec(key, sup):
-        """Remember the originating statement's pragma; an unpragma'd origin always wins."""
+        """Remember the originating statement's pragma and line; an unpragma'd origin always wins."""
         if key not in sups or sup is None:
             sups[key] = sup
+            origin_ln[key] = cur_ln[0]
 
-    def add(level, table, msg, sup=None):
+    def add(level, table, msg, sup=None, line=None):
         if sup is None:
             sup = cur[0]
+        if line is None:
+            line = cur_ln[0]
         if sup is not None:
             if level != "ERROR":
                 suppressed[0] += 1
                 return
             nosup[0] += 1  # ERRORs are never suppressible
-        k = (level, san(table, 64), msg)
-        findings[k] = findings.get(k, 0) + 1
+        rec_ = findings.setdefault((level, san(table, 64), msg), [0, set()])
+        rec_[0] += 1
+        if line is not None:
+            rec_[1].add(line)
 
     stmts, notes = tokenize(sql)
     explicit_txn = any(re.match(r"(begin|start transaction|commit|end)\b", m_.lower())
-                       and not re.match(r"(begin atomic|commit prepared)\b", m_.lower()) for _s, m_, _p in stmts)
+                       and not re.match(r"(begin atomic|commit prepared)\b", m_.lower()) for _s, m_, _p, _l in stmts)
     implicit = implicit_txn and not explicit_txn  # no explicit txn control: the migration tool's transaction wraps the file
-    for level, msg in notes:
-        add(level, "-", msg)
-    fk_cols = []  # (table, [cols], sup)
+    for level, msg, ln in notes:
+        add(level, "-", msg, line=ln)
+    fk_cols = []  # (table, [cols], sup, line)
     indexed_prefixes = {}  # table -> list of column-lists (PK, UNIQUE, indexes)
     partitioned = {}  # table -> key cols, or None when the key contains an expression
     part_parents = set()  # tables known to be partitioned from PARTITION OF / ATTACH / DETACH (not created here)
@@ -622,10 +648,11 @@ def lint(sql, implicit_txn=True):
     lock_session, lock_local, lock_snap = False, False, False
     created_here = set()  # tables created in this file (new and empty → lock warnings don't apply)
     table_cols = {}  # table created in this file -> its column names
-    pending_currency = []  # (table, column, sup): money column ADDed to a table created here
+    pending_currency = []  # (table, column, sup, line): money column ADDed to a table created here
     tenant_tables, rls_enabled, rls_forced = set(), set(), set()
     savepoints = {}  # name -> (lock_session, lock_local) at SAVEPOINT time
     not_valid = {}  # (table, constraint) -> originating statement's pragma
+    nv_ln = {}  # (table, constraint) -> line of the ADD … NOT VALID statement
     validated = set()  # (table, constraint)
     stmt_nv, txn_nv = set(), set()  # (table, constraint) added NOT VALID in this statement / open transaction
     nn_checks = {}  # (table, col) -> [constraint names] with CHECK (col IS NOT NULL)
@@ -658,9 +685,9 @@ def lint(sql, implicit_txn=True):
     def type_checks(t, name, raw, base, full):
         """Per-column type hazards, shared by CREATE TABLE, ADD COLUMN and ALTER COLUMN TYPE."""
         if base in ("real", "float8") and is_money(raw):
-            add("ERROR", t, f"{san(name)}: floating-point type for money — use numeric(p,s) or bigint minor units")
+            add("WARN", t, f"{san(name)}: floating-point type for money (guessed from the column name — add `-- ddl-lint: ignore <reason>` if it is not money) — use numeric(p,s) or bigint minor units")
         if base == "money":
-            add("ERROR", t, f"{san(name)}: `money` type is locale-dependent — use numeric + currency column")
+            add("WARN", t, f"{san(name)}: `money` type is locale-dependent — use numeric + currency column")
         if base == "timestamp":
             add("WARN", t, f"{san(name)}: timestamp without time zone — use timestamptz for instants (OK only for future local times + zone column)")
         if base == "int" and name == "id":
@@ -702,14 +729,16 @@ def lint(sql, implicit_txn=True):
             nv = bool(re.search(r"\bnot valid\b", blank_parens(al)))
             if k in ("check", "foreign key"):
                 if nv and cn:
+                    nv_ln.setdefault((t, cn), cur_ln[0])
                     not_valid.setdefault((t, cn), cur[0])
                     if cur[0] is None:
                         not_valid[(t, cn)] = None
+                        nv_ln[(t, cn)] = cur_ln[0]
                     stmt_nv.add((t, cn))
                     if in_txn:
                         txn_nv.add((t, cn))
                 if nv and k == "foreign key" and (t in partitioned or t in part_parents):
-                    add("ERROR", t, "NOT VALID FK on a partitioned table fails on PG≤17 (PG18+ accepts it) — use the per-partition recipe")
+                    add("WARN", t, "NOT VALID FK on a partitioned table fails on PG≤17 (PG18+ accepts it; ignore this if you target PG18+) — use the per-partition recipe")
                 if not nv:
                     msg = "ADD FOREIGN KEY/CHECK without NOT VALID — full scan under lock (CHECK: ACCESS EXCLUSIVE, blocks reads); add NOT VALID then VALIDATE"
                     if k == "foreign key" and (t in partitioned or t in part_parents):
@@ -722,7 +751,7 @@ def lint(sql, implicit_txn=True):
                 else:
                     inner = paren_after(tail, 0)
                     if inner is not None:
-                        fk_cols.append((t, col_list(inner), cur[0]))
+                        fk_cols.append((t, col_list(inner), cur[0], cur_ln[0]))
             elif k in ("unique", "primary key"):
                 using = re.search(r"\busing index\b", al)
                 inner = None if using else paren_after(tail, 0)
@@ -751,9 +780,10 @@ def lint(sql, implicit_txn=True):
             if t in table_cols:
                 table_cols[t].add(name)
                 if is_money(raw) and base in ("numeric", "bigint", "int", "smallint"):
-                    pending_currency.append((t, name, cur[0]))
+                    pending_currency.append((t, name, cur[0], cur_ln[0]))
             if re.search(r"\breferences\b", crest):
-                fk_cols.append((t, [name], cur[0]))
+                fk_cols.append((t, [name], cur[0], cur_ln[0]))
+                out.append(("WARN", "ADD COLUMN … REFERENCES validates the new foreign key with a scan of the table under ACCESS EXCLUSIVE (and SHARE ROW EXCLUSIVE on the referenced table) — add the column, then ADD CONSTRAINT … FOREIGN KEY … NOT VALID + VALIDATE"))
             if re.search(r"\bunique\b", crest):
                 indexed_prefixes.setdefault(t, []).append([name])
                 if _NND.search(crest):
@@ -783,7 +813,7 @@ def lint(sql, implicit_txn=True):
                 if dm:
                     out.append(("WARN", "ADD COLUMN NOT NULL DEFAULT assigns the default to ALL existing rows — is that value true for history?"))
                 else:
-                    out.append(("ERROR", "ADD COLUMN NOT NULL without DEFAULT fails on a non-empty table"))
+                    out.append(("WARN", "ADD COLUMN NOT NULL without DEFAULT fails on a non-empty table (fine only if the table is empty)"))
             return out
         cm = re.match(rf"alter (?:column )?(?!constraint\b)({IDENT})\s+", act, re.I)
         if cm:
@@ -840,9 +870,10 @@ def lint(sql, implicit_txn=True):
         num = re.match(r"\d+(?:\.\d+)?", v)
         return bool(num) and float(num.group()) > 0
 
-    for src, s, prag in stmts:
+    for src, s, prag, sline in stmts:
         low = s.lower()
         cur[0] = prag
+        cur_ln[0] = sline
         if prag is not None and re.match(r"(begin|start transaction|commit|end|rollback|abort|savepoint|release)\b", low):
             cur[0] = None  # transaction control has nothing to suppress
             add("WARN", "-", "`-- ddl-lint: ignore` is not followed by a statement, so it suppresses nothing")
@@ -967,7 +998,7 @@ def lint(sql, implicit_txn=True):
                 if re.match(rf"{CON_PREFIX}foreign key\b", il):
                     inner = paren_after(item, 0)
                     if inner is not None:
-                        fk_cols.append((t, col_list(inner), cur[0]))
+                        fk_cols.append((t, col_list(inner), cur[0], cur_ln[0]))
                     continue
                 if re.match(r"like\b", il):
                     has_like = True
@@ -997,7 +1028,7 @@ def lint(sql, implicit_txn=True):
                         nnd_tables.add(t)
                     check_unique_vs_partition(t, [name])
                 if re.search(r"\breferences\b", crest):
-                    fk_cols.append((t, [name], cur[0]))
+                    fk_cols.append((t, [name], cur[0], cur_ln[0]))
                 type_checks(t, name, raw, base, full)
                 if base in SERIALS:
                     add("INFO", t, f"{san(name)}: serial — prefer `bigint GENERATED ALWAYS AS IDENTITY`")
@@ -1011,7 +1042,7 @@ def lint(sql, implicit_txn=True):
                 tenant_tables.add(t)
                 rec(("tenant", t), cur[0])
             if not skip_pk:
-                pk_pending.append((t, has_like, (m.group(1) or "").lower() == "unlogged", cur[0]))
+                pk_pending.append((t, has_like, (m.group(1) or "").lower() == "unlogged", cur[0], cur_ln[0]))
             if "created_at" not in {snake(c) for c in cols_seen} and not skip_pk and not has_like:
                 add("INFO", t, "no created_at column")
             continue
@@ -1075,17 +1106,22 @@ def lint(sql, implicit_txn=True):
             add("INFO", "-", "CALL inside a transaction block: a procedure that COMMITs will fail")
         m = re.match(rf"vacuum (?:\(([^)]*)\)|(full)\b)", low)
         if m and (m.group(2) or re.search(r"\bfull\b", m.group(1) or "")):
-            add("WARN", "-", "VACUUM FULL rewrites the table under ACCESS EXCLUSIVE — use pg_repack / pg_squeeze on live tables")
-            need_lock("VACUUM FULL")
+            vt = ", ".join(table_list(re.sub(r"^(?:(?:full|freeze|verbose|analyze|analyse)\s+)+", "", s[m.end():].strip(), flags=re.I))) or "-"
+            add("WARN", vt, "VACUUM FULL rewrites the table under ACCESS EXCLUSIVE — use pg_repack / pg_squeeze on live tables")
+            need_lock("VACUUM FULL", vt)
         elif re.match(r"cluster\b", low):
-            add("WARN", "-", "CLUSTER rewrites the table under ACCESS EXCLUSIVE — use pg_repack on live tables")
-            need_lock("CLUSTER")
+            cm_ = re.match(rf"cluster\s+(?:\(([^)]*)\)\s*|verbose\s+)?(?!using\b)({QNAME})", s, re.I)
+            ct = norm(cm_.group(2)) if cm_ else "-"
+            add("WARN", ct, "CLUSTER rewrites the table under ACCESS EXCLUSIVE — use pg_repack on live tables")
+            need_lock("CLUSTER", ct)
         elif re.match(r"reindex\b", low):
+            rm_ = re.match(rf"reindex\s*(?:\([^)]*\)\s*)?(table|index)\s+(?:concurrently\s+)?({QNAME})", s, re.I)
+            rt = norm(rm_.group(2)) if rm_ else "-"
             if not re.search(r"\bconcurrently\b", low):
-                add("WARN", "-", "REINDEX without CONCURRENTLY — ACCESS EXCLUSIVE on the index blocks reads that consider it; use REINDEX … CONCURRENTLY (PG12+)")
-                need_lock("REINDEX")
+                add("WARN", rt, "REINDEX without CONCURRENTLY — ACCESS EXCLUSIVE on the index blocks reads that consider it; use REINDEX … CONCURRENTLY (PG12+)")
+                need_lock("REINDEX", rt)
             elif in_txn:
-                txn_hazard("-", "REINDEX … CONCURRENTLY")
+                txn_hazard(rt, "REINDEX … CONCURRENTLY")
         m = re.match(r"refresh materialized view (concurrently )?(" + QNAME + ")", s, re.I)
         if m and not m.group(1) and norm(m.group(2)) not in created_here:
             add("WARN", norm(m.group(2)), "REFRESH MATERIALIZED VIEW without CONCURRENTLY takes ACCESS EXCLUSIVE and blocks reads for the whole refresh — use CONCURRENTLY (needs a unique index)")
@@ -1115,14 +1151,14 @@ def lint(sql, implicit_txn=True):
             b = blank_parens(low2)
             wm = re.search(r"\bwhere\b", b)
             cond = low2[wm.end():] if wm else ""
+            tm = re.match(rf"(?:update|delete from)\s+(?:only\s+)?({QNAME})", low2)
+            tt = norm(tm.group(1)) if tm else "-"
             if not wm or re.match(r"\s*(\(\s*)?(true|1\s*=\s*1)(\s*\))?\s*(returning\b.*)?$", cond):
                 if kind == "update":
-                    add("WARN", "-", "UPDATE without WHERE — unbatched backfill holds locks and bloats; batch it")
+                    add("WARN", tt, "UPDATE without WHERE — unbatched backfill holds locks and bloats; batch it")
                 else:
-                    add("WARN", "-", "DELETE without WHERE — one huge transaction that locks every row and bloats; batch it (or TRUNCATE deliberately)")
+                    add("WARN", tt, "DELETE without WHERE — one huge transaction that locks every row and bloats; batch it (or TRUNCATE deliberately)")
             else:
-                tm = re.match(rf"(?:update|delete from)\s+(?:only\s+)?({QNAME})", low2)
-                tt = norm(tm.group(1)) if tm else "-"
                 if tt not in created_here and not _bounded(low2) and not _point_update(cond):
                     add("INFO", tt, "unbatched UPDATE/DELETE on existing table — batch it (see backfill recipe)")
         if re.match(r"drop index (?!concurrently)", low):
@@ -1131,53 +1167,53 @@ def lint(sql, implicit_txn=True):
             txn_hazard("-", "DROP INDEX CONCURRENTLY")
 
     cur[0] = None
-    for t, like, unlogged, sp in pk_pending:
+    for t, like, unlogged, sp, ln in pk_pending:
         if t in has_pk:
             continue
         if t in partitioned and partitioned[t] is None:
-            add("INFO", t, "no PRIMARY KEY (impossible: partition key is an expression — partition by a plain column if rows need a key)", sp)
+            add("INFO", t, "no PRIMARY KEY (impossible: partition key is an expression — partition by a plain column if rows need a key)", sp, ln)
         elif like:
-            add("INFO", t, "no PRIMARY KEY (LIKE without INCLUDING INDEXES/ALL copies none — fine for a staging table you ATTACH; add one if it stays standalone)", sp)
+            add("INFO", t, "no PRIMARY KEY (LIKE without INCLUDING INDEXES/ALL copies none — fine for a staging table you ATTACH; add one if it stays standalone)", sp, ln)
         elif unlogged:
-            add("INFO", t, "no PRIMARY KEY (UNLOGGED table: fine for a staging buffer; add one if it holds data you query or keep)", sp)
+            add("INFO", t, "no PRIMARY KEY (UNLOGGED table: fine for a staging buffer; add one if it holds data you query or keep)", sp, ln)
         elif t in nnd_tables:
-            add("INFO", t, "no PRIMARY KEY (UNIQUE NULLS NOT DISTINCT stands in; note: no replica identity for logical replication unless REPLICA IDENTITY USING INDEX)", sp)
+            add("INFO", t, "no PRIMARY KEY (UNIQUE NULLS NOT DISTINCT stands in; note: no replica identity for logical replication unless REPLICA IDENTITY USING INDEX)", sp, ln)
         else:
-            add("ERROR", t, "no PRIMARY KEY", sp)
+            add("WARN", t, "no PRIMARY KEY (add one, or say where it is added — it may come from a later migration file)", sp, ln)
     for t in sorted(has_pk & set(partitioned)):
         key = partitioned[t]
-        sp = sups.get(("create", t))
+        sp, ln = sups.get(("create", t)), origin_ln.get(("create", t))
         if key is None:
-            add("ERROR", t, "PRIMARY KEY is not allowed when the partition key is an expression — Postgres rejects it; partition by a plain column", sp)
+            add("ERROR", t, "PRIMARY KEY is not allowed when the partition key is an expression — Postgres rejects it; partition by a plain column", sp, ln)
         elif t in pk_cols_by_table and not set(key) <= set(pk_cols_by_table[t]):
-            add("ERROR", t, f"PRIMARY KEY must include partition key {fmt_key(key)}", sp)
+            add("ERROR", t, f"PRIMARY KEY must include partition key {fmt_key(key)}", sp, ln)
     has_cur = {}  # table -> has a currency column (computed once per table)
-    for t, name, sp in pending_currency:
+    for t, name, sp, ln in pending_currency:
         if t not in has_cur:
             has_cur[t] = any(re.search(r"(^|_)currency", c) for c in table_cols.get(t, ()))
         if not has_cur[t]:
-            add("WARN", t, f"{san(name)}: money column but table has no currency column", sp)
+            add("WARN", t, f"{san(name)}: money column but table has no currency column", sp, ln)
 
     prefix_sets = {}  # table -> every leading-column prefix of every index/PK/UNIQUE (capped at PG's 32-key limit)
     for t, lists in indexed_prefixes.items():
         prefix_sets[t] = {tuple(p[:k]) for p in lists for k in range(1, min(len(p), 32) + 1)}
-    for t, cols, sp in fk_cols:
+    for t, cols, sp, ln in fk_cols:
         # covered if an index leads with the FK cols; for 3+ col FKs, leading all-but-last is selective enough
         need = cols if len(cols) < 3 else cols[:-1]
         if need and tuple(need) not in prefix_sets.get(t, ()):
-            add("WARN", t, f"FK ({san(', '.join(cols))}) has no index with those leading columns (OK for tiny reference tables never deleted from — say so)", sp)
+            add("WARN", t, f"FK ({san(', '.join(cols))}) has no index with those leading columns (OK for tiny reference tables never deleted from — say so)", sp, ln)
 
     for t in sorted(tenant_tables - rls_enabled - rls_forced):
-        add("WARN", t, "has tenant_id but no ENABLE/FORCE ROW LEVEL SECURITY in this file", sups.get(("tenant", t)))
+        add("WARN", t, "has tenant_id but no ENABLE/FORCE ROW LEVEL SECURITY in this file", sups.get(("tenant", t)), origin_ln.get(("tenant", t)))
     for t in sorted(rls_forced - rls_enabled):
-        add("WARN", t, "FORCE without ENABLE: RLS is off — add ENABLE ROW LEVEL SECURITY", sups.get(("force", t)))
+        add("WARN", t, "FORCE without ENABLE: RLS is off — add ENABLE ROW LEVEL SECURITY", sups.get(("force", t)), origin_ln.get(("force", t)))
     for t in sorted(rls_enabled - rls_forced):
-        add("WARN", t, "RLS enabled without FORCE ROW LEVEL SECURITY — table owner bypasses policies", sups.get(("rlsen", t)))
+        add("WARN", t, "RLS enabled without FORCE ROW LEVEL SECURITY — table owner bypasses policies", sups.get(("rlsen", t)), origin_ln.get(("rlsen", t)))
     for (t, cn), sp in not_valid.items():
         if (t, cn) not in validated:
-            add("WARN", t, f"constraint {san(cn)} added NOT VALID but never VALIDATEd in this file — plan the VALIDATE step", sp)
+            add("WARN", t, f"constraint {san(cn)} added NOT VALID but never VALIDATEd in this file — plan the VALIDATE step", sp, nv_ln.get((t, cn)))
 
-    return ([(lvl, t, msg if n == 1 else f"{msg} (×{n})", n) for (lvl, t, msg), n in findings.items()],
+    return ([(lvl, t, msg, n, sorted(lns)) for (lvl, t, msg), (n, lns) in findings.items()],
             suppressed[0], nosup[0])
 
 
@@ -1188,6 +1224,39 @@ def _column_names(body):
         if col:
             names.append(col[0])
     return names
+
+
+_BOMS = ((b"\xff\xfe\x00\x00", "utf-32"), (b"\x00\x00\xfe\xff", "utf-32"),
+         (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16"))
+
+
+def decode_input(raw):
+    """Bytes -> (text, None) or (None, reason). UTF-8 (BOM optional) and BOM-marked UTF-16/32 are accepted.
+
+    Anything else (NUL bytes without a BOM, invalid UTF-8) is refused rather than decoded lossily: a lossy
+    decode could hide a finding. CRLF and lone CR line ends become LF, so a CR-only file keeps its line
+    structure (otherwise a `--` comment would swallow the rest of the file)."""
+    text = None
+    for bom, enc in _BOMS:
+        if raw.startswith(bom):
+            try:
+                text = raw.decode(enc)
+            except UnicodeDecodeError:
+                return None, f"not valid {enc.upper()} text"
+            break
+    else:
+        if b"\x00" in raw:
+            return None, "not UTF-8 text (contains NUL bytes; UTF-16/32 file without a BOM?) — convert it to UTF-8"
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError as e:
+            return None, f"not UTF-8 text (invalid byte at offset {e.start}) — convert it to UTF-8"
+    return text.replace("\r\n", "\n").replace("\r", "\n"), None
+
+
+def _fmt_lines(lns, limit=12):
+    shown = ",".join(str(x) for x in lns[:limit])
+    return shown + (",…" if len(lns) > limit else "")
 
 
 def main(argv):
@@ -1208,37 +1277,48 @@ def main(argv):
             print(f"ddl_lint: unknown option {san(a, 80)} (try --help)", file=sys.stderr)
             return 2
     if not paths:
-        print(__doc__, file=sys.stderr)
+        print("ddl_lint: no input files (try --help)", file=sys.stderr)
+        print("Usage: python3 -I ddl_lint.py [--strict] [--no-implicit-txn] [--] schema.sql [more.sql ...]", file=sys.stderr)
+        print("       python3 -I ddl_lint.py [options] -        (read SQL from stdin)", file=sys.stderr)
         return 2
     worst, unreadable = 0, False
     order = {"ERROR": 0, "WARN": 1, "INFO": 2}
+    totals = {k: 0 for k in order}
     for p in paths:
-        sp = san(p, 200)
+        sp = "<stdin>" if p == "-" else san(p, 200)
         try:
-            with open(p, "rb") as fh:
-                raw = fh.read()
+            if p == "-":
+                raw = sys.stdin.buffer.read()
+            else:
+                with open(p, "rb") as fh:
+                    raw = fh.read()
         except OSError as e:
-            print(f"{sp}: cannot read: {san(e.strerror or e, 120)}")
+            print(f"{sp}: cannot read: {san(e.strerror or e, 120)}", file=sys.stderr)
             unreadable = True
             continue
-        try:
-            text = raw.decode("utf-8-sig")
-            lossy = 0
-        except UnicodeDecodeError:
-            text = raw.decode("utf-8-sig", errors="replace")
-            lossy = text.count("�")
+        text, bad = decode_input(raw)
+        if text is None:
+            print(f"{sp}: cannot read: {bad}", file=sys.stderr)
+            unreadable = True
+            continue
         findings, nsup, nnosup = lint(text, implicit_txn)
-        if lossy:
-            findings.append(("INFO", "-", f"file is not valid UTF-8: {lossy} byte sequence(s) replaced with U+FFFD; identifiers or literals may be mangled", 1))
-        for level, table, msg, _n in sorted(findings, key=lambda f: order[f[0]]):
-            print(f"{sp}: {level:5} [{table}] {msg}")
+        for level, table, msg, n, lns in sorted(findings, key=lambda f: (order[f[0]], f[4][0] if f[4] else 0)):
+            where = f"{sp}:{lns[0]}:" if lns else f"{sp}:"
+            rep_ = ""
+            if n > 1:
+                rep_ = f" (×{n}, lines {_fmt_lines(lns)})" if len(lns) > 1 else f" (×{n})"
+            print(f"{where} {level:5} [{table}] {msg}{rep_}")
             if level == "ERROR" or (strict and level == "WARN"):
                 worst = 1
         counts = {k: sum(f[3] for f in findings if f[0] == k) for k in order}
+        for k in order:
+            totals[k] += counts[k]
         tail = f", {nsup} suppressed" if nsup else ""
         if nnosup:
             tail += f", {nnosup} ERROR(s) under a pragma still reported (not suppressible)"
         print(f"{sp}: {counts['ERROR']} error(s), {counts['WARN']} warning(s), {counts['INFO']} info{tail}")
+    if len(paths) > 1:
+        print(f"total: {totals['ERROR']} error(s), {totals['WARN']} warning(s), {totals['INFO']} info in {len(paths)} files")
     return 2 if unreadable else worst
 
 

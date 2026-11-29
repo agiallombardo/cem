@@ -5,7 +5,8 @@ Run:  python3 -I scripts/tests/run_tests.py            # tests ../ddl_lint.py
       DDL_LINT=/path/to/other/ddl_lint.py python3 -I scripts/tests/run_tests.py
 Each fixture in fixtures/ is named after the review finding it guards (L1…L16, LM1…LM4 from
 round 1; R1…R13 and M1…M23 from round 2; T3_* from round 3): *_bad.sql must produce the finding,
-*_ok.sql must not produce the false one.
+*_ok.sql must not produce the false one. Round 5 (C1, P1, E1, U1, U2, B1, B2)
+builds its inputs inline.
 """
 import os
 import subprocess
@@ -51,12 +52,12 @@ class Case(unittest.TestCase):
 
 class Findings(Case):
     def test_L1_multiword_types(self):
-        self.check("L1_bad.sql", [("ERROR", "price: floating-point type for money"),
-                                  ("INFO", "note: varchar(255)")], code=1)
+        self.check("L1_bad.sql", [("WARN", "price: floating-point type for money"),
+                                  ("INFO", "note: varchar(255)")], code=1, args=("--strict",))
         self.check("L1_ok.sql", forbid=["timestamp without time zone"], code=0)
 
     def test_L2_tokenizer(self):
-        self.check("L2_bad.sql", [("ERROR", "amount: floating-point"),
+        self.check("L2_bad.sql", [("WARN", "amount: floating-point"),
                                   ("ERROR", "CONCURRENTLY inside a transaction block")], code=1)
         self.check("L2_ok.sql", forbid=["UPDATE without WHERE", "NOT NULL without DEFAULT", "ERROR", "WARN"], code=0)
 
@@ -65,7 +66,8 @@ class Findings(Case):
         self.check("L3_ok.sql", forbid=["no PRIMARY KEY"], code=0)
 
     def test_L4_pk_via_alter_ctas_like(self):
-        self.check("L4_bad.sql", [("ERROR", "no PRIMARY KEY")], code=1)
+        self.check("L4_bad.sql", [("WARN", "no PRIMARY KEY")], code=0)
+        self.check("L4_bad.sql", code=1, args=("--strict",))
         self.check("L4_ok.sql", forbid=["no PRIMARY KEY", "has no index"], code=0)
 
     def test_L5_name_normalization(self):
@@ -73,18 +75,18 @@ class Findings(Case):
         self.check("L5_ok.sql", forbid=["has no index", "CREATE INDEX without CONCURRENTLY"], code=0)
 
     def test_L6_per_action_alter(self):
-        self.check("L6_bad.sql", [("WARN", "without NOT VALID"), ("ERROR", "ADD COLUMN NOT NULL without DEFAULT"),
-                                  ("WARN", "ADD COLUMN seq (identity")], code=1)
+        self.check("L6_bad.sql", [("WARN", "without NOT VALID"), ("WARN", "ADD COLUMN NOT NULL without DEFAULT"),
+                                  ("WARN", "ADD COLUMN seq (identity")], code=1, args=("--strict",))
         out = self.check("L6_bad.sql")
         self.assertNotIn("[events] ADD COLUMN NOT NULL without DEFAULT", out)
         # ADD … NOT VALID then VALIDATE with no BEGIN/COMMIT: separate transactions only under psql -f semantics (see I2)
         self.check("L6_ok.sql", forbid=["ERROR", "WARN"], code=0, args=("--no-implicit-txn",))
 
     def test_L7_optional_column_keyword(self):
-        out = self.check("L7_bad.sql", [("ERROR", "ADD COLUMN NOT NULL without DEFAULT"),
-                                        ("WARN", "ALTER COLUMN TYPE usually rewrites the table under ACCESS EXCLUSIVE — use expand/contract (×2)"),
-                                        ("WARN", "SET NOT NULL scans")], code=1)
-        self.assertIn("1 error(s)", out)
+        out = self.check("L7_bad.sql", [("WARN", "ADD COLUMN NOT NULL without DEFAULT"),
+                                        ("WARN", "ALTER COLUMN TYPE usually rewrites the table under ACCESS EXCLUSIVE — use expand/contract (×2, lines 3,4)"),
+                                        ("WARN", "SET NOT NULL scans")], code=0)
+        self.assertIn("0 error(s)", out)
         self.check("L7_ok.sql", forbid=["ERROR", "WARN"], code=0)
 
     def test_L8_rename_table_and_quoted(self):
@@ -96,7 +98,7 @@ class Findings(Case):
         self.check("L9_ok.sql", forbid=["without FORCE", "no ENABLE/FORCE"], code=0)
 
     def test_L10_money_token_match(self):
-        self.check("L10_bad.sql", [("ERROR", "fee_amount: floating-point")], code=1)
+        self.check("L10_bad.sql", [("WARN", "fee_amount: floating-point")], code=1, args=("--strict",))
         self.check("L10_ok.sql", forbid=["money", "floating-point"], code=0)
 
     def test_L11_lock_timeout_positional_and_valued(self):
@@ -109,21 +111,23 @@ class Findings(Case):
         rc, out, _ = run(os.path.join(FIX, "L13_bad.sql"))
         self.assertNotIn("\x1b", out)
         for ln in out.splitlines():
-            self.assertTrue(ln.startswith(os.path.join(FIX, "L13_bad.sql") + ": "), f"forged line: {ln!r}")
+            self.assertTrue(ln.startswith(os.path.join(FIX, "L13_bad.sql") + ":"), f"forged line: {ln!r}")
         self.assertEqual(len(out.splitlines()), 2, out)
 
     def test_L14_missing_checks(self):
         expect = [("WARN", "VACUUM FULL"), ("WARN", "CLUSTER rewrites"), ("WARN", "REINDEX without CONCURRENTLY"),
                   ("WARN", "TRUNCATE takes ACCESS EXCLUSIVE"), ("WARN", "DROP TABLE takes ACCESS EXCLUSIVE"),
-                  ("WARN", "SET TABLESPACE / SET LOGGED / SET UNLOGGED rewrites the table under ACCESS EXCLUSIVE (×2)"),
+                  ("WARN", "SET TABLESPACE / SET LOGGED / SET UNLOGGED rewrites the table under ACCESS EXCLUSIVE (×2, lines 8,9)"),
                   ("WARN", "ADD COLUMN seq (identity"), ("WARN", "ADD COLUMN dbl (identity"), ("WARN", "ADD COLUMN s (identity"),
-                  ("WARN", "ADD COLUMN DEFAULT <volatile>() (clock_timestamp/random/uuid/nextval…) rewrites the table under ACCESS EXCLUSIVE — add nullable, then SET DEFAULT, then backfill (×6)"),
+                  ("WARN", "ADD COLUMN DEFAULT <volatile>() (clock_timestamp/random/uuid/nextval…) rewrites the table under ACCESS EXCLUSIVE — add nullable, then SET DEFAULT, then backfill (×6, lines 13,14,15,16,17,18)"),
                   ("WARN", "EXCLUDE builds its index under ACCESS EXCLUSIVE"), ("WARN", "ATTACH PARTITION scans"),
                   ("WARN", "DETACH PARTITION without CONCURRENTLY"),
-                  ("WARN", "UPDATE without WHERE — unbatched backfill holds locks and bloats; batch it (×2)"),
+                  ("WARN", "UPDATE without WHERE — unbatched backfill holds locks and bloats; batch it (×2, lines 22,23)"),
                   ("WARN", "DELETE without WHERE"),
                   ("ERROR", "[ev] CREATE INDEX CONCURRENTLY on a partitioned table fails"),
-                  ("ERROR", "[maybe_old] ADD COLUMN NOT NULL without DEFAULT")]
+                  ("WARN", "[maybe_old] ADD COLUMN NOT NULL without DEFAULT"),
+                  ("WARN", "[orders] VACUUM FULL rewrites"), ("WARN", "[orders] CLUSTER rewrites"),
+                  ("WARN", "[orders] REINDEX without CONCURRENTLY")]
         self.check("L14_bad.sql", expect, code=1)
         # CONCURRENTLY outside any transaction: plain `psql -f` semantics (under the implicit default these WARN, see I1)
         self.check("L14_ok.sql", forbid=["ERROR", "WARN"], code=0, args=("--no-implicit-txn",))
@@ -136,7 +140,7 @@ class Findings(Case):
         self.assertEqual(rc, 2)
         rc, out, _ = run("/nonexistent/dir/x.sql", os.path.join(FIX, "L1_bad.sql"))
         self.assertEqual(rc, 2, "unreadable (2) takes precedence over ERROR (1)")
-        self.check("L15_bom.sql", [("ERROR", "amount: floating-point")], code=1)
+        self.check("L15_bom.sql", [("WARN", "amount: floating-point")], code=1, args=("--strict",))
 
     def test_L16_strict(self):
         self.check("L16_warn_only.sql", [("WARN", "ALTER COLUMN TYPE")], code=0)
@@ -145,7 +149,7 @@ class Findings(Case):
 
     def test_LM1_if_exists_only_order(self):
         self.check("LM1_ok.sql", forbid=["ERROR", "WARN"], code=0)
-        self.check("LM1_bad.sql", [("ERROR", "[bar] ADD COLUMN NOT NULL without DEFAULT")], code=1)
+        self.check("LM1_bad.sql", [("WARN", "[bar] ADD COLUMN NOT NULL without DEFAULT")], code=0)
 
     def test_LM2_quoted_unique_cols(self):
         self.check("LM2_ok.sql", forbid=["must include partition key"], code=0)
@@ -157,7 +161,7 @@ class Findings(Case):
         self.check("LM3_ok.sql", forbid=["ERROR"], code=0)
 
     def test_LM4_quoted_non_word_identifiers(self):
-        self.check("LM4_bad.sql", [("ERROR", "total€: floating-point")], code=1)
+        self.check("LM4_bad.sql", [("WARN", "total€: floating-point")], code=1, args=("--strict",))
 
 
 class Round2(Case):
@@ -172,15 +176,15 @@ class Round2(Case):
 
     def test_R6_add_column_and_alter_type_checks(self):
         self.check("R6_bad.sql", [
-            ("ERROR", "amount: floating-point type for money"), ("ERROR", "total: floating-point type for money"),
+            ("WARN", "amount: floating-point type for money"), ("WARN", "total: floating-point type for money"),
             ("WARN", "paid_at: timestamp without time zone"), ("WARN", "id: 32-bit id"),
-            ("INFO", "v: varchar(255)"), ("ERROR", "m: `money` type"),
-            ("WARN", "[neo] price: money column but table has no currency column")], code=1)
+            ("INFO", "v: varchar(255)"), ("WARN", "m: `money` type"),
+            ("WARN", "[neo] price: money column but table has no currency column")], code=1, args=("--strict",))
         self.check("R6_ok.sql", forbid=["floating-point", "timestamp without", "money column", "ERROR"], code=0)
 
     def test_R7_money_names(self):
-        self.check("R7_bad.sql", [("ERROR", "totalAmount: floating-point"), ("ERROR", "unitprice: floating-point"),
-                                  ("ERROR", "order_total: floating-point")], code=1)
+        self.check("R7_bad.sql", [("WARN", "totalAmount: floating-point"), ("WARN", "unitprice: floating-point"),
+                                  ("WARN", "order_total: floating-point")], code=1, args=("--strict",))
         self.check("R7_ok.sql", forbid=["floating-point", "money column", "ERROR", "WARN"], code=0)
 
     def test_R8_force_without_enable(self):
@@ -208,13 +212,13 @@ class Round2(Case):
         out = self.check("R10_partfk.sql", [
             ("WARN", "without NOT VALID — full scan under lock (CHECK: ACCESS EXCLUSIVE, blocks reads); add NOT VALID then VALIDATE "
                      "(NOT VALID is unsupported on a partitioned parent on PG≤17; see the per-partition recipe)"),
-            ("ERROR", "[p] NOT VALID FK on a partitioned table fails on PG≤17 (PG18+ accepts it) — use the per-partition recipe")], code=1)
-        self.assertNotIn("ERROR [p1]", out, "a leaf partition accepts NOT VALID FKs")
+            ("WARN", "[p] NOT VALID FK on a partitioned table fails on PG≤17 (PG18+ accepts it; ignore this if you target PG18+) — use the per-partition recipe")], code=0)
+        self.assertNotIn("[p1] NOT VALID FK", out, "a leaf partition accepts NOT VALID FKs")
 
     def test_R11_add_column_forms(self):
         self.check("R11_bad.sql", [
             ("WARN", "ADD COLUMN with inline CHECK scans the whole table"),
-            ("WARN", "ADD COLUMN with inline UNIQUE/PRIMARY KEY builds an index under ACCESS EXCLUSIVE — add the column, CREATE UNIQUE INDEX CONCURRENTLY, then ADD CONSTRAINT … USING INDEX (×2)"),
+            ("WARN", "ADD COLUMN with inline UNIQUE/PRIMARY KEY builds an index under ACCESS EXCLUSIVE — add the column, CREATE UNIQUE INDEX CONCURRENTLY, then ADD CONSTRAINT … USING INDEX (×2, lines 3,4)"),
             ("WARN", "ADD COLUMN DEFAULT <volatile>()"),
             ("WARN", "ADD COLUMN DEFAULT <function>() may rewrite the table")], code=0)
         self.check("R11_bad.sql", code=1, args=("--strict",))
@@ -222,7 +226,7 @@ class Round2(Case):
 
     def test_R12_validate_in_same_txn(self):
         # both branches must fire: the in-transaction one and the same-statement one (dropping either leaves ×1)
-        self.check("R12_bad.sql", [("WARN", "VALIDATE CONSTRAINT in the same transaction/statement as its ADD … NOT VALID — the ACCESS EXCLUSIVE lock from the ADD is held for the whole scan; commit the ADD first, then VALIDATE in its own transaction (×2)")])
+        self.check("R12_bad.sql", [("WARN", "VALIDATE CONSTRAINT in the same transaction/statement as its ADD … NOT VALID — the ACCESS EXCLUSIVE lock from the ADD is held for the whole scan; commit the ADD first, then VALIDATE in its own transaction (×2, lines 4,6)")])
         self.check("R12_ok.sql", forbid=["same transaction", "WARN", "ERROR"], code=0)
 
     def test_m1_unterminated(self):
@@ -233,11 +237,15 @@ class Round2(Case):
         self.check("M1_ok.sql", forbid=["unterminated"], code=0)
 
     def test_m2_mid_file_bom(self):
-        self.check("M2_bom.sql", [("ERROR", "amount: floating-point")], code=1)
+        self.check("M2_bom.sql", [("WARN", "amount: floating-point")], code=1, args=("--strict",))
 
     def test_m3_lossy_decode(self):
-        self.check("M3_latin1.sql", [("INFO", "not valid UTF-8: 1 byte sequence(s) replaced")], code=0)
-        self.check("L1_ok.sql", forbid=["not valid UTF-8"])
+        # undecodable input is refused (exit 2), never linted lossily: a mangled file could hide a finding
+        rc, out, _ = run(os.path.join(FIX, "M3_latin1.sql"))
+        self.assertEqual(rc, 2, out)
+        self.assertIn("M3_latin1.sql: cannot read: not UTF-8 text (invalid byte at offset ", out)
+        self.assertNotIn("error(s),", out)
+        self.check("L1_ok.sql", forbid=["not UTF-8"])
 
     def test_m4_lock_timeout_rollback_and_set_config(self):
         self.check("M4_bad.sql", [("WARN", "without a preceding nonzero `SET lock_timeout`")])
@@ -253,7 +261,8 @@ class Round2(Case):
 
     def test_m6_concurrently_in_txn(self):
         self.check("M6_bad.sql", [("ERROR", "DETACH PARTITION … CONCURRENTLY inside a transaction block"),
-                                  ("ERROR", "REINDEX … CONCURRENTLY inside a transaction block — it will fail (×2)"),
+                                  ("ERROR", "[events_pkey] REINDEX … CONCURRENTLY inside a transaction block — it will fail"),
+                                  ("ERROR", "[events] REINDEX … CONCURRENTLY inside a transaction block — it will fail"),
                                   ("ERROR", "DROP INDEX CONCURRENTLY inside a transaction block")], code=1)
         self.check("M6_ok.sql", forbid=["inside a transaction block"], code=0)
 
@@ -262,11 +271,11 @@ class Round2(Case):
 
     def test_m8_like_staging(self):
         out = self.check("M8_staging.sql", [("INFO", "[stg] no PRIMARY KEY (LIKE"), ("INFO", "[stg2] no PRIMARY KEY (LIKE"),
-                                            ("ERROR", "[plain] no PRIMARY KEY")], forbid=["[stg3]"], code=1)
-        self.assertNotIn("ERROR [stg]", out)
+                                            ("WARN", "[plain] no PRIMARY KEY")], forbid=["[stg3]"], code=0)
+        self.assertNotIn("WARN  [stg]", out)
 
     def test_m9_on_delete_set_default(self):
-        self.check("M9_bad.sql", [("ERROR", "ADD COLUMN NOT NULL without DEFAULT")], forbid=["NOT NULL DEFAULT"], code=1)
+        self.check("M9_bad.sql", [("WARN", "ADD COLUMN NOT NULL without DEFAULT")], forbid=["NOT NULL DEFAULT"], code=0)
 
     def test_m10_sub_partitions(self):
         self.check("M10_bad.sql", [("ERROR", "[ev_2026] CREATE INDEX CONCURRENTLY on a partitioned table fails")], code=1)
@@ -280,7 +289,7 @@ class Round2(Case):
         self.check("M12_ok.sql", forbid=["without WHERE"], code=0)
 
     def test_m13_unbatched_info(self):
-        self.check("M13_bad.sql", [("INFO", "[invoices] unbatched UPDATE/DELETE on existing table — batch it (see backfill recipe) (×2)")], code=0)
+        self.check("M13_bad.sql", [("INFO", "[invoices] unbatched UPDATE/DELETE on existing table — batch it (see backfill recipe) (×2, lines 1,2)")], code=0)
         self.check("M13_ok.sql", forbid=["unbatched"], code=0)
 
     def test_m14_partition_key_format(self):
@@ -316,16 +325,16 @@ class Round2(Case):
         with tempfile.TemporaryDirectory() as d:  # `--` ends option parsing: a file named like a flag
             with open(os.path.join(d, "--odd.sql"), "w") as fh:
                 fh.write("CREATE TABLE s (id bigint PRIMARY KEY, amount real, created_at timestamptz);\n")
-            p = subprocess.run([sys.executable, "-I", LINT, "--", "--odd.sql"], cwd=d, capture_output=True, text=True)
+            p = subprocess.run([sys.executable, "-I", LINT, "--strict", "--", "--odd.sql"], cwd=d, capture_output=True, text=True)
             self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
             self.assertIn("amount: floating-point", p.stdout)
 
     def test_m18_long_identifiers(self):
-        self.check("M18_bad.sql", [("ERROR", "floating-point type for money")], code=1)
+        self.check("M18_bad.sql", [("WARN", "floating-point type for money")], code=1, args=("--strict",))
         self.check("M18_ok.sql", forbid=["no PRIMARY KEY"], code=0)
 
     def test_m21_psql_meta_commands(self):
-        self.check("M21_bad.sql", [("ERROR", "ADD COLUMN NOT NULL without DEFAULT"), ("WARN", "UPDATE without WHERE")], code=1)
+        self.check("M21_bad.sql", [("WARN", "ADD COLUMN NOT NULL without DEFAULT"), ("WARN", "UPDATE without WHERE")], code=0)
         self.check("M21_ok.sql", forbid=["DROP TABLE", "UPDATE without WHERE"], code=0)
 
     def test_m23_fixture_syntax(self):
@@ -338,10 +347,11 @@ class Round3(Case):
 
     # ---- L3-4 pragma semantics
     def test_L3_4a_error_survives_pragma(self):
-        out = self.check("T3_err_survives.sql", [("ERROR", "[nopk] no PRIMARY KEY"),
-                                                 ("ERROR", "[t] CREATE INDEX CONCURRENTLY inside a transaction block")], code=1)
+        out = self.check("T3_err_survives.sql", [("ERROR", "[ev] PRIMARY KEY must include partition key (at)"),
+                                                 ("ERROR", "[t] CREATE INDEX CONCURRENTLY inside a transaction block")],
+                         forbid=["[nopk]"], code=1)
         self.assertIn("2 ERROR(s) under a pragma still reported (not suppressible)", out)
-        self.assertNotIn("suppressed", out.replace("not suppressible", ""))
+        self.assertIn("1 suppressed", out)  # the guess-based `no PRIMARY KEY` is a WARN now, so a pragma silences it
         rc, out, _ = run("--help")
         self.assertIn("never suppressible", out.replace("\n", " "))
 
@@ -409,7 +419,7 @@ class Round3(Case):
         miss = ("vat commission tip refund payout deposit budget spend margin surcharge penalty bonus income expense expenses "
                 "cash credit_limit mrr arr ltv hourly_rate_usd value_usd").split()
         self.check("T3_money_ok.sql", forbid=[f"{n}: floating-point" for n in fp] + ["ERROR"], code=0)
-        self.check("T3_money_bad.sql", [("ERROR", f"[s] {n}: floating-point type for money") for n in miss], code=1)
+        self.check("T3_money_bad.sql", [("WARN", f"[s] {n}: floating-point type for money") for n in miss], code=1, args=("--strict",))
 
     def test_L3_6_default_cut_at_constraint(self):
         out = self.check("T3_default.sql", [
@@ -424,7 +434,7 @@ class Round3(Case):
         self.check("M21_ok.sql", forbid=["DROP TABLE"])  # `from stdin` data is still skipped
 
     def test_lm2_getenv_does_not_send_buffer(self):
-        self.check("T3_getenv.sql", [("ERROR", "[x] ADD COLUMN NOT NULL without DEFAULT")], code=1)
+        self.check("T3_getenv.sql", [("WARN", "[x] ADD COLUMN NOT NULL without DEFAULT")], code=0)
 
     def test_lm3_copy_without_terminator(self):
         self.check("T3_copy_eof.sql", [("INFO", "COPY data runs to EOF starting line 3; rest not checked")], code=0)
@@ -444,7 +454,7 @@ class Round3(Case):
 
     def test_lm7_point_updates(self):
         self.check("T3_point_ok.sql", forbid=["unbatched"], code=0)
-        self.check("T3_point_bad.sql", [("INFO", "[users] unbatched UPDATE/DELETE on existing table — batch it (see backfill recipe) (×3)")], code=0)
+        self.check("T3_point_bad.sql", [("INFO", "[users] unbatched UPDATE/DELETE on existing table — batch it (see backfill recipe) (×3, lines 1,2,3)")], code=0)
 
     def test_lm8_camel_case_created_at(self):
         self.check("T3_prisma.sql", forbid=["no created_at"], code=0)
@@ -519,8 +529,180 @@ class Round4(Case):
         self.assertEqual(out.count("UNIQUE NULLS NOT DISTINCT stands in; note: no replica identity for logical replication unless REPLICA IDENTITY USING INDEX"), 4, out)
         for t in ("a", "b", "c", "d"):
             self.check("I4_ok.sql", [("INFO", f"[{t}] no PRIMARY KEY (UNIQUE NULLS NOT DISTINCT stands in")])
-        self.check("I4_bad.sql", [("ERROR", "[plain_unique] no PRIMARY KEY"), ("ERROR", "[distinct_unique] no PRIMARY KEY"),
-                                  ("ERROR", "[nothing] no PRIMARY KEY")], forbid=["stands in"], code=1)
+        self.check("I4_bad.sql", [("WARN", "[plain_unique] no PRIMARY KEY"), ("WARN", "[distinct_unique] no PRIMARY KEY"),
+                                  ("WARN", "[nothing] no PRIMARY KEY")], forbid=["stands in"], code=0)
+
+
+class Round5(Case):
+    """Round-5 findings C1, P1, E1, U1, U2, B1, B2 (inline inputs, no fixture files)."""
+
+    def lint_bytes(self, data, *args):
+        with tempfile.NamedTemporaryFile("wb", suffix=".sql", delete=False) as fh:
+            fh.write(data)
+        try:
+            return run(*args, fh.name) + (fh.name,)
+        finally:
+            os.unlink(fh.name)
+
+    def lint_text(self, text, *args):
+        rc, out, secs, _name = self.lint_bytes(text.encode("utf-8"), *args)
+        return rc, out
+
+    # ---- C1: a closed block comment followed by any token used to crash (local `start` shadowed the helper)
+    def test_C1_comment_then_statement(self):
+        for text, want in (
+            ("/* header */\nALTER TABLE u ADD COLUMN y int NOT NULL;\n", "[u] ADD COLUMN NOT NULL without DEFAULT"),
+            ("/* a /* nested */ still comment */\nALTER TABLE u ADD COLUMN y int NOT NULL;\n", "[u] ADD COLUMN NOT NULL without DEFAULT"),
+            ("SELECT 1; /* h */ SELECT 'x'; /* h */ ALTER TABLE u ADD COLUMN y int NOT NULL;\n", "[u] ADD COLUMN NOT NULL without DEFAULT"),
+            ("/* h */ \"q\" ; /* h */ $$ $$;\nALTER TABLE u ADD COLUMN y int NOT NULL;\n", "[u] ADD COLUMN NOT NULL without DEFAULT"),
+            ("-- ddl-lint: ignore deliberate\n/* c */ ALTER TABLE u ADD COLUMN y int NOT NULL;\n", "2 suppressed"),
+        ):
+            rc, out = self.lint_text(text)
+            self.assertNotIn("Traceback", out, text)
+            self.assertIn(want, out, text)
+            self.assertIn(rc, (0,), out)
+
+    # ---- P1: unanchored comparison regexes were quadratic on a long word / digit run
+    def test_P1_long_word_and_digit_runs(self):
+        for text in ("UPDATE t SET a = 1 WHERE " + "a" * 200000 + " = 1;\n",
+                     "DELETE FROM t WHERE x = " + "9" * 200000 + ";\n",
+                     "UPDATE t SET a = 1 WHERE " + "1" * 200000 + " = x;\n"):
+            with tempfile.NamedTemporaryFile("w", suffix=".sql", delete=False, encoding="utf-8") as fh:
+                fh.write(text)
+            try:
+                rc, out, secs = run(fh.name)
+            finally:
+                os.unlink(fh.name)
+            self.assertLess(secs, 2.0, f"took {secs:.2f}s")
+            self.assertNotIn("Traceback", out)
+        # normal bounded forms still recognised
+        rc, out = self.lint_text("DELETE FROM t WHERE id2 > 5 AND id2 <= 10;\nDELETE FROM t WHERE 5 < ts AND ts < 10;\n")
+        self.assertNotIn("unbatched", out)
+
+    # ---- E1: undecodable / UTF-16 / CR-only input must not pass silently
+    def test_E1_utf16_with_bom_is_decoded(self):
+        sql = "CREATE TABLE p (id bigint PRIMARY KEY, price float, created_at timestamptz);\nALTER TABLE q ADD COLUMN x text NOT NULL;\n"
+        for enc in ("utf-16", "utf-32"):  # Python's codecs write a BOM
+            rc, out, _, _ = self.lint_bytes(sql.encode(enc), "--strict")
+            self.assertEqual(rc, 1, f"{enc}\n{out}")
+            self.assertIn("price: floating-point type for money", out)
+            self.assertIn("ADD COLUMN NOT NULL without DEFAULT", out)
+        rc, out, _, _ = self.lint_bytes(b"\xfe\xff" + sql.encode("utf-16-be"), "--strict")
+        self.assertEqual(rc, 1, out)
+
+    def test_E1_undecodable_is_refused(self):
+        sql = "ALTER TABLE p ADD COLUMN x text NOT NULL;\n"
+        for name, data in (("utf16-no-bom", sql.encode("utf-16-le")), ("latin1", "SELECT 1; -- caf\xe9\n".encode("latin-1") + sql.encode()),
+                           ("nul", b"SELECT 1;\x00\n")):
+            for args in ((), ("--strict",)):
+                rc, out, _, _ = self.lint_bytes(data, *args)
+                self.assertEqual(rc, 2, f"{name} {args}\n{out}")
+                self.assertIn("cannot read: not UTF-8 text", out)
+                self.assertNotIn("error(s),", out)
+
+    def test_E1_cr_only_line_ends(self):
+        for eol in ("\r", "\r\n"):
+            text = eol.join(["-- header", "ALTER TABLE big ADD COLUMN x text NOT NULL;", ""])
+            rc, out, _, _ = self.lint_bytes(text.encode(), "--strict")
+            self.assertEqual(rc, 1, f"{eol!r}\n{out}")
+            self.assertIn(":2: WARN  [big] ADD COLUMN NOT NULL without DEFAULT", out)
+
+    # ---- U2: `-` reads stdin
+    def test_U2_stdin(self):
+        p = subprocess.run([sys.executable, "-I", LINT, "--strict", "-"], input=b"ALTER TABLE a ADD COLUMN y int NOT NULL;\n",
+                           capture_output=True)
+        out = (p.stdout + p.stderr).decode()
+        self.assertEqual(p.returncode, 1, out)
+        self.assertIn("<stdin>:1: WARN  [a] ADD COLUMN NOT NULL without DEFAULT", out)
+        self.assertIn("<stdin>: 0 error(s), 2 warning(s)", out)
+        self.assertNotIn("cannot read", out)
+        rc, out, _ = run("--help")
+        self.assertIn("<stdin>", out)
+
+    # ---- U1: path:LINE: on every finding, repeats list their lines, minors
+    def test_U1_line_numbers(self):
+        out = self.check("L6_bad.sql", [("WARN", "[events] ADD COLUMN seq (identity")])
+        self.assertIn("L6_bad.sql:7: WARN", out)
+        base = os.path.join(os.path.dirname(HERE), "fixtures")
+        rc, out, _ = run(os.path.join(base, "unsafe.sql"))
+        self.assertIn("unsafe.sql:9: ERROR [orders] CREATE INDEX CONCURRENTLY inside a transaction block", out)
+        self.assertIn("ALTER TABLE without a preceding nonzero `SET lock_timeout` — lock queueing can stall all traffic (×4, lines 11,12,13,14)", out)
+        for ln in out.splitlines():
+            if " error(s), " not in ln:
+                self.assertRegex(ln, r"unsafe\.sql:\d+: (ERROR|WARN |INFO ) \[", ln)
+
+    def test_U1_end_of_file_findings_carry_their_statement_line(self):
+        rc, out = self.lint_text("\n\nCREATE TABLE t (id bigint PRIMARY KEY, tenant_id bigint, created_at timestamptz);\n")
+        self.assertIn(":3: WARN  [t] has tenant_id but no ENABLE/FORCE", out)
+
+    def test_U1_tokenizer_notes_carry_lines(self):
+        rc, out = self.lint_text("SELECT 1;\n\n-- ddl-lint: ignore\nSELECT 2;\n")
+        self.assertIn(":3: WARN  [-] `-- ddl-lint: ignore` has no reason", out)
+        self.assertNotIn("line 3:", out)
+
+    def test_U1_dml_and_maintenance_tagged_with_table(self):
+        rc, out = self.lint_text("SET lock_timeout='3s';\nUPDATE accounts SET a = 1;\nDELETE FROM ledger;\n"
+                                 "VACUUM (FULL, ANALYZE) a1;\nVACUUM FULL VERBOSE b1;\nCLUSTER c1 USING c1_pkey;\nREINDEX TABLE d1;\n"
+                                 "REINDEX INDEX CONCURRENTLY e1_idx;\n")
+        for want in ("[accounts] UPDATE without WHERE", "[ledger] DELETE without WHERE", "[a1] VACUUM FULL", "[b1] VACUUM FULL",
+                     "[c1] CLUSTER", "[d1] REINDEX without CONCURRENTLY"):
+            self.assertIn(want, out)
+        self.assertNotIn("[-]", out)
+
+    def test_U1_stderr_total_and_usage(self):
+        p = subprocess.run([sys.executable, "-I", LINT], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 2)
+        self.assertEqual(p.stdout, "")
+        self.assertIn("no input files", p.stderr)
+        self.assertLess(len(p.stderr.splitlines()), 6, p.stderr)  # not the whole docstring
+        p = subprocess.run([sys.executable, "-I", LINT, "/nonexistent/x.sql"], capture_output=True, text=True)
+        self.assertEqual(p.stdout, "")
+        self.assertIn("cannot read", p.stderr)
+        rc, out, _ = run(os.path.join(FIX, "L1_ok.sql"), os.path.join(FIX, "L1_bad.sql"))
+        self.assertIn("total: 0 error(s), 1 warning(s), 1 info in 2 files", out)
+        rc, out, _ = run(os.path.join(FIX, "L1_ok.sql"))
+        self.assertNotIn("total:", out)
+
+    # ---- B1: inline REFERENCES on ADD COLUMN scans under lock like ADD CONSTRAINT … FOREIGN KEY
+    def test_B1_add_column_references(self):
+        rc, out = self.lint_text("SET lock_timeout='3s';\nALTER TABLE orders ADD COLUMN c_id bigint REFERENCES customers(id);\n")
+        self.assertIn("WARN  [orders] ADD COLUMN … REFERENCES validates the new foreign key", out)
+        self.assertIn("NOT VALID + VALIDATE", out)
+        rc, out = self.lint_text("CREATE TABLE fresh (id bigint PRIMARY KEY, c_id bigint REFERENCES customers(id), created_at timestamptz);\n"
+                                 "CREATE INDEX ON fresh (c_id);\nALTER TABLE fresh ADD COLUMN d_id bigint REFERENCES customers(id);\n")
+        self.assertNotIn("ADD COLUMN … REFERENCES", out, "a table created in this file is empty")
+
+    # ---- B2: guess-based / version-dependent / emptiness-dependent findings are WARN (pragma-able), certain failures stay ERROR
+    def test_B2_guesses_are_warn_and_suppressible(self):
+        ddl = "CREATE TABLE widgets (id bigint PRIMARY KEY, margin_left real, tip_x float8, created_at timestamptz);\n"
+        rc, out = self.lint_text(ddl)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("WARN  [widgets] margin_left: floating-point type for money", out)
+        rc, out = self.lint_text(ddl, "--strict")
+        self.assertEqual(rc, 1, out)
+        rc, out = self.lint_text("-- ddl-lint: ignore layout widget, pixels not money\n" + ddl, "--strict")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("2 suppressed", out)
+        self.assertNotIn("ERROR", out)
+
+    def test_B2_version_and_emptiness_dependent_are_warn(self):
+        rc, out = self.lint_text("-- ddl-lint: ignore targeting PG18\nALTER TABLE p ADD CONSTRAINT f FOREIGN KEY (a) REFERENCES b (id) NOT VALID;\n"
+                                 "CREATE TABLE p (id bigint, a bigint, created_at timestamptz, PRIMARY KEY (id)) PARTITION BY RANGE (id);\n")
+        self.assertNotIn("ERROR", out)
+        rc, out = self.lint_text("CREATE TABLE nopk (a int, created_at timestamptz);\n")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("WARN  [nopk] no PRIMARY KEY", out)
+        rc, out = self.lint_text("-- ddl-lint: ignore the key comes in 002_keys.sql\nCREATE TABLE nopk (a int, created_at timestamptz);\n", "--strict")
+        self.assertEqual(rc, 0, out)
+        rc, out = self.lint_text("SET lock_timeout='3s';\nALTER TABLE e ADD COLUMN x text NOT NULL;\n")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("WARN  [e] ADD COLUMN NOT NULL without DEFAULT fails on a non-empty table (fine only if the table is empty)", out)
+
+    def test_B2_certain_failures_stay_error_and_unsuppressible(self):
+        rc, out = self.lint_text("-- ddl-lint: ignore please\nCREATE TABLE ev (id bigint PRIMARY KEY, at timestamptz, created_at timestamptz) PARTITION BY RANGE (at);\n")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR [ev] PRIMARY KEY must include partition key (at)", out)
+        self.assertIn("not suppressible", out)
 
 
 class Perf(unittest.TestCase):
