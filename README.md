@@ -177,12 +177,15 @@ Free places of a bundle are refilled when a job ends and every `CEM_INGEST_POLL_
 the same global, priority-ordered claim a new bundle uses (any source system, after reclaiming expired leases; never
 more than `CEM_INGEST_BUNDLE_MAX` running at a time, so the connection sizing below still holds): one long job (a
 multi-day backfill, a full_compare sweep) neither leaves the other places idle nor keeps more urgent or later-due
-jobs of other systems waiting, and a crashed worker's jobs are reclaimed even while every slot is in a long bundle.
-That reclaim skips the slot's own lapsed leases (a job still running here is left to the heartbeat, never claimed a
-second time), and a bundle never runs one job twice. A shadow run whose partition lock times out behind a running
+jobs of other systems waiting, and a crashed worker's jobs are reclaimed while a slot has a free place in a long bundle
+(a slot whose every place is taken reclaims when one ends). The refill is skipped while the heartbeat is failing.
+Its reclaim and claim skip only the jobs the bundle is still running (a job whose lease lapsed mid-fetch is left to
+the heartbeat, never claimed a second time); a row the slot abandoned (a crashed or lost job, a failed release) is
+reclaimed at once. A heartbeat failure cancels only a job whose lease was not proven (claimed or renewed) for a whole
+lease, so a job claimed since keeps running at no attempt. A bundle never runs one job twice. A shadow run whose partition lock times out behind a running
 purge (`DETACH ... CONCURRENTLY` waits for old snapshots, without a time limit) is deferred: requeued with a
-backoff delay that grows with the job's consecutive deferrals (capped at `CEM_INGEST_RETRY_MAX_S`; logged at ERROR
-after an hour in total) and **no attempt counted**, so a long purge only delays shadow jobs. A
+backoff delay that grows with the job's consecutive deferrals (counted per worker process, a restart resets it; capped
+at `CEM_INGEST_RETRY_MAX_S`; logged at ERROR after an hour in total) and **no attempt counted**, so a long purge only delays shadow jobs. A
 shutdown or cancel closes a load batch `stopped`, not `failed`, so it does not count as a failed run; a run
 that fails and is requeued (or ends failed) also closes any batch of the job still `running`.
 
@@ -380,6 +383,11 @@ one-line JSON events (`CEM_LOG_JSON=false` for a console renderer) with `timesta
 - **Backstop**: a redaction processor masks values under secret-like keys (`token`, `secret`, `password`,
   `authorization`, `api_key(s)`, `cookie`, `database_url`) and any string shaped like `name:scope:secret` or a bearer
   token. `tests/unit/test_log_canary.py` runs a real uvicorn server and asserts no canary secret reaches the output.
+- **Worker and purge events an operator should watch** (all value-free): `load_deferred` (a run's partition lock timed
+  out behind a purge; no attempt counted), `job_deferred` (the requeue after it; ERROR once a job has been deferred for
+  more than an hour in total), `job_claimed_twice` (WARNING: the spawn guard caught a claim of a job this bundle is
+  still running and handed it back; no attempt), `claim_failed` (repeats of a refill failure are WARNING with
+  `repeat=true`, no traceback), `lease_expired_unrenewed` and `lease_not_renewed`.
 - `/api/v1/health/ready` logs only when readiness changes (healthy to unhealthy and back), not on every probe.
 
 ## Local development
@@ -421,6 +429,11 @@ Deploy a migration before the worker and scheduler code that uses it. See "Deplo
 - **0003 deploy order.** Migrate 0003 first, then deploy the code that writes the `stopped` batch status.
   Every reader of `landing.v_feed_health.last_run_status` must accept `stopped`. Once a `stopped` row exists,
   only a forward fix goes back.
+- **0003 index step.** After its transaction commits, 0003 builds `load_batch_last_success_idx` with
+  `CREATE INDEX CONCURRENTLY` and validates a CHECK, in autocommit, on the server's default timeouts (no session-level
+  `SET`, which a transaction-mode pooler does not keep). Neither blocks writers, but the index build waits for every
+  transaction older than its snapshot, database-wide: run `cem db upgrade` in a quiet window. If it is interrupted, a
+  re-run is safe (an invalid leftover index is dropped and rebuilt).
 - **A hub whose baseline was loaded with psql** (not through Alembic) has no `alembic_version` row: mark it
   with `uv run alembic stamp 0001` once (from the repository root, `CEM_DATABASE_URL` set), then `cem db upgrade` applies 0002 onwards.
 

@@ -82,9 +82,12 @@ class FakeJobStore:
 
     # ---- worker -------------------------------------------------------------------------------
 
-    async def reclaim_expired(self, exclude_owner: str | None = None) -> list[int]:
+    async def reclaim_expired(
+        self, live_owner: str | None = None, live_ids: Sequence[int] = ()
+    ) -> list[int]:
         """Models ``_RECLAIM``: a running job whose lease lapsed (database clock) goes back to
-        'queued' at once, costing an attempt; ``exclude_owner``'s rows are left alone."""
+        'queued' at once, costing an attempt; a row of ``live_owner`` whose id is in ``live_ids``
+        is left alone."""
         db = self.db
         db._maybe_raise("reclaim")
         db.reclaims += 1
@@ -93,7 +96,7 @@ class FakeJobStore:
         for r in db.jobs.values():
             if r.status != "running" or r.lease_until is None or r.lease_until >= now:
                 continue
-            if exclude_owner is not None and r.lease_owner == exclude_owner:
+            if live_owner is not None and r.lease_owner == live_owner and r.row.job_id in live_ids:
                 continue
             r.status, r.lease_owner, r.lease_until = "queued", None, None
             r.attempts += 1
@@ -102,7 +105,9 @@ class FakeJobStore:
         db.reclaimed.extend(out)
         return out
 
-    async def claim(self, owner: str, lease_s: float, limit: int) -> list[JobRow]:
+    async def claim(
+        self, owner: str, lease_s: float, limit: int, exclude_ids: Sequence[int] = ()
+    ) -> list[JobRow]:
         db = self.db
         db._maybe_raise("claim")
         now = db.now()
@@ -110,6 +115,7 @@ class FakeJobStore:
         due = sorted(
             (r for r in db.jobs.values()
              if r.status == "queued" and r.row.job_id not in db.unclaimable
+             and r.row.job_id not in exclude_ids
              and (r.not_before is None or r.not_before <= now)),
             key=lambda r: (-r.row.priority, r.row.job_id),
         )  # fmt: skip

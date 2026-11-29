@@ -19,7 +19,14 @@ from cem.ingestion.errors import FeedDisabledError, FeedNotRegisteredError
 from cem.ingestion.registry import UnknownLoaderError
 from cem.ingestion.runner import RunResult
 from cem.ingestion.store import JobRow
-from cem.ingestion.worker import Worker, new_worker_id
+from cem.ingestion.worker import (
+    DEFER_ALERT_S,
+    Worker,
+    _BeatHealth,
+    _JobOutcome,
+    _RefillState,
+    new_worker_id,
+)
 from tests.unit.fakes import PagedLoader, World, rec
 from tests.unit.fakes_orchestration import FakeJobDB
 
@@ -877,11 +884,13 @@ async def test_a_job_id_that_is_still_running_is_never_spawned_twice(
     real_claim = FakeJobStore.claim
     calls = [0]
 
-    async def claim(self: FakeJobStore, owner: str, lease_s: float, limit: int) -> list[JobRow]:
+    async def claim(
+        self: FakeJobStore, owner: str, lease_s: float, limit: int, exclude_ids: Any = ()
+    ) -> list[JobRow]:
         calls[0] += 1
         if calls[0] == 2:  # the refill after job 2: wrongly returns the running job 1 again
             return [db.jobs[1].row]
-        return await real_claim(self, owner, lease_s, limit)
+        return await real_claim(self, owner, lease_s, limit, exclude_ids)
 
     monkeypatch.setattr(FakeJobStore, "claim", claim)
     w = make_worker(db, settings=settings(ingest_bundle_max=2))
@@ -892,6 +901,7 @@ async def test_a_job_id_that_is_still_running_is_never_spawned_twice(
         await asyncio.wait_for(run, 3)
     assert peak == 1  # never two runs of job 1 at once
     assert named(events, "job_claimed_twice")[0]["job_id"] == 1
+    assert named(events, "job_claimed_twice")[0]["log_level"] == "warning"  # caught, not a breach
     assert ("release", 1) not in db.refused  # the release was ours to make
 
 
@@ -922,23 +932,29 @@ async def test_a_later_due_job_of_another_system_is_claimed_within_a_poll_while_
     assert 0 <= lag[0] < 0.5  # about one poll interval after it became due
 
 
-async def test_a_refill_does_not_hide_failing_sibling_heartbeats(
+async def test_a_refill_is_skipped_while_heartbeats_are_failing_and_only_stale_jobs_are_fenced(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """W1(c): a refill claim proves the database reachable, not that the heartbeats work: it must
-    not reset ``last_ok``, so a whole lease without a successful renewal still fences the bundle."""
+    """X3: a claim proves the database reachable, not that leases can be renewed. While the
+    heartbeat is failing (no success for two intervals) the freed place is NOT refilled; the fence
+    cancels only the job whose lease was not proven for a whole lease (job 1)."""
     db = FakeJobDB()
     for i in (1, 2, 3):
         db.add(i, priority=400 - i)
     db.always_fail_ops["heartbeat"] = ConnectionError("db down")
     now = [0.0]
+    ran_while_failing: list[int] = []
 
     async def fn(job: JobRow) -> RunResult:
         if job.job_id == 2:
-            now[0] = 100.0  # more than a lease (60s) passes, then the place is refilled
+            now[0] = 100.0  # more than a lease (60s) passes, then the place is up for a refill
             db.jobs[2].status = "succeeded"
             return ok()
-        await asyncio.sleep(30)  # jobs 1 and 3 run until fenced
+        if job.job_id == 3:
+            ran_while_failing.append(3)
+            db.jobs[3].status = "succeeded"
+            return ok()
+        await asyncio.sleep(30)  # job 1 runs until fenced
         return ok()
 
     stub_execute(monkeypatch, fn)
@@ -947,8 +963,177 @@ async def test_a_refill_does_not_hide_failing_sibling_heartbeats(
     )
     with captured() as events:
         await asyncio.wait_for(w.run(once=True), 3)
-    assert named(events, "lease_expired_unrenewed")
-    assert {completed(events, i)["result"] for i in (1, 3)} == {"lost"}
+    assert named(events, "lease_expired_unrenewed")[0]["job_ids"] == [1]
+    assert completed(events, 1)["result"] == "lost"
+    assert not named(events, "bundle_refilled")  # skipped while the heartbeat was failing
+    assert db.jobs[3].attempts == 0  # and 3 ran later in the slot's own next bundle, no attempt
+
+
+async def test_a_job_claimed_after_the_last_good_heartbeat_is_not_fenced_for_older_failures() -> (
+    None
+):
+    """X3: in a flapping outage the per-job proof time protects a fresh claim: job 1 was last
+    proven at t=0 (a lease ago: fenced), job 2 was claimed at t=95 (fresh lease: kept, no
+    attempt, nothing cancelled)."""
+    from contextlib import asynccontextmanager, suppress
+
+    db = FakeJobDB()
+    db.add(1)
+    db.add(2)
+    w = make_worker(db, clock=lambda: 100.0, settings=settings(ingest_heartbeat_s=0.001))
+    active = {1: 1, 2: 2}
+    proven = {1: 0.0, 2: 95.0}
+
+    class Store:
+        async def heartbeat(self, owner: str, ids: list[int], lease_s: float) -> set[int]:
+            raise ConnectionError("db down")
+
+    @asynccontextmanager
+    async def jobs(owner: str) -> Any:
+        yield Store()
+
+    w._jobs = jobs  # type: ignore[assignment]
+    cancelled: list[int] = []
+    w._cancel = lambda tasks, job_id: cancelled.append(job_id)  # type: ignore[method-assign,assignment]
+    task = asyncio.create_task(w._heartbeat("w:0", active, {}, _BeatHealth(0.0), proven))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with suppress(asyncio.CancelledError):
+        await task
+    assert set(cancelled) == {1}
+    assert w._lost == {(1, 1)}
+    assert db.jobs[2].attempts == 0 and db.refused == []
+
+
+async def test_an_abandoned_own_slot_row_is_reclaimed_by_the_refill_and_a_live_id_is_not(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """X2: job 2's requeue write fails (job_crashed): its row stays 'running' under this slot's
+    owner with a lapsed lease. The refill reclaims it while long job 1 (also lapsed, still running
+    here) is left alone."""
+    db = FakeJobDB()
+    db.add(1, priority=300)  # the long one
+    db.add(2, priority=200)
+    release = asyncio.Event()
+    calls: dict[int, int] = {}
+    started: list[int] = []
+
+    async def fn(job: JobRow) -> RunResult:
+        started.append(job.job_id)
+        calls[job.job_id] = calls.get(job.job_id, 0) + 1
+        if job.job_id == 1:
+            db.jobs[1].lease_until = datetime.now(UTC) - timedelta(seconds=5)  # lapsed, live
+            await release.wait()
+            db.jobs[1].status = "succeeded"
+            return ok()
+        if calls[2] == 1:
+            db.fail_ops["requeue"] = ConnectionError("db blip")  # the write below raises
+            db.jobs[2].lease_until = datetime.now(UTC) - timedelta(seconds=5)
+            return ok(status="failed", error="RuntimeError: x", retryable=True)
+        db.jobs[2].status = "succeeded"
+        release.set()
+        return ok()
+
+    stub_execute(monkeypatch, fn)
+    w = make_worker(db, settings=settings(ingest_bundle_max=2, ingest_heartbeat_s=15))
+    await asyncio.wait_for(w.run(once=True), 5)
+    assert db.reclaimed == [2]  # abandoned row recovered; live job 1 never reclaimed
+    assert started.count(2) == 2 and started.count(1) == 1
+    assert db.jobs[1].attempts == 0 and db.jobs[2].attempts == 1
+
+
+async def test_the_refill_claim_never_takes_back_an_id_this_bundle_is_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """X2: another slot reclaimed job 1 (back to 'queued') while it runs here; the refill's claim
+    excludes live ids, so job 1 is not claimed again (no second run, no release, no warning)."""
+    db = FakeJobDB()
+    db.add(1, priority=300)
+    db.add(2)
+    release = asyncio.Event()
+    started: list[int] = []
+
+    async def fn(job: JobRow) -> RunResult:
+        started.append(job.job_id)
+        if job.job_id == 1:
+            await release.wait()
+            db.jobs[1].status = "succeeded"
+            return ok()
+        db.jobs[1].status, db.jobs[1].lease_owner = "queued", None  # taken by another slot
+        db.jobs[2].status = "succeeded"
+        return ok()
+
+    stub_execute(monkeypatch, fn)
+    w = make_worker(db, settings=settings(ingest_bundle_max=2, ingest_heartbeat_s=15))
+    with captured() as events:
+        run = asyncio.create_task(w.run(once=True))
+        await asyncio.sleep(0.3)
+        release.set()
+        await asyncio.wait_for(run, 3)
+    assert started.count(1) == 1
+    assert not named(events, "job_claimed_twice")
+
+
+async def test_generations_are_unique_across_slots(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The ``_lost`` key (job id, generation) is worker-wide: two slots' bundles must never hand
+    out the same generation."""
+    db = FakeJobDB()
+    db.add(1, source_system="salesforce", source_system_id=10, priority=300)
+    db.add(2, source_system="servicenow", source_system_id=20, priority=200)
+    seen: list[int] = []
+    real = Worker._run_one
+
+    async def spy(self: Worker, owner: str, job: JobRow, active: Any, stop: Any = None,
+                  generation: int = 0) -> None:  # fmt: skip
+        seen.append(generation)
+        await real(self, owner, job, active, stop, generation)
+
+    monkeypatch.setattr(Worker, "_run_one", spy)
+
+    async def fn(job: JobRow) -> RunResult:
+        await asyncio.sleep(0.05)
+        db.jobs[job.job_id].status = "succeeded"
+        return ok()
+
+    stub_execute(monkeypatch, fn)
+    await asyncio.wait_for(
+        make_worker(db, settings=settings(ingest_bundle_max=1)).run(concurrency=2, once=True), 3
+    )
+    assert len(seen) == 2 and len(set(seen)) == 2
+
+
+async def test_the_deferral_table_evicts_entries_not_touched_for_the_horizon() -> None:
+    """A job that was deferred once and never again (it ran, or was deleted) must not stay in
+    ``_deferrals`` for the life of the process; a job still being deferred keeps its count."""
+    db = FakeJobDB()
+    for i in (1, 2, 3):
+        rec = db.add(i)
+        rec.status, rec.lease_owner = "running", "w:0"
+    now = [0.0]
+    w = make_worker(db, clock=lambda: now[0])
+    horizon = DEFER_ALERT_S + w.settings.ingest_retry_max_s
+    w._deferrals = {1: (1, 0.0, 0.0), 2: (5, 0.0, horizon - 10)}
+    now[0] = horizon + 1
+    await w._defer("w:0", db.jobs[3].row, "partition busy", _JobOutcome())
+    assert set(w._deferrals) == {2, 3}  # 1 evicted (idle past the horizon); 2 still deferring
+
+
+async def test_repeated_refill_claim_failures_are_logged_once_with_a_traceback() -> None:
+    """After a refill claim failure the repeats are WARNING without a traceback until one succeeds."""
+    db = FakeJobDB()
+    db.always_fail_ops["claim"] = ConnectionError("db down")
+    w = make_worker(db)
+    state = _RefillState()
+    with captured() as events:
+        for _ in range(3):
+            assert await w._refill("w:0", 1, [], state) == []
+        del db.always_fail_ops["claim"]
+        assert await w._refill("w:0", 1, [], state) == []  # succeeds (nothing due): resets
+        db.always_fail_ops["claim"] = ConnectionError("db down")
+        assert await w._refill("w:0", 1, [], state) == []
+    failed = named(events, "claim_failed")
+    assert [e["log_level"] for e in failed] == ["error", "warning", "warning", "error"]
+    assert [("exc_info" in e) for e in failed] == [True, False, False, True]
 
 
 async def test_a_run_unwinding_as_lost_does_not_taint_the_next_claim_of_the_id(

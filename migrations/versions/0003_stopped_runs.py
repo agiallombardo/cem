@@ -58,16 +58,16 @@ def upgrade() -> None:
     with raw.cursor() as cur:  # type: ignore[union-attr]
         cur.execute(SQL_FILE.read_text(encoding="utf-8"))
     with op.get_context().autocommit_block():
-        # Session-level (this autocommit connection): bound every lock wait of the steps below, and
-        # put it back afterwards whatever happens.
-        op.execute("SET lock_timeout = '5s'")
-        try:
-            if op.get_bind().execute(sa.text(_INVALID_INDEX_SQL)).first() is not None:
-                op.execute(f"DROP INDEX CONCURRENTLY IF EXISTS landing.{_INDEX_NAME}")
-            op.execute(_INDEX_SQL)
-            op.execute(_VALIDATE_SQL)
-        finally:
-            op.execute("RESET lock_timeout")
+        # No session-level SET / RESET here: behind the transaction-mode pooler consecutive
+        # autocommit statements can land on different backends, so a SET could stick on a pooled
+        # backend (and leak into worker / API / purge transactions) while a RESET missed it. Every
+        # statement below runs on the server's defaults: CREATE INDEX CONCURRENTLY and VALIDATE take
+        # SHARE UPDATE EXCLUSIVE only and block no writer; the index step waits for transactions
+        # older than its snapshot (database-wide), so run it in a quiet window; a re-run is safe.
+        if op.get_bind().execute(sa.text(_INVALID_INDEX_SQL)).first() is not None:
+            op.execute(f"DROP INDEX CONCURRENTLY IF EXISTS landing.{_INDEX_NAME}")
+        op.execute(_INDEX_SQL)
+        op.execute(_VALIDATE_SQL)
 
 
 def downgrade() -> None:

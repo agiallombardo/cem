@@ -322,32 +322,45 @@ async def test_expired_lease_is_requeued_and_its_batch_closed(
     assert finished is not None
 
 
-async def test_reclaim_can_leave_one_owners_expired_leases_alone(
+async def test_reclaim_leaves_only_the_live_ids_of_the_owner_alone(
     engine: AsyncEngine, quiet_queue: None
 ) -> None:
-    """W1: a bundle's refill reclaims with ``exclude_owner`` = its own slot: that slot's lapsed
-    job (still running in its process) stays 'running' with no attempt counted, while another
-    owner's lapsed job is reclaimed as usual; a plain reclaim (the slot's next claim) takes both."""
-    own_feed = await register_feed(engine)
-    other_feed = await register_feed(engine)
-    own = (await _enqueue(engine, own_feed, max_attempts=3)).job_id
-    other = (await _enqueue(engine, other_feed, max_attempts=3)).job_id
-    await _claim(engine, "w:0", limit=1, lease_s=-60)  # takes one of the two (expired lease)
-    await _claim(engine, "w:1", limit=1, lease_s=-60)
-    owners = {j: (await _row(engine, j))["lease_owner"] for j in (own, other)}
-    mine = next(j for j, o in owners.items() if o == "w:0")
-    theirs = next(j for j, o in owners.items() if o == "w:1")
+    """X2: a bundle's refill reclaims with its slot's owner and the bundle's LIVE job ids: a lapsed
+    row of that owner whose job is still running here stays 'running' (no attempt), but a lapsed
+    row the slot abandoned (not live) and another owner's lapsed row are reclaimed; a plain
+    reclaim takes everything."""
+    feeds = [await register_feed(engine) for _ in range(3)]
+    jobs = [(await _enqueue(engine, f, max_attempts=3)).job_id for f in feeds]
+    for owner in ("w:0", "w:0", "w:1"):
+        await _claim(engine, owner, limit=1, lease_s=-60)  # one job each, leases already lapsed
+    rows = {j: await _row(engine, j) for j in jobs}
+    mine = [j for j in jobs if rows[j]["lease_owner"] == "w:0"]
+    theirs = next(j for j in jobs if rows[j]["lease_owner"] == "w:1")
+    live, abandoned = mine
 
     async with transaction(engine, "w") as conn:
-        assert await JobStore(conn).reclaim_expired(exclude_owner="w:0") == [theirs]
-    kept = await _row(engine, mine)
+        got = await JobStore(conn).reclaim_expired(live_owner="w:0", live_ids=[live])
+    assert sorted(got) == sorted([abandoned, theirs])
+    kept = await _row(engine, live)
     assert (kept["status"], kept["lease_owner"], kept["attempts"]) == ("running", "w:0", 0)
-    taken = await _row(engine, theirs)
-    assert (taken["status"], taken["attempts"]) == ("queued", 1)
+    for j in (abandoned, theirs):
+        assert ((r := await _row(engine, j))["status"], r["attempts"]) == ("queued", 1)
 
     async with transaction(engine, "w") as conn:
-        assert await JobStore(conn).reclaim_expired() == [mine]  # no exclusion: both owners
-    assert (await _row(engine, mine))["status"] == "queued"
+        assert await JobStore(conn).reclaim_expired() == [live]  # no live ids: reclaimed too
+
+
+async def test_claim_never_returns_an_excluded_id(engine: AsyncEngine, quiet_queue: None) -> None:
+    """X2: a refill's claim excludes the bundle's live ids, also as the anchor of the claim, so a
+    live job another slot put back to 'queued' is not taken back."""
+    feed_a = await register_feed(engine)
+    feed_b = await register_feed(engine)
+    a = (await _enqueue(engine, feed_a, priority=500)).job_id
+    b = (await _enqueue(engine, feed_b, priority=10)).job_id
+    async with transaction(engine, "w") as conn:
+        got = await JobStore(conn).claim("w:0", 300, 5, exclude_ids=[a])
+    assert [j.job_id for j in got] == [b]
+    assert (await _row(engine, a))["status"] == "queued"
 
 
 async def test_expired_lease_with_attempts_exhausted_fails_the_job(

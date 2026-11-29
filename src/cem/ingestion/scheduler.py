@@ -85,6 +85,7 @@ async def purge_shadow(engine: AsyncEngine, days: int, actor: str = "scheduler")
             break  # nothing is due
         job_id, state = int(row[0]), str(row[1])
         detach = _detach_sql(job_id, state)
+        previous_state: str | None = None  # set when a concurrent purger moved the job on
         if detach is not None:
             try:
                 autocommit = engine.execution_options(isolation_level="AUTOCOMMIT")
@@ -109,13 +110,23 @@ async def purge_shadow(engine: AsyncEngine, days: int, actor: str = "scheduler")
                     job_id=job_id,
                     partition_state=str(again[1]) if again is not None else "none",
                     previous_state=state,
+                    error_type=type(exc).__name__,  # value-free: the message can echo SQL
                 )
+                if again is not None:
+                    previous_state, state = state, str(again[1])
                 if again is None:
                     continue  # nothing left of this job for us (stamped by the other purger)
         async with transaction(engine, actor) as conn:
             total += int((await conn.execute(_PURGE_FINISH, {"job_id": job_id})).scalar_one())
         jobs += 1
-        log.info("shadow_job_purged", job_id=job_id, partition_state=state)
+        # partition_state: the state the job was finished from (the re-read one when a concurrent
+        # purger moved it on, then previous_state is the state this purger began with).
+        log.info(
+            "shadow_job_purged",
+            job_id=job_id,
+            partition_state=state,
+            **({"previous_state": previous_state} if previous_state is not None else {}),
+        )
     log.info("shadow_purge", rows_purged=total, jobs_purged=jobs, retention_days=days)
     return total
 

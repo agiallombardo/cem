@@ -10,11 +10,16 @@
   filters), after a reclaim. It runs when a job ends AND every ``ingest_poll_s`` while places are
   free, so one long job (a multi-day backfill, a full_compare sweep) neither leaves the slot's other
   places idle nor keeps higher-priority or later-due jobs of other systems waiting, and crashed
-  workers' jobs are reclaimed while every slot sits in a long bundle. That reclaim EXCLUDES the
-  slot's own lease owner: a sibling job whose lease lapsed mid-fetch is still running in this
+  workers' jobs are reclaimed while a slot has a free place in a long bundle (a slot whose every
+  place is taken reclaims when one ends). The refill is skipped while the heartbeat is failing (no
+  successful renewal for two heartbeat intervals): a claim proves the database reachable, not that
+  leases can be renewed. Both the reclaim and the claim leave the bundle's LIVE job ids alone, not
+  every row of the slot's lease owner: a job whose lease lapsed mid-fetch is still running in this
   process and is left to the heartbeat fence (its next beat renews or cancels it), never reclaimed
-  and claimed straight back as a second concurrent run; and ``run_bundle`` never spawns a job id
-  that already has a live task (such a claim is released, no attempt). The places never exceed
+  or claimed straight back as a second concurrent run, while a row the slot abandoned (a crashed
+  job, a lost job, a failed release) is reclaimed by the next refill; and ``run_bundle`` still never
+  spawns a job id that already has a live task (such a claim, which the exclusion makes
+  unexpected, is released, no attempt). The places never exceed
   ``ingest_bundle_max``, which is what ``check_pool_size`` sized the connections for, and each
   source's rate and concurrency limits stay in the shared ``SessionPool``. The bundle ends when
   nothing is claimable and nothing runs.
@@ -29,8 +34,10 @@
   stops with ``lost``, and renews the lease itself at the end of each unit when it is due, so a unit
   that is busy holds its own lease. The heartbeat renews idle jobs; a row it skips because our own
   unit has it locked counts as still ours (the gate fences that unit), and only a job whose owner
-  changed or that left 'running' is reported lost and cancelled. The whole bundle is fenced if no
-  heartbeat succeeded for a full lease (the lease is then gone anyway).
+  changed or that left 'running' is reported lost and cancelled. Each job carries the time its lease
+  was last PROVEN (set when it was claimed, moved on every successful renewal): when heartbeats fail,
+  only a job not proven for a full lease is fenced (its lease is gone anyway), so a job claimed
+  seconds ago with a fresh lease is never cancelled for older failures and costs no attempt.
 * Shutdown: when ``stop`` is set, no new bundle is claimed, claimed-but-unstarted jobs are
   requeued, and running jobs get ``ingest_shutdown_grace_s`` to finish before being cancelled. A
   cancelled job's open page rolls back (the checkpoint is the last committed page) and the runner
@@ -90,11 +97,19 @@ MAX_DEFER_STEP = 20
 
 @dataclass(slots=True)
 class _BeatHealth:
-    """When the bundle last proved the database reachable and its leases fresh (a successful
-    heartbeat, or a claim that just gave a job a new lease). The heartbeat fences the bundle once
-    this is a whole lease old."""
+    """When the bundle's heartbeat last succeeded (the start of the renewal that did; the bundle's
+    start before the first one). The refill is skipped while this is more than two heartbeat
+    intervals old. Not a fence: that is per job, by the time each lease was last proven."""
 
     last_ok: float
+
+
+@dataclass(slots=True)
+class _RefillState:
+    """Per bundle: whether the last refill claim failed (repeats are logged at WARNING, no traceback,
+    until one succeeds)."""
+
+    failing: bool = False
 
 
 @dataclass(slots=True)
@@ -117,8 +132,12 @@ def new_worker_id() -> str:
 class JobsPort(Protocol):
     """The slice of ``JobStore`` the worker uses (a seam for tests)."""
 
-    async def reclaim_expired(self, exclude_owner: str | None = None) -> list[int]: ...
-    async def claim(self, owner: str, lease_s: float, limit: int) -> list[JobRow]: ...
+    async def reclaim_expired(
+        self, live_owner: str | None = None, live_ids: Sequence[int] = ()
+    ) -> list[int]: ...
+    async def claim(
+        self, owner: str, lease_s: float, limit: int, exclude_ids: Sequence[int] = ()
+    ) -> list[JobRow]: ...
     async def heartbeat(self, owner: str, job_ids: Sequence[int], lease_s: float) -> set[int]: ...
     async def requeue(self, job_id: int, owner: str, delay_s: float, error: str | None) -> None: ...
     async def defer(self, job_id: int, owner: str, delay_s: float, error: str | None) -> None: ...
@@ -156,9 +175,13 @@ class Worker:
         # (job_id, generation) of the runs cancelled because their lease could not be renewed. Keyed
         # by generation so a run that is still unwinding never taints a later claim of the same id.
         self._lost: set[tuple[int, int]] = set()
-        # job_id -> (consecutive deferrals, clock() of the first): the delay grows with the count.
-        # Kept here, not in the row (JobRow carries no params / last_error); a restart resets it.
-        self._deferrals: dict[int, tuple[int, float]] = {}
+        # One counter for the whole worker: ``_lost`` is shared by every slot's bundle.
+        self._generations = itertools.count(1)
+        # job_id -> (consecutive deferrals, clock() of the first, clock() of the last): the delay
+        # grows with the count. Per worker process, kept here, not in the row (JobRow carries no
+        # params / last_error); a restart resets it. An entry not touched for DEFER_ALERT_S +
+        # ingest_retry_max_s is dropped when the next deferral is recorded (the job ran or is gone).
+        self._deferrals: dict[int, tuple[int, float, float]] = {}
 
     @asynccontextmanager
     async def _sql_jobs(self, owner: str) -> AsyncIterator[JobsPort]:
@@ -182,24 +205,29 @@ class Worker:
         active: dict[int, int],
         tasks: dict[int, asyncio.Task[None]],
         health: _BeatHealth | None = None,
+        proven: dict[int, float] | None = None,
     ) -> None:
         """Renew the lease every ``ingest_heartbeat_s`` (settings keep it <= lease / 3).
 
         ``active`` maps each running job to the generation of its claim: a job id can be claimed
         again (a refill) while a renewal for its previous run is in flight, and only a job whose
         sampled generation still matches is treated as lost. A job the renewal does not return
-        (reclaimed, or no longer ours) is cancelled so it cannot write another page. If no renewal
-        succeeded for a whole lease, every job of the bundle is cancelled: the leases have expired
-        and another worker may already own them.
+        (reclaimed, or no longer ours) is cancelled so it cannot write another page. ``proven`` maps
+        each job to the clock() time its lease was last proven (claimed, or renewed): when the
+        renewal fails, only a job not proven for a whole lease is cancelled (its lease has expired
+        and another worker may already own it); a job claimed since keeps running.
         """
         s = self.settings
         health = health or _BeatHealth(self._clock())
+        proven = proven if proven is not None else {}
+        born = self._clock()
         while True:
             await asyncio.sleep(s.ingest_heartbeat_s)
             sampled = dict(active)
             ids = sorted(sampled)
+            started = self._clock()  # the lease is renewed after this: a safe lower bound
             if not ids:
-                health.last_ok = self._clock()
+                health.last_ok = started
                 continue
             try:
                 async with self._jobs(owner) as store:
@@ -212,19 +240,27 @@ class Worker:
                     **error_fields(exc, error_code=ERR_HEARTBEAT_FAILED),
                     exc_info=exc,
                 )
-                if self._clock() - health.last_ok >= s.ingest_lease_s:
+                stale = [
+                    i
+                    for i in ids
+                    if self._clock() - proven.get(i, born) >= s.ingest_lease_s
+                    and active.get(i) == sampled[i]
+                ]
+                if stale:
                     log.error(
                         "lease_expired_unrenewed",
                         worker=self.worker_id,
                         lease_owner=owner,
-                        job_ids=ids,
+                        job_ids=stale,
                         error_code=ERR_LEASE_EXPIRED,
                     )
-                    for job_id in ids:
-                        if active.get(job_id) == sampled[job_id]:
-                            self._cancel_lost(tasks, job_id, sampled[job_id])
+                    for job_id in stale:
+                        self._cancel_lost(tasks, job_id, sampled[job_id])
                 continue
-            health.last_ok = self._clock()
+            health.last_ok = started
+            for i in alive:
+                if active.get(i) == sampled[i]:
+                    proven[i] = started
             # Only a job still running after the await AND still the same claim: one that ended (or
             # was released, even re-claimed by a refill) meanwhile is not lost, and must not poison
             # ``_lost`` for a later run with the same id.
@@ -254,28 +290,49 @@ class Worker:
         for job_id in list(tasks):
             self._cancel(tasks, job_id)
 
-    async def _refill(self, owner: str, free: int) -> list[JobRow]:
+    async def _refill(
+        self, owner: str, free: int, live_ids: Sequence[int], state: _RefillState | None = None
+    ) -> list[JobRow]:
         """Claim up to ``free`` more due jobs for the places a finished job left, through the same
         global, priority-ordered claim a new bundle uses, after ``reclaim_expired()`` (crashed
-        workers' jobs are recovered while this slot sits in a long bundle). The reclaim leaves this
-        slot's own rows alone: a lapsed lease of a job still running here is the heartbeat fence's
-        business, and reclaiming it would let the claim hand the same job straight back as a second
-        run (``claim_bundle`` reclaims it once the bundle has ended). A database blip is logged and
-        means no refill now: the next job end or poll tick tries again."""
+        workers' jobs, and rows this slot abandoned, are recovered while it sits in a long bundle).
+        ``live_ids`` are the jobs this bundle is still running: the reclaim leaves this slot's rows
+        for exactly those ids alone (a lapsed lease of a job still running here is the heartbeat
+        fence's business) and the claim never returns them, so a live job is never taken back as a
+        second run. A database blip is logged and means no refill now: the next job end or poll tick
+        tries again (repeats of a failure are WARNING, without a traceback, until one succeeds)."""
         try:
             async with self._jobs(owner) as store:
-                await store.reclaim_expired(exclude_owner=owner)
-                return await store.claim(owner, self.settings.ingest_lease_s, free)
+                await store.reclaim_expired(live_owner=owner, live_ids=live_ids)
+                jobs = await store.claim(
+                    owner, self.settings.ingest_lease_s, free, exclude_ids=live_ids
+                )
         except Exception as exc:
-            log.error(
-                "claim_failed",
-                worker=self.worker_id,
-                lease_owner=owner,
-                refill=True,
-                **error_fields(exc, error_code=ERR_CLAIM_FAILED),
-                exc_info=exc,
-            )
+            repeat = state is not None and state.failing
+            if state is not None:
+                state.failing = True
+            if repeat:
+                log.warning(
+                    "claim_failed",
+                    worker=self.worker_id,
+                    lease_owner=owner,
+                    refill=True,
+                    repeat=True,
+                    **error_fields(exc, error_code=ERR_CLAIM_FAILED),
+                )
+            else:
+                log.error(
+                    "claim_failed",
+                    worker=self.worker_id,
+                    lease_owner=owner,
+                    refill=True,
+                    **error_fields(exc, error_code=ERR_CLAIM_FAILED),
+                    exc_info=exc,
+                )
             return []
+        if state is not None:
+            state.failing = False
+        return jobs
 
     async def run_bundle(
         self, owner: str, jobs: list[JobRow], stop: asyncio.Event | None = None
@@ -283,12 +340,15 @@ class Worker:
         """Run the claimed jobs concurrently; as one ends, refill its place with more due jobs (see
         the module docstring). One job's failure never touches its siblings. Returns when no job is
         left running and none is claimable."""
-        generations = itertools.count(1)
-        active = {j.job_id: next(generations) for j in jobs}  # job id -> generation of its claim
+        active = {
+            j.job_id: next(self._generations) for j in jobs
+        }  # job id -> generation of its claim
         tasks: dict[int, asyncio.Task[None]] = {}
         running: set[asyncio.Task[None]] = set()
         health = _BeatHealth(self._clock())
-        beat = asyncio.create_task(self._heartbeat(owner, active, tasks, health))
+        proven = {j.job_id: health.last_ok for j in jobs}  # when each lease was last proven
+        refill_state = _RefillState()
+        beat = asyncio.create_task(self._heartbeat(owner, active, tasks, health, proven))
         guard = asyncio.create_task(self._stop_after_grace(stop, tasks)) if stop else None
         log.info(
             "bundle_claimed",
@@ -329,8 +389,12 @@ class Worker:
                 free = self.settings.ingest_bundle_max - len(running)
                 if free <= 0 or (stop is not None and stop.is_set()):
                     continue
+                if self._clock() - health.last_ok > 2 * self.settings.ingest_heartbeat_s:
+                    continue  # heartbeats are failing: a claim now could not be kept alive
+                claimed_at = self._clock()  # the new leases start after this
+                live_ids = sorted(set(active) | {i for i, t in tasks.items() if not t.done()})
                 more = []
-                for j in await self._refill(owner, free):
+                for j in await self._refill(owner, free, live_ids, refill_state):
                     live = tasks.get(j.job_id)
                     if j.job_id in active or (live is not None and not live.done()):
                         # Never two runs of one job: hand the claim back (no attempt).
@@ -338,11 +402,12 @@ class Worker:
                     else:
                         more.append(j)
                 if more:
-                    # Registered before any of them runs, so the heartbeat renews them at once. No
-                    # ``health.last_ok`` bump here: a claim proves the database reachable, not that
-                    # the siblings' heartbeats work, and must not hide their failing.
+                    # Registered before any of them runs, so the heartbeat renews them at once. Each
+                    # carries its own proof time (the claim), so an older heartbeat failure never
+                    # fences a fresh claim; ``health.last_ok`` is not touched.
                     for j in more:
-                        active[j.job_id] = next(generations)
+                        active[j.job_id] = next(self._generations)
+                        proven[j.job_id] = claimed_at
                     log.info(
                         "bundle_refilled",
                         worker=self.worker_id,
@@ -364,15 +429,17 @@ class Worker:
                         await t
 
     async def _release_duplicate(self, owner: str, job: JobRow) -> None:
-        """A claim returned a job id this bundle is still running: give it back (owner-fenced, no
+        """A claim returned a job id this bundle is still running (the claim excludes live ids, so
+        this is a guard that caught it, not an invariant breach): give it back (owner-fenced, no
         attempt); the run in progress is then stopped by its gate or the heartbeat as lost. If the
         release fails the lease expires and the job is reclaimed."""
-        log.error(
+        log.warning(
             "job_claimed_twice",
             worker=self.worker_id,
             lease_owner=owner,
             job_id=job.job_id,
             error_code="job_claimed_twice",
+            note="caught by the spawn guard; handed back, no attempt",
         )
         try:
             async with self._jobs(owner) as store:
@@ -542,14 +609,19 @@ class Worker:
         ``ingest_retry_max_s``, with jitter), so a purge that holds the lock for long is not
         re-polled every few seconds; an hour of deferral in total is logged at ERROR."""
         s = self.settings
-        count, first = self._deferrals.get(job.job_id, (0, self._clock()))
+        now = self._clock()
+        horizon = DEFER_ALERT_S + s.ingest_retry_max_s
+        self._deferrals = {
+            i: d for i, d in self._deferrals.items() if now - d[2] <= horizon or i == job.job_id
+        }
+        count, first, _ = self._deferrals.get(job.job_id, (0, now, now))
         count += 1
         delay = backoff_delay(
             min(count, MAX_DEFER_STEP), s.ingest_retry_base_s, s.ingest_retry_max_s
         ).total_seconds()
         async with self._jobs(owner) as store:
             await store.defer(job.job_id, owner, delay, error)
-        self._deferrals[job.job_id] = (count, first)
+        self._deferrals[job.job_id] = (count, first, self._clock())
         out.outcome, out.error_code = "deferred", ERR_RUN_DEFERRED
         deferred_for_s = self._clock() - first
         log.log(

@@ -90,6 +90,7 @@ _MERGE = text(
 _DUE = (
     "FROM landing.ingest_job j JOIN landing.feed f ON f.source_system_id = j.source_system_id "
     "AND f.entity = j.entity WHERE j.status = 'queued' AND j.not_before <= now() "
+    "AND j.job_id <> ALL(CAST(:exclude_ids AS bigint[])) "  # a bundle's live jobs are never offered
     "AND f.is_enabled AND f.retired_at IS NULL "
     "AND (f.paused_until IS NULL OR f.paused_until <= now())"
 )
@@ -136,10 +137,12 @@ _DROPPED = (
 _RECLAIM = text(
     "WITH old AS (SELECT job_id, control_request, control_requested_by, attempts, max_attempts "
     "FROM landing.ingest_job WHERE status = 'running' AND lease_until < now() "
-    # A refill passes its own slot's owner: that slot's lapsed rows belong to jobs its own tasks may
-    # still be running (fenced by the heartbeat / gate), never re-claimed straight back as a second run.
-    "AND (CAST(:exclude_owner AS text) IS NULL OR lease_owner IS DISTINCT FROM "
-    "CAST(:exclude_owner AS text)) "
+    # A refill passes its slot's owner and the bundle's LIVE job ids: those rows belong to jobs its own
+    # tasks are still running (fenced by the heartbeat / gate), never reclaimed and claimed straight
+    # back as a second run. The slot's other lapsed rows (crashed, lost, a failed release) are not
+    # excluded: they are reclaimed at once.
+    "AND (CAST(:live_owner AS text) IS NULL OR lease_owner IS DISTINCT FROM "
+    "CAST(:live_owner AS text) OR job_id <> ALL(CAST(:live_ids AS bigint[]))) "
     "FOR UPDATE SKIP LOCKED), "
     # A pause is dropped, not honoured, when the attempts ran out (the job fails instead).
     + _HONOURED.format(when=" AND (control_request = 'cancel' OR attempts + 1 < max_attempts)")
@@ -459,25 +462,35 @@ class JobStore:
 
     # ---- worker ------------------------------------------------------------------------------
 
-    async def reclaim_expired(self, exclude_owner: str | None = None) -> list[int]:
+    async def reclaim_expired(
+        self, live_owner: str | None = None, live_ids: Sequence[int] = ()
+    ) -> list[int]:
         """Crash recovery: expired leases (database clock) go back to 'queued' (or 'failed' when
         attempts ran out; a pending pause/cancel is applied) and each costs an attempt. Only then
         are the dead runs' still-'running' load batches closed, for exactly the reclaimed jobs.
-        ``exclude_owner`` leaves that lease owner's rows alone (a bundle's refill: its own lapsed
-        jobs may still be running in this process and are left to the heartbeat fence)."""
-        ids = [
-            int(r[0]) for r in await self.conn.execute(_RECLAIM, {"exclude_owner": exclude_owner})
-        ]
+        ``live_owner`` + ``live_ids`` leave the rows of that owner whose job id is in ``live_ids``
+        alone (a bundle's refill: those jobs are still running in this process and are left to the
+        heartbeat fence); every other lapsed row, the owner's abandoned ones included, is reclaimed."""
+        params = {"live_owner": live_owner, "live_ids": [int(i) for i in live_ids]}
+        ids = [int(r[0]) for r in await self.conn.execute(_RECLAIM, params)]
         if ids:
             await self.conn.execute(_CLOSE_DEAD_BATCHES, {"ids": ids})
         return ids
 
-    async def claim(self, owner: str, lease_s: float, limit: int) -> list[JobRow]:
+    async def claim(
+        self, owner: str, lease_s: float, limit: int, exclude_ids: Sequence[int] = ()
+    ) -> list[JobRow]:
         """Claim up to ``limit`` due jobs of ONE source system (the system of the highest-priority
         due job), highest priority first. Jobs of a disabled, retired or paused feed are skipped;
         claiming costs no attempt. The worker uses it both for a new bundle and to refill the places
-        of a running one (any system: the bundle's source limits live in the ``SessionPool``)."""
-        params: dict[str, Any] = {"owner": owner, "lease_s": lease_s, "n": limit}
+        of a running one (any system: the bundle's source limits live in the ``SessionPool``).
+        ``exclude_ids`` (a refill: the bundle's live jobs) are never returned."""
+        params: dict[str, Any] = {
+            "owner": owner,
+            "lease_s": lease_s,
+            "n": limit,
+            "exclude_ids": [int(i) for i in exclude_ids],
+        }
         rows = (await self.conn.execute(_CLAIM, params)).mappings().all()
         jobs = [JobRow.from_mapping(r) for r in rows]
         return sorted(jobs, key=lambda j: (-j.priority, j.job_id))
