@@ -1,0 +1,1 @@
+{"name":"f","scripts":{"lint":"eslint .","lint:fix":"eslint . --fix","typecheck":"tsc --noEmit","format:check":"prettier --check .","build":"tsc"}}
