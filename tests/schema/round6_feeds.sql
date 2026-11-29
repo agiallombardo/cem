@@ -49,4 +49,18 @@ FROM landing.v_feed_health WHERE entity = 'f_stopped_last';
 
 \echo == EXPECT the earlier fix survives: a success without a finish time cannot exist, and the lookup orders NULLS LAST
 SELECT pg_get_viewdef('landing.v_feed_health'::regclass) LIKE '%NULLS LAST%' AS ok_nulls_last_kept;
+
+\echo == EXPECT measure definitions are audited; a manual identity reference is audited, a loader-found one is not
+INSERT INTO core.measure_definition (code,name,measure_kind,source_system_id) VALUES ('m_endpoints','Endpoints','usage',1);
+UPDATE core.measure_definition SET name = 'Endpoints seen' WHERE code = 'm_endpoints';
+SELECT count(*) = 2 AS ok_measure_definition_audited FROM core.audit_log WHERE table_name = 'core.measure_definition';
+INSERT INTO core.source_identity (source_system_id, source_key, source_name) VALUES (1,'T-1','Acme') ;
+INSERT INTO core.identity_xref (source_identity_id, ref_source_system_id, ref_source_key, evidence)
+VALUES ((SELECT source_identity_id FROM core.source_identity WHERE source_key='T-1'), 1, 'X-AUTO', 'field_reference'),
+       ((SELECT source_identity_id FROM core.source_identity WHERE source_key='T-1'), 1, 'X-MANUAL', 'manual');
+UPDATE core.identity_xref SET last_seen_at = now();
+DELETE FROM core.identity_xref;
+SELECT count(*) FILTER (WHERE action = 'INSERT') = 1 AND count(*) FILTER (WHERE action = 'UPDATE') = 1
+       AND count(*) FILTER (WHERE action = 'DELETE') = 1 AS ok_only_manual_reference_audited
+FROM core.audit_log WHERE table_name = 'core.identity_xref';
 \echo END_OF_SCRIPT

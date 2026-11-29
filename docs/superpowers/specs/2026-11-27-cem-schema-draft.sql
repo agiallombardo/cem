@@ -593,6 +593,13 @@ CREATE TABLE core.identity_xref (
 CREATE INDEX identity_xref_ref_idx ON core.identity_xref (ref_identity_id) WHERE ref_identity_id IS NOT NULL;
 CREATE INDEX identity_xref_unresolved_idx ON core.identity_xref (ref_source_system_id, lower(ref_source_key))
   WHERE ref_identity_id IS NULL;
+-- A steward's manual evidence is audited; loader-found references refresh last_seen_at on every pull and are not.
+CREATE TRIGGER identity_xref_audit AFTER INSERT OR UPDATE ON core.identity_xref
+  FOR EACH ROW WHEN (NEW.evidence = 'manual')
+  EXECUTE FUNCTION core.audit_row('identity_xref_id');
+CREATE TRIGGER identity_xref_audit_del AFTER DELETE ON core.identity_xref
+  FOR EACH ROW WHEN (OLD.evidence = 'manual')
+  EXECUTE FUNCTION core.audit_row('identity_xref_id');
 
 -- Dated link from a source identity to the CEM customer. A confirmed link is never repointed, deleted or
 -- re-dated: it is ended and a new one is created, so "who owned this identity on date D" always has one
@@ -1538,6 +1545,8 @@ CREATE TABLE core.measure_definition (
 CREATE INDEX measure_definition_source_idx ON core.measure_definition (source_system_id);
 CREATE INDEX measure_definition_supersedes_idx ON core.measure_definition (supersedes_measure_id)
   WHERE supersedes_measure_id IS NOT NULL;
+CREATE TRIGGER measure_definition_audit AFTER INSERT OR UPDATE OR DELETE ON core.measure_definition
+  FOR EACH ROW EXECUTE FUNCTION core.audit_row('measure_id');
 CREATE TRIGGER measure_definition_updated BEFORE UPDATE ON core.measure_definition
   FOR EACH ROW EXECUTE FUNCTION core.set_updated_at();
 CREATE TRIGGER measure_definition_cycle_upd BEFORE UPDATE ON core.measure_definition
