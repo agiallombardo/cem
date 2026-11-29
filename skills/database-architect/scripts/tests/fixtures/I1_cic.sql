@@ -1,0 +1,5 @@
+SET lock_timeout = '5s';
+CREATE INDEX CONCURRENTLY orders_a_idx ON orders (a);
+DROP INDEX CONCURRENTLY orders_b_idx;
+REINDEX INDEX CONCURRENTLY orders_c_idx;
+ALTER TABLE events DETACH PARTITION events_old CONCURRENTLY;

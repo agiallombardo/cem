@@ -1,0 +1,2 @@
+CREATE FUNCTION "begin atomic"() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;
+DROP TABLE big;

@@ -1,0 +1,2 @@
+CREATE TABLE tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt (id bigint, created_at timestamptz);
+ALTER TABLE tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt ADD PRIMARY KEY (id);
