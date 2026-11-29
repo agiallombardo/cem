@@ -126,13 +126,14 @@ Use `tstzrange` for periods; `[)` half-open bounds. Future local times (local `t
 
 ```sql
 SET lock_timeout = '3s';   -- CREATE TRIGGER takes SHARE ROW EXCLUSIVE on a live table
-CREATE FUNCTION set_updated_at() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION set_updated_at() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 BEGIN NEW.updated_at := now(); RETURN NEW; END $$;
 ALTER FUNCTION set_updated_at() OWNER TO schema_owner;   -- an owner other than schema_owner could replace it with a no-op
 -- WHEN: a no-op UPDATE keeps its old updated_at (no churn), which also lets the audit trigger's WHEN below skip it
 CREATE TRIGGER invoices_updated_at BEFORE UPDATE ON invoices
   FOR EACH ROW WHEN (OLD.* IS DISTINCT FROM NEW.*) EXECUTE FUNCTION set_updated_at();
 ```
+Trigger functions are `SECURITY INVOKER`: they run with the caller's `search_path`, so pin `SET search_path = pg_catalog, pg_temp` on every one — otherwise a role that can `CREATE` in a reachable schema (the default on PG14 and on clusters `pg_upgrade`d from it) can shadow a function or operator the trigger calls (`to_jsonb`, `-`, `<>`) and switch the guard off. On a table with generated columns the `WHEN` above is rejected (`BEFORE trigger's WHEN condition cannot reference NEW generated columns`): list the non-generated columns instead, e.g. `WHEN ((OLD.status, OLD.total, OLD.currency) IS DISTINCT FROM (NEW.status, NEW.total, NEW.currency))`, and add new columns to both lists. The audit trigger's `WHEN` below has no such limit (it is `AFTER`).
 
 ## Soft delete done right
 
@@ -221,7 +222,7 @@ WHERE relname LIKE 'audit_log%' AND relkind IN ('r','p','S');
 Once `status` leaves `draft` the invoice is frozen: status moves only forward (`draft → open → paid | void`, never back to `draft`) and every other column except `updated_at` is immutable. Whitelisting the transitions matters: a trigger that only watches `total` is bypassed in two statements (`SET status = 'draft'`, then edit the amount). Deleting an issued invoice is a separate path, closed by the `BEFORE DELETE` trigger below (the multi-tenant section grants `DELETE` to `app_role`). The freeze runs as an `AFTER UPDATE` trigger on purpose: in a `BEFORE` trigger `NEW` has no value yet for `STORED` generated columns (PG18 virtual ones too), so a whole-row comparison against `OLD` would reject every update once the table has one.
 ```sql
 SET lock_timeout = '3s';   -- CREATE TRIGGER takes SHARE ROW EXCLUSIVE on a live table
-CREATE FUNCTION forbid_issued_edit() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION forbid_issued_edit() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
   IF OLD.status = 'draft' THEN
     RETURN NULL;                                 -- drafts are editable; draft -> open is the issue step
@@ -231,14 +232,14 @@ BEGIN
   END IF;
   -- every column except status (checked above) and updated_at is frozen; new columns are covered automatically.
   -- AFTER trigger: NEW already carries computed values for generated columns, so they compare equal to OLD
-  IF to_jsonb(NEW) - 'status' - 'updated_at' IS DISTINCT FROM to_jsonb(OLD) - 'status' - 'updated_at' THEN
+  IF pg_catalog.to_jsonb(NEW) - 'status' - 'updated_at' IS DISTINCT FROM pg_catalog.to_jsonb(OLD) - 'status' - 'updated_at' THEN
     RAISE EXCEPTION 'invoice % is issued; issue a credit note instead', OLD.id;
   END IF;
   RETURN NULL;
 END $$;
 CREATE TRIGGER invoices_forbid_issued_edit AFTER UPDATE ON invoices
   FOR EACH ROW EXECUTE FUNCTION forbid_issued_edit();
-CREATE FUNCTION forbid_issued_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION forbid_issued_delete() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
   IF OLD.status <> 'draft' THEN
     RAISE EXCEPTION 'invoice % is issued; void it or issue a credit note instead', OLD.id;

@@ -973,8 +973,9 @@ def lint(sql, implicit_txn=True):
                             if not core.endswith(")"):
                                 break
                             core = core[1:-1].strip()
-                            if re.fullmatch(IDENT, core):
-                                part = core + part[end:]
+                            cm2 = re.fullmatch(rf"({IDENT})(?:\s+collate\s+{QNAME})?", core, re.I)
+                            if cm2:  # lone identifier, optionally with its own COLLATE inside the parens
+                                part = cm2.group(1) + " " + part[end:]
                                 break
                             if not (core.startswith("(") and paren_span(core, 0) == len(core)):
                                 break

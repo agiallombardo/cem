@@ -726,6 +726,17 @@ class Round5(Case):
         rc, out = self.lint_text("CREATE TABLE p (id bigint, at date, created_at timestamptz, PRIMARY KEY (id, at)) PARTITION BY RANGE ((at + 1));\n")
         self.assertIn("ERROR [p] PRIMARY KEY is not allowed when the partition key is an expression", out)
 
+    def test_R3B1_peeled_key_keeps_opclass_collate_separate(self):
+        for key in ("((at)date_ops)", "((at) date_ops)", '((at)collate "C")', '((at COLLATE "C"))', '((at collate C))'):
+            rc, out = self.lint_text(f"CREATE TABLE q6 (id bigint, at date, PRIMARY KEY (id, at)) PARTITION BY RANGE {key};\n")
+            self.assertNotIn("ERROR", out, key)
+            self.assertNotIn("expression", out, key)
+            self.assertEqual(rc, 0, out)
+            rc, out = self.lint_text(f"CREATE TABLE q6 (id bigint, at date, PRIMARY KEY (id)) PARTITION BY RANGE {key};\n")
+            self.assertIn("ERROR [q6] PRIMARY KEY must include partition key (at)", out, key)
+        rc, out = self.lint_text('CREATE TABLE q6 (id bigint, at date, PRIMARY KEY (id, at)) PARTITION BY RANGE ((at + 1));\n')
+        self.assertIn("ERROR [q6] PRIMARY KEY is not allowed when the partition key is an expression", out)
+
     def test_R2B2_stdin_closed_and_repeated(self):
         p = subprocess.run([sys.executable, "-I", LINT, "-"], capture_output=True, preexec_fn=lambda: os.close(0))
         out = (p.stdout + p.stderr).decode()
