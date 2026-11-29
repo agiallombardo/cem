@@ -1833,7 +1833,8 @@ CREATE TABLE landing.load_batch (
   source_system_id smallint NOT NULL REFERENCES core.source_system,
   entity           text NOT NULL,                   -- every feed records its runs here, including the streams that skip landing
   load_kind        text NOT NULL CHECK (load_kind IN ('delta','full_compare','backfill')),
-  status           text NOT NULL DEFAULT 'running' CHECK (status IN ('running','succeeded','failed')),
+  status           text NOT NULL DEFAULT 'running'
+                   CONSTRAINT load_batch_status_check CHECK (status IN ('running','succeeded','failed','stopped')),
   started_at       timestamptz NOT NULL DEFAULT now(),
   finished_at      timestamptz,                     -- NULL exactly while running
   rows_received    bigint NOT NULL DEFAULT 0,
@@ -1845,6 +1846,8 @@ CREATE TABLE landing.load_batch (
   CHECK (finished_at IS NULL OR finished_at >= started_at),
   FOREIGN KEY (source_system_id, entity) REFERENCES landing.feed (source_system_id, entity)
 );
+COMMENT ON COLUMN landing.load_batch.status IS
+  'running | succeeded | failed | stopped (ended by pause or cancel before the end of its data; neither success nor failure)';
 CREATE INDEX load_batch_source_idx ON landing.load_batch (source_system_id, entity, started_at DESC);
 CREATE INDEX load_batch_success_idx ON landing.load_batch (source_system_id, entity, finished_at DESC NULLS LAST)
   WHERE status = 'succeeded';
@@ -4104,6 +4107,7 @@ WITH f AS (
                      ORDER BY b.started_at DESC LIMIT 1) lr ON true
   LEFT JOIN LATERAL (SELECT b.started_at, b.finished_at, b.rows_received FROM landing.load_batch b
                      WHERE b.source_system_id = fd.source_system_id AND b.entity = fd.entity AND b.status = 'succeeded'
+                       AND b.load_kind <> 'backfill'      -- a backfill does not make a feed current (migration 0003)
                      ORDER BY b.finished_at DESC NULLS LAST LIMIT 1) ls ON true
   LEFT JOIN LATERAL (SELECT COALESCE(b.finished_at, b.started_at) AS finished_at, b.error FROM landing.load_batch b
                      WHERE b.source_system_id = fd.source_system_id AND b.entity = fd.entity AND b.status = 'failed'
