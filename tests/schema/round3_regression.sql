@@ -576,7 +576,7 @@ INSERT INTO core.ticket (source_system_id, source_key, norm_status, opened_at, m
 INSERT INTO core.ticket (source_system_id, source_key, norm_status, opened_at, migrated_from_ticket_id, is_audit_mode) VALUES (:tc,'C3','in_progress','2026-06-01',:b3,true) RETURNING ticket_id AS c3 \gset
 DELETE FROM summary.rebuild_queue;
 UPDATE core.ticket SET is_audit_mode=false WHERE ticket_id=:c3;
-SELECT min(from_day) = '2026-01-05' AS ok_queue_from_chain_start FROM summary.rebuild_queue WHERE scope='ticket_day';
+SELECT min(from_day) = '2026-01-05' AS ok_queue_from_chain_start FROM summary.rebuild_queue WHERE scope='ticket_noid_day';  -- these tickets name no identity
 ROLLBACK;
 \echo
 \echo ######## item I9
