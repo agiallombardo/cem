@@ -3,7 +3,7 @@
 --   podman exec -i dbarch-pgtest psql -U postgres -d <db> -X -q < round6_cutover.sql
 -- Items N3 (the first-cut-over-row race, both orders), P8 (no wait on another open transaction, one refresh per
 -- transaction), P7 (the day rebuild is queued per changed identity, only for the entity that changed, nothing when no
--- day is complete), P9 (no window row for an identity outside the pair), S8 (the lock and the request table), and
+-- day is complete), P9 reverted (every identity of a covered customer keeps its window, so a record that carries another system's identity follows the phased cut-over), S8 (the lock and the request table), and
 -- that the cut-over views answer as they did with the old window definition. Every "ok_*" column must be true.
 -- The script runs in autocommit mode on purpose: what matters is what happens at commit, and what one transaction
 -- does or does not see of another's. Dates are relative to core.utc_today().
@@ -193,15 +193,13 @@ SELECT pg_temp.reqs() = 0 AS ok_rollback_leaves_no_request_row,
        (SELECT count(*) = :w0 AND md5(COALESCE(string_agg(t::text, '|' ORDER BY t::text), '')) = :'h0' FROM core.cutover_identity_window t) AS ok_rollback_leaves_the_windows_unchanged,
        (SELECT count(*) FROM core.v_cutover_window_drift) = 0 AS ok_drift_empty;
 
-\echo ######## P9 a pair has window rows only for identities on its own two systems
-SELECT (SELECT count(*) FROM core.cutover_identity_window w JOIN core.source_identity si USING (source_identity_id)
-        WHERE si.source_system_id NOT IN (w.legacy_source_system_id, w.successor_source_system_id)) = 0 AS ok_no_stored_row_for_an_identity_outside_its_pair,
-       (SELECT count(*) FROM core.v_cutover_window_expected e JOIN core.source_identity si USING (source_identity_id)
-        WHERE si.source_system_id NOT IN (e.legacy_source_system_id, e.successor_source_system_id)) = 0 AS ok_no_expected_row_for_an_identity_outside_its_pair,
-       (SELECT count(*) FROM core.cutover_identity_window WHERE source_identity_id = :p1sf) = 0 AS ok_the_crm_identity_has_no_row,
-       (SELECT count(*) FROM core.cutover_identity_window WHERE source_identity_id = :p1al) = 0 AS ok_an_alert_identity_has_no_ticket_row,
-       (SELECT count(*) FROM core.cutover_identity_window WHERE source_identity_id = :p1tc) = 0 AS ok_identity_on_a_system_outside_the_pair_has_no_row,
-       (SELECT count(*) FROM core.cutover_identity_window WHERE source_identity_id = :p1ta) = 1 AS ok_a_pair_member_has_its_row,
+\echo ######## every identity of a covered customer has a window row for the pair, whatever system it is on
+SELECT (SELECT count(*) FROM core.cutover_identity_window WHERE source_identity_id = :p1sf AND entity = 'ticket') = 1 AS ok_the_crm_identity_has_its_row,
+       (SELECT count(*) FROM core.cutover_identity_window WHERE source_identity_id = :p1al AND entity = 'ticket') = 1 AS ok_an_alert_identity_has_a_ticket_row,
+       (SELECT count(*) FROM core.cutover_identity_window WHERE source_identity_id = :p1tc AND entity = 'ticket') = 1 AS ok_a_third_ticket_system_identity_has_its_row,
+       (SELECT count(*) FROM core.cutover_identity_window WHERE source_identity_id = :p1ta AND entity = 'ticket') = 1 AS ok_a_pair_member_has_its_row,
+       (SELECT count(*) FROM core.cutover_identity_window w JOIN core.source_identity si USING (source_identity_id)
+        WHERE si.source_system_id NOT IN (w.legacy_source_system_id, w.successor_source_system_id)) > 0 AS ok_rows_exist_for_identities_outside_their_pair,
        (SELECT count(*) FROM core.cutover_identity_window) > 0 AS ok_the_table_is_not_empty;
 
 \echo ######## fixture for the view comparison and the queue items: records on the systems that hold them, three pairs and an everyone row
@@ -227,7 +225,19 @@ INSERT INTO core.health_finding (source_system_id, source_key, source_identity_i
 SELECT s, 'H_' || k || '_' || tag, i, 't', :'today'::date - d
 FROM (VALUES (:hl, :p1hl, 'p1hl'), (:hlb, :p1hlb, 'p1hlb'), (:hl, :p3hl, 'p3hl')) AS x(s, i, tag),
      (VALUES ('B', 70), ('M', 35), ('A', 5)) AS y(k, d);
+-- records that carry a Salesforce identity (another system's) of a cut-over customer: a ServiceNow-style loader mapping
+SELECT pg_temp.ident('salesforce', 'p2-sf', :p2) AS p2sf \gset
+INSERT INTO core.ticket (source_system_id, source_key, source_identity_id, opened_at) VALUES
+  (:ta, 'X_TA_B', :p1sf, :'today'::date - 70), (:ta, 'X_TA_M', :p1sf, :'today'::date - 38), (:ta, 'X_TA_A', :p1sf, :'today'::date - 5),
+  (:tb, 'X_TB_B', :p1sf, :'today'::date - 70), (:tb, 'X_TB_M', :p1sf, :'today'::date - 38), (:tb, 'X_TB_A', :p1sf, :'today'::date - 25);
+INSERT INTO core.alert (received_at, source_system_id, source_key, source_identity_id) VALUES
+  (:'today'::date - 70 + time '10:00', :al,  'X_AL_B',  :p2sf), (:'today'::date - 5 + time '10:00', :al,  'X_AL_A',  :p2sf),
+  (:'today'::date - 70 + time '10:00', :alb, 'X_ALB_B', :p2sf), (:'today'::date - 5 + time '10:00', :alb, 'X_ALB_A', :p2sf);
 SELECT pg_temp.clear();
+\echo 'EXPECT a ticket or alert with a Salesforce identity follows the customer''s cut-over: legacy counts before the date (the family row, 30 days back, not the everyone row, 45 back) and not after, successor is a shadow before and counts after'
+SELECT (SELECT string_agg(source_key, ',' ORDER BY source_key) FROM core.v_ticket_effective WHERE source_key LIKE 'X\_T%') = 'X_TA_B,X_TA_M,X_TB_A' AS ok_ticket_with_a_crm_identity_follows_the_window,
+       (SELECT string_agg(source_key, ',' ORDER BY source_key) FROM core.v_alert_effective WHERE source_key LIKE 'X\_AL%') = 'X_AL_B,X_ALB_A' AS ok_alert_with_a_crm_identity_follows_the_window,
+       (SELECT string_agg(source_key, ',' ORDER BY source_key) FROM core.v_after_cutover_record WHERE source_key LIKE 'X\_%') = 'X_AL_A,X_TA_A' AS ok_the_after_cutover_records_are_listed;
 SELECT (SELECT count(*) FROM core.v_cutover_window_drift) = 0 AS ok_drift_empty,
        (SELECT count(*) FROM core.v_ticket_effective) < (SELECT count(*) FROM core.ticket) AS ok_the_fixture_excludes_some_tickets,
        (SELECT count(*) FROM core.v_after_cutover_record) > 0 AS ok_the_fixture_has_after_cutover_records,
@@ -295,7 +305,7 @@ BEGIN;
 DELETE FROM core.cutover_identity_window;
 INSERT INTO core.cutover_identity_window SELECT * FROM pg_temp.v_old_expected;
 SELECT (SELECT count(*) FROM core.cutover_identity_window) AS n_old,
-       (SELECT count(*) FROM core.cutover_identity_window) > :n_new AS ok_the_old_definition_stores_more_rows,
+       (SELECT count(*) FROM core.cutover_identity_window) = :n_new AS ok_the_old_definition_stores_the_same_rows,
        split_part(pg_temp.snap(), ' ', 1) = split_part(:'s_new', ' ', 1) AS ok_v_ticket_live_identical,
        split_part(pg_temp.snap(), ' ', 2) = split_part(:'s_new', ' ', 2) AS ok_v_ticket_effective_identical,
        split_part(pg_temp.snap(), ' ', 3) = split_part(:'s_new', ' ', 3) AS ok_v_ticket_audit_mode_identical,
@@ -320,20 +330,21 @@ SELECT count(*) = (SELECT count(*) FROM core.cutover_identity_window WHERE entit
        count(*) FILTER (WHERE i IN (:p2ta, :p2tb, :p3ta, :p3tb, :p2al, :p2alb)) = 0 AS ok_no_identity_of_another_family
 FROM pg_temp.pend;
 SELECT pg_temp.clear();
-\echo 'EXPECT moving the date of the alert row queues alert_day for the two alert identities of that family only'
+\echo 'EXPECT moving the date of the alert row queues alert_day for every identity of that family (any system) and nothing for tickets'
 UPDATE core.source_cutover SET cutover_at = cutover_at + interval '3 days' WHERE entity = 'alert' AND customer_id = :p2;
-SELECT count(*) = 2 AS ok_two_identities, count(*) FILTER (WHERE scope = 'alert_day' AND i IN (:p2al, :p2alb)) = 2 AS ok_the_alert_identities_of_the_family,
+SELECT count(*) = (SELECT count(*) FROM core.cutover_identity_window WHERE entity = 'alert' AND cutover_at = :'today'::date - 27) AND count(*) >= 3 AS ok_one_row_per_changed_alert_identity,
+       count(*) FILTER (WHERE scope = 'alert_day' AND i IN (:p2al, :p2alb, :p2sf)) = 3 AS ok_the_alert_and_crm_identities_of_the_family,
        count(*) FILTER (WHERE scope <> 'alert_day') = 0 AS ok_nothing_for_tickets
 FROM pg_temp.pend;
 SELECT pg_temp.clear();
-\echo 'EXPECT a confirmed link of a new ticket identity queues that identity alone; links of identities that no ticket or alert pair covers queue nothing'
+\echo 'EXPECT a confirmed link of a new ticket identity queues that identity alone; a new identity of any system queues itself for the entity that changed (a CRM identity too); the health window it also gets queues nothing'
 SELECT pg_temp.ident('tix_b', 'q-new', :p1) AS qn \gset
 SELECT count(*) = 1 AS ok_one_row, min(scope) = 'ticket_day' AND min(i) = :qn AS ok_the_new_identity, min(d) = :'today'::date - 90 AS ok_from_the_earliest_completed_day FROM pg_temp.pend;
 SELECT pg_temp.clear();
-SELECT pg_temp.ident('salesforce', 'q-sf', :p1) AS _ \gset
-SELECT pg_temp.ident('alert_a', 'q-al', :p1) AS _ \gset
+SELECT pg_temp.ident('salesforce', 'q-sf', :p1) AS qsf \gset
+SELECT pg_temp.ident('alert_a', 'q-al', :p1) AS qal \gset
 SELECT pg_temp.ident('health_a', 'q-hl', :p1) AS qhl \gset
-SELECT count(*) = 0 AS ok_identities_outside_the_pairs_queue_nothing,
+SELECT count(*) = 3 AND count(*) FILTER (WHERE scope = 'ticket_day' AND i IN (:qsf, :qal, :qhl)) = 3 AS ok_each_new_identity_of_a_ticket_cut_over_customer_queues_itself,
        (SELECT count(*) FROM core.cutover_identity_window WHERE source_identity_id = :qhl AND entity = 'health_finding') = 1 AS ok_a_health_identity_gets_its_window_but_no_rollup_work FROM pg_temp.pend;
 \echo 'EXPECT nothing is queued while no day is complete (the window still changes)'
 DELETE FROM summary.day_state;

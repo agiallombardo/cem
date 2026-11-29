@@ -18,7 +18,6 @@ INSERT INTO core.customer (display_name) VALUES ('Fam1 top') RETURNING customer_
 INSERT INTO core.customer (display_name, source_parent_customer_id) VALUES ('Fam1 child', :p1) RETURNING customer_id AS c1 \gset
 INSERT INTO core.customer (display_name) VALUES ('Fam2 top') RETURNING customer_id AS p2 \gset
 INSERT INTO core.customer (display_name) VALUES ('Loose') RETURNING customer_id AS p3 \gset
--- identities live on tix_b, the one system that is on a side of every pair below (since round 6 a pair's window rows exist only for identities of its own two systems)
 INSERT INTO core.source_identity (source_system_id, source_key, source_name, norm_status) VALUES (:tb,'i1','i1','active') RETURNING source_identity_id AS i1 \gset
 INSERT INTO core.source_identity (source_system_id, source_key, source_name, norm_status) VALUES (:tb,'ic','ic','active') RETURNING source_identity_id AS ic \gset
 INSERT INTO core.source_identity (source_system_id, source_key, source_name, norm_status) VALUES (:tb,'i2','i2','active') RETURNING source_identity_id AS i2 \gset

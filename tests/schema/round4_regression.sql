@@ -842,7 +842,7 @@ BEGIN
     ('2026-03-01', v_a, p_prefix || '_LB', p_ident), ('2026-10-01', v_a, p_prefix || '_LA', p_ident),
     ('2026-03-15', v_b, p_prefix || '_SB', p_ident), ('2026-10-15', v_b, p_prefix || '_SA', p_ident);
 END $$;
--- the alerts' identities live on the alert system (since round 6 a pair's window rows exist only for identities of its own two systems)
+-- the alerts' identities live on the alert system
 INSERT INTO core.source_identity (source_system_id, source_key, source_name) VALUES (:al, 'ID_A1', 'A1') RETURNING source_identity_id AS ia1 \gset
 INSERT INTO core.source_identity (source_system_id, source_key, source_name) VALUES (:al, 'ID_A3', 'A3') RETURNING source_identity_id AS ia3 \gset
 INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, confidence, link_status, decided_by, valid_from) VALUES

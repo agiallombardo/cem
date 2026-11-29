@@ -2919,8 +2919,9 @@ FROM (
 GROUP BY r.entity, r.system_id;
 
 -- What core.cutover_identity_window should hold, computed from the cut-over rows outwards, so its size follows the
--- rows, not the number of identities. A pair gets a row only for an identity on one of its two systems (an identity
--- of a CRM or of an unrelated system can never hold that entity's records of that pair). The recursion goes up from each customer row to the top of its family, then
+-- rows, not the number of identities. Every identity of a covered customer gets a row for every pair of the entity,
+-- whatever system the identity is on: a record may carry an identity of another system (a ticket that references the
+-- Salesforce account), and it must follow its customer's phased cut-over. The recursion goes up from each customer row to the top of its family, then
 -- down through children and merged customers; an identity is covered when its last confirmed link is to one of them.
 CREATE VIEW core.v_cutover_window_expected AS
 WITH RECURSIVE up(source_cutover_id, customer_id, lvl) AS (
@@ -2950,9 +2951,7 @@ cover AS (      -- identity, pair and the date of the customer row that covers i
   FROM down d
   JOIN core.source_cutover sc ON sc.source_cutover_id = d.source_cutover_id
   JOIN LATERAL (SELECT x.source_identity_id FROM core.identity_link x
-                JOIN core.source_identity xi ON xi.source_identity_id = x.source_identity_id
-                WHERE x.customer_id = d.customer_id AND x.link_status = 'confirmed'
-                  AND xi.source_system_id IN (sc.legacy_source_system_id, sc.successor_source_system_id)) c ON true
+                WHERE x.customer_id = d.customer_id AND x.link_status = 'confirmed') c ON true
   JOIN LATERAL (SELECT y.customer_id FROM core.identity_link y        -- the identity's last confirmed link
                 WHERE y.source_identity_id = c.source_identity_id AND y.link_status = 'confirmed'
                 ORDER BY y.valid_to DESC NULLS FIRST LIMIT 1) last_link ON true
@@ -2964,9 +2963,7 @@ covered AS (SELECT DISTINCT entity, source_identity_id FROM cover)
 SELECT cv.entity, cv.source_identity_id, p.legacy_source_system_id, p.successor_source_system_id,
        COALESCE(c.cutover_at, p.everyone_cutover_at, 'infinity'::timestamptz) AS cutover_at
 FROM covered cv
-JOIN core.source_identity si ON si.source_identity_id = cv.source_identity_id
 JOIN core.v_cutover_pair p ON p.entity = cv.entity
-                          AND si.source_system_id IN (p.legacy_source_system_id, p.successor_source_system_id)
 LEFT JOIN cover c ON c.entity = cv.entity AND c.source_identity_id = cv.source_identity_id
                  AND c.lg = p.legacy_source_system_id AND c.su = p.successor_source_system_id;
 
