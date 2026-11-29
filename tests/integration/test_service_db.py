@@ -64,6 +64,23 @@ async def _feed_row(engine: AsyncEngine, feed: Feed) -> tuple[bool, datetime | N
     return row[0], row[1]
 
 
+async def test_pause_feed_refuses_a_past_or_naive_until_like_the_api(
+    engine: AsyncEngine,
+) -> None:
+    """The CLI calls the service directly: it must not pause nothing for a past time or take a naive
+    one (the API's FeedPause refuses both)."""
+    from cem.ingestion.errors import InvalidJobRequestError
+
+    feed = await register_feed(engine)
+    for bad in (
+        datetime.now(UTC) - timedelta(hours=1),
+        datetime.now() + timedelta(hours=1),  # naive
+    ):
+        with pytest.raises(InvalidJobRequestError):
+            await pause_feed(engine, "jane", feed.code, feed.entity, bad)
+    assert await _feed_row(engine, feed) == (True, None)  # untouched
+
+
 async def test_pause_and_resume_feed_write_landing_feed(engine: AsyncEngine) -> None:
     feed = await register_feed(engine)
     await pause_feed(engine, "jane", feed.code, feed.entity, None)

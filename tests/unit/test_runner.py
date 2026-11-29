@@ -487,6 +487,29 @@ async def test_shadow_run_ensures_its_partition_in_its_own_transaction_before_th
     assert other.shadow_partitions == []
 
 
+async def test_a_lock_timeout_ensuring_the_partition_is_a_deferral_not_an_escape() -> None:
+    """N3: the ensure sits inside the run's error handling. A lock timeout (55P03, a purge's DETACH
+    holds the parent) returns a retryable, deferred result (the worker requeues without an attempt);
+    the job is not failed; any other ensure failure is an ordinary retryable failure. Neither
+    escapes run_job."""
+    from sqlalchemy.exc import OperationalError
+
+    from tests.unit.fakes import FakePgError
+
+    world = World()
+    world.ensure_error = OperationalError("SELECT", {}, FakePgError("lock timeout", "55P03"))
+    loader = PagedLoader([[rec("a")]])
+    result = await run(world, loader, make_job("shadow", job_id=43))
+    assert result.status == "failed" and result.retryable and result.deferred
+    assert result.error is not None and "busy" in result.error
+    assert world.failed_jobs == [] and world.ended == [] and world.shadow == []
+
+    other = World()
+    other.ensure_error = OperationalError("SELECT", {}, FakePgError("connection lost", "08006"))
+    result = await run(other, PagedLoader([[rec("a")]]), make_job("shadow", job_id=44))
+    assert result.status == "failed" and result.retryable and not result.deferred
+
+
 async def test_a_shadow_write_without_its_partition_fails_the_run_instead_of_vanishing() -> None:
     """The fake refuses a shadow write (SQLSTATE 23514, no constraint name) when no partition was
     ensured, like the database; the run fails (and is retried, which ensures the partition again)."""
@@ -742,6 +765,16 @@ async def test_a_missing_partition_is_systemic_even_for_a_single_row() -> None:
     result = await run(world, PagedLoader([[rec("a")]]))
     assert result.status == "failed" and not result.retryable
     assert world.rejects == []
+
+
+async def test_a_core_row_without_a_partition_is_its_own_reject() -> None:
+    """The core writer routes each row by its own timestamp: one row outside the partitions is that
+    row's value (rejected, the rest lands), not a systemic refusal that stops the run."""
+    world = World(feed=FeedInfo(1, 10, "account", "core", True, None))
+    world.fail_keys = {"a": "23514"}
+    result = await run(world, PagedLoader([[rec("a"), rec("b")]]))
+    assert result.status == "succeeded" and result.rows_rejected == 1
+    assert [r.source_key for r in world.rejects] == ["a"]
 
 
 async def test_a_check_constraint_violation_of_one_row_is_a_reject() -> None:

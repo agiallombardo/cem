@@ -175,6 +175,30 @@ async def test_retryable_failure_is_requeued_with_backoff(monkeypatch: pytest.Mo
     assert 5 <= delay <= 10.5  # attempt 1: base 10s, jitter in [ceiling/2, ceiling]
 
 
+async def test_a_deferred_run_is_requeued_with_a_delay_and_costs_no_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """N3: a shadow run whose partition lock timed out behind a purge is deferred: requeued with a
+    backoff delay, no attempt counted, however often it repeats (max_attempts=1 would fail a real
+    failure at once)."""
+    db = FakeJobDB()
+    db.add(1, max_attempts=1)
+
+    async def fn(job: JobRow) -> RunResult:
+        return ok("failed", error="busy", deferred=True)
+
+    stub_execute(monkeypatch, fn)
+    w = make_worker(db)
+    for _ in range(4):
+        db.jobs[1].not_before = None
+        t0 = datetime.now(UTC)
+        await w.run_bundle("w:0", await w.claim_bundle("w:0"))
+        r = db.jobs[1]
+        assert (r.status, r.attempts, r.last_error, r.lease_owner) == ("queued", 0, "busy", None)
+        assert r.not_before is not None and 5 <= (r.not_before - t0).total_seconds() <= 10.5
+    assert db.refused == []
+
+
 async def test_max_attempts_counts_failed_attempts_not_claims(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -590,7 +614,7 @@ async def test_a_finished_job_is_replaced_by_more_due_jobs_of_the_same_system(
         db.add(i, source_system="salesforce")
     db.add(
         6, source_system="servicenow", source_system_id=20, priority=1
-    )  # another system: not a refill candidate
+    )  # lowest priority of all: refilled last
     release = asyncio.Event()
     in_flight = peak = 0
     finished_while_long_runs: list[int] = []
@@ -620,7 +644,7 @@ async def test_a_finished_job_is_replaced_by_more_due_jobs_of_the_same_system(
     assert sorted(finished_while_long_runs[:4]) == [2, 3, 4, 5] and ran[:2] == [1, 2]
     assert peak == 2  # never above ingest_bundle_max
     assert [n for _, n in db.claims][:4] == [2, 1, 1, 1]
-    assert ran.index(6) > ran.index(5)  # the other system waited for its own bundle
+    assert ran.index(6) > ran.index(5)  # lowest priority: after the same-system jobs
 
 
 async def test_no_refill_once_the_worker_is_stopping(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -668,11 +692,11 @@ async def test_heartbeat_does_not_mark_a_job_that_ended_during_the_await_as_lost
     from contextlib import asynccontextmanager, suppress
 
     w = make_worker(FakeJobDB(), settings=settings(ingest_heartbeat_s=0.001))
-    active = {1}
+    active = {1: 1}
 
     class Store:
         async def heartbeat(self, owner: str, ids: list[int], lease_s: float) -> set[int]:
-            active.discard(1)  # the job ended (and left ``active``) while the renewal was awaited
+            active.pop(1)  # the job ended (and left ``active``) while the renewal was awaited
             return set()  # ... so the renewal does not list it
 
     @asynccontextmanager
@@ -688,6 +712,68 @@ async def test_heartbeat_does_not_mark_a_job_that_ended_during_the_await_as_lost
     with suppress(asyncio.CancelledError):
         await task
     assert w._lost == set() and cancelled == []
+
+
+async def test_heartbeat_does_not_cancel_a_job_re_claimed_during_the_await() -> None:
+    """N4: a refill can claim the same job id again while a renewal for its previous run is in
+    flight; the renewal does not list it, but the new run (a newer generation) is not lost."""
+    from contextlib import asynccontextmanager, suppress
+
+    w = make_worker(FakeJobDB(), settings=settings(ingest_heartbeat_s=0.001))
+    active = {1: 1}
+
+    class Store:
+        async def heartbeat(self, owner: str, ids: list[int], lease_s: float) -> set[int]:
+            if active[1] == 1:
+                active[1] = 2  # released and claimed again while the renewal was awaited
+                return set()
+            return {1}
+
+    @asynccontextmanager
+    async def jobs(owner: str) -> Any:
+        yield Store()
+
+    w._jobs = jobs  # type: ignore[assignment]
+    cancelled: list[int] = []
+    w._cancel = lambda tasks, job_id: cancelled.append(job_id)  # type: ignore[method-assign,assignment]
+    task = asyncio.create_task(w._heartbeat("w:0", active, {}))
+    await asyncio.sleep(0.01)
+    task.cancel()
+    with suppress(asyncio.CancelledError):
+        await task
+    assert w._lost == set() and cancelled == []
+
+
+async def test_a_refill_claims_any_source_system_and_reclaims_while_a_long_job_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P4/N4: with a long job holding one place, a finished sibling's place is refilled from the
+    global priority-ordered claim (here a job of ANOTHER system, nothing of the bundle's own is
+    due) after reclaim_expired(), without waiting for the long job to end."""
+    db = FakeJobDB()
+    db.add(1, source_system="salesforce", priority=300)  # the long one
+    db.add(2, source_system="salesforce", priority=200)
+    db.add(3, source_system="servicenow", source_system_id=20, priority=50)
+    release = asyncio.Event()
+    ran_while_long: list[int] = []
+
+    async def fn(job: JobRow) -> RunResult:
+        if job.job_id == 1:
+            await release.wait()
+        else:
+            ran_while_long.append(job.job_id)
+            db.jobs[job.job_id].status = "succeeded"
+            if job.job_id == 3:
+                release.set()
+        return ok()
+
+    ran = stub_execute(monkeypatch, fn)
+    await asyncio.wait_for(
+        make_worker(db, settings=settings(ingest_bundle_max=2)).run(once=True), 5
+    )
+    assert ran_while_long == [2, 3]  # job 3 ran while job 1 was still running
+    assert ran[:3] == [1, 2, 3]
+    assert db.reclaims >= 3  # the initial claim and each refill reclaim first
 
 
 async def test_a_claim_error_does_not_kill_the_slot(monkeypatch: pytest.MonkeyPatch) -> None:

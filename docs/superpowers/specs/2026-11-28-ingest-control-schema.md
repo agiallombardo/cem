@@ -90,7 +90,7 @@ Terminal states (succeeded, failed, cancelled) are final; the trigger refuses an
 | `ingest_job_lease_idx` `(job_id) WHERE status = 'running'` | Reclaim running jobs with expired leases (few rows, filtered on `lease_until`; `lease_until` is not indexed, so a heartbeat is a HOT update) |
 | `ingest_job_feed_idx` | Job history of a feed; also the feed foreign key |
 | `ingest_job_status_idx` | API job list filtered by status (any status, terminal ones too, so not partial) |
-| `ingest_job_created_idx`, `ingest_job_kind_idx`, `ingest_job_source_idx` | API job list with no filter, by kind, by source system alone, newest first (PG17 has no skip scan) |
+| `ingest_job_created_idx`, `ingest_job_kind_idx`, `ingest_job_source_idx` | API job list with no filter, by kind, by source system alone, newest first (PG17 has no skip scan). The source filter is `j.source_system_id = (SELECT … FROM core.source_system WHERE code = :c)`, an InitPlan that becomes an index condition; filtering `ss.code` through the join would take the id from the join and lose the index order (tested with EXPLAIN on the statement `list_jobs` runs) |
 | `parity_pair_right_uq`, `parity_pair_unmapped_idx` | One-to-one key map; the named path's right-key slices; its unmapped-pair slices |
 | `ingest_job_batch` PK, `(job_id, segment)` | Job of a batch; batches of a job; also the job_id foreign key |
 | `ingest_checkpoint` PK | Load and save the resume point |
@@ -128,10 +128,13 @@ upgrade; Alembic's downgrade raises. Undoing 0002 by hand means dropping, in thi
 `landing.v_ingest_status`; the eight tables `parity_pair`, `parity_slice`, `parity_diff`, `parity_run`,
 `shadow_record`, `ingest_checkpoint`, `ingest_job_batch`, `ingest_job` (their triggers go with them;
 0004–0006 objects that reference `ingest_job` first); and the functions
-`landing.parity_close_with_job()`, `landing.purge_parity_pairs()`, `landing.shadow_partition_ensure()`, `landing.shadow_purge_begin()`, `landing.shadow_purge_finish()`,
+`landing.parity_close_with_job()`, `landing.purge_parity_pairs()`, `landing.shadow_partition_ensure()`,
 `landing.parity_refuse_purged_shadow()`, `landing.ingest_job_refuse_reopen()` and
-`landing.refuse_delete()` (also used by 0004 and 0006). Every function pins `SET search_path =
-pg_catalog, pg_temp`.
+`landing.refuse_delete()` (also used by 0004 and 0006). `landing.shadow_purge_begin()` and
+`landing.shadow_purge_finish()` belong to 0005, not 0002. The per-job partitions
+`landing.shadow_record_j<N>` (one per shadow job that ever ran) are dropped before the parent
+`shadow_record` (or detached and dropped), or the parent's DROP fails. Every function pins `SET
+search_path = pg_catalog, pg_temp`.
 
 Trigger names: the keep-forever guards here are `keep_forever` (DELETE) and `refuse_truncate`
 (TRUNCATE). Main's schema draft names its truncate guards `no_truncate`; these are not renamed, so a
@@ -319,8 +322,8 @@ section 13: section 12 above records the cold-review round 1 changes.)
 | Partition name `landing.shadow_record_j<job_id>`, built only from the integer `job_id` (`format('%I')` in SQL, an `int()` in Python) | No identifier comes from a returned string |
 | Primary key stays `(job_id, source_key)` | It contains the partition key; it serves the parity slices, the writer's `ON CONFLICT` and the projection check, per partition |
 | The foreign key `shadow_record.job_id -> ingest_job` is DROPPED | A partition clones the FK, and attaching or dropping a partition with an FK takes SHARE ROW EXCLUSIVE on `landing.ingest_job`, the hottest table (it blocks every heartbeat, claim and page update while it waits). Integrity instead: partitions are created only by `landing.shadow_partition_ensure` for an existing shadow job, `ingest_job` rows are never deleted (`keep_forever`), and a partition holds only its own `job_id` (the partition bound) |
-| Creation at the start of a shadow run, in its own short transaction before the first page, idempotent | Not at enqueue (a cancelled queued job would leave a table) and not inside a page transaction (DDL stays out of the job-gated transaction). `runner.run_job` calls `store.ensure_shadow_partition` when it starts a shadow run that still has pages to fetch |
-| Creation method: `CREATE TABLE` standalone + `ADD CONSTRAINT ... CHECK (job_id = N)` + triggers + `ATTACH PARTITION ... FOR VALUES IN (N)` | ATTACH takes SHARE UPDATE EXCLUSIVE on the parent (readers and writers of other partitions go on) and skips the scan thanks to the CHECK; `CREATE TABLE ... PARTITION OF` would take ACCESS EXCLUSIVE on the parent. The function carries `SET lock_timeout = '5s'` (reverts when it returns; a transaction-level advisory lock, which is pooler-safe, serializes two callers for one job): a timeout is a transient, retryable failure of the run |
+| Creation at the start of a shadow run, in its own short transaction before the first page, idempotent | Not at enqueue (a cancelled queued job would leave a table) and not inside a page transaction (DDL stays out of the job-gated transaction). `runner.run_job` calls `store.ensure_shadow_partition` when it starts a shadow run that still has pages to fetch, inside the run's error handling: a failure is a `RunResult`, never an escape from `run_job` |
+| Creation method: `CREATE TABLE` standalone + `ADD CONSTRAINT ... CHECK (job_id = N)` + triggers + `ATTACH PARTITION ... FOR VALUES IN (N)` | ATTACH takes SHARE UPDATE EXCLUSIVE on the parent (readers and writers of other partitions go on) and skips the scan thanks to the CHECK; `CREATE TABLE ... PARTITION OF` would take ACCESS EXCLUSIVE on the parent. The function carries `SET lock_timeout = '5s'` (reverts when it returns; the job row, taken `FOR NO KEY UPDATE` at the top and held to the end of the caller's transaction, serializes two callers for one job and re-checks that the job is a running shadow job: no advisory lock, which a transaction-mode pooler does not keep): a timeout (55P03) is a transient failure of the run that the worker defers without counting an attempt |
 | UTC guard on every partition | A statement trigger on a partitioned parent does not reach its partitions. Each partition gets its own `utc_guard` (and `refuse_truncate`); `core.v_missing_utc_guard` checks partitions too (relkind `r`) and stays empty. The parent keeps its own |
 | Retention: three steps driven by the caller (scheduler maintenance and `cem ingest purge-shadow`) | `DETACH ... CONCURRENTLY` cannot run in a transaction block or a function, so step 2 is one autocommit statement. Each step is resumable from the catalog state |
 | `CEM_SHADOW_PURGE_BATCH` removed | The shadow purge has no batch. The seen-key and parity-pair purges keep a fixed batch (`scheduler.PURGE_BATCH`, 50,000), no longer a setting |
@@ -328,7 +331,8 @@ section 13: section 12 above records the cold-review round 1 changes.)
 ### Objects
 
 - `landing.shadow_record` (0002): partitioned parent, columns as before, no FK, plus its `utc_guard`.
-- `landing.shadow_partition_ensure(p_job_id bigint) RETURNS void` (0002): refuses unless the job exists with
+- `landing.shadow_partition_ensure(p_job_id bigint) RETURNS void` (0002): locks the job row `FOR NO KEY UPDATE`
+  first (serializing two callers for one job) and refuses unless the job exists with
   `kind = 'shadow'` and `finished_at IS NULL`; returns at once if the partition is attached; completes and
   attaches a standalone table left by an earlier attempt; otherwise creates, CHECKs, adds the triggers and
   attaches.
@@ -371,8 +375,10 @@ section 13: section 12 above records the cold-review round 1 changes.)
 - The purge caller runs the three steps in order (`cem.ingestion.scheduler.purge_shadow`); each step is
   resumable from the catalog state. A failure in any step raises; the next call resumes.
 - Two purge callers at once never take the same job in the same moment (`SKIP LOCKED`); one that begins a
-  job the other has begun but not finished may run the DETACH after it, which then fails (not a partition)
-  and is retried by the next maintenance pass.
+  job the other has begun but not finished may run the DETACH after it, which then fails (not a partition).
+  `purge_shadow` then reads the job's state again (`shadow_purge_begin` with the job named): no row
+  (stamped, or held by the other purger) or a partition that is `detached` / `absent` is success and the
+  purge goes on with the other jobs; only a partition still `attached` / `detach_pending` is a failure.
 
 ### Migration plan
 
@@ -380,7 +386,8 @@ section 13: section 12 above records the cold-review round 1 changes.)
 partitioned parent; a development database that applied an earlier copy must be recreated. Locks at
 deploy: none beyond table creation. At run time: `shadow_partition_ensure` takes SHARE UPDATE EXCLUSIVE on
 the parent for the ATTACH (milliseconds; it waits behind a running `DETACH ... CONCURRENTLY`, bounded by
-`lock_timeout` 5s, then fails retryably). `DETACH ... CONCURRENTLY` takes SHARE UPDATE EXCLUSIVE on the
+`lock_timeout` 5s, then the run is deferred: requeued with a delay, no attempt counted, so a purge that
+waits for old snapshots only delays shadow jobs). `DETACH ... CONCURRENTLY` takes SHARE UPDATE EXCLUSIVE on the
 parent and the partition and waits for transactions with older snapshots; it blocks no row read or
 write. `DROP TABLE` takes ACCESS EXCLUSIVE on the detached table only. Rollback: forward-fix policy (R3).
 
@@ -395,3 +402,15 @@ write. `DROP TABLE` takes ACCESS EXCLUSIVE on the detached table only. Rollback:
   a running parity run blocking begin, parity refused with U0001 after begin;
   `test_concurrency_db.py` covers the races; `test_ingest_e2e_db.py` covers the shadow run creating its own
   partition and writing into it.
+
+## 14. Cold review round 2 (2026-11-29; 0002–0006 still not deployed, edited in place)
+
+| Change | Why |
+|---|---|
+| `shadow_partition_ensure` serializes on the job row (`SELECT … FOR NO KEY UPDATE`, which also re-checks kind and finished state under the lock); the advisory lock is gone | The stated invariant is "no advisory locks" (transaction-mode pooler); a reclaim overlapping the old owner's ensure would race on CREATE / ATTACH without a serialization point |
+| `purge_parity_pairs` and `purge_full_compare_seen`, when called with a named run / job, read its status by primary key instead of the loose-index-scan CTE; all three batched functions (`purge_parity_pairs`, `purge_full_compare_seen`, `full_compare_sweep`) carry `SET plan_cache_mode = force_custom_plan` | The CTE restarted at the run's lowest key on every call and walked every dead index entry of the batches already deleted (quadratic); after five calls plpgsql chose a generic plan, where `(p_after_key IS NULL OR key > p_after_key)` is no index bound, so each batch rescanned from the start |
+| A shadow run whose ensure times out on the partition lock (55P03) is **deferred**: `RunResult.deferred`, `JobStore.defer` requeues with the first backoff step and does NOT count an attempt; the ensure moved inside the run's try | The ensure sat before the try, so its failure escaped `run_job`, the job stayed `running` to lease expiry and a reclaim cost an attempt; a purge's `DETACH … CONCURRENTLY` (no timeout) would burn `max_attempts` of every shadow run starting meanwhile |
+| The worker refills a freed place through the global priority-ordered claim (any source system) after `reclaim_expired()`; the heartbeat tracks a claim generation per job and `last_ok` moves on a successful refill | Same-system-only refill left places idle and starved other systems; a slot sitting in an endless bundle never reclaimed crashed workers' jobs; a re-claimed job id could be cancelled as lost by a renewal in flight |
+| `list_jobs` filters `j.source_system_id` through a scalar subquery on the code | See the index map above |
+| `cem db upgrade` classifies raw `psycopg.Error` (migrations use the driver cursor); `is_db_unavailable` knows `psycopg.OperationalError` (incl. lock timeout 55P03) and `InterfaceError` | A guard's `RaiseException` or a lock timeout escaped as a traceback with the server's message; now `error: database_error: <class>` (exit 1) or `database_unavailable` (exit 3), class name only |
+| 0003 builds `load_batch_last_success_idx` `CONCURRENTLY IF NOT EXISTS` in the wrapper's autocommit step (an invalid leftover is dropped first) | Plain CREATE INDEX held SHARE on `load_batch` inside the migration's transaction |

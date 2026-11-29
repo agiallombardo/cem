@@ -85,7 +85,8 @@ async def _job(engine: EngineDep, actor: str, job_id: int) -> JobOut:
             404,
             409,
             422,
-            s404="No feed is registered for the source system and entity (feed_not_registered)",
+            s404="No feed is registered for the source system and entity, or a parity side is not a "
+            "registered feed (feed_not_registered)",
             s409="conflicting_active_job (a different request is already active in this lane; "
             "the body carries `active_job_id`), invalid_job_state, feed_disabled, shadow_purged "
             "or shadow_not_ready",

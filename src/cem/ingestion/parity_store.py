@@ -60,8 +60,21 @@ from cem.ingestion.errors import (
 )
 from cem.ingestion.jobs import JobStore, record_control
 from cem.ingestion.parity import KeyMap, get_key_map
-from cem.ingestion.runner import MAX_ERROR_LENGTH, RunResult, control_verdict, describe_db_error
-from cem.ingestion.store import JobRow, LandingStore, UnitOfWork, mark_gated, sqlstate_of
+from cem.ingestion.runner import (
+    MAX_ERROR_LENGTH,
+    MAX_SOURCE_KEY_LENGTH,
+    RunResult,
+    control_verdict,
+    describe_db_error,
+)
+from cem.ingestion.store import (
+    JobRow,
+    LandingStore,
+    UnitOfWork,
+    is_utf8_encodable,
+    mark_gated,
+    sqlstate_of,
+)
 from cem.logging import error_fields
 
 log = structlog.get_logger(__name__)
@@ -569,6 +582,15 @@ class ParityStore:
                 raise ParityFailure(f"the key map function raised {type(exc).__name__}") from None
             if right_key is not None and not isinstance(right_key, str):
                 raise ParityFailure("the key map function returned a non-string key")
+            if right_key is not None and not (
+                right_key.strip()
+                and len(right_key) <= MAX_SOURCE_KEY_LENGTH
+                and "\x00" not in right_key
+                and is_utf8_encodable(right_key)
+            ):
+                # The same rules prepare_row applies to a source key: a value the pair table (or the
+                # driver) cannot take would otherwise surface as an opaque database error.
+                raise ParityFailure("the key map function returned an invalid key")
             mapped.append(right_key)
         await self.conn.execute(
             _PAIR_LOAD,

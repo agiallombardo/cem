@@ -40,6 +40,10 @@ _PURGE_BEGIN = text(
     "SELECT job_id, state FROM landing.shadow_purge_begin(make_interval(days => :d))"
 )
 _PURGE_FINISH = text("SELECT landing.shadow_purge_finish(:job_id)")
+# Re-read of one job's state after a failed detach (see purge_shadow): begin with the job named.
+_PURGE_REREAD = text(
+    "SELECT job_id, state FROM landing.shadow_purge_begin(make_interval(days => :d), :job_id)"
+)
 
 
 def _detach_sql(job_id: int, state: str) -> str | None:
@@ -82,9 +86,27 @@ async def purge_shadow(engine: AsyncEngine, days: int, actor: str = "scheduler")
         job_id, state = int(row[0]), str(row[1])
         detach = _detach_sql(job_id, state)
         if detach is not None:
-            autocommit = engine.execution_options(isolation_level="AUTOCOMMIT")
-            async with autocommit.connect() as conn:
-                await conn.execute(text(detach))
+            try:
+                autocommit = engine.execution_options(isolation_level="AUTOCOMMIT")
+                async with autocommit.connect() as conn:
+                    await conn.execute(text(detach))
+            except Exception as exc:
+                # A concurrent purger (the CLI next to the scheduler) may have detached, finished or
+                # even stamped this job since our begin: read the state again before failing. No row
+                # (stamped, or locked by the other purger's begin) or a partition that is detached /
+                # absent means the job is handled: go on. Still attached / detaching: a real failure.
+                try:
+                    async with transaction(engine, actor) as conn:
+                        again = (
+                            await conn.execute(_PURGE_REREAD, {"d": days, "job_id": job_id})
+                        ).first()
+                except Exception:
+                    raise exc from None  # cannot tell: report the detach's own error
+                if again is not None and _detach_sql(job_id, str(again[1])) is not None:
+                    raise
+                log.info("shadow_detach_handled_elsewhere", job_id=job_id, partition_state=state)
+                if again is None:
+                    continue  # nothing left of this job for us (stamped by the other purger)
         async with transaction(engine, actor) as conn:
             total += int((await conn.execute(_PURGE_FINISH, {"job_id": job_id})).scalar_one())
         jobs += 1
@@ -269,6 +291,7 @@ async def _scheduler_loop(
     their own task, one at a time, and are cancelled cleanly when the scheduler stops. With ``once``
     the maintenance, when due, runs inline so its error can be raised."""
     last_maintenance: datetime | None = None
+    maintenance_started = clock()  # when the run in flight began (recorded only if it succeeds)
     maintenance: asyncio.Task[Exception | None] | None = None
     try:
         while not stop.is_set():
@@ -286,12 +309,15 @@ async def _scheduler_loop(
                 failed = maintenance.result()  # run_maintenance returns its error, never raises
                 maintenance = None
                 if failed is None:
-                    last_maintenance = clock()  # a failed run is not recorded: retried next pass
+                    # The run's START time, not its end: a run that takes hours must not push the
+                    # next one back by that long. A failed run is not recorded: retried next pass.
+                    last_maintenance = maintenance_started
             if maintenance is None and maintenance_due(last_maintenance, clock()):
+                maintenance_started = clock()
                 if once:
                     failed = await run_maintenance(engine, settings)
                     if failed is None:
-                        last_maintenance = clock()
+                        last_maintenance = maintenance_started
                     error = error or failed
                 else:
                     maintenance = asyncio.create_task(run_maintenance(engine, settings))

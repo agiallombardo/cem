@@ -1,7 +1,9 @@
 """Stopped runs (approved 2026-11-28): load_batch status 'stopped'; feed health ignores backfills.
 
 Executes migrations/sql/0003_stopped_runs.sql as raw SQL. Widens one CHECK on landing.load_batch and
-replaces landing.v_feed_health with the same columns.
+replaces landing.v_feed_health with the same columns, then (autocommit, after that transaction
+committed) builds the partial index the view's last-success lookup uses CONCURRENTLY and validates
+the CHECK.
 
 Revision ID: 0003
 Revises: 0002
@@ -10,6 +12,7 @@ Revises: 0002
 from collections.abc import Sequence
 from pathlib import Path
 
+import sqlalchemy as sa
 from alembic import op
 
 revision: str = "0003"
@@ -33,12 +36,31 @@ FORWARD_FIX_ONLY = (
 # NOT VALID check already guards every new or updated row.
 _VALIDATE_SQL = "ALTER TABLE landing.load_batch VALIDATE CONSTRAINT load_batch_status_check"
 
+# The feed's last success (v_feed_health): non-backfill succeeded runs, newest finished first. Built
+# CONCURRENTLY (no SHARE lock on load_batch, so loaders keep writing); that cannot run in a
+# transaction, hence here. A build interrupted earlier leaves an INVALID index of the same name,
+# which IF NOT EXISTS would skip: drop it first.
+_INDEX_NAME = "load_batch_last_success_idx"
+_INDEX_SQL = (
+    f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {_INDEX_NAME} "
+    "ON landing.load_batch (source_system_id, entity, finished_at DESC NULLS LAST) "
+    "WHERE status = 'succeeded' AND load_kind <> 'backfill'"
+)
+_INVALID_INDEX_SQL = (
+    "SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+    "WHERE c.relname = 'load_batch_last_success_idx' "
+    "AND c.relnamespace = 'landing'::regnamespace AND NOT i.indisvalid"
+)
+
 
 def upgrade() -> None:
     raw = op.get_bind().connection.driver_connection
     with raw.cursor() as cur:  # type: ignore[union-attr]
         cur.execute(SQL_FILE.read_text(encoding="utf-8"))
     with op.get_context().autocommit_block():
+        if op.get_bind().execute(sa.text(_INVALID_INDEX_SQL)).first() is not None:
+            op.execute(f"DROP INDEX CONCURRENTLY IF EXISTS landing.{_INDEX_NAME}")
+        op.execute(_INDEX_SQL)
         op.execute(_VALIDATE_SQL)
 
 

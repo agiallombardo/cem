@@ -104,16 +104,6 @@ _CLAIM = text(
     "ORDER BY j.priority DESC, j.not_before, j.job_id FOR UPDATE OF j SKIP LOCKED LIMIT :n) "
     f"RETURNING {_RETURNING}"
 )
-# Refill: more due jobs of the SAME source system into places freed in a running bundle (the worker
-# slot keeps its owner). Same filters and order as _CLAIM; no anchor, the system is given.
-_CLAIM_SAME_SYSTEM = text(
-    "UPDATE landing.ingest_job SET status = 'running', lease_owner = :owner, "
-    "lease_until = now() + make_interval(secs => CAST(:lease_s AS double precision)), "
-    "started_at = COALESCE(started_at, now()) "
-    "WHERE job_id IN (SELECT j.job_id " + _DUE + " AND j.source_system_id = :ssid "
-    "ORDER BY j.priority DESC, j.not_before, j.job_id FOR UPDATE OF j SKIP LOCKED LIMIT :n) "
-    f"RETURNING {_RETURNING}"
-)
 # Leaving 'running' for any non-running state clears the lease; a control request that arrived while
 # the run was going is applied now (pause -> paused, cancel -> cancelled), never carried. The
 # request is first written to the control log as 'honoured' (actor = the operator who asked); see
@@ -199,6 +189,16 @@ _OLD_OWNED = (
 _REQUEUE = text(
     "WITH " + _OLD_OWNED + _HONOURED.format(when="") + "UPDATE landing.ingest_job SET "
     "attempts = attempts + 1, lease_owner = NULL, lease_until = NULL, "
+    "not_before = now() + make_interval(secs => CAST(:delay_s AS double precision)), "
+    "last_error = :error, " + _APPLY_REQUEST + " "
+    "WHERE job_id IN (SELECT job_id FROM old) RETURNING job_id"
+)
+# A run that could not start for a transient reason that is not the job's fault (its shadow
+# partition's lock timed out behind a purge): back to 'queued' after a delay, NO attempt counted,
+# and a pending pause / cancel request is applied like on any release. Owner-fenced.
+_DEFER = text(
+    "WITH " + _OLD_OWNED + _HONOURED.format(when="") + "UPDATE landing.ingest_job SET "
+    "lease_owner = NULL, lease_until = NULL, "
     "not_before = now() + make_interval(secs => CAST(:delay_s AS double precision)), "
     "last_error = :error, " + _APPLY_REQUEST + " "
     "WHERE job_id IN (SELECT job_id FROM old) RETURNING job_id"
@@ -464,19 +464,13 @@ class JobStore:
             await self.conn.execute(_CLOSE_DEAD_BATCHES, {"ids": ids})
         return ids
 
-    async def claim(
-        self, owner: str, lease_s: float, limit: int, source_system_id: int | None = None
-    ) -> list[JobRow]:
-        """Claim up to ``limit`` due jobs of ONE source system (a bundle), highest priority first.
-        Jobs of a disabled, retired or paused feed are skipped; claiming costs no attempt.
-        ``source_system_id`` (a refill of a running bundle) restricts the claim to that system."""
+    async def claim(self, owner: str, lease_s: float, limit: int) -> list[JobRow]:
+        """Claim up to ``limit`` due jobs of ONE source system (the system of the highest-priority
+        due job), highest priority first. Jobs of a disabled, retired or paused feed are skipped;
+        claiming costs no attempt. The worker uses it both for a new bundle and to refill the places
+        of a running one (any system: the bundle's source limits live in the ``SessionPool``)."""
         params: dict[str, Any] = {"owner": owner, "lease_s": lease_s, "n": limit}
-        if source_system_id is not None:
-            statement = _CLAIM_SAME_SYSTEM
-            params["ssid"] = source_system_id
-        else:
-            statement = _CLAIM
-        rows = (await self.conn.execute(statement, params)).mappings().all()
+        rows = (await self.conn.execute(_CLAIM, params)).mappings().all()
         jobs = [JobRow.from_mapping(r) for r in rows]
         return sorted(jobs, key=lambda j: (-j.priority, j.job_id))
 
@@ -496,6 +490,19 @@ class JobStore:
         matched = (
             await self.conn.execute(
                 _REQUEUE, {"job_id": job_id, "owner": owner, "delay_s": delay_s, "error": error}
+            )
+        ).first()
+        if matched is not None:
+            await self.conn.execute(_CLOSE_FAILED_RUN_BATCHES, {"job_id": job_id})
+
+    async def defer(self, job_id: int, owner: str, delay_s: float, error: str | None) -> None:
+        """Put a job whose run could not start (through no fault of its own) back to 'queued' to try
+        again after ``delay_s`` (database clock), counting NO attempt: a long maintenance step
+        (a purge's DETACH ... CONCURRENTLY) only delays it, never burns ``max_attempts``. Owner-
+        fenced; any load batch of the job still 'running' is closed 'failed' as in ``requeue``."""
+        matched = (
+            await self.conn.execute(
+                _DEFER, {"job_id": job_id, "owner": owner, "delay_s": delay_s, "error": error}
             )
         ).first()
         if matched is not None:

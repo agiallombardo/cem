@@ -109,7 +109,7 @@ def test_jobs_json_filters_and_cursor(monkeypatch: pytest.MonkeyPatch) -> None:
     page = json.loads(r.stdout)
     assert [j["job_id"] for j in page["items"]] == [3] and page["next_cursor"]
     sql, params = conn.calls[1]
-    assert "j.kind = :kind" in sql and "ss.code = :source_system" in sql
+    assert "j.kind = :kind" in sql and "s.code = :source_system" in sql
     assert params["kind"] == "manual" and params["entity"] == "account"
     # a bad cursor is a bad-input exit, not a traceback
     r = runner.invoke(cli.app, ["ingest", "jobs", "--cursor", "garbage"])
@@ -261,6 +261,31 @@ def test_db_upgrade_failing_migration_is_exit_1_not_3(monkeypatch: pytest.Monkey
     r = runner.invoke(cli.app, ["db", "upgrade"])
     assert r.exit_code == 1 and "database_error: ProgrammingError" in r.stderr
     assert "secret-host" not in r.output
+
+
+def test_db_upgrade_raw_psycopg_errors_are_classified_without_their_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """U4 (round 2): migrations run SQL on the raw driver cursor, so psycopg's own errors escape
+    alembic unwrapped. A lock timeout is 'unavailable' (exit 3); a failing guard is a database
+    error (exit 1); neither prints the server's message (DETAIL / CONTEXT)."""
+    import psycopg
+
+    cases = [
+        (psycopg.errors.LockNotAvailable("canceling statement due to lock timeout secret-detail"), 3,
+         "error: database_unavailable: LockNotAvailable"),
+        (psycopg.errors.RaiseException("guard says secret-detail\nDETAIL: secret-detail"), 1,
+         "error: database_error: RaiseException"),
+    ]  # fmt: skip
+    for exc, code, line in cases:
+
+        def boom(cfg: Any, rev: str, exc: Exception = exc) -> None:
+            raise exc
+
+        monkeypatch.setattr("alembic.command.upgrade", boom)
+        r = runner.invoke(cli.app, ["db", "upgrade"])
+        assert r.exit_code == code and line in r.stderr
+        assert "secret-detail" not in r.output
 
 
 def test_db_upgrade_alembic_command_error_is_a_clean_exit_2(

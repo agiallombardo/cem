@@ -28,7 +28,8 @@ def is_systemic_write_error(exc: BaseException) -> bool:
     """True for a database refusal that is not about the row's own value, so that bisecting the
     chunk cannot help and the run must stop: a row that finds no partition (SQLSTATE 23514 raised
     by partition routing, which carries no constraint name, unlike a CHECK constraint of the
-    table). ``received_at`` is one value for the whole chunk, so one such row means all of them.
+    table). ``received_at`` is one value for the whole chunk, so one such row means all of them
+    (the landing writer only: the core writer routes each row by its own timestamp, see the runner).
     Class 22 (data exceptions: NUL, an invalid escape, a value out of range) is the opposite: always
     the row's own value, even when every row of a small chunk has it."""
     if sqlstate_of(exc) != "23514":

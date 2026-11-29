@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError, IntegrityError
@@ -414,6 +416,37 @@ async def test_ensure_creates_an_attached_partition_and_is_idempotent(engine: As
             {"j": job},
         )
     assert await _count(engine, f"SELECT count(*) FROM landing.shadow_record_j{job}") == 1  # noqa: S608
+
+
+async def test_ensure_serializes_on_the_job_row_not_an_advisory_lock(engine: AsyncEngine) -> None:
+    """N1 (round 2): the ensure holds no advisory lock (the pooler keeps no session state) but the
+    job row FOR NO KEY UPDATE, until its transaction ends: a second ensure of the same job waits for
+    the first, then finds the partition attached."""
+    job = await _new_shadow_job(engine, await register_feed(engine))
+    second: asyncio.Task[None]
+    async with transaction(engine, "test") as conn:
+        await ensure_shadow_partition(conn, job)
+        advisory = (
+            await conn.execute(
+                text(
+                    "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()"
+                )
+            )
+        ).scalar_one()
+        assert advisory == 0
+        with pytest.raises(DBAPIError, match="could not obtain lock"):
+            async with transaction(engine, "test") as other:
+                await other.execute(
+                    text(
+                        "SELECT 1 FROM landing.ingest_job WHERE job_id = :j FOR NO KEY UPDATE NOWAIT"
+                    ),
+                    {"j": job},
+                )
+        second = asyncio.create_task(_ensure(engine, job))
+        await asyncio.sleep(0.5)
+        assert not second.done()  # waiting on the job row
+    await asyncio.wait_for(second, 10)  # first committed: it finds the partition attached
+    assert await _partition_state(engine, job) == "attached"
 
 
 async def test_a_row_of_a_job_without_a_partition_fails_with_no_constraint_name(

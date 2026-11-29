@@ -190,6 +190,8 @@ class FakeStore:
         return len(written)
 
     async def ensure_shadow_partition(self, job_id: int) -> None:
+        if self.world.ensure_error is not None:
+            raise self.world.ensure_error
         self.world.shadow_partitions.append(job_id)
         self._log(f"ensure_shadow_partition:{job_id}")
 
@@ -314,6 +316,12 @@ class FakeStore:
         return marked, last
 
     async def write_core(self, loader: Loader, rows: Sequence[WriteRow]) -> int:
+        for r in rows:
+            if r.record.source_key in self.world.fail_keys:
+                state, _, constraint = self.world.fail_keys[r.record.source_key].partition("/")
+                raise IntegrityError(
+                    "INSERT", {}, FakePgError("no partition found", state, constraint or None)
+                )
         self._log(f"core:{[r.record.source_key for r in rows]}")
         return len(rows)
 
@@ -350,6 +358,7 @@ class World:
         self.written: list[WriteRow] = []
         self.shadow: list[WriteRow] = []
         self.shadow_partitions: list[int] = []
+        self.ensure_error: Exception | None = None  # raised by ensure_shadow_partition
         self.rejects: list[Reject] = []
         self.events: list[str] = []
         self.batches: dict[int, dict[str, Any]] = {}

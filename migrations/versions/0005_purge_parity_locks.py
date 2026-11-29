@@ -6,6 +6,9 @@ added (and its CHECK with it). Partitions already dropped stay dropped. It refus
 while any shadow job's purge has started but not finished: without shadow_purge_started_at that job
 would look parity-eligible again although part of its hashes are gone.
 
+Reachable only on a database whose head is 0005: 0006's downgrade raises (forward-fix only), so
+``alembic downgrade`` from head never gets here. It exists for development databases stopped at 0005.
+
 Revision ID: 0005
 Revises: 0004
 """

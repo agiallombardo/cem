@@ -179,6 +179,24 @@ async def test_maintenance_runs_once_per_utc_day(monkeypatch: pytest.MonkeyPatch
     assert h.purges == 2  # tick 1 (day 0) and tick 4 (day 1); not on the other ticks
 
 
+async def test_maintenance_records_its_start_time_not_its_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A run that starts on day 0 and ends on day 1 (a long purge) counts as day 0's: the next pass
+    on day 1 is due again, instead of the run's end date postponing it by a day."""
+    h = Harness(monkeypatch, ticks=80)
+
+    async def purge(engine: Any, days: int) -> int:
+        h.purges += 1
+        h.day = 1  # the UTC date moves on while the purge works
+        await asyncio.sleep(0.01)
+        return 0
+
+    monkeypatch.setattr(scheduler, "purge_shadow", purge)
+    await h.run()
+    assert h.purges == 2  # day 0's run (ended on day 1), then day 1's own run
+
+
 async def test_purge_args_come_from_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[int] = []
 
@@ -251,6 +269,8 @@ class _ShadowDb:
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch, due: list[tuple[int, str]]) -> None:
         self.due = due
+        self.reread: list[tuple[int, str] | None] = []  # answers of begin(job_id=...) re-reads
+        self.detach_errors: list[Exception] = []  # raised by the next autocommit statements
         self.events: list[tuple[str, Any]] = []
         self.opened = 0
         db = self
@@ -259,6 +279,10 @@ class _ShadowDb:
             async def execute(self, stmt: Any, p: dict[str, Any] | None = None) -> Any:
                 sql = str(stmt)
                 if "shadow_purge_begin" in sql:
+                    if p and "job_id" in p:  # the re-read of one job after a failed detach
+                        db.events.append(("reread", p))
+                        again = db.reread.pop(0) if db.reread else None
+                        return SimpleNamespace(first=lambda: again)
                     db.events.append(("begin", p))
                     row = db.due.pop(0) if db.due else None
                     return SimpleNamespace(first=lambda: row)
@@ -266,6 +290,8 @@ class _ShadowDb:
                     db.events.append(("finish", p))
                     return SimpleNamespace(scalar_one=lambda: 1_000)
                 db.events.append(("autocommit", sql))
+                if db.detach_errors:
+                    raise db.detach_errors.pop(0)
                 return SimpleNamespace()
 
         @asynccontextmanager
@@ -288,7 +314,7 @@ class _ShadowDb:
         monkeypatch.setattr(scheduler, "transaction", tx)
 
     def steps(self) -> list[str]:
-        return [e[0] for e in self.events if e[0] in ("begin", "autocommit", "finish")]
+        return [e[0] for e in self.events if e[0] in ("begin", "reread", "autocommit", "finish")]
 
 
 async def test_purge_shadow_runs_the_three_steps_for_each_due_job_until_none_is_due(
@@ -332,6 +358,7 @@ async def test_purge_shadow_stops_at_a_failed_detach_and_the_job_stays_unstamped
     """A failed DETACH raises (the maintenance logs it and retries the day): no finish call, so the
     job is not stamped; the next run's begin finds it again and resumes."""
     db = _ShadowDb(monkeypatch, [(7, "attached"), (9, "attached")])
+    db.reread = [(7, "attached")]  # still attached when read again: a real failure
 
     class Boom(Exception):
         pass
@@ -346,7 +373,38 @@ async def test_purge_shadow_stops_at_a_failed_detach_and_the_job_stays_unstamped
 
     with pytest.raises(Boom):
         await scheduler.purge_shadow(Engine(), 30)  # type: ignore[arg-type]
-    assert db.steps() == ["begin"]
+    assert db.steps() == ["begin", "reread"]  # the state is read again before giving up
+
+
+async def test_a_detach_that_lost_a_race_with_another_purger_is_not_a_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent purgers: our DETACH fails because the other purger detached the partition (state
+    now 'detached') or finished the job altogether (no row any more). Neither fails the purge, and
+    the other due jobs are still purged."""
+    db = _ShadowDb(monkeypatch, [(7, "attached"), (9, "attached"), (11, "attached")])
+    db.detach_errors = [RuntimeError("is not a partition"), RuntimeError("no such partition")]
+    db.reread = [(7, "detached"), None]
+    total = await scheduler.purge_shadow(db.engine, 30)  # type: ignore[arg-type]
+    assert db.steps() == [
+        "begin", "autocommit", "reread", "finish",  # detached meanwhile: finish it
+        "begin", "autocommit", "reread",  # stamped by the other purger: nothing left, no finish
+        "begin", "autocommit", "finish",  # the next job is purged normally
+        "begin",
+    ]  # fmt: skip
+    assert total == 2_000
+    assert [e[1] for e in db.events if e[0] == "finish"] == [{"job_id": 7}, {"job_id": 11}]
+
+
+async def test_a_detach_failure_with_the_partition_still_attached_still_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = _ShadowDb(monkeypatch, [(7, "attached")])
+    db.detach_errors = [RuntimeError("lock timeout")]
+    db.reread = [(7, "attached")]
+    with pytest.raises(RuntimeError, match="lock timeout"):
+        await scheduler.purge_shadow(db.engine, 30)  # type: ignore[arg-type]
+    assert "finish" not in db.steps()
 
 
 async def test_seen_key_purge_runs_with_the_shadow_purge_and_fails_independently(

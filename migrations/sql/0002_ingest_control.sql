@@ -33,7 +33,8 @@ SET LOCAL lock_timeout = '5s';
 -- same delta work (a manual start coalesces into a queued scheduled job), backfill, shadow and parity
 -- each have their own lane. At most one active job per feed and lane (ingest_job_active_uq).
 -- Workers claim with FOR UPDATE SKIP LOCKED and hold a lease; no advisory locks, because the
--- transaction-mode pooler does not keep session state.
+-- transaction-mode pooler does not keep session state (shadow_partition_ensure serializes on the
+-- job row instead).
 CREATE TABLE landing.ingest_job (
   job_id             bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   kind               text NOT NULL CHECK (kind IN ('scheduled','manual','backfill','shadow','parity')),
@@ -178,21 +179,26 @@ CREATE TABLE landing.shadow_record (
 -- takes SHARE UPDATE EXCLUSIVE on the parent (readers and writers of other partitions go on) and
 -- skips the validation scan thanks to the CHECK, where CREATE TABLE ... PARTITION OF would take
 -- ACCESS EXCLUSIVE on the parent. The function-level lock_timeout bounds the wait (behind a running
--- DETACH ... CONCURRENTLY, say): a timeout is a transient, retryable failure of the run. A
--- transaction-level advisory lock (no session state: pooler-safe) serializes two callers for one job.
+-- DETACH ... CONCURRENTLY, say): a timeout is a transient, retryable failure of the run (55P03; the
+-- worker defers the job without counting an attempt). Two callers for one job (a reclaim overlapping
+-- the old owner's ensure) are serialized on the job row, FOR NO KEY UPDATE, held to the end of the
+-- caller's transaction: no advisory lock (no session state across a transaction-mode pooler), and
+-- the job's kind / finished state is re-checked under the lock.
 CREATE FUNCTION landing.shadow_partition_ensure(p_job_id bigint) RETURNS void
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp SET lock_timeout = '5s' AS $$
 DECLARE
   v_name text;
   v_rel  regclass;
 BEGIN
-  IF p_job_id IS NULL OR NOT EXISTS (SELECT 1 FROM landing.ingest_job j
-                                     WHERE j.job_id = p_job_id AND j.kind = 'shadow'
-                                       AND j.finished_at IS NULL) THEN
+  -- Lock the job row first (NO KEY UPDATE: it conflicts with another ensure and with the runner's
+  -- gate, not with the foreign-key checks of the checkpoint / batch-link inserts).
+  PERFORM 1 FROM landing.ingest_job j
+  WHERE j.job_id = p_job_id AND j.kind = 'shadow' AND j.finished_at IS NULL
+  FOR NO KEY UPDATE;
+  IF p_job_id IS NULL OR NOT FOUND THEN
     RAISE EXCEPTION 'job % is not a running shadow job: no shadow_record partition is created for it', p_job_id;
   END IF;
   v_name := format('shadow_record_j%s', p_job_id);
-  PERFORM pg_advisory_xact_lock(hashtextextended('landing.shadow_partition_ensure:' || p_job_id, 0));
 
   v_rel := to_regclass(format('landing.%I', v_name));
   IF v_rel IS NOT NULL AND EXISTS (SELECT 1 FROM pg_inherits i
@@ -347,7 +353,11 @@ CREATE FUNCTION landing.purge_parity_pairs(p_batch integer DEFAULT 50000,
                                            p_parity_id bigint DEFAULT NULL,
                                            p_after_key text DEFAULT NULL)
 RETURNS TABLE (deleted bigint, parity_id bigint, last_key text)
-LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
+-- Custom plans only: a generic plan (plpgsql switches after five calls) cannot use the
+-- (p_after_key IS NULL OR left_key > p_after_key) predicates as index bounds, so every batch would
+-- rescan the run from its first key.
+SET plan_cache_mode = force_custom_plan AS $$
 DECLARE
   v_run   bigint;
   v_hi    text;
@@ -357,20 +367,27 @@ BEGIN
     RAISE EXCEPTION 'p_batch must be positive';
   END IF;
 
-  WITH RECURSIVE held(parity_id) AS (
-    SELECT min(x.parity_id) FROM landing.parity_pair x
-    WHERE p_parity_id IS NULL OR x.parity_id = p_parity_id
-    UNION ALL
-    SELECT (SELECT min(x.parity_id) FROM landing.parity_pair x
-            WHERE x.parity_id > h.parity_id AND p_parity_id IS NULL)
-    FROM held h WHERE h.parity_id IS NOT NULL
-  )
-  SELECT h.parity_id INTO v_run
-  FROM held h
-  JOIN landing.parity_run r ON r.parity_id = h.parity_id
-  WHERE r.status <> 'running'
-  ORDER BY h.parity_id
-  LIMIT 1;
+  IF p_parity_id IS NOT NULL THEN
+    -- A named run (every call after the first of a drain): read its status by primary key and let
+    -- the keyset probe below, from p_after_key, find the keys. The loose index scan in the other
+    -- branch would restart at the run's lowest left_key and walk every dead index entry of the
+    -- batches already deleted (nothing vacuums between them): quadratic in the run's size.
+    SELECT r.parity_id INTO v_run FROM landing.parity_run r
+    WHERE r.parity_id = p_parity_id AND r.status <> 'running';
+  ELSE
+    WITH RECURSIVE held(parity_id) AS (
+      SELECT min(x.parity_id) FROM landing.parity_pair x
+      UNION ALL
+      SELECT (SELECT min(x.parity_id) FROM landing.parity_pair x WHERE x.parity_id > h.parity_id)
+      FROM held h WHERE h.parity_id IS NOT NULL
+    )
+    SELECT h.parity_id INTO v_run
+    FROM held h
+    JOIN landing.parity_run r ON r.parity_id = h.parity_id
+    WHERE r.status <> 'running'
+    ORDER BY h.parity_id
+    LIMIT 1;
+  END IF;
 
   IF v_run IS NULL THEN
     IF p_parity_id IS NOT NULL THEN

@@ -403,7 +403,14 @@ async def control_job(
 async def pause_feed(
     engine: AsyncEngine, actor: str, source_system: str, entity: str, until: datetime | None
 ) -> None:
-    """Without ``until``: switch the feed off (``is_enabled = false``). With it: ``paused_until``."""
+    """Without ``until``: switch the feed off (``is_enabled = false``). With it: ``paused_until``,
+    which must carry a UTC offset and lie in the future (the API's own rule, enforced here so the
+    CLI agrees with it: a past or naive time would silently pause nothing)."""
+    if until is not None:
+        if until.tzinfo is None or until.utcoffset() is None:
+            raise InvalidJobRequestError("until must carry a UTC offset")
+        if until <= datetime.now(UTC):
+            raise InvalidJobRequestError("until must be in the future")
     async with transaction(engine, actor) as conn:
         result = await conn.execute(
             _PAUSE_FEED, {"code": source_system, "entity": entity, "until": until}

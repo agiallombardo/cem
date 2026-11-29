@@ -106,7 +106,13 @@ async def _validation_error(request: Request, exc: Exception) -> JSONResponse:
         )
     # Field locations and rule names only: never echo the submitted input back.
     fields = sorted({".".join(str(p) for p in e["loc"]) for e in errors})
-    message = "Invalid request: " + ", ".join(fields) if fields else "Invalid request"
+    # The message names each field with the rule that failed (pydantic's error type: ``missing``,
+    # ``extra_forbidden``, ``value_error``, ...), which is a fixed name, never the value.
+    rules: dict[str, set[str]] = {}
+    for e in errors:
+        rules.setdefault(".".join(str(p) for p in e["loc"]), set()).add(str(e["type"]))
+    shown = [f"{f} ({', '.join(sorted(rules[f]))})" for f in fields]
+    message = "Invalid request: " + ", ".join(shown) if fields else "Invalid request"
     return error_response(request, 422, "validation_error", message, fields=fields)
 
 

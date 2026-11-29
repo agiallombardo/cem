@@ -97,6 +97,45 @@ async def list_job_controls(
     return items, encode_control_cursor(items[-1].control_id) if more else None
 
 
+def list_jobs_query(
+    *,
+    status: str | None = None,
+    kind: str | None = None,
+    source_system: str | None = None,
+    entity: str | None = None,
+    limit: int = 50,
+    after: tuple[Any, int] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """The ``list_jobs`` statement and its parameters (separate so a test can EXPLAIN it).
+
+    The source system filter is on ``j.source_system_id`` compared with a scalar subquery on the
+    code, not on ``ss.code`` through the join: the subquery is an InitPlan whose value becomes an
+    index condition, so ``ingest_job_source_idx`` / ``ingest_job_feed_idx`` serve the ordered keyset
+    page. Filtering ``ss.code`` would take the id from the join and lose the index order."""
+    where: list[str] = []
+    params: dict[str, Any] = {"limit": limit + 1}
+    for column, name, value in (
+        ("j.status", "status", status),
+        ("j.kind", "kind", kind),
+        ("j.entity", "entity", entity),
+    ):
+        if value is not None:
+            where.append(f"{column} = :{name}")
+            params[name] = value
+    if source_system is not None:
+        where.append(
+            "j.source_system_id = "
+            "(SELECT s.source_system_id FROM core.source_system s WHERE s.code = :source_system)"
+        )
+        params["source_system"] = source_system
+    if after is not None:
+        params["after_at"], params["after_id"] = after
+        where.append("(j.created_at, j.job_id) < (:after_at, :after_id)")
+    sql = _JOB_SELECT + (f"WHERE {' AND '.join(where)} " if where else "")
+    sql += "ORDER BY j.created_at DESC, j.job_id DESC LIMIT :limit"
+    return sql, params
+
+
 async def list_jobs(
     conn: AsyncConnection,
     *,
@@ -113,24 +152,18 @@ async def list_jobs(
     The ORDER BY matches ``ingest_job_status_idx`` (status filter), ``ingest_job_feed_idx``
     (source system + entity), ``ingest_job_kind_idx`` (kind), ``ingest_job_source_idx`` (source
     system alone) and ``ingest_job_created_idx`` (no filter). Filters are added only when set, so the planner sees plain equality
-    predicates. A bad ``cursor`` raises ``InvalidCursorError``.
+    predicates (see :func:`list_jobs_query` for the source system). A bad ``cursor`` raises
+    ``InvalidCursorError``.
     """
-    where: list[str] = []
-    params: dict[str, Any] = {"limit": limit + 1}
-    for column, name, value in (
-        ("j.status", "status", status),
-        ("j.kind", "kind", kind),
-        ("ss.code", "source_system", source_system),
-        ("j.entity", "entity", entity),
-    ):
-        if value is not None:
-            where.append(f"{column} = :{name}")
-            params[name] = value
-    if cursor is not None:
-        params["after_at"], params["after_id"] = decode_job_cursor(cursor)
-        where.append("(j.created_at, j.job_id) < (:after_at, :after_id)")
-    sql = _JOB_SELECT + (f"WHERE {' AND '.join(where)} " if where else "")
-    sql += "ORDER BY j.created_at DESC, j.job_id DESC LIMIT :limit"
+    after = decode_job_cursor(cursor) if cursor is not None else None
+    sql, params = list_jobs_query(
+        status=status,
+        kind=kind,
+        source_system=source_system,
+        entity=entity,
+        limit=limit,
+        after=after,
+    )
     rows = (await conn.execute(text(sql), params)).mappings().all()
     jobs = [_job_out(r, include_actor) for r in rows]
     more = len(jobs) > limit

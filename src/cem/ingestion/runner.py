@@ -113,6 +113,8 @@ MAX_ERROR_LENGTH = 500
 PREPARE_YIELD_EVERY = 100
 #: An INFO progress event every this many committed pages (and on the last page).
 PROGRESS_EVERY_PAGES = 100
+#: ``error_code`` of a shadow run deferred because its partition's lock timed out.
+ERR_SHADOW_PARTITION_BUSY = "shadow_partition_busy"
 
 
 @dataclass(slots=True)
@@ -125,6 +127,10 @@ class RunResult:
     watermark_to: str | None
     error: str | None
     retryable: bool = True
+    #: The run could not start for a transient reason that is not the job's fault (the shadow
+    #: partition's lock timed out behind a purge): the worker requeues it with a delay and counts
+    #: NO attempt. Only with ``status == 'failed'`` and ``retryable``.
+    deferred: bool = False
 
 
 class RunAbortedError(Exception):
@@ -139,6 +145,14 @@ class RunAbortedError(Exception):
         super().__init__(message)
         self.retryable = retryable
         self.code = code  # stable, for the ``error_code`` log field
+
+
+class RunDeferredError(RunAbortedError):
+    """The run could not start now and nothing is wrong with the job (``code`` says why): it is
+    requeued with a delay and no attempt is counted (see ``RunResult.deferred``)."""
+
+    def __init__(self, message: str, *, code: str) -> None:
+        super().__init__(message, retryable=True, code=code)
 
 
 def _error_code(exc: BaseException) -> str | None:
@@ -301,13 +315,20 @@ Writer = Callable[[Sequence[WriteRow]], Awaitable[int]]
 
 
 async def _write_bisect(
-    store: LandingStore, rows: Sequence[WriteRow], writer: Writer
+    store: LandingStore,
+    rows: Sequence[WriteRow],
+    writer: Writer,
+    *,
+    missing_partition_is_systemic: bool = True,
 ) -> tuple[int, list[Reject]]:
     """Write ``rows`` in one SAVEPOINT; on a row error split in halves and recurse (a savepoint per
     half), so k bad rows cost O(k log n) savepoints, not n. A single failing row is rejected.
 
     The first attempt (the whole chunk) is also the probe for a systemic refusal: a missing
-    partition aborts the run at once, before any bisecting. A ``UnicodeEncodeError`` raised by the
+    partition aborts the run at once, before any bisecting, but only for a writer whose partition
+    key is the same for the whole chunk (``missing_partition_is_systemic``: the landing writer's
+    ``received_at``). The core writer routes each row by its own timestamp, so a row that finds no
+    partition is that row's own value and is bisected and rejected like any other. A ``UnicodeEncodeError`` raised by the
     driver while dumping a value (a lone surrogate) is the row's own error like a ``DataError``."""
     if not rows:
         return 0, []
@@ -315,7 +336,7 @@ async def _write_bisect(
         async with store.savepoint():
             return await writer(rows), []
     except (*ROW_ERRORS, UnicodeEncodeError) as exc:
-        if is_systemic_write_error(exc):
+        if missing_partition_is_systemic and is_systemic_write_error(exc):
             raise RunAbortedError(
                 f"the database refused the write for a reason that is not the row's "
                 f"(systemic): {describe_error(exc)}",
@@ -326,8 +347,12 @@ async def _write_bisect(
             row = rows[0]
             return 0, [Reject(_key_of(row.record), describe_error(exc), _reject_payload(row.record), sqlstate_of(exc))]  # fmt: skip
     mid = len(rows) // 2
-    c1, r1 = await _write_bisect(store, rows[:mid], writer)
-    c2, r2 = await _write_bisect(store, rows[mid:], writer)
+    c1, r1 = await _write_bisect(
+        store, rows[:mid], writer, missing_partition_is_systemic=missing_partition_is_systemic
+    )
+    c2, r2 = await _write_bisect(
+        store, rows[mid:], writer, missing_partition_is_systemic=missing_partition_is_systemic
+    )
     return c1 + c2, r1 + r2
 
 
@@ -352,8 +377,13 @@ async def _process_chunk(
         # High-volume stream: skips landing, the loader writes core itself.
         return await store.write_core(loader, rows)
 
-    writer = landing_writer if feed.lands_in == "landing" else core_writer
-    changed, row_rejects = await _write_bisect(store, valid, writer)
+    is_landing = feed.lands_in == "landing"
+    changed, row_rejects = await _write_bisect(
+        store,
+        valid,
+        landing_writer if is_landing else core_writer,
+        missing_partition_is_systemic=is_landing,
+    )
     if len(valid) >= 2 and len(row_rejects) == len(valid):
         states = {r.sqlstate for r in row_rejects}
         # Class 22 is always the row's own value (a payload full of NULs is a bad payload, not a
@@ -748,12 +778,6 @@ async def run_job(
             blog.warning("load_lost", outcome="cancelled", reason="lease_lost", load_batch_id=None,
                          duration_ms=took(), attempt=attempt)  # fmt: skip
             return lost
-    if kind == "shadow" and job is not None and verdict == "continue" and not done:
-        # The job's shadow_record partition, in its own short transaction before the first page (DDL
-        # stays out of the page transactions). Idempotent: a resumed run finds it. A lock timeout
-        # here is transient, so it is left to the usual retry of a failed run.
-        async with uow(actor) as store:
-            await store.ensure_shadow_partition(job.job_id)
     # The 'running' batch row is committed here, before any data moves.
     blog = blog.bind(load_batch_id=batch_id)
     blog.info("load_started", lands_in=feed.lands_in, resumed=cp.pages_done > 0, attempt=attempt)
@@ -769,6 +793,23 @@ async def run_job(
     pages_run = 0
     tail_done = not fc or fc_phase == "done"  # the full_compare sweep has nothing left to do
     try:
+        if kind == "shadow" and job is not None and verdict == "continue" and not done:
+            # The job's shadow_record partition, in its own short transaction before the first page
+            # (DDL stays out of the page transactions). Idempotent: a resumed run finds it. Inside
+            # the try so that its failure is a RunResult like any other, never an escape from
+            # run_job. A lock timeout (55P03: a purge's DETACH ... CONCURRENTLY holds the parent
+            # while it waits for old snapshots, which has no time limit) says nothing about this
+            # job: it is a deferral, requeued with a delay and without counting an attempt.
+            try:
+                async with uow(actor) as store:
+                    await store.ensure_shadow_partition(job.job_id)
+            except DBAPIError as exc:
+                if sqlstate_of(exc) == "55P03":
+                    raise RunDeferredError(
+                        "the shadow partition is busy (lock timeout); the run is deferred",
+                        code=ERR_SHADOW_PARTITION_BUSY,
+                    ) from exc
+                raise
         while verdict == "continue" and not (done and tail_done):
             if done:
                 # full_compare: every page is in; candidates, safety check, sweep (see _fc_tail).
@@ -1011,6 +1052,7 @@ async def run_job(
         # stays 'running'; the job is simply re-run (and re-fails the same way) on the next claim.
         error = describe_error(exc)
         retryable = bool(getattr(exc, "retryable", True))
+        deferred = isinstance(exc, RunDeferredError)
         blog.error(
             "load_failed", outcome="failure", retryable=retryable, rows_received=counts.received,
             duration_ms=took(), attempt=attempt, **error_fields(exc, error_code=_error_code(exc)),
@@ -1026,7 +1068,7 @@ async def run_job(
                 await store.fail_job(job.job_id, owner, error)
         return RunResult(
             batch_id, "failed", counts.received, counts.changed, counts.rejected, None, error,
-            retryable=retryable,
+            retryable=retryable, deferred=deferred,
         )  # fmt: skip
     except (
         BaseException

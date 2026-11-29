@@ -242,3 +242,90 @@ async def test_the_job_list_without_a_status_filter_reads_an_ordered_index(
         await conn.execute(text("SET LOCAL enable_seqscan = off"))
         plan = "\n".join(str(r[0]) for r in (await conn.execute(text(sql))).all())
     assert index in plan and "Sort" not in plan, plan
+
+
+@pytest.mark.parametrize(
+    ("filters", "index"),
+    [
+        ({"source_system": "x"}, ("ingest_job_source_idx",)),
+        # either index serves the order (on an empty test table the planner may pick the source one
+        # and filter the entity); what matters is that it is an index scan keyed on the id
+        (
+            {"source_system": "x", "entity": "account"},
+            ("ingest_job_feed_idx", "ingest_job_source_idx"),
+        ),
+    ],
+)
+async def test_the_real_job_list_statement_with_a_source_filter_reads_an_ordered_index(
+    engine: AsyncEngine, filters: dict[str, str], index: tuple[str, ...]
+) -> None:
+    """P6 (round 2): the statement list_jobs really runs, filtered by source system code (alone, and
+    with an entity), is served by an index in the ORDER BY: no sort of the kept-forever table, and
+    on a keyset page (a cursor) too."""
+    from datetime import UTC, datetime
+
+    from cem.repositories.ingest import list_jobs_query
+
+    for after in (None, (datetime(2030, 1, 1, tzinfo=UTC), 10)):
+        sql, params = list_jobs_query(**filters, after=after)
+        async with transaction(engine, "test") as conn:
+            await conn.execute(text("SET LOCAL enable_seqscan = off"))
+            await conn.execute(text("SET LOCAL enable_hashjoin = off"))
+            await conn.execute(text("SET LOCAL enable_mergejoin = off"))
+            plan = "\n".join(
+                str(r[0]) for r in (await conn.execute(text("EXPLAIN " + sql), params)).all()
+            )
+        assert any(i in plan for i in index) and "Sort" not in plan, plan
+        assert "Index Cond: (source_system_id = (InitPlan" in plan, plan
+
+
+_FUNCTION_ARGS = {
+    "landing.purge_parity_pairs": "integer, bigint, text",
+    "landing.purge_full_compare_seen": "integer, bigint, text",
+    "landing.full_compare_sweep": "bigint, smallint, text, bigint, timestamp with time zone, text, integer, numeric, bigint",
+}
+
+
+@pytest.mark.parametrize(
+    "function",
+    [
+        "landing.purge_parity_pairs",
+        "landing.purge_full_compare_seen",
+        "landing.full_compare_sweep",
+    ],
+)
+async def test_the_batched_scratch_functions_force_custom_plans(
+    engine: AsyncEngine, function: str
+) -> None:
+    """N2 (round 2): these functions run once per batch / slice with a key bound
+    ((p_after_key IS NULL OR key > p_after_key)). After five calls plpgsql would switch to a generic
+    plan, where that predicate is no index bound and every batch rescans the run: the functions pin
+    plan_cache_mode = force_custom_plan."""
+    async with transaction(engine, "test") as conn:
+        config = (
+            await conn.execute(
+                text(
+                    "SELECT proconfig FROM pg_proc WHERE oid = CAST(:f || '(' || :args || ')' AS regprocedure)"
+                ),
+                {"f": function, "args": _FUNCTION_ARGS[function]},
+            )
+        ).scalar_one()
+    assert "plan_cache_mode=force_custom_plan" in config, config
+
+
+async def test_the_last_success_index_was_built_concurrently_and_is_valid(
+    engine: AsyncEngine,
+) -> None:
+    """0003 builds load_batch_last_success_idx in the wrapper's autocommit step (CONCURRENTLY, after
+    the migration's transaction committed): it exists and is valid after upgrade."""
+    async with transaction(engine, "test") as conn:
+        valid = (
+            await conn.execute(
+                text(
+                    "SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+                    "WHERE c.relname = 'load_batch_last_success_idx' "
+                    "AND c.relnamespace = 'landing'::regnamespace"
+                )
+            )
+        ).scalar_one_or_none()
+    assert valid is True

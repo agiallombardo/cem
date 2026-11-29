@@ -101,7 +101,11 @@ CREATE FUNCTION landing.full_compare_sweep(p_job_id bigint, p_source_system_id s
                                            p_max_delete_ratio numeric DEFAULT 0.2,  -- = setting default
                                            p_always_allow bigint DEFAULT 0)
 RETURNS TABLE (marked bigint, scanned bigint, last_key text)
-LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
+-- Custom plans only: after five executions plpgsql would switch to a generic plan, where the
+-- (p_after_key IS NULL OR key > p_after_key) predicates are no index bound and every slice would
+-- scan from the start of the feed. (cold review round 2, N2)
+SET plan_cache_mode = force_custom_plan AS $$
 DECLARE
   v_last    text;
   v_scanned bigint;
@@ -191,7 +195,8 @@ CREATE FUNCTION landing.purge_full_compare_seen(p_batch integer DEFAULT 50000,
                                                 p_job_id bigint DEFAULT NULL,
                                                 p_after_key text DEFAULT NULL)
 RETURNS TABLE (deleted bigint, job_id bigint, last_key text)
-LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
+SET plan_cache_mode = force_custom_plan AS $$   -- see full_compare_sweep: keeps the key bounds usable
 DECLARE
   v_job   bigint;
   v_hi    text;
@@ -201,23 +206,31 @@ BEGIN
     RAISE EXCEPTION 'p_batch must be positive';
   END IF;
 
-  -- Driven from the seen table (a loose index scan over its distinct job ids), not from
-  -- full_compare_state, which grows forever: the cost is the number of jobs that still hold keys.
-  WITH RECURSIVE held(job_id) AS (
-    SELECT min(x.job_id) FROM landing.full_compare_seen x
-    WHERE p_job_id IS NULL OR x.job_id = p_job_id
-    UNION ALL
-    SELECT (SELECT min(x.job_id) FROM landing.full_compare_seen x
-            WHERE x.job_id > h.job_id AND p_job_id IS NULL)
-    FROM held h WHERE h.job_id IS NOT NULL
-  )
-  SELECT h.job_id INTO v_job
-  FROM held h
-  JOIN landing.ingest_job j ON j.job_id = h.job_id
-  LEFT JOIN landing.full_compare_state st ON st.job_id = h.job_id
-  WHERE st.phase = 'done' OR j.status IN ('succeeded','failed','cancelled')
-  ORDER BY h.job_id
-  LIMIT 1;
+  IF p_job_id IS NOT NULL THEN
+    -- A named job (every call after the first of a drain): read its state by primary key. The loose
+    -- index scan below would restart at the job's lowest key and walk every dead index entry of the
+    -- batches already deleted (nothing vacuums between them).
+    SELECT j.job_id INTO v_job
+    FROM landing.ingest_job j
+    LEFT JOIN landing.full_compare_state st ON st.job_id = j.job_id
+    WHERE j.job_id = p_job_id AND (st.phase = 'done' OR j.status IN ('succeeded','failed','cancelled'));
+  ELSE
+    -- Driven from the seen table (a loose index scan over its distinct job ids), not from
+    -- full_compare_state, which grows forever: the cost is the number of jobs that still hold keys.
+    WITH RECURSIVE held(job_id) AS (
+      SELECT min(x.job_id) FROM landing.full_compare_seen x
+      UNION ALL
+      SELECT (SELECT min(x.job_id) FROM landing.full_compare_seen x WHERE x.job_id > h.job_id)
+      FROM held h WHERE h.job_id IS NOT NULL
+    )
+    SELECT h.job_id INTO v_job
+    FROM held h
+    JOIN landing.ingest_job j ON j.job_id = h.job_id
+    LEFT JOIN landing.full_compare_state st ON st.job_id = h.job_id
+    WHERE st.phase = 'done' OR j.status IN ('succeeded','failed','cancelled')
+    ORDER BY h.job_id
+    LIMIT 1;
+  END IF;
 
   IF v_job IS NULL THEN
     IF p_job_id IS NOT NULL THEN

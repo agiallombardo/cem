@@ -23,6 +23,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any
 
+import psycopg
 import structlog
 import typer
 from pydantic import ValidationError
@@ -787,5 +788,8 @@ def db_upgrade(revision: str = typer.Argument("head", help="Target revision.")) 
         # revisions, never the connection URL or a value.
         typer.echo(f"error: migration_error: {exc}", err=True)
         raise typer.Exit(EXIT_BAD_INPUT) from exc
-    except (SQLAlchemyError, OSError) as exc:
+    except (SQLAlchemyError, psycopg.Error, OSError) as exc:
+        # psycopg.Error: the migrations run their SQL on the raw driver cursor, so a failing guard
+        # (RaiseException) or a lock_timeout (LockNotAvailable) is not wrapped by SQLAlchemy. Only
+        # the class is printed: the server message can hold DETAIL / CONTEXT.
         raise _db_failure(exc) from exc

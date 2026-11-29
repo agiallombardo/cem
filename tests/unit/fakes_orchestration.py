@@ -34,6 +34,7 @@ class FakeJobDB:
 
     jobs: dict[int, Rec] = field(default_factory=dict)
     claims: list[tuple[str, int]] = field(default_factory=list)  # (owner, n jobs claimed)
+    reclaims: int = 0  # calls of reclaim_expired
     heartbeats: list[tuple[str, list[int], datetime]] = field(default_factory=list)
     refused: list[tuple[str, int]] = field(default_factory=list)  # writes the owner guard blocked
     fail_ops: dict[str, Exception] = field(default_factory=dict)  # op name -> raise once
@@ -82,11 +83,10 @@ class FakeJobStore:
 
     async def reclaim_expired(self) -> list[int]:
         self.db._maybe_raise("reclaim")
+        self.db.reclaims += 1
         return []
 
-    async def claim(
-        self, owner: str, lease_s: float, limit: int, source_system_id: int | None = None
-    ) -> list[JobRow]:
+    async def claim(self, owner: str, lease_s: float, limit: int) -> list[JobRow]:
         db = self.db
         db._maybe_raise("claim")
         now = db.now()
@@ -100,11 +100,6 @@ class FakeJobStore:
         if not due:
             db.claims.append((owner, 0))
             return []
-        if source_system_id is not None:  # a refill: only this system
-            due = [r for r in due if r.row.source_system_id == source_system_id]
-            if not due:
-                db.claims.append((owner, 0))
-                return []
         system = due[0].row.source_system
         out: list[JobRow] = []
         for r in [r for r in due if r.row.source_system == system][:limit]:
@@ -139,6 +134,11 @@ class FakeJobStore:
             r.status, r.lease_owner, r.lease_until = "queued", None, None
             r.not_before, r.last_error = self.db.now() + timedelta(seconds=delay_s), error
             r.attempts += 1
+
+    async def defer(self, job_id: int, owner: str, delay_s: float, error: str | None) -> None:
+        if r := self._owned("defer", job_id, owner):
+            r.status, r.lease_owner, r.lease_until = "queued", None, None  # nothing counted
+            r.not_before, r.last_error = self.db.now() + timedelta(seconds=delay_s), error
 
     async def release(self, job_id: int, owner: str) -> None:
         if r := self._owned("release", job_id, owner):

@@ -23,18 +23,18 @@
 --
 -- Locks (live table): DROP/ADD of the CHECK takes ACCESS EXCLUSIVE on landing.load_batch, held
 -- until this file's transaction commits (one transaction per migration, migrations/env.py): loaders
--- wait for the rest of this file. NOT VALID skips the scan, so that is the view replacement and the
--- index build only. CREATE INDEX (not CONCURRENTLY) takes SHARE on load_batch for its build; the
--- table holds one row per run (thousands, not millions), so the build is short. VALIDATE runs in
--- migrations/versions/0003_stopped_runs.py AFTER this transaction committed, in its own
--- (autocommit) step, under SHARE UPDATE EXCLUSIVE only, which does not block loaders. lock_timeout
+-- wait for the rest of this file. NOT VALID skips the scan, so that is the view replacement only.
+-- The index is NOT built here: migrations/versions/0003_stopped_runs.py builds it CREATE INDEX
+-- CONCURRENTLY IF NOT EXISTS, and VALIDATEs the CHECK, AFTER this transaction committed, in its
+-- own (autocommit) step, under SHARE UPDATE EXCLUSIVE only, which does not block loaders (the
+-- view works without the index; it only makes the last-success lookup an index probe). lock_timeout
 -- bounds the waits. Widening the allowed set cannot fail validation. CREATE OR REPLACE VIEW keeps
 -- the column list, so dependent views and grants are untouched.
 -- No BEGIN/COMMIT: migrations/versions/0003_stopped_runs.py runs this inside Alembic's transaction.
 --
--- Re-runnable: if this transaction committed but the wrapper's VALIDATE step failed, Alembic is
--- still at 0002 and runs this file again; every statement is a no-op or a replacement the second
--- time (DROP CONSTRAINT IF EXISTS, CREATE INDEX IF NOT EXISTS, CREATE OR REPLACE VIEW).
+-- Re-runnable: if this transaction committed but the wrapper's index / VALIDATE step failed, Alembic
+-- is still at 0002 and runs this file again; every statement is a no-op or a replacement the second
+-- time (DROP CONSTRAINT IF EXISTS, CREATE OR REPLACE VIEW).
 
 SET LOCAL lock_timeout = '5s';
 
@@ -43,10 +43,9 @@ ALTER TABLE landing.load_batch DROP CONSTRAINT IF EXISTS load_batch_status_check
 ALTER TABLE landing.load_batch ADD CONSTRAINT load_batch_status_check
   CHECK (status IN ('running','succeeded','failed','stopped')) NOT VALID;
 
--- The feed's last success (v_feed_health below): non-backfill succeeded runs, newest finished first.
-CREATE INDEX IF NOT EXISTS load_batch_last_success_idx
-  ON landing.load_batch (source_system_id, entity, finished_at DESC NULLS LAST)
-  WHERE status = 'succeeded' AND load_kind <> 'backfill';
+-- The feed's last success (v_feed_health below) is served by load_batch_last_success_idx, built
+-- CONCURRENTLY by the Alembic wrapper (see the header): non-backfill succeeded runs, newest
+-- finished first.
 
 COMMENT ON COLUMN landing.load_batch.status IS
   'running | succeeded | failed | stopped (0003: ended by pause or cancel before the end of its data; neither success nor failure)';

@@ -217,7 +217,7 @@ def test_jobs_last_page_has_no_cursor(client: TestClient, fake_engine: FakeEngin
 def test_jobs_filters_are_added_only_when_set(client: TestClient, fake_engine: FakeEngine) -> None:
     client.get(JOBS, params={"status": "paused", "source_system": "sf"}, headers=auth())
     sql, params = fake_engine.conn.calls[1]
-    assert "j.status = :status" in sql and "ss.code = :source_system" in sql
+    assert "j.status = :status" in sql and "s.code = :source_system" in sql
     assert "j.kind" not in sql.split("WHERE")[1] and "IS NULL" not in sql
     assert params["status"] == "paused" and params["source_system"] == "sf"
 
@@ -272,6 +272,8 @@ def test_unknown_request_fields_are_422_not_silently_dropped(
         headers=auth(actor="jane"),
     )
     assert r.status_code == 422 and "body.untill" in r.json()["error"]["fields"]
+    # the message names the rule next to the path (never the submitted value)
+    assert "body.untill (extra_forbidden)" in r.json()["error"]["message"]
     assert "2999" not in r.text and fake_engine.conn.calls == []
     base = {"kind": "manual", "source_system": "example_http", "entity": "items"}
     for extra in ({"start_watermak": "x"}, {"priorty": 5}):

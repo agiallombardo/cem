@@ -535,6 +535,23 @@ async def test_failure_text_never_quotes_keys_or_values(
     assert row["error"] == "ParityFailure: the key map function raised ValueError"
 
 
+@pytest.mark.parametrize("bad", ["a\x00b", "x" * 513, "   ", "lone\ud800surrogate"])
+async def test_a_key_map_returning_an_invalid_right_key_is_a_fixed_parity_failure(
+    world: World, monkeypatch: pytest.MonkeyPatch, bad: str
+) -> None:
+    """The mapped right key gets prepare_row's rules (NUL, UTF-8, length, not blank): a clean
+    ParityFailure with fixed text, never a database error that could quote the value."""
+    monkeypatch.setitem(parity._KEY_MAPS, "t_badkey", lambda key: bad)
+    legacy = await world.feed("tix_legacy")
+    new = await world.feed("tix_new")
+    await world.current(legacy, cur({"TOPSECRET-1": h("1")}))
+    job = await world.parity_job(legacy, new, key_map="t_badkey")
+    await run_parity(job, world.uow)
+    row = await world.run_row(job)
+    assert row["error"] == "ParityFailure: the key map function returned an invalid key"
+    assert "TOPSECRET" not in str(row["error"])
+
+
 async def test_named_resume_after_crash_between_batches(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:

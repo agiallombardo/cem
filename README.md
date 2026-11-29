@@ -42,7 +42,8 @@ So:
   `TimeZone = UTC`, `DateStyle = ISO, MDY` (exactly: the hub schema's guard requires it from revision 8) and `cem.actor` with `set_config(..., true)` (local to the
   transaction). `cem.actor` is the audit actor read by the audit and cost triggers; an empty actor is an error.
 - A write from a session that is not UTC is refused by the database. Do not bypass the helper.
-- No advisory locks. The pooler does not keep them. Job ownership uses a lease plus `FOR UPDATE SKIP LOCKED`.
+- No advisory locks. The pooler does not keep them. Job ownership uses a lease plus `FOR UPDATE SKIP LOCKED`;
+  `landing.shadow_partition_ensure()` serializes concurrent callers on the job row (`FOR NO KEY UPDATE`).
 - Connections use `prepare_threshold=None` (no server-side prepared statements), which the pooler
   needs. `cem.db.engine.create_engine` sets it; use it rather than building an engine yourself.
 - Timestamps are `timestamptz` in UTC. Loaders must return timezone-aware datetimes; naive ones are rejected.
@@ -172,9 +173,13 @@ On SIGTERM a worker lets running jobs finish their current page for `CEM_INGEST_
 the open page rolls back, the batch is closed and the job is released at once (back to `queued`, no attempt
 counted) to resume from its checkpoint. If the release itself fails, the lease expires and the job is reclaimed. `CEM_INGEST_HEARTBEAT_S` must be at most `CEM_INGEST_LEASE_S / 3`. Loaders that declare the same `bundle_key` share one
 HTTP client (auth, connection pool); a loader without one gets its own. `cem ingest worker --concurrency N` runs N bundles at once.
-When a job of a bundle ends, its place is refilled at once with more due jobs of the same source system (never
-more than `CEM_INGEST_BUNDLE_MAX` at a time, so the connection sizing below still holds): one long job (a
-multi-day backfill, a full_compare sweep) does not leave the other places idle until the whole bundle ends. A
+When a job of a bundle ends, its place is refilled at once through the same global, priority-ordered claim a new
+bundle uses (any source system, after reclaiming expired leases; never more than `CEM_INGEST_BUNDLE_MAX` running at a
+time, so the connection sizing below still holds): one long job (a multi-day backfill, a full_compare sweep) neither
+leaves the other places idle nor keeps more urgent jobs of other systems waiting, and a crashed worker's jobs are
+reclaimed even while every slot is in a long bundle. A shadow run whose partition lock times out behind a running
+purge (`DETACH ... CONCURRENTLY` waits for old snapshots, without a time limit) is deferred: requeued with a
+backoff delay and **no attempt counted**, so a long purge only delays shadow jobs. A
 shutdown or cancel closes a load batch `stopped`, not `failed`, so it does not count as a failed run; a run
 that fails and is requeued (or ends failed) also closes any batch of the job still `running`.
 
@@ -299,7 +304,8 @@ try again (`job_busy`: a worker holds the job's row; `pause`, `resume` and `canc
   parity run can use the job), one autocommit `ALTER TABLE landing.shadow_record DETACH PARTITION ...
   CONCURRENTLY` (it waits for older snapshots, and blocks no row read or write), and
   `landing.shadow_purge_finish()` (drops the table, stamps the job). Each step resumes from the catalog
-  state, so an interrupted purge is finished by the next run. The purge needs the database role that
+  state, so an interrupted purge is finished by the next run. Both the shadow runs
+  (`landing.shadow_partition_ensure()` creates the partition) and the purge need the database role that
   owns the `landing` schema, which is the role the application connects as.
   A purged shadow job can no longer be a parity side; a parity result is unaffected because `parity_diff` keeps its own keys and hashes.
 - **full_compare seen keys** are removed once their run is finished, by the same daily maintenance
@@ -405,7 +411,7 @@ Deploy a migration before the worker and scheduler code that uses it. See "Deplo
 
 - **Back up first.** Take a backup or note a point-in-time-restore (PITR) point right before `cem db upgrade`.
 - **Forward-fix only.** Downgrades are not supported (every revision's `downgrade` raises, except 0005's,
-  which is kept for development use). To go back, restore the backup / PITR point, or ship a new migration
+  which only works on a database whose head is 0005: from head, 0006's `downgrade` raises first). To go back, restore the backup / PITR point, or ship a new migration
   that fixes forward.
 - **One transaction per migration.** Each revision commits on its own (`migrations/env.py`), so its locks are
   released when it commits; a failure rolls back that revision only, and the ones before it stay applied.
