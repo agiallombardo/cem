@@ -2154,6 +2154,29 @@ CREATE TRIGGER rebuild_queue_force_xid BEFORE INSERT ON summary.rebuild_queue
   FOR EACH ROW WHEN (NEW.queued_xid IS DISTINCT FROM pg_current_xact_id() OR NEW.processed_at IS NOT NULL)
   EXECUTE FUNCTION summary.rebuild_queue_force_xid();
 
+-- A queue row is immutable once written, except that the job marks it processed (processed_at NULL -> not NULL, which
+-- is all summary.claim_rebuild() does). Without this a writer could insert a row and then UPDATE its queued_xid to
+-- the id of a transaction yet to come (directly or through INSERT ... ON CONFLICT (rebuild_id) DO UPDATE), and that
+-- transaction would believe it had already queued and skip its own rows. WHEN: the function runs only for an update
+-- that changes a column other than processed_at, or that changes a processed time already set (un-processing a row, or
+-- re-dating it), so the claim itself pays no function call per row.
+CREATE FUNCTION summary.rebuild_queue_refuse_update() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
+BEGIN
+  RAISE EXCEPTION 'summary.rebuild_queue rows cannot be changed (only marked processed): rebuild_id %', OLD.rebuild_id
+    USING ERRCODE = 'integrity_constraint_violation';
+END $$;
+CREATE TRIGGER rebuild_queue_refuse_update BEFORE UPDATE ON summary.rebuild_queue
+  FOR EACH ROW WHEN ((NEW.rebuild_id, NEW.scope, NEW.source_identity_id, NEW.customer_id, NEW.from_day, NEW.reason,
+                      NEW.requested_at, NEW.queued_xid)
+                     IS DISTINCT FROM
+                     (OLD.rebuild_id, OLD.scope, OLD.source_identity_id, OLD.customer_id, OLD.from_day, OLD.reason,
+                      OLD.requested_at, OLD.queued_xid)
+                     OR (OLD.processed_at IS NOT NULL AND NEW.processed_at IS DISTINCT FROM OLD.processed_at))
+  EXECUTE FUNCTION summary.rebuild_queue_refuse_update();
+
 -- Deletes rows the job processed more than p_keep ago. Schedule it daily; returns the number of rows deleted.
 -- Unprocessed rows are never deleted.
 CREATE FUNCTION summary.purge_rebuild_queue(p_keep interval DEFAULT interval '30 days') RETURNS bigint
@@ -2193,22 +2216,58 @@ AS $$
   SELECT t.source_identity_id FROM core.ticket t WHERE t.chain_root_ticket_id = p_chain_root AND t.chain_depth > 0
 $$;
 
+-- Whether a value of this type can be compared with "=" (so IS DISTINCT FROM and EXCEPT work on it). json, xml and point
+-- have no equality operator. The answer errs toward false, which is safe: a column judged not comparable is compared as
+-- text, and two equal values never differ as text, so the worst case is a spurious change (an extra queue row), never
+-- a missed one or an error. The two callers below test the common case (the type has a "=" of its own) in one set
+-- lookup and call this function only for the rest, which keeps the per-statement catalog cost low. A domain is judged by its base type, an array by its element type; enums, ranges and
+-- multiranges always compare; any other type needs a "=" operator of its own.
+CREATE FUNCTION core.type_has_equality(p_type oid) RETURNS boolean
+LANGUAGE sql STABLE
+SET search_path = pg_catalog, pg_temp
+AS $$
+  SELECT CASE
+           WHEN t.typtype = 'd' THEN core.type_has_equality(t.typbasetype)
+           WHEN t.typcategory = 'A' AND t.typelem <> 0 THEN core.type_has_equality(t.typelem)
+           WHEN t.typtype IN ('e', 'r', 'm') THEN true
+           ELSE EXISTS (SELECT 1 FROM pg_operator o
+                        WHERE o.oprname = '=' AND o.oprleft = t.oid AND o.oprright = t.oid)
+         END
+  FROM pg_type t WHERE t.oid = p_type
+$$;
+
 -- The comparison the update triggers on tickets and alerts use, written from the CATALOG each time they fire, so a
 -- column added later is compared with no change to a trigger. Returns a boolean SQL expression over the aliases n (new
 -- row) and o (old row) for every column of p_table except the ones in p_skip: with p_same false, "some column
 -- differs"; with p_same true, "every column is the same". Comparing the columns directly costs a fraction of
--- converting both rows to jsonb (measured: 100,000 changed rows, 3.5 s against 0.2 s). A column of a type with no
--- equality operator cannot be compared, but nor can core.set_updated_at() (NEW IS DISTINCT FROM OLD) run on such a
--- table, so none exists.
+-- converting both rows to jsonb (measured: 100,000 changed rows, 3.5 s against 0.2 s). A column whose type has no
+-- equality operator (json, xml, point, ...; see core.type_has_equality) is compared as text, so an update never errors
+-- on one. (core.set_updated_at(), which compares whole rows, would still fail on such a table: such a column is not
+-- part of this design.)
 CREATE FUNCTION core.row_compare_sql(p_table regclass, p_skip text[], p_same boolean) RETURNS text
 LANGUAGE sql STABLE
 SET search_path = pg_catalog, pg_temp
 AS $$
   SELECT COALESCE(
-    string_agg(format('n.%1$I %2$s o.%1$I', a.attname,
-                      CASE WHEN p_same THEN 'IS NOT DISTINCT FROM' ELSE 'IS DISTINCT FROM' END),
+    string_agg(format('n.%1$I%3$s %2$s o.%1$I%3$s', a.attname,
+                      CASE WHEN p_same THEN 'IS NOT DISTINCT FROM' ELSE 'IS DISTINCT FROM' END,
+                      CASE WHEN a.atttypid IN (SELECT o.oprleft FROM pg_operator o WHERE o.oprname = '=' AND o.oprleft = o.oprright)
+                           OR core.type_has_equality(a.atttypid) THEN '' ELSE '::text' END),
                CASE WHEN p_same THEN ' AND ' ELSE ' OR ' END ORDER BY a.attnum),
     CASE WHEN p_same THEN 'true' ELSE 'false' END)
+  FROM pg_attribute a
+  WHERE a.attrelid = p_table AND a.attnum > 0 AND NOT a.attisdropped AND a.attname <> ALL (p_skip)
+$$;
+
+-- The same column list as a select list (a column with no equality operator as text), for EXCEPT: the rows of one
+-- transition table with no identical row in the other.
+CREATE FUNCTION core.row_cols_sql(p_table regclass, p_skip text[]) RETURNS text
+LANGUAGE sql STABLE
+SET search_path = pg_catalog, pg_temp
+AS $$
+  SELECT string_agg(format('%I%s', a.attname, CASE WHEN a.atttypid IN (SELECT o.oprleft FROM pg_operator o WHERE o.oprname = '=' AND o.oprleft = o.oprright)
+                           OR core.type_has_equality(a.atttypid) THEN '' ELSE '::text' END),
+                    ', ' ORDER BY a.attnum)
   FROM pg_attribute a
   WHERE a.attrelid = p_table AND a.attnum > 0 AND NOT a.attisdropped AND a.attname <> ALL (p_skip)
 $$;
@@ -2404,6 +2463,11 @@ DECLARE
   v_today date := core.utc_today();
   v_ids bigint[]; v_days date[]; v_changed text; v_rest text;
 BEGIN
+  -- a statement that touched no row (its transition tables are empty) has nothing to queue
+  IF TG_OP = 'DELETE' THEN
+    IF NOT EXISTS (SELECT 1 FROM old_rows) THEN RETURN NULL; END IF;
+  ELSIF NOT EXISTS (SELECT 1 FROM new_rows) THEN RETURN NULL;     -- an update has old rows exactly when it has new ones
+  END IF;
   IF TG_OP = 'INSERT' THEN
     WITH r AS (
       SELECT n.source_identity_id AS i, n.chain_root_ticket_id AS root, n.chain_depth > 0 AS chained,
@@ -2419,9 +2483,14 @@ BEGIN
     SELECT array_agg(x.i), array_agg(x.d) INTO v_ids, v_days
     FROM (SELECT c.i, min(c.d) AS d FROM c GROUP BY c.i) x;
   ELSIF TG_OP = 'DELETE' THEN
+    -- The chain start is read from the rows that remain (core.ticket_chain_start) AND from the deleted rows of the same
+    -- chain themselves: when a whole chain goes in one statement nothing remains to read, and each deleted hop's
+    -- identity still has to be queued from the start of the chain, because the day its rows were counted on was the
+    -- chain's start, not its own opened day.
     WITH r AS (
       SELECT o.source_identity_id AS i, o.chain_root_ticket_id AS root, o.chain_depth > 0 AS chained,
              (LEAST(o.opened_at, o.resolved_at, o.closed_at,
+                    min(o.opened_at) OVER (PARTITION BY o.chain_root_ticket_id),
                     CASE WHEN o.chain_depth > 0 THEN core.ticket_chain_start(o.chain_root_ticket_id) END)
               AT TIME ZONE 'UTC')::date AS d
       FROM old_rows o
@@ -2475,6 +2544,33 @@ BEGIN
   END IF;
   RETURN NULL;
 END $$;
+-- The key of a ticket and of an alert never changes. An UPDATE that does change it (SET ticket_id = DEFAULT draws a new
+-- identity value) would make the old and the new key two rows to the rebuild triggers, which join old and new rows on
+-- the key, so it would queue nothing. A row trigger on the parent: for core.alert it is cloned to every partition,
+-- existing and created later (a row trigger, unlike the statement triggers below, is inherited), so a write addressed
+-- to a partition and a partition-moving update are covered with nothing to attach in core.ensure_year_partitions.
+CREATE FUNCTION core.refuse_ticket_id_change() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
+BEGIN
+  RAISE EXCEPTION 'core.ticket.ticket_id cannot be changed (ticket % -> %)', OLD.ticket_id, NEW.ticket_id
+    USING ERRCODE = 'integrity_constraint_violation';
+END $$;
+CREATE FUNCTION core.refuse_alert_id_change() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
+BEGIN
+  RAISE EXCEPTION 'core.alert.alert_id cannot be changed (alert % -> %)', OLD.alert_id, NEW.alert_id
+    USING ERRCODE = 'integrity_constraint_violation';
+END $$;
+CREATE TRIGGER ticket_id_immutable BEFORE UPDATE ON core.ticket
+  FOR EACH ROW WHEN (NEW.ticket_id IS DISTINCT FROM OLD.ticket_id)
+  EXECUTE FUNCTION core.refuse_ticket_id_change();
+CREATE TRIGGER alert_id_immutable BEFORE UPDATE ON core.alert
+  FOR EACH ROW WHEN (NEW.alert_id IS DISTINCT FROM OLD.alert_id)
+  EXECUTE FUNCTION core.refuse_alert_id_change();
 CREATE TRIGGER ticket_rebuild_ins AFTER INSERT ON core.ticket
   REFERENCING NEW TABLE AS new_rows
   FOR EACH STATEMENT EXECUTE FUNCTION core.queue_ticket_rebuild();
@@ -2494,15 +2590,23 @@ LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
-  v_t bigint[]; v_ids bigint[]; v_days date[];
+  v_t bigint[]; v_ids bigint[]; v_days date[]; v_cols text;
 BEGIN
   IF TG_OP = 'INSERT' THEN
     SELECT array_agg(DISTINCT n.ticket_id) INTO v_t FROM new_rows n;
   ELSIF TG_OP = 'DELETE' THEN
     SELECT array_agg(DISTINCT o.ticket_id) INTO v_t FROM old_rows o;
   ELSE
-    EXECUTE format('SELECT array_agg(DISTINCT n.ticket_id) FROM new_rows n JOIN old_rows o ON o.ticket_id = n.ticket_id AND o.sla_policy_id = n.sla_policy_id WHERE %s',
-                   core.row_compare_sql('core.ticket_sla_result'::regclass, ARRAY['evaluated_at'], false))
+    -- Every ticket named by an old row with no identical new row, and by a new row with no identical old row (a match
+    -- is on the whole row but evaluated_at, never on ticket_id and sla_policy_id alone): an update that moves a result
+    -- to another ticket or another policy queues both tickets, and a re-evaluation that changes nothing queues none.
+    IF NOT EXISTS (SELECT 1 FROM new_rows) THEN RETURN NULL; END IF;
+    v_cols := core.row_cols_sql('core.ticket_sla_result'::regclass, ARRAY['evaluated_at']);
+    EXECUTE format($q$
+      SELECT array_agg(DISTINCT x.ticket_id) FROM (
+        SELECT d.ticket_id FROM (SELECT %1$s FROM old_rows EXCEPT SELECT %1$s FROM new_rows) d
+        UNION ALL
+        SELECT d.ticket_id FROM (SELECT %1$s FROM new_rows EXCEPT SELECT %1$s FROM old_rows) d) x$q$, v_cols)
     INTO v_t;
   END IF;
   IF v_t IS NULL THEN RETURN NULL; END IF;
@@ -2604,6 +2708,10 @@ DECLARE
                            'alert_type', 'source_severity', 'source_status', 'norm_status'];
   v_ids bigint[]; v_days date[]; v_changed text;
 BEGIN
+  IF TG_OP = 'DELETE' THEN
+    IF NOT EXISTS (SELECT 1 FROM old_rows) THEN RETURN NULL; END IF;
+  ELSIF NOT EXISTS (SELECT 1 FROM new_rows) THEN RETURN NULL;     -- an update has old rows exactly when it has new ones
+  END IF;
   IF TG_OP = 'INSERT' THEN
     SELECT array_agg(x.i), array_agg(x.d) INTO v_ids, v_days
     FROM (SELECT n.source_identity_id AS i, min((n.received_at AT TIME ZONE 'UTC')::date) AS d
@@ -4091,6 +4199,9 @@ GROUP BY x.scope, x.source_identity_id, x.customer_id;
 -- and the number of rows behind it. Only rows already committed are seen, so a writer's row that commits later
 -- is claimed by the next call, and a writer never has to look at the queue. The job rebuilds from what this
 -- returns, in the same transaction.
+-- Supersession: a ticket_all_day (alert_all_day) row rebuilds every identity from its from_day, so it covers every
+-- ticket_day and ticket_noid_day (alert_day, alert_noid_day) row of the same entity whose from_day is on or after its
+-- own; the job may drop those rows from what it rebuilds. A row for an earlier from_day is not covered.
 CREATE FUNCTION summary.claim_rebuild()
 RETURNS TABLE (scope text, source_identity_id bigint, customer_id bigint, from_day date, queued_rows bigint)
 LANGUAGE sql
