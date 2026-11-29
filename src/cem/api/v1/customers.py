@@ -1,0 +1,37 @@
+from __future__ import annotations
+
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Query
+
+from cem.api.auth import read_caller
+from cem.api.deps import ReadConn
+from cem.repositories import customers as repo
+from cem.schemas.common import AUTHED, errors
+from cem.schemas.customers import CustomerLookupRow
+
+router = APIRouter(dependencies=[Depends(read_caller)])
+
+
+@router.get(
+    "/lookup",
+    summary="Find a customer by any ID from any source system",
+    responses=errors(*AUTHED, 422),
+)
+async def lookup(
+    conn: ReadConn,
+    key: Annotated[
+        str,
+        Query(
+            min_length=1,
+            max_length=200,
+            pattern=r"\S",  # at least one non-whitespace character
+            description="Any source key",
+        ),
+    ],
+) -> list[CustomerLookupRow]:
+    """Every identity of the customer the key belongs to (``core.lookup_by_any_id``).
+
+    No match is an empty list, not a 404: a lookup is a search.
+    """
+    return await repo.lookup_by_any_id(conn, key.strip())

@@ -1,0 +1,251 @@
+"""Application settings (env prefix ``CEM_``, ``.env`` supported)."""
+
+from __future__ import annotations
+
+import re
+import sys
+from dataclasses import dataclass, field
+from functools import lru_cache
+from typing import Annotated, Literal
+
+from pydantic import (
+    BaseModel,
+    Field,
+    PrivateAttr,
+    SecretStr,
+    StringConstraints,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings.exceptions import SettingsError
+
+_KEY_NAME = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+MIN_SECRET_LENGTH = 16
+Scope = Literal["read", "operate"]
+SCOPES: tuple[Scope, ...] = ("read", "operate")
+#: Placeholder secrets (``.env.example``) that must never run outside ``dev``.
+_PLACEHOLDER_MARKERS = ("change-me", "changeme")
+
+
+@dataclass(frozen=True, slots=True)
+class ApiKey:
+    """One calling app: its bearer secret and what it may do (``operate`` implies ``read``)."""
+
+    name: str
+    secret: str = field(repr=False)  # never in repr / logs
+    scope: Scope
+    legacy: bool = False  # configured as ``name:secret`` (no scope), so read-only
+
+
+def parse_api_key_entries(raw: str) -> dict[str, ApiKey]:
+    """Parse ``name:scope:secret,name2:scope:secret2`` into ``{name: ApiKey}``.
+
+    ``scope`` is ``read`` or ``operate`` (write routes need ``operate``). The deprecated form
+    ``name:secret`` is still accepted and means read-only. The name identifies the calling app (the
+    ``app`` half of the audit actor); the secret is the bearer token. Raises ``ValueError`` (never
+    quoting the input) on anything malformed so a bad deploy fails at startup.
+    """
+    keys: dict[str, ApiKey] = {}
+    for item in raw.split(","):
+        entry = item.strip()
+        if not entry:
+            continue
+        name, sep, rest = entry.partition(":")
+        name, rest = name.strip(), rest.strip()
+        if not sep or not name or not rest:
+            raise ValueError("CEM_API_KEYS entries must look like 'app-name:scope:secret'")
+        if not _KEY_NAME.fullmatch(name):
+            raise ValueError(
+                "CEM_API_KEYS app names may use letters, digits, '.', '_' and '-' only"
+            )
+        maybe_scope, sep2, tail = rest.partition(":")
+        scope: Scope
+        if sep2 and maybe_scope.strip() in SCOPES:
+            scope = "read" if maybe_scope.strip() == "read" else "operate"
+            secret, legacy = tail.strip(), False
+        else:
+            scope, secret, legacy = "read", rest, True
+        if not secret:
+            raise ValueError("CEM_API_KEYS entries must look like 'app-name:scope:secret'")
+        if len(secret) < MIN_SECRET_LENGTH:
+            raise ValueError(
+                f"CEM_API_KEYS secret for '{name}' is shorter than {MIN_SECRET_LENGTH}"
+            )
+        if name in keys:
+            raise ValueError(f"CEM_API_KEYS names app '{name}' twice")
+        keys[name] = ApiKey(name, secret, scope, legacy)
+    return keys
+
+
+def parse_api_keys(raw: str) -> dict[str, str]:
+    """``{name: secret}`` view of :func:`parse_api_key_entries` (scopes dropped)."""
+    return {name: k.secret for name, k in parse_api_key_entries(raw).items()}
+
+
+def is_placeholder_secret(secret: str) -> bool:
+    lowered = secret.lower()
+    return any(marker in lowered for marker in _PLACEHOLDER_MARKERS)
+
+
+class SourceLimit(BaseModel):
+    """Per-source-system override of the HTTP gate. A missing field falls back to the global default."""
+
+    max_concurrency: int | None = Field(None, ge=1)
+    rate_per_s: float | None = Field(None, ge=0)  # 0 = unlimited
+
+
+class Settings(BaseSettings):
+    # hide_input_in_errors: a validation error must never print the offending value (it may be a secret).
+    model_config = SettingsConfigDict(
+        env_prefix="CEM_", env_file=".env", extra="ignore", hide_input_in_errors=True
+    )
+
+    # Required, no default: a deployment must say what it is (it gates /docs, placeholder keys and
+    # the ``environment`` field of every log event). ``.env.example`` sets ``dev``.
+    environment: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+    log_json: bool = True
+
+    # Async psycopg URL. Behind the Azure transaction-mode pooler (see cem.db.engine).
+    database_url: SecretStr = SecretStr("postgresql+psycopg://cem:cem@localhost:5432/cem")
+    # A worker needs db_pool_size + db_max_overflow >= concurrency * (ingest_bundle_max + 1) + 1.
+    db_pool_size: int = Field(10, ge=1)
+    db_max_overflow: int = Field(10, ge=0)
+    db_pool_recycle_s: int = Field(1800, ge=0)
+
+    # Comma-separated "app-name:scope:secret" (scope read | operate; the old "app-name:secret" is
+    # read-only and deprecated). Empty means every authenticated call is refused.
+    api_keys: SecretStr = SecretStr("")
+
+    ingest_batch_size: int = Field(500, ge=1, le=10_000)
+
+    # Job queue / workers (cem.ingestion.worker, cem.ingestion.scheduler).
+    ingest_lease_s: int = Field(120, ge=5)  # a running job's lease; heartbeat renews it
+    ingest_heartbeat_s: float = Field(30.0, gt=0)
+    ingest_poll_s: float = Field(5.0, gt=0)  # idle worker sleep
+    ingest_scheduler_tick_s: float = Field(30.0, gt=0)
+    ingest_bundle_max: int = Field(5, ge=1)  # jobs of one source system a worker claims together
+    ingest_max_attempts: int = Field(5, ge=1)
+    # Caps on what a caller (API or CLI) may ask for when starting a job.
+    ingest_backfill_max_days: int = Field(
+        800, ge=1
+    )  # longest backfill window; spec backfill is 18 months
+    ingest_api_max_priority: int = Field(100, ge=1)  # callers cannot outrank scheduled deltas (100)
+    ingest_max_pages_per_run: int = Field(
+        100_000, ge=1
+    )  # a run that pages past this fails (source loop guard)
+    # full_compare: the sweep refuses to mark more than this share of a feed's live records deleted in
+    # one run (a broken or empty source listing must never wipe a feed). Raise it for a planned purge.
+    ingest_full_compare_max_delete_ratio: float = Field(0.2, gt=0, le=1)
+    ingest_full_compare_sweep_batch: int = Field(10_000, ge=1)  # current keys scanned per sweep txn
+    # full_compare: a pass that would mark at most this many keys deleted is allowed whatever the share
+    ingest_full_compare_always_allow: int = Field(0, ge=0)
+    ingest_retry_base_s: float = Field(30.0, gt=0)
+    ingest_retry_max_s: float = Field(3600.0, gt=0)
+    ingest_source_max_concurrency: int = Field(
+        2, ge=1
+    )  # in-flight requests per source system, per process
+    ingest_source_rate_per_s: float = Field(
+        5.0, ge=0
+    )  # token bucket per source system; 0 = unlimited
+    # Per source-system override of the two limits above, keyed by source system code. Env form:
+    # CEM_INGEST_SOURCE_LIMITS='{"salesforce": {"max_concurrency": 4, "rate_per_s": 10}}'.
+    # Like the defaults these are enforced PER PROCESS (see cem.ingestion.session): N worker
+    # processes against one source may send N times this rate. Size them as limit / processes.
+    ingest_source_limits: dict[str, SourceLimit] = Field(default_factory=dict)
+    ingest_http_timeout_s: float = Field(30.0, gt=0)
+    # On SIGTERM a worker lets running jobs finish their current page for this long, then cancels
+    # them (the open page rolls back; the lease expires and the job is reclaimed from its checkpoint).
+    ingest_shutdown_grace_s: float = Field(30.0, ge=0)
+
+    # Shadow hashes are purged this many days after the shadow job finishes (owner ruling: 30; the
+    # database refuses less). Job history itself is kept forever.
+    shadow_retention_days: int = Field(30, ge=30)
+    shadow_purge_batch: int = Field(50_000, ge=1)
+
+    # Template loader only (cem.ingestion.sources.example_http).
+    example_http_url: str | None = None
+    example_http_token: SecretStr | None = None  # sent as a Bearer header; never put it in the URL
+
+    _api_keys: dict[str, ApiKey] = PrivateAttr(default_factory=dict)
+
+    @field_validator("log_level", mode="before")
+    @classmethod
+    def _upper_level(cls, value: object) -> object:
+        return value.strip().upper() if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def _check_heartbeat(self) -> Settings:
+        # A heartbeat that is not well inside the lease loses jobs to a single missed beat.
+        if self.ingest_heartbeat_s * 3 > self.ingest_lease_s:
+            raise ValueError("CEM_INGEST_HEARTBEAT_S must be at most CEM_INGEST_LEASE_S / 3")
+        return self
+
+    def source_limits(self, source_system: str) -> tuple[int, float]:
+        """(max in-flight requests, requests per second; 0 = unlimited) for one source system."""
+        o = self.ingest_source_limits.get(source_system)
+        conc = o.max_concurrency if o else None
+        rate = o.rate_per_s if o else None
+        return (
+            self.ingest_source_max_concurrency if conc is None else conc,
+            self.ingest_source_rate_per_s if rate is None else rate,
+        )
+
+    @model_validator(mode="after")
+    def _parse_keys(self) -> Settings:
+        keys = parse_api_key_entries(self.api_keys.get_secret_value())
+        if self.environment != "dev":
+            placeholders = sorted(k.name for k in keys.values() if is_placeholder_secret(k.secret))
+            if placeholders:
+                raise ValueError(
+                    "CEM_API_KEYS uses a placeholder secret (contains 'change-me') for "
+                    f"{', '.join(placeholders)}; generate real secrets outside CEM_ENVIRONMENT=dev"
+                )
+        self._api_keys = keys
+        return self
+
+    @property
+    def api_key_map(self) -> dict[str, str]:
+        """Calling-app name to bearer secret."""
+        return {name: k.secret for name, k in self._api_keys.items()}
+
+    @property
+    def api_key_entries(self) -> dict[str, ApiKey]:
+        """Calling-app name to its key (secret and scope)."""
+        return self._api_keys
+
+    @property
+    def is_dev(self) -> bool:
+        return self.environment == "dev"
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
+
+
+def describe_config_error(exc: ValidationError | SettingsError) -> list[str]:
+    """One line per problem, naming the setting and the rule, never the value supplied."""
+    if isinstance(exc, SettingsError):
+        return [f"{exc}"]
+    lines = []
+    for err in exc.errors(include_input=False, include_url=False, include_context=False):
+        loc = ".".join(str(p) for p in err["loc"])
+        name = f"CEM_{loc.split('.')[0].upper()}" if loc else "settings"
+        msg = err["msg"].removeprefix("Value error, ")
+        lines.append(f"{name}: {msg}")
+    return lines
+
+
+def get_settings_or_exit() -> Settings:
+    """``get_settings()`` for process entry points: a bad configuration prints the setting names
+    and rules (never the values) to stderr and exits 2."""
+    try:
+        return get_settings()
+    except (ValidationError, SettingsError) as exc:
+        print("error: invalid configuration", file=sys.stderr)
+        for line in describe_config_error(exc):
+            print(f"  {line}", file=sys.stderr)
+        raise SystemExit(2) from None

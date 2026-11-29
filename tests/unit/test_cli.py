@@ -1,0 +1,616 @@
+"""CLI behaviour with no database: exit codes, --json, choices, confirmations, alembic path."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator
+from typing import Any, get_args
+
+import pytest
+import typer
+from sqlalchemy.exc import OperationalError
+from structlog.testing import capture_logs
+from typer.testing import CliRunner
+
+from cem import cli
+from cem.config import get_settings
+from cem.schemas import types as t
+from tests.conftest import FakeConn, FakeEngine
+
+runner = CliRunner()
+
+
+class _Engine(FakeEngine):
+    async def dispose(self) -> None:
+        return None
+
+
+@pytest.fixture(autouse=True)
+def _env(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setenv("CEM_ENVIRONMENT", "dev")
+    monkeypatch.setenv("CEM_LOG_LEVEL", "CRITICAL")
+    monkeypatch.delenv("CEM_API_KEYS", raising=False)
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
+def _use_engine(monkeypatch: pytest.MonkeyPatch, engine: _Engine) -> None:
+    monkeypatch.setattr("cem.db.engine.create_engine", lambda _settings: engine)
+
+
+T0 = "2026-11-20T12:00:00+00:00"
+JOB = {
+    "job_id": 3, "kind": "manual", "source_system": "sf", "entity": "account",
+    "status": "queued", "control_request": None, "priority": 100, "requested_by": "cli/x",
+    "start_watermark": None, "window_from": None, "window_to": None, "not_before": T0,
+    "attempts": 0, "max_attempts": 5, "last_error": None, "created_at": T0, "started_at": None,
+    "finished_at": None, "shadow_purged_at": None, "pages_done": None, "rows_done": None,
+    "progress_watermark": None, "parity_id": 9,
+}  # fmt: skip
+
+
+def test_choice_enums_match_the_schema_literals() -> None:
+    assert [m.value for m in cli.JobKindFilter] == list(get_args(t.JobKind))
+    assert [m.value for m in cli.JobStatusFilter] == list(get_args(t.JobStatus))
+    assert [m.value for m in cli.CompareModeOpt] == list(get_args(t.CompareMode))
+    assert [m.value for m in cli.DiffKindOpt] == list(get_args(t.DiffKind))
+    assert [m.value for m in cli.StartKind] == [
+        k for k in get_args(t.RequestableJobKind) if k != "parity"
+    ]
+
+
+def test_database_unavailable_is_one_line_exit_3(monkeypatch: pytest.MonkeyPatch) -> None:
+    boom = OperationalError("SELECT secret", {"p": "SECRET-PARAM"}, Exception("refused"))
+    _use_engine(monkeypatch, _Engine(error=boom))
+    r = runner.invoke(cli.app, ["ingest", "status"])
+    assert r.exit_code == 3
+    assert r.stderr.strip() == "error: database_unavailable: OperationalError"
+    assert "SECRET" not in r.output
+
+
+def test_oserror_is_also_exit_3(monkeypatch: pytest.MonkeyPatch) -> None:
+    _use_engine(monkeypatch, _Engine(error=OSError("refused to 10.0.0.1")))
+    r = runner.invoke(cli.app, ["ingest", "jobs"])
+    assert r.exit_code == 3 and "10.0.0.1" not in r.output
+    assert "database_unavailable: OSError" in r.stderr
+
+
+def test_bad_configuration_is_exit_2_without_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CEM_INGEST_LEASE_S", "banana-value")
+    r = runner.invoke(cli.app, ["ingest", "status"])
+    assert r.exit_code == 2
+    assert "CEM_INGEST_LEASE_S" in r.stderr and "banana-value" not in r.output
+
+
+def test_unknown_choice_is_exit_2() -> None:
+    assert runner.invoke(cli.app, ["ingest", "jobs", "--status", "bogus"]).exit_code == 2
+    assert runner.invoke(cli.app, ["ingest", "jobs", "--kind", "bogus"]).exit_code == 2
+    assert runner.invoke(cli.app, ["ingest", "start", "sf", "a", "--kind", "parity"]).exit_code == 2
+
+
+def test_status_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    row = {"queued": 1, "queued_due": 1, "running": 0, "paused": 0, "expired_leases": 0,
+           "oldest_due_age": None}  # fmt: skip
+    _use_engine(monkeypatch, _Engine(FakeConn(rows=[row])))
+    r = runner.invoke(cli.app, ["ingest", "status", "--json"])
+    assert r.exit_code == 0 and json.loads(r.stdout)["queued"] == 1
+
+
+def test_jobs_json_filters_and_cursor(monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = FakeConn(rows=[JOB, {**JOB, "job_id": 2}])
+    _use_engine(monkeypatch, _Engine(conn))
+    r = runner.invoke(
+        cli.app,
+        ["ingest", "jobs", "--json", "--limit", "1", "--kind", "manual", "--status", "queued",
+         "--source-system", "sf", "--entity", "account"],
+    )  # fmt: skip
+    assert r.exit_code == 0, r.output
+    page = json.loads(r.stdout)
+    assert [j["job_id"] for j in page["items"]] == [3] and page["next_cursor"]
+    sql, params = conn.calls[1]
+    assert "j.kind = :kind" in sql and "ss.code = :source_system" in sql
+    assert params["kind"] == "manual" and params["entity"] == "account"
+    # a bad cursor is a bad-input exit, not a traceback
+    r = runner.invoke(cli.app, ["ingest", "jobs", "--cursor", "garbage"])
+    assert r.exit_code == 2 and "invalid_cursor" in r.stderr
+    # the cursor round-trips; in text mode the next cursor is the LAST stdout line (a result, not a log)
+    r = runner.invoke(cli.app, ["ingest", "jobs", "--limit", "1", "--cursor", page["next_cursor"]])
+    assert r.exit_code == 0 and "next_cursor" not in r.stderr
+    assert r.stdout.strip().splitlines()[-1].startswith("next_cursor=")
+
+
+PARITY = {
+    "parity_id": 9, "job_id": 3, "status": "completed", "compare_mode": "payload_hash",
+    "key_map": None, "left_source_system": "sf", "left_entity": "account",
+    "left_shadow_job_id": None, "right_source_system": "sf", "right_entity": "account",
+    "right_shadow_job_id": 2, "matched": 1, "missing_left": 0, "missing_right": 0,
+    "differing": 0, "error": None, "started_at": T0, "finished_at": T0,
+}  # fmt: skip
+
+
+def test_parity_show_by_id_or_job(monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = FakeConn(rows=[PARITY])
+    _use_engine(monkeypatch, _Engine(conn))
+    r = runner.invoke(cli.app, ["ingest", "parity-show", "9", "--json"])
+    assert r.exit_code == 0 and json.loads(r.stdout)["parity_id"] == 9
+    assert "WHERE p.parity_id" in conn.calls[1][0]
+    r = runner.invoke(cli.app, ["ingest", "parity-show", "--job", "3"])
+    assert r.exit_code == 0 and "parity_id=9" in r.stdout
+    assert "WHERE p.job_id" in conn.calls[-1][0]
+
+
+def test_parity_show_needs_exactly_one_selector() -> None:
+    assert runner.invoke(cli.app, ["ingest", "parity-show"]).exit_code == 2
+    assert runner.invoke(cli.app, ["ingest", "parity-show", "9", "--job", "3"]).exit_code == 2
+
+
+def test_parity_show_unknown_is_exit_2(monkeypatch: pytest.MonkeyPatch) -> None:
+    _use_engine(monkeypatch, _Engine())
+    r = runner.invoke(cli.app, ["ingest", "parity-show", "9"])
+    assert r.exit_code == 2 and "parity_not_found" in r.stderr
+
+
+def test_parity_diffs_json_with_cursor(monkeypatch: pytest.MonkeyPatch) -> None:
+    diff = {"parity_diff_id": 1, "diff_kind": "hash_differs", "left_key": "k", "right_key": "k",
+            "left_hash": b"\x01", "right_hash": b"\x02"}  # fmt: skip
+    conn = FakeConn(
+        script={"WHERE p.parity_id": [PARITY], "FROM landing.parity_diff": [diff, diff]}
+    )
+    _use_engine(monkeypatch, _Engine(conn))
+    r = runner.invoke(cli.app, ["ingest", "parity-diffs", "9", "--limit", "1", "--json"])
+    assert r.exit_code == 0, r.output
+    out = json.loads(r.stdout)
+    assert out["items"][0]["left_hash"] == "01" and out["next_cursor"]
+    assert runner.invoke(cli.app, ["ingest", "parity-diffs", "9", "--cursor", "x"]).exit_code == 2
+
+
+def test_list_json() -> None:
+    r = runner.invoke(cli.app, ["ingest", "list", "--json"])
+    assert r.exit_code == 0 and isinstance(json.loads(r.stdout), list)
+
+
+def test_cancel_asks_unless_yes(monkeypatch: pytest.MonkeyPatch) -> None:
+    called: list[Any] = []
+
+    async def fake_control(engine: Any, actor: str, job_id: int, action: str) -> Any:
+        called.append((actor, job_id, action))
+        return type("J", (), {"job_id": job_id, "status": "cancelled", "control_request": None})()
+
+    monkeypatch.setattr("cem.ingestion.service.control_job", fake_control)
+    _use_engine(monkeypatch, _Engine())
+    r = runner.invoke(cli.app, ["ingest", "cancel", "3", "--actor", "alice"], input="n\n")
+    assert r.exit_code == 1 and called == []
+    r = runner.invoke(cli.app, ["ingest", "cancel", "3", "--actor", "alice"], input="y\n")
+    assert r.exit_code == 0 and called == [("cli/alice", 3, "cancel")]
+    called.clear()
+    r = runner.invoke(cli.app, ["ingest", "cancel", "3", "--yes"])
+    assert r.exit_code == 0 and called and called[0][0].startswith("cli/")
+
+
+def test_feed_pause_confirms_only_without_until(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[Any] = []
+
+    async def fake_pause(engine: Any, actor: str, ss: str, entity: str, until: Any) -> None:
+        calls.append((actor, ss, entity, until))
+
+    monkeypatch.setattr("cem.ingestion.service.pause_feed", fake_pause)
+    _use_engine(monkeypatch, _Engine())
+    assert runner.invoke(cli.app, ["ingest", "feed-pause", "sf", "a"], input="n\n").exit_code == 1
+    assert calls == []
+    assert runner.invoke(cli.app, ["ingest", "feed-pause", "sf", "a", "-y"]).exit_code == 0
+    until = ["--until", "2026-12-01T00:00:00+00:00"]
+    r = runner.invoke(cli.app, ["ingest", "feed-pause", "sf", "a", *until])  # no prompt needed
+    assert r.exit_code == 0 and len(calls) == 2
+
+
+def test_actor_help_shows_the_real_default() -> None:
+    r = runner.invoke(cli.app, ["ingest", "pause", "--help"])
+    assert cli._USER in r.stdout and "cli/<person>" in r.stdout
+
+
+def test_actor_is_prefixed_once() -> None:
+    assert cli._actor("alice") == "cli/alice"
+    assert cli._actor("cli/alice") == "cli/alice"
+    assert cli._actor(None) == f"cli/{cli._USER}"
+
+
+def test_db_upgrade_uses_the_package_alembic_ini_not_the_cwd(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    (tmp_path / "alembic.ini").write_text("[alembic]\nscript_location = /nonexistent\n")
+    monkeypatch.chdir(tmp_path)
+    seen: list[str] = []
+    monkeypatch.setattr(
+        "alembic.command.upgrade", lambda cfg, rev: seen.append(cfg.config_file_name or "")
+    )
+    r = runner.invoke(cli.app, ["db", "upgrade"])
+    assert r.exit_code == 0, r.output
+    assert seen and not seen[0].startswith(str(tmp_path))
+    assert seen[0].endswith("alembic.ini") and cli._alembic_ini().name == "alembic.ini"
+
+
+def test_db_upgrade_database_down_is_exit_3(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(cfg: Any, rev: str) -> None:
+        raise OperationalError("x", {}, Exception("secret-host"))
+
+    monkeypatch.setattr("alembic.command.upgrade", boom)
+    r = runner.invoke(cli.app, ["db", "upgrade"])
+    assert r.exit_code == 3 and "secret-host" not in r.output
+
+
+def test_worker_pool_too_small_is_exit_2(monkeypatch: pytest.MonkeyPatch) -> None:
+    _use_engine(monkeypatch, _Engine())
+    r = runner.invoke(cli.app, ["ingest", "worker", "--concurrency", "9", "--once"])
+    assert r.exit_code == 2 and "pool_too_small" in r.stderr
+
+
+def test_ingest_run_of_a_full_compare_loader_exits_2_and_names_the_way(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cem.ingestion.base import Loader
+
+    class Fc(Loader):
+        source_system = "sf"
+        entity = "account"
+        load_kind = "full_compare"
+
+        async def fetch_page(self, ctx: Any) -> Any:
+            raise AssertionError("must not run")
+
+    monkeypatch.setattr("cem.ingestion.registry.get_loader", lambda s, e: Fc)
+    _use_engine(monkeypatch, _Engine())
+    result = runner.invoke(cli.app, ["ingest", "run", "sf", "account"])
+    assert result.exit_code == 2
+    assert "cem ingest start" in result.output
+
+
+def test_purge_seen_command_reports_the_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fake(engine: Any, batch: int, actor: str) -> int:
+        return 12
+
+    monkeypatch.setattr("cem.ingestion.scheduler.purge_full_compare_seen", fake)
+    _use_engine(monkeypatch, _Engine())
+    result = runner.invoke(cli.app, ["ingest", "purge-seen"])
+    assert result.exit_code == 0 and "purged 12 full_compare seen keys" in result.output
+
+
+# ---- logging --------------------------------------------------------------------------------
+
+
+class _Configured:
+    """Stands in for ``configure_logging``: records what each command asked for."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, bool, dict[str, Any]]] = []
+
+    def __call__(self, level: str, json: bool, **kw: Any) -> None:
+        self.calls.append((level, json, kw))
+
+
+@pytest.fixture
+def configured(monkeypatch: pytest.MonkeyPatch) -> _Configured:
+    spy = _Configured()
+    monkeypatch.setattr(cli, "configure_logging", spy)
+    return spy
+
+
+def _noop_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def run(self: Any, *a: Any, **kw: Any) -> None:
+        return None
+
+    monkeypatch.setattr("cem.ingestion.worker.Worker.run", run)
+    status_row = {"queued": 0, "queued_due": 0, "running": 0, "paused": 0, "expired_leases": 0,
+                  "oldest_due_age": None}  # fmt: skip
+    _use_engine(monkeypatch, _Engine(FakeConn(rows=[status_row])))  # ``ingest status`` works too
+
+
+def test_each_command_logs_under_its_own_service_name(
+    monkeypatch: pytest.MonkeyPatch, configured: _Configured
+) -> None:
+    _noop_worker(monkeypatch)
+
+    async def run_scheduler(*a: Any, **kw: Any) -> None:
+        return None
+
+    monkeypatch.setattr("cem.ingestion.scheduler.run_scheduler", run_scheduler)
+    for argv in (
+        ["ingest", "worker", "--once"],
+        ["ingest", "scheduler", "--once"],
+        ["ingest", "status"],
+    ):
+        assert runner.invoke(cli.app, argv).exit_code == 0, argv
+    services = [kw["service"] for _, _, kw in configured.calls]
+    assert services == ["cem-worker", "cem-scheduler", "cem-cli"]
+    for _, _, kw in configured.calls:
+        assert kw["version"] and kw["environment"] == "dev" and kw["instance"]
+    assert configured.calls[0][2]["instance"].count(":") == 2  # the worker id
+
+
+def test_json_logs_default_per_kind_of_command_and_follow_the_flag(
+    monkeypatch: pytest.MonkeyPatch, configured: _Configured
+) -> None:
+    _noop_worker(monkeypatch)
+    runner.invoke(cli.app, ["ingest", "worker", "--once"])
+    runner.invoke(cli.app, ["ingest", "status"])  # interactive: human text unless asked
+    runner.invoke(cli.app, ["--log-json", "ingest", "status"])
+    runner.invoke(cli.app, ["--no-log-json", "ingest", "worker", "--once"])
+    assert [j for _, j, _ in configured.calls] == [True, False, True, False]
+    monkeypatch.setenv("CEM_LOG_JSON", "true")  # set on purpose: honoured by every command
+    get_settings.cache_clear()
+    runner.invoke(cli.app, ["ingest", "status"])
+    assert configured.calls[-1][1] is True
+
+
+def test_verbosity_flags_change_the_level(
+    monkeypatch: pytest.MonkeyPatch, configured: _Configured
+) -> None:
+    _noop_worker(monkeypatch)
+    for argv in (["-v"], ["-q"], ["-qq"], []):
+        runner.invoke(cli.app, [*argv, "ingest", "status"])
+    assert [lvl for lvl, _, _ in configured.calls] == ["DEBUG", "WARNING", "ERROR", "CRITICAL"]
+
+
+def test_a_worker_crash_is_a_structured_fatal_event_and_exit_1(
+    monkeypatch: pytest.MonkeyPatch, configured: _Configured
+) -> None:
+    async def run(self: Any, *a: Any, **kw: Any) -> None:
+        raise RuntimeError("boom with SECRET-TOKEN")
+
+    monkeypatch.setattr("cem.ingestion.worker.Worker.run", run)
+    _use_engine(monkeypatch, _Engine())
+    with capture_logs() as events:
+        r = runner.invoke(cli.app, ["ingest", "worker"])
+    assert r.exit_code == 1
+    (crash,) = [e for e in events if e["event"] == "worker_crashed"]
+    assert crash["log_level"] == "critical" and crash["error_type"] == "RuntimeError"
+    assert crash["error_code"] == "worker_crashed" and isinstance(crash["exc_info"], RuntimeError)
+    assert "SECRET" not in str({k: v for k, v in crash.items() if k != "exc_info"})
+    assert "SECRET" not in r.output
+
+
+def test_a_scheduler_crash_is_a_structured_fatal_event_and_exit_1(
+    monkeypatch: pytest.MonkeyPatch, configured: _Configured
+) -> None:
+    async def run_scheduler(*a: Any, **kw: Any) -> None:
+        raise ValueError("boom")
+
+    monkeypatch.setattr("cem.ingestion.scheduler.run_scheduler", run_scheduler)
+    _use_engine(monkeypatch, _Engine())
+    with capture_logs() as events:
+        r = runner.invoke(cli.app, ["ingest", "scheduler"])
+    assert r.exit_code == 1
+    (crash,) = [e for e in events if e["event"] == "scheduler_crashed"]
+    assert (crash["log_level"], crash["error_type"]) == ("critical", "ValueError")
+
+
+def test_database_unavailable_keeps_exit_3_and_logs_it(
+    monkeypatch: pytest.MonkeyPatch, configured: _Configured
+) -> None:
+    async def run(self: Any, *a: Any, **kw: Any) -> None:
+        raise OperationalError("SELECT secret", {"p": "SECRET-PARAM"}, Exception("refused"))
+
+    monkeypatch.setattr("cem.ingestion.worker.Worker.run", run)
+    _use_engine(monkeypatch, _Engine())
+    with capture_logs() as events:
+        r = runner.invoke(cli.app, ["ingest", "worker"])
+    assert r.exit_code == 3 and "database_unavailable: OperationalError" in r.stderr
+    (crash,) = [e for e in events if e["event"] == "worker_crashed"]
+    assert (crash["log_level"], crash["error_code"]) == ("critical", "database_unavailable")
+
+    _use_engine(monkeypatch, _Engine(error=OSError("refused to 10.0.0.1")))
+    with capture_logs() as events:
+        assert runner.invoke(cli.app, ["ingest", "status"]).exit_code == 3
+    (err,) = [e for e in events if e["event"] == "database_unavailable"]
+    assert err["log_level"] == "error" and "10.0.0.1" not in str(
+        {k: v for k, v in err.items() if k != "exc_info"}
+    )
+
+
+def test_purge_commands_record_the_person_not_the_scheduler(
+    monkeypatch: pytest.MonkeyPatch, configured: _Configured
+) -> None:
+    actors: list[str] = []
+
+    async def purge_shadow(engine: Any, days: int, batch: int, actor: str = "scheduler") -> int:
+        actors.append(actor)
+        return 0
+
+    async def purge_seen(engine: Any, batch: int, actor: str = "scheduler") -> int:
+        actors.append(actor)
+        return 0
+
+    monkeypatch.setattr("cem.ingestion.scheduler.purge_shadow", purge_shadow)
+    monkeypatch.setattr("cem.ingestion.scheduler.purge_full_compare_seen", purge_seen)
+    _use_engine(monkeypatch, _Engine())
+    for argv in (["purge-shadow", "--actor", "jane"], ["purge-seen", "--actor", "cli/jane"],
+                 ["purge-shadow"], ["purge-seen"]):  # fmt: skip
+        assert runner.invoke(cli.app, ["ingest", *argv]).exit_code == 0, argv
+    assert actors == ["cli/jane", "cli/jane", f"cli/{cli._USER}", f"cli/{cli._USER}"]
+
+
+def _control_rows(n: int) -> list[dict[str, Any]]:
+    return [
+        {
+            "control_id": i, "action": "cancel", "outcome": "requested", "actor": "cli/alice",
+            "error_code": None, "request_id": None, "at": T0,
+        }
+        for i in range(1, n + 1)
+    ]  # fmt: skip
+
+
+def test_controls_prints_and_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = FakeConn(
+        script={"FROM landing.ingest_job j": [JOB], "ingest_job_control": _control_rows(1)}
+    )
+    _use_engine(monkeypatch, _Engine(conn))
+    r = runner.invoke(cli.app, ["ingest", "controls", "3", "--json"])
+    assert r.exit_code == 0, r.output
+    body = json.loads(r.stdout)  # the API shape
+    assert set(body) == {"job_id", "items", "next_cursor"}
+    assert body["job_id"] == 3 and body["next_cursor"] is None
+    assert body["items"][0]["outcome"] == "requested"
+    r = runner.invoke(cli.app, ["ingest", "controls", "3"])
+    assert r.exit_code == 0 and "cancel\trequested\tcli/alice" in r.stdout
+
+    _use_engine(monkeypatch, _Engine(FakeConn()))  # no such job
+    r = runner.invoke(cli.app, ["ingest", "controls", "3"])
+    assert r.exit_code == 2 and "job_not_found" in r.stderr
+
+
+def test_controls_is_keyset_paged_on_control_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cem.schemas.pagination import decode_control_cursor
+
+    conn = FakeConn(
+        script={"FROM landing.ingest_job j": [JOB], "ingest_job_control": _control_rows(3)}
+    )
+    _use_engine(monkeypatch, _Engine(conn))
+    r = runner.invoke(cli.app, ["ingest", "controls", "3", "--limit", "2", "--json"])
+    assert r.exit_code == 0, r.output
+    body = json.loads(r.stdout)
+    assert [c["control_id"] for c in body["items"]] == [1, 2]
+    assert decode_control_cursor(body["next_cursor"]) == 2
+    sql, params = conn.calls[-1]
+    assert "ORDER BY control_id" in sql and params["limit"] == 3
+    r = runner.invoke(cli.app, ["ingest", "controls", "3", "--limit", "2"])
+    assert r.stdout.splitlines()[-1].startswith("next_cursor=")
+    r = runner.invoke(
+        cli.app, ["ingest", "controls", "3", "--cursor", body["next_cursor"], "--json"]
+    )
+    sql, params = conn.calls[-1]
+    assert "control_id > :after_id" in sql and params["after_id"] == 2
+    assert runner.invoke(cli.app, ["ingest", "controls", "3", "--limit", "501"]).exit_code == 2
+    assert runner.invoke(cli.app, ["ingest", "controls", "3", "--cursor", "!"]).exit_code == 2
+
+
+# ---- Q3 / Q4: --actor follows the API's rules, and is refused rather than clipped ---------------
+
+
+@pytest.mark.parametrize(
+    "bad", ["   ", "a\x07b", "a\u202eb", "x" * 197, "cli/" + "x" * 197]
+)  # cap: 200 - len("cli") - 1 = 196
+def test_a_bad_actor_is_exit_2_for_every_command_that_takes_one(
+    monkeypatch: pytest.MonkeyPatch, bad: str
+) -> None:
+    called: list[Any] = []
+
+    async def fake_control(engine: Any, actor: str, job_id: int, action: str) -> Any:
+        called.append(actor)
+
+    monkeypatch.setattr("cem.ingestion.service.control_job", fake_control)
+    _use_engine(monkeypatch, _Engine())
+    for argv in (
+        ["pause", "3"],
+        ["cancel", "3", "--yes"],
+        ["purge-seen"],
+        ["feed-resume", "a", "b"],
+    ):
+        r = runner.invoke(cli.app, ["ingest", *argv, "--actor", bad])
+        assert r.exit_code == 2, (argv, r.output)
+        assert "invalid_actor" in r.stderr and "xxxx" not in r.output
+    assert called == []
+
+
+def test_the_longest_allowed_actor_passes_unclipped(monkeypatch: pytest.MonkeyPatch) -> None:
+    called: list[str] = []
+
+    async def fake_control(engine: Any, actor: str, job_id: int, action: str) -> Any:
+        called.append(actor)
+        return type("J", (), {"job_id": job_id, "status": "paused", "control_request": None})()
+
+    monkeypatch.setattr("cem.ingestion.service.control_job", fake_control)
+    _use_engine(monkeypatch, _Engine())
+    person = "p" * 196
+    assert runner.invoke(cli.app, ["ingest", "pause", "3", "--actor", person]).exit_code == 0
+    assert called == ["cli/" + person] and len(called[0]) == 200
+
+
+# ---- Q6: a busy job is exit 4 (transient) ---------------------------------------------------------
+
+
+def test_a_busy_job_is_exit_4(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cem.ingestion.errors import JobBusyError
+
+    async def busy(engine: Any, actor: str, job_id: int, action: str) -> Any:
+        raise JobBusyError("job is busy; retry")
+
+    monkeypatch.setattr("cem.ingestion.service.control_job", busy)
+    _use_engine(monkeypatch, _Engine())
+    r = runner.invoke(cli.app, ["ingest", "pause", "3"])
+    assert r.exit_code == 4 == cli.EXIT_TRANSIENT
+    assert "job_busy" in r.stderr
+
+
+# ---- Q12: CEM_ENVIRONMENT is required ------------------------------------------------------------
+
+
+def test_a_missing_environment_is_exit_2(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CEM_ENVIRONMENT")
+    get_settings.cache_clear()
+    r = runner.invoke(cli.app, ["ingest", "status"])
+    assert r.exit_code == 2 and "CEM_ENVIRONMENT" in r.stderr
+
+
+# ---- the person rules (shared with the API) -------------------------------------------------------
+
+_REFUSED_PEOPLE = [
+    "ab",  # Co: private use
+    "a͸b",  # Cn: unassigned
+    "aᅟb",  # Hangul choseong filler
+    "aᅠb",  # Hangul jungseong filler
+    "ㅤ",  # Hangul filler (alone: looks blank)
+    "aﾠb",  # halfwidth Hangul filler
+    "a⠀b",  # Braille blank
+    "é",  # not NFC: 'e' + combining acute (the NFC form is U+00E9)
+]
+
+
+@pytest.mark.parametrize("bad", _REFUSED_PEOPLE)
+def test_the_cli_refuses_invisible_and_non_nfc_people(bad: str) -> None:
+    with pytest.raises(typer.Exit) as info:
+        cli._actor(bad)
+    assert info.value.exit_code == 2
+
+
+def test_an_nfc_person_is_accepted_and_never_normalised() -> None:
+    assert cli._actor("élise") == "cli/élise"
+
+
+def test_whitespace_after_the_cli_prefix_is_stripped() -> None:
+    assert cli._actor("cli/  alice ") == "cli/alice"
+    assert cli._actor("  cli/ alice") == "cli/alice"
+
+
+def test_read_only_commands_never_resolve_or_validate_the_actor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """jobs, status, controls, parity-show, parity-diffs and list name no person: an OS user name
+    that is not a valid actor must not stop them, and none of them calls ``_actor``."""
+
+    def boom(person: str | None) -> str:
+        raise AssertionError("a read-only command resolved the actor")
+
+    monkeypatch.setattr(cli, "_actor", boom)
+    monkeypatch.setattr(cli, "_USER", "bad‮user")
+    _use_engine(monkeypatch, _Engine())
+    for argv in (
+        ["jobs"],
+        ["status"],
+        ["controls", "3"],
+        ["parity-show", "9"],
+        ["parity-diffs", "9"],
+        ["list"],
+    ):
+        r = runner.invoke(cli.app, ["ingest", *argv])
+        assert "invalid_actor" not in r.output and "resolved the actor" not in str(r.exception), (
+            argv,
+            r.output,
+            r.exception,
+        )
+
+
+def test_a_writing_command_does_validate_a_bad_os_user(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli, "_USER", "bad‮user")
+    _use_engine(monkeypatch, _Engine())
+    r = runner.invoke(cli.app, ["ingest", "pause", "3"])
+    assert r.exit_code == 2 and "invalid_actor" in r.stderr

@@ -1,0 +1,109 @@
+from datetime import UTC, date, datetime, timedelta, timezone
+from decimal import Decimal
+from uuid import UUID
+
+import pytest
+
+from cem.ingestion.hashing import NaiveDatetimeError, canonical_json, hash_json, payload_hash
+
+
+def test_canonical_json_sorts_keys_and_is_compact() -> None:
+    assert canonical_json({"b": 1, "a": [1, 2]}) == '{"a":[1,2],"b":1}'
+
+
+def test_known_vector() -> None:
+    # sha256 of '{"a":[1,2],"b":1}', computed independently
+    assert payload_hash({"b": 1, "a": [1, 2]}).hex() == (
+        "94a786c3662bc7beeb598efa7d8cb58d7bea25d6c275ea9785a0230ff1f8c2ba"
+    )
+
+
+def test_key_order_does_not_change_hash_including_nested() -> None:
+    a = {"x": {"p": 1, "q": 2}, "y": [{"m": 1, "n": 2}]}
+    b = {"y": [{"n": 2, "m": 1}], "x": {"q": 2, "p": 1}}
+    assert payload_hash(a) == payload_hash(b)
+
+
+def test_different_payload_different_hash() -> None:
+    assert payload_hash({"a": 1}) != payload_hash({"a": 2})
+
+
+def test_same_instant_in_two_zones_hashes_equal() -> None:
+    utc = datetime(2026, 11, 27, 10, 0, tzinfo=UTC)
+    est = utc.astimezone(timezone(timedelta(hours=-5)))
+    assert payload_hash({"t": utc}) == payload_hash({"t": est})
+
+
+def test_datetime_and_date_serialize() -> None:
+    out = canonical_json({"t": datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC), "d": date(2026, 1, 2)})
+    assert out == '{"d":"2026-01-02","t":"2026-01-02T03:04:05+00:00"}'
+
+
+def test_naive_datetime_is_refused() -> None:
+    with pytest.raises(NaiveDatetimeError):
+        payload_hash({"t": datetime(2026, 1, 2, 3, 4, 5)})
+
+
+def test_nan_is_refused() -> None:
+    with pytest.raises(ValueError, match="Out of range"):
+        canonical_json({"x": float("nan")})
+
+
+@pytest.mark.parametrize("value", [{1, 2}, frozenset({1}), b"bytes", object(), 1 + 2j, range(3)])
+def test_unknown_types_are_refused_not_stringified(value: object) -> None:
+    with pytest.raises(TypeError, match="unsupported type in payload"):
+        canonical_json({"v": value})
+    with pytest.raises(TypeError):
+        canonical_json({"nested": [{"deep": value}]})
+
+
+def test_the_refusal_names_the_type_and_never_the_value() -> None:
+    class Secret:
+        def __repr__(self) -> str:
+            return "SECRET-REPR"
+
+    with pytest.raises(TypeError) as err:
+        canonical_json({"v": Secret()})
+    assert "Secret" in str(err.value) and "SECRET-REPR" not in str(err.value)
+
+
+def test_a_dict_key_of_an_unsupported_type_is_refused() -> None:
+    with pytest.raises(TypeError):
+        canonical_json({(1, 2): "x"})  # type: ignore[dict-item]
+
+
+def test_decimal_is_a_normalised_string() -> None:
+    assert canonical_json({"d": Decimal("1.50")}) == '{"d":"1.5"}'
+    assert payload_hash({"d": Decimal("1.50")}) == payload_hash({"d": Decimal("1.5")})
+    assert canonical_json({"d": Decimal("1E+3")}) == '{"d":"1000"}'
+    assert canonical_json({"d": Decimal("-0.00")}) == '{"d":"0"}'
+    assert canonical_json({"d": Decimal("0.000001")}) == '{"d":"0.000001"}'
+    # a Decimal is not the same value as the int or float: one representation per field
+    assert payload_hash({"d": Decimal("1")}) != payload_hash({"d": 1})
+
+
+@pytest.mark.parametrize("value", [Decimal("NaN"), Decimal("Infinity"), Decimal("-Infinity")])
+def test_non_finite_decimal_is_refused(value: Decimal) -> None:
+    with pytest.raises(ValueError, match="non-finite"):
+        canonical_json({"d": value})
+
+
+def test_uuid_is_its_hyphenated_string() -> None:
+    u = UUID("12345678-1234-5678-1234-567812345678")
+    assert canonical_json({"u": u}) == '{"u":"12345678-1234-5678-1234-567812345678"}'
+
+
+def test_deeply_nested_payload_is_a_value_error_not_a_crash() -> None:
+    nested: dict[str, object] = {}
+    node = nested
+    for _ in range(200_000):
+        child: dict[str, object] = {}
+        node["a"] = child
+        node = child
+    with pytest.raises(ValueError, match="nested too deeply"):
+        canonical_json(nested)
+
+
+def test_hash_from_built_json_equals_payload_hash() -> None:
+    payload = {"b": 1, "a": [datetime(2026, 1, 1, tzinfo=UTC)]}
+    assert hash_json(canonical_json(payload)) == payload_hash(payload)

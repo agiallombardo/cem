@@ -1,0 +1,21 @@
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: cem
+      POSTGRES_PASSWORD: cem
+      POSTGRES_DB: cem
+    ports:
+      # Loopback only: the development database (password "cem") must not listen on the network.
+      # CEM_DB_PORT moves the host port (default 5432).
+      - "127.0.0.1:${CEM_DB_PORT:-5432}:5432"
+    volumes:
+      - cem_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cem -d cem"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  cem_pgdata:

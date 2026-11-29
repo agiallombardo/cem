@@ -1,0 +1,763 @@
+"""``cem`` command line: serve the API, run loaders and the job queue, apply migrations.
+
+Exit codes: 0 ok; 1 a run failed (or a confirmation was declined); 2 bad input or configuration;
+3 the database is unavailable; 4 transient, try again (``job_busy``: a worker holds the job's row,
+see ``cem ingest pause``).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import enum
+import getpass
+import json
+import os
+import signal
+import socket
+import sys
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Annotated, Any
+
+import structlog
+import typer
+from pydantic import ValidationError
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+from cem import __version__
+from cem.audit_actor import person_problem
+from cem.config import Settings, get_settings_or_exit
+from cem.ingestion.errors import IngestError, JobBusyError
+from cem.ingestion.jobs import ControlAction
+from cem.logging import configure_logging, error_fields
+from cem.schemas.pagination import InvalidCursorError
+
+EXIT_OK, EXIT_FAILED, EXIT_BAD_INPUT, EXIT_DB_UNAVAILABLE, EXIT_TRANSIENT = 0, 1, 2, 3, 4
+
+log = structlog.get_logger(__name__)
+
+#: ``service`` of the log lines: the daemon subcommands are services of their own.
+SERVICE_CLI, SERVICE_WORKER, SERVICE_SCHEDULER = "cem-cli", "cem-worker", "cem-scheduler"
+
+app = typer.Typer(no_args_is_help=True, help="CEM hub: API, loaders and migrations.")
+
+
+@dataclass(slots=True)
+class LogOptions:
+    """Global logging flags (``cem --log-json -v ingest ...``)."""
+
+    json: bool | None = None  # None: not given
+    verbosity: int = 0  # -v +1, -q -1
+
+
+_log_options = LogOptions()
+
+
+@app.callback()
+def _main(
+    log_json: Annotated[
+        bool | None,
+        typer.Option(
+            "--log-json/--no-log-json",
+            help="JSON log lines on stderr (default: the setting for the worker and scheduler, "
+            "human text for other commands unless CEM_LOG_JSON is set).",
+        ),
+    ] = None,
+    verbose: Annotated[int, typer.Option("--verbose", "-v", count=True, help="More logs.")] = 0,
+    quiet: Annotated[int, typer.Option("--quiet", "-q", count=True, help="Fewer logs.")] = 0,
+) -> None:
+    _log_options.json = log_json
+    _log_options.verbosity = verbose - quiet
+
+
+ingest_app = typer.Typer(no_args_is_help=True, help="Source-system loaders and the job queue.")
+db_app = typer.Typer(no_args_is_help=True, help="Database migrations.")
+app.add_typer(ingest_app, name="ingest")
+app.add_typer(db_app, name="db")
+
+
+# Choice lists for typer; tests/unit/test_cli.py keeps them equal to cem.schemas.types.
+class StartKind(enum.StrEnum):
+    manual = "manual"
+    backfill = "backfill"
+    shadow = "shadow"
+
+
+class JobKindFilter(enum.StrEnum):
+    scheduled = "scheduled"
+    manual = "manual"
+    backfill = "backfill"
+    shadow = "shadow"
+    parity = "parity"
+
+
+class JobStatusFilter(enum.StrEnum):
+    queued = "queued"
+    running = "running"
+    paused = "paused"
+    succeeded = "succeeded"
+    failed = "failed"
+    cancelled = "cancelled"
+
+
+class CompareModeOpt(enum.StrEnum):
+    payload_hash = "payload_hash"
+    projection_hash = "projection_hash"
+
+
+class DiffKindOpt(enum.StrEnum):
+    missing_left = "missing_left"
+    missing_right = "missing_right"
+    hash_differs = "hash_differs"
+
+
+def _os_user() -> str:
+    try:
+        return getpass.getuser()
+    except (KeyError, OSError):  # no passwd entry (some containers)
+        return "unknown"
+
+
+_USER = _os_user()
+
+ActorOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--actor",
+        help=f"The person acting, recorded as 'cli/<person>' in the audit log (default: {_USER}).",
+    ),
+]
+JsonOpt = Annotated[bool, typer.Option("--json", help="Print JSON instead of text.")]
+YesOpt = Annotated[bool, typer.Option("--yes", "-y", help="Do not ask for confirmation.")]
+
+
+#: The ``cem.actor`` label of a read-only command's transaction (jobs, status, controls,
+#: parity-show, parity-diffs): it writes nothing, so it names no person and never validates the OS
+#: user (a user name that is not a valid actor must not break reading).
+_READ_ACTOR = "cli"
+
+
+def _actor(person: str | None) -> str:
+    """The audit actor for a CLI command: ``cli/<person>`` (the OS user unless --actor is given).
+
+    The person follows the API's rules (``cem.actor``): not blank, no control characters, at most
+    ``200 - len("cli") - 1`` characters. A bad value exits 2 (never clipped, never echoed)."""
+    who = _USER if person is None else person.strip()  # an explicit blank is refused, not defaulted
+    name = who.removeprefix("cli/").strip()  # "cli/ x" is "x", not " x"
+    problem = person_problem(name, "cli")
+    if problem:
+        typer.echo(f"error: invalid_actor: --actor {problem}", err=True)
+        raise typer.Exit(EXIT_BAD_INPUT)
+    return f"cli/{name}"
+
+
+def _echo_json(value: Any) -> None:
+    typer.echo(json.dumps(value, indent=2, default=str))
+
+
+def _log_level(settings: Settings) -> str:
+    v = _log_options.verbosity
+    if v > 0:
+        return "DEBUG"
+    if v == -1:
+        return "WARNING"
+    if v < -1:
+        return "ERROR"
+    return settings.log_level
+
+
+def _log_json(settings: Settings, daemon: bool) -> bool:
+    """The flag wins. Without it a daemon follows the setting (JSON by default); an interactive
+    command logs human text unless the operator set CEM_LOG_JSON on purpose."""
+    if _log_options.json is not None:
+        return _log_options.json
+    if daemon or "log_json" in settings.model_fields_set:
+        return settings.log_json
+    return False
+
+
+def _instance() -> str:
+    return f"{socket.gethostname()}:{os.getpid()}"
+
+
+def _configure(settings: Settings, service: str, instance: str | None = None) -> None:
+    configure_logging(
+        _log_level(settings),
+        _log_json(settings, service != SERVICE_CLI),
+        service=service,
+        version=__version__,
+        environment=settings.environment,
+        instance=instance or _instance(),
+        stream=sys.stderr,  # stdout carries results only
+    )
+
+
+def _setup(service: str = SERVICE_CLI, instance: str | None = None) -> Settings:
+    settings = get_settings_or_exit()
+    _configure(settings, service, instance)
+    from cem.ingestion.registry import load_sources
+
+    load_sources()
+    return settings
+
+
+def _db_unavailable(exc: BaseException, daemon: str | None = None) -> typer.Exit:
+    """Exit 3. The daemons report it as their crash (FATAL); other commands as an ERROR event."""
+    typer.echo(f"error: database_unavailable: {type(exc).__name__}", err=True)
+    fields = error_fields(exc, error_code="database_unavailable")
+    if daemon:
+        log.critical(f"{daemon}_crashed", **fields, exc_info=exc)
+    else:
+        log.error("database_unavailable", **fields, exc_info=exc)
+    return typer.Exit(EXIT_DB_UNAVAILABLE)
+
+
+def _with_engine[T](
+    settings: Settings, fn: Callable[[AsyncEngine], Awaitable[T]], *, daemon: str | None = None
+) -> T:
+    """Run ``fn`` with an engine. ``daemon`` (``worker`` / ``scheduler``) turns an unexpected
+    failure into a structured FATAL ``<daemon>_crashed`` event and exit 1."""
+    from cem.db.engine import create_engine
+
+    async def _go() -> T:
+        engine = create_engine(settings)
+        try:
+            return await fn(engine)
+        finally:
+            await engine.dispose()
+
+    try:
+        return asyncio.run(_go())
+    except JobBusyError as exc:  # transient: the same call may work in a moment
+        typer.echo(f"error: {exc.code}: {exc}", err=True)
+        raise typer.Exit(EXIT_TRANSIENT) from exc
+    except IngestError as exc:
+        typer.echo(f"error: {exc.code}: {exc}", err=True)
+        raise typer.Exit(EXIT_BAD_INPUT) from exc
+    except InvalidCursorError as exc:
+        typer.echo("error: invalid_cursor: use a next_cursor printed by this command", err=True)
+        raise typer.Exit(EXIT_BAD_INPUT) from exc
+    except ValidationError as exc:
+        # Field names only: never the values that failed.
+        names = sorted({".".join(str(p) for p in e["loc"]) for e in exc.errors()})
+        typer.echo(f"error: invalid_input: {', '.join(names)}", err=True)
+        raise typer.Exit(EXIT_BAD_INPUT) from exc
+    except typer.Exit:
+        raise
+    except (SQLAlchemyError, OSError) as exc:
+        # Class name only: the message can carry the connection URL or SQL parameters.
+        raise _db_unavailable(exc, daemon) from exc
+    except Exception as exc:
+        if daemon is None:
+            raise
+        log.critical(
+            f"{daemon}_crashed", **error_fields(exc, error_code=f"{daemon}_crashed"), exc_info=exc
+        )
+        raise typer.Exit(EXIT_FAILED) from exc
+
+
+def _stop_event() -> asyncio.Event:
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, stop.set)
+    return stop
+
+
+@app.command()
+def serve(
+    host: str = typer.Option("127.0.0.1", help="Bind address."),
+    port: int = typer.Option(8000, help="Bind port."),
+    reload: bool = typer.Option(False, help="Auto-reload (development)."),
+) -> None:
+    """Run the API with uvicorn."""
+    import uvicorn
+
+    uvicorn.run(
+        "cem.main:create_app",
+        factory=True,
+        host=host,
+        port=port,
+        reload=reload,
+        log_config=None,  # cem.logging owns the configuration
+        access_log=False,  # RequestContextMiddleware writes the access line
+    )
+
+
+@ingest_app.command("list")
+def ingest_list(as_json: JsonOpt = False) -> None:
+    """List registered loaders."""
+    from cem.ingestion.registry import all_loaders, load_sources
+
+    load_sources()
+    loaders = all_loaders()
+    if as_json:
+        _echo_json(
+            [
+                {
+                    "source_system": c.source_system,
+                    "entity": c.entity,
+                    "load_kind": c.load_kind,
+                    "loader": c.__name__,
+                }
+                for c in loaders
+            ]
+        )
+        return
+    for cls in loaders:
+        typer.echo(f"{cls.source_system}\t{cls.entity}\t{cls.load_kind}\t{cls.__name__}")
+
+
+@ingest_app.command("run")
+def ingest_run(source_system: str, entity: str) -> None:
+    """Run one loader once, directly (no job row, no pause/resume). Exits 1 if it failed."""
+    from cem.ingestion.registry import UnknownLoaderError, get_loader
+    from cem.ingestion.runner import run_loader
+    from cem.ingestion.session import SessionPool
+
+    settings = _setup()
+    try:
+        loader_cls = get_loader(source_system, entity)
+    except UnknownLoaderError as exc:
+        typer.echo(f"error: {exc.args[0]}", err=True)
+        raise typer.Exit(EXIT_BAD_INPUT) from exc
+
+    async def _run(engine: AsyncEngine) -> int:
+        pool = SessionPool(settings)
+        try:
+            result = await run_loader(
+                loader_cls(),
+                engine,
+                session=pool.session_for(loader_cls),
+                batch_size=settings.ingest_batch_size,
+            )
+        finally:
+            await pool.aclose()
+        typer.echo(
+            f"batch={result.load_batch_id} status={result.status} received={result.rows_received} "
+            f"changed={result.rows_changed} rejected={result.rows_rejected}"
+            + (f" error={result.error}" if result.error else "")
+        )
+        return EXIT_OK if result.status == "succeeded" else EXIT_FAILED
+
+    code = _with_engine(settings, _run)
+    if code:
+        raise typer.Exit(code)
+
+
+@ingest_app.command("scheduler")
+def ingest_scheduler(once: bool = typer.Option(False, help="One tick, then exit.")) -> None:
+    """Enqueue a scheduled job for every due feed (loops until SIGINT/SIGTERM)."""
+    from cem.ingestion.scheduler import run_scheduler
+
+    settings = _setup(SERVICE_SCHEDULER)
+
+    async def _go(engine: AsyncEngine) -> None:
+        await run_scheduler(engine, settings, once=once, stop=_stop_event())
+
+    _with_engine(settings, _go, daemon="scheduler")
+
+
+@ingest_app.command("worker")
+def ingest_worker(
+    concurrency: int = typer.Option(1, min=1, help="Bundles (jobs groups) run at once."),
+    once: bool = typer.Option(False, help="Drain the jobs due now, then exit."),
+) -> None:
+    """Claim and run due jobs (loops until SIGINT/SIGTERM)."""
+    from cem.ingestion.session import SessionPool
+    from cem.ingestion.worker import Worker, new_worker_id
+
+    worker_id = new_worker_id()
+    settings = _setup(SERVICE_WORKER, instance=worker_id)
+
+    async def _go(engine: AsyncEngine) -> None:
+        worker = Worker(engine, settings, SessionPool(settings), worker_id=worker_id)
+        try:
+            worker.check_pool_size(concurrency)
+        except ValueError as exc:
+            typer.echo(f"error: pool_too_small: {exc}", err=True)
+            raise typer.Exit(EXIT_BAD_INPUT) from exc
+        await worker.run(concurrency, once=once, stop=_stop_event())
+
+    _with_engine(settings, _go, daemon="worker")
+
+
+@ingest_app.command("start")
+def ingest_start(
+    source_system: str,
+    entity: str,
+    kind: StartKind = typer.Option(StartKind.manual, help="Job kind."),
+    from_watermark: str | None = typer.Option(
+        None, help="Override the start point (manual/shadow)."
+    ),
+    window_from: datetime | None = typer.Option(
+        None, "--from", help="Backfill start (with offset)."
+    ),
+    window_to: datetime | None = typer.Option(None, "--to", help="Backfill end, exclusive."),
+    actor: ActorOpt = None,
+) -> None:
+    """Enqueue a job. An equivalent active job for the feed absorbs it (coalescing); a different
+    one is refused (conflicting_active_job)."""
+    from cem.ingestion import service
+
+    settings = _setup()
+    who = _actor(actor)
+
+    async def _go(engine: AsyncEngine) -> service.StartResult:
+        return await service.start_job(
+            engine, who, kind=kind.value, source_system=source_system, entity=entity,
+            start_watermark=from_watermark, window_from=window_from, window_to=window_to,
+            max_attempts=settings.ingest_max_attempts,
+        )  # fmt: skip
+
+    r = _with_engine(settings, _go)
+    typer.echo(f"job={r.job_id} status={r.status} created={r.created} coalesced={r.coalesced}")
+
+
+@ingest_app.command("parity")
+def ingest_parity(
+    source_system: str = typer.Argument(..., help="LEFT feed's source system."),
+    entity: str = typer.Argument(..., help="LEFT feed's entity."),
+    left_shadow: int | None = typer.Option(None, help="Left side = this shadow job."),
+    right_shadow: int | None = typer.Option(None, help="Right side = this shadow job."),
+    right_system: str | None = typer.Option(None, help="Right side = this feed's current state."),
+    right_entity: str | None = typer.Option(None),
+    mode: CompareModeOpt = typer.Option(CompareModeOpt.payload_hash, help="Compare mode."),
+    key_map: str | None = typer.Option(None, help="Registered key map name."),
+    actor: ActorOpt = None,
+) -> None:
+    """Enqueue a parity comparison (left defaults to the feed's current state)."""
+    from cem.ingestion import service
+
+    settings = _setup()
+
+    async def _go(engine: AsyncEngine) -> service.StartResult:
+        spec = service.ParitySpec(
+            service.SideSpec(source_system, entity, left_shadow),
+            service.SideSpec(right_system, right_entity, right_shadow),
+            mode.value,
+            key_map,
+        )
+        return await service.start_job(
+            engine, _actor(actor), kind="parity", source_system=source_system,
+            entity=entity, parity=spec, max_attempts=settings.ingest_max_attempts,
+        )  # fmt: skip
+
+    r = _with_engine(settings, _go)
+    typer.echo(f"job={r.job_id} status={r.status} created={r.created} coalesced={r.coalesced}")
+
+
+@ingest_app.command("jobs")
+def ingest_jobs(
+    status: JobStatusFilter | None = typer.Option(None, help="Only this status."),
+    kind: JobKindFilter | None = typer.Option(None, help="Only this kind."),
+    source_system: str | None = typer.Option(None, help="Only this source system."),
+    entity: str | None = typer.Option(None, help="Only this entity."),
+    limit: int = typer.Option(20, min=1, max=500),
+    cursor: str | None = typer.Option(None, help="next_cursor of the previous page."),
+    as_json: JsonOpt = False,
+) -> None:
+    """List recent jobs, newest first (keyset-paged; text mode prints the next cursor as the last stdout line)."""
+    from cem.db.transaction import transaction
+    from cem.repositories import ingest as repo
+
+    settings = _setup()
+
+    async def _go(engine: AsyncEngine) -> None:
+        async with transaction(engine, _READ_ACTOR) as conn:
+            page = await repo.list_jobs(
+                conn,
+                status=status.value if status else None,
+                kind=kind.value if kind else None,
+                source_system=source_system,
+                entity=entity,
+                limit=limit,
+                cursor=cursor,
+            )
+        if as_json:
+            _echo_json(page.model_dump(mode="json"))
+            return
+        for j in page.items:
+            typer.echo(
+                f"{j.job_id}\t{j.kind}\t{j.source_system}/{j.entity}\t{j.status}"
+                f"\tpages={j.pages_done}\trows={j.rows_done}\tattempts={j.attempts}/{j.max_attempts}"
+                + (f"\tparity={j.parity_id}" if j.parity_id is not None else "")
+            )
+        if page.next_cursor:
+            typer.echo(f"next_cursor={page.next_cursor}")
+
+    _with_engine(settings, _go)
+
+
+@ingest_app.command("status")
+def ingest_status_cmd(as_json: JsonOpt = False) -> None:
+    """Queue summary (JSON either way; --json is accepted for symmetry)."""
+    from cem.db.transaction import transaction
+    from cem.repositories import ingest as repo
+
+    settings = _setup()
+
+    async def _go(engine: AsyncEngine) -> None:
+        async with transaction(engine, _READ_ACTOR) as conn:
+            s = await repo.ingest_status(conn)
+        typer.echo(s.model_dump_json(indent=2))
+
+    _with_engine(settings, _go)
+
+
+@ingest_app.command("parity-show")
+def ingest_parity_show(
+    parity_id: int | None = typer.Argument(None, help="Parity run id."),
+    job: int | None = typer.Option(None, "--job", help="Look the run up by its parity job id."),
+    as_json: JsonOpt = False,
+) -> None:
+    """Show a parity run's summary, by parity id or by the id of its job."""
+    from cem.db.transaction import transaction
+    from cem.repositories import ingest as repo
+
+    if (parity_id is None) == (job is None):
+        raise typer.BadParameter("give exactly one of PARITY_ID or --job JOB_ID")
+    settings = _setup()
+
+    async def _go(engine: AsyncEngine) -> None:
+        async with transaction(engine, _READ_ACTOR) as conn:
+            run = (
+                await repo.get_parity_by_job(conn, job)
+                if job is not None
+                else await repo.get_parity(conn, parity_id or 0)
+            )
+        if run is None:
+            typer.echo("error: parity_not_found: no such parity run", err=True)
+            raise typer.Exit(EXIT_BAD_INPUT)
+        if as_json:
+            _echo_json(run.model_dump(mode="json"))
+            return
+        for name, value in run.model_dump(mode="json").items():
+            typer.echo(f"{name}={value}")
+
+    _with_engine(settings, _go)
+
+
+@ingest_app.command("parity-diffs")
+def ingest_parity_diffs(
+    parity_id: int = typer.Argument(..., help="Parity run id."),
+    kind: DiffKindOpt | None = typer.Option(None, help="Only this kind of difference."),
+    limit: int = typer.Option(100, min=1, max=500),
+    cursor: str | None = typer.Option(None, help="next_cursor of the previous page."),
+    as_json: JsonOpt = False,
+) -> None:
+    """List a parity run's differences (keyset-paged; text mode prints the next cursor as the last stdout line)."""
+    from cem.db.transaction import transaction
+    from cem.repositories import ingest as repo
+
+    settings = _setup()
+
+    async def _go(engine: AsyncEngine) -> None:
+        async with transaction(engine, _READ_ACTOR) as conn:
+            run = await repo.get_parity(conn, parity_id)
+            if run is None:
+                typer.echo("error: parity_not_found: no such parity run", err=True)
+                raise typer.Exit(EXIT_BAD_INPUT)
+            rows, next_cursor = await repo.list_diffs(
+                conn, parity_id, kind.value if kind else None, limit, cursor
+            )
+        if as_json:
+            _echo_json(
+                {
+                    "compare_mode": run.compare_mode,
+                    "items": [r.model_dump(mode="json") for r in rows],
+                    "limit": limit,
+                    "next_cursor": next_cursor,
+                }
+            )
+            return
+        for r in rows:
+            typer.echo(
+                f"{r.parity_diff_id}\t{r.diff_kind}\tleft={r.left_key}\tright={r.right_key}"
+                f"\tleft_hash={r.left_hash}\tright_hash={r.right_hash}"
+            )
+        if next_cursor:
+            typer.echo(f"next_cursor={next_cursor}")
+
+    _with_engine(settings, _go)
+
+
+def _confirm(question: str, yes: bool) -> None:
+    if not yes:
+        typer.confirm(question, abort=True)  # declined: "Aborted!", exit 1
+
+
+def _control(action: ControlAction, job_id: int, actor: str | None) -> None:
+    from cem.ingestion import service
+
+    settings = _setup()
+
+    async def _go(engine: AsyncEngine) -> None:
+        job = await service.control_job(engine, _actor(actor), job_id, action)
+        typer.echo(f"job={job.job_id} status={job.status} control_request={job.control_request}")
+
+    _with_engine(settings, _go)
+
+
+@ingest_app.command("pause")
+def ingest_pause(job_id: int, actor: ActorOpt = None) -> None:
+    """Pause a job (a running job pauses between pages; refused for parity jobs). Exits 4 with
+    job_busy when a worker holds the job's row (retried for about 6 seconds first): try again."""
+    _control("pause", job_id, actor)
+
+
+@ingest_app.command("resume")
+def ingest_resume(job_id: int, actor: ActorOpt = None) -> None:
+    """Resume a paused job from its checkpoint."""
+    _control("resume", job_id, actor)
+
+
+@ingest_app.command("cancel")
+def ingest_cancel(job_id: int, actor: ActorOpt = None, yes: YesOpt = False) -> None:
+    """Cancel a job (a running job stops between pages). Final: asks first unless --yes."""
+    _confirm(f"Cancel job {job_id}? A cancelled job cannot be resumed.", yes)
+    _control("cancel", job_id, actor)
+
+
+@ingest_app.command("controls")
+def ingest_controls(
+    job_id: int,
+    limit: int = typer.Option(100, min=1, max=500),
+    cursor: str | None = typer.Option(None, help="next_cursor of the previous page."),
+    as_json: JsonOpt = False,
+) -> None:
+    """Show a job's pause / resume / cancel history, oldest first (keyset-paged; text mode prints
+    the next cursor as the last stdout line; --json prints the API's {job_id, items, next_cursor})."""
+    from cem.db.transaction import transaction
+    from cem.repositories import ingest as repo
+    from cem.schemas.ingest import JobControlList
+
+    settings = _setup()
+
+    async def _go(engine: AsyncEngine) -> None:
+        async with transaction(engine, _READ_ACTOR) as conn:
+            if await repo.get_job(conn, job_id) is None:
+                typer.echo("error: job_not_found: no such job", err=True)
+                raise typer.Exit(EXIT_BAD_INPUT)
+            rows, next_cursor = await repo.list_job_controls(
+                conn, job_id, limit=limit, cursor=cursor
+            )
+        if as_json:
+            page = JobControlList(job_id=job_id, items=rows, next_cursor=next_cursor)
+            _echo_json(page.model_dump(mode="json"))
+            return
+        for r in rows:
+            typer.echo(
+                f"{r.at:%Y-%m-%d %H:%M:%S}\t{r.action}\t{r.outcome}\t{r.actor}"
+                f"\t{r.error_code or '-'}\t{r.request_id or '-'}"
+            )
+        if next_cursor:
+            typer.echo(f"next_cursor={next_cursor}")
+
+    _with_engine(settings, _go)
+
+
+@ingest_app.command("purge-seen")
+def ingest_purge_seen(actor: ActorOpt = None) -> None:
+    """Purge the scratch keys of finished full_compare runs (a paused job keeps them)."""
+    from cem.ingestion.scheduler import purge_full_compare_seen
+
+    settings = _setup()
+
+    async def _go(engine: AsyncEngine) -> None:
+        n = await purge_full_compare_seen(engine, settings.shadow_purge_batch, _actor(actor))
+        typer.echo(f"purged {n} full_compare seen keys")
+
+    _with_engine(settings, _go)
+
+
+@ingest_app.command("purge-shadow")
+def ingest_purge_shadow(
+    days: int | None = typer.Option(
+        None, min=30, help="Retention in days (default: setting, >= 30)."
+    ),
+    actor: ActorOpt = None,
+) -> None:
+    """Purge shadow hashes older than the retention (job history is kept forever)."""
+    from cem.ingestion.scheduler import purge_shadow
+
+    settings = _setup()
+
+    async def _go(engine: AsyncEngine) -> None:
+        n = await purge_shadow(
+            engine,
+            days or settings.shadow_retention_days,
+            settings.shadow_purge_batch,
+            _actor(actor),
+        )
+        typer.echo(f"purged {n} shadow rows")
+
+    _with_engine(settings, _go)
+
+
+@ingest_app.command("feed-pause")
+def ingest_feed_pause(
+    source_system: str,
+    entity: str,
+    until: datetime | None = typer.Option(
+        None, help="Pause until (with offset); omit = switch off."
+    ),
+    actor: ActorOpt = None,
+    yes: YesOpt = False,
+) -> None:
+    """Pause a feed: the scheduler skips it. Without --until it is switched off until resumed,
+    which asks first unless --yes."""
+    from cem.ingestion import service
+
+    if until is None:
+        _confirm(
+            f"Switch off {source_system}/{entity} until it is resumed (no --until given)?", yes
+        )
+    settings = _setup()
+
+    async def _go(engine: AsyncEngine) -> None:
+        await service.pause_feed(engine, _actor(actor), source_system, entity, until)
+        typer.echo("paused")
+
+    _with_engine(settings, _go)
+
+
+@ingest_app.command("feed-resume")
+def ingest_feed_resume(source_system: str, entity: str, actor: ActorOpt = None) -> None:
+    """Resume a feed."""
+    from cem.ingestion import service
+
+    settings = _setup()
+
+    async def _go(engine: AsyncEngine) -> None:
+        await service.resume_feed(engine, _actor(actor), source_system, entity)
+        typer.echo("resumed")
+
+    _with_engine(settings, _go)
+
+
+def _alembic_ini() -> Path:
+    """The ``alembic.ini`` shipped next to the package (repository root), never the current
+    directory's: a stray ``alembic.ini`` in the working directory must not be run."""
+    path = Path(__file__).resolve().parents[2] / "alembic.ini"
+    if not path.is_file():
+        raise typer.BadParameter("alembic.ini not found next to the cem package (source checkout)")
+    return path
+
+
+@db_app.command("upgrade")
+def db_upgrade(revision: str = typer.Argument("head", help="Target revision.")) -> None:
+    """Apply migrations (alembic upgrade)."""
+    from alembic import command
+    from alembic.config import Config
+
+    settings = get_settings_or_exit()  # a bad configuration exits 2 here, before alembic reads it
+    _configure(settings, SERVICE_CLI)
+    cfg = Config(str(_alembic_ini()))
+    try:
+        command.upgrade(cfg, revision)
+    except (SQLAlchemyError, OSError) as exc:
+        raise _db_unavailable(exc) from exc
