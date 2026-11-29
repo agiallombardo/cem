@@ -4,7 +4,7 @@ Redaction is the **backstop**. The primary control is never handing secrets to t
 
 ## Key matching
 
-A tested reference implementation with 56 cases lives at [scripts/redact_keys.py](../scripts/redact_keys.py). Port `sensitive(path)` into your filter and keep its test cases.
+A tested reference implementation with 80 cases lives at [scripts/redact_keys.py](../scripts/redact_keys.py). Port `sensitive(path)` into your filter and keep its test cases.
 
 **Normalize the key path into segments.** Use the full path (parent keys plus the key), so `{card: {number}}` gives `card number`, and drop array indices (`headers[0].value`). Split each key on `_ . -`, whitespace, and camelCase/PascalCase boundaries, **then** lowercase. Lowercasing first would destroy the camelCase boundaries. Acronym runs stay together: `X-Api-Key` → `x api key`, `privateKey` → `private key`, `XMLHttpRequest` → `xml http request`. Phrases always match whole consecutive segments, never substrings, so `pan` doesn't match `span_id` and `tax id` doesn't match `syntax_id`.
 
