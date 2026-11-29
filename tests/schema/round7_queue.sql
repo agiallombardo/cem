@@ -65,7 +65,7 @@ INSERT INTO core.alert (received_at, source_system_id, source_key, norm_severity
 SELECT pg_temp.err(format($q$UPDATE core.alert SET alert_id = DEFAULT WHERE alert_id = %s$q$, :ala)) LIKE '23000: core.alert.alert_id cannot be changed%' AS ok_alert_id_default_refused_through_the_parent;
 SELECT format('core.alert_%s', extract(year FROM core.utc_today())::int) AS part \gset
 SELECT pg_temp.err(format($q$UPDATE %s SET alert_id = DEFAULT WHERE alert_id = %s$q$, :'part', :ala)) LIKE '23000: core.alert.alert_id cannot be changed%' AS ok_alert_id_default_refused_on_a_partition;
-SELECT pg_temp.err(format($q$UPDATE core.alert SET alert_id = DEFAULT, received_at = received_at - interval '3 years' WHERE alert_id = %s$q$, :ala)) LIKE '23000:%' AS ok_alert_id_refused_with_a_partition_move;
+SELECT pg_temp.err(format($q$UPDATE core.alert SET alert_id = DEFAULT, received_at = received_at - interval '3 years' WHERE alert_id = %s$q$, :ala)) LIKE '23000: core.alert.alert_id cannot be changed%' AS ok_alert_id_refused_with_a_partition_move;
 SELECT pg_temp.err(format($q$UPDATE core.alert SET norm_severity = 'high' WHERE alert_id = %s$q$, :ala)) IS NULL AS ok_other_alert_updates_still_work;
 SELECT pg_temp.err(format($q$UPDATE core.alert SET received_at = received_at - interval '1 year' WHERE alert_id = %s$q$, :ala)) IS NULL AS ok_a_partition_move_alone_still_works;
 \echo 'EXPECT every alert partition carries the key guard, and a partition made later gets it too (row triggers are cloned)'
@@ -80,9 +80,9 @@ SELECT pg_temp.clear();
 \echo ######## F5 the rebuild queue: a row cannot be changed, only marked processed
 INSERT INTO summary.rebuild_queue (scope, reason) VALUES ('all_sold', 'F5 attack') RETURNING rebuild_id AS q1 \gset
 SELECT pg_temp.err(format($q$UPDATE summary.rebuild_queue SET queued_xid = '99999999999'::xid8 WHERE rebuild_id = %s$q$, :q1)) LIKE '23000: summary.rebuild_queue rows cannot be changed%' AS ok_queued_xid_update_refused;
-SELECT pg_temp.err(format($q$UPDATE summary.rebuild_queue SET scope = 'identity', source_identity_id = %s WHERE rebuild_id = %s$q$, :i1, :q1)) LIKE '23000:%' AS ok_scope_and_target_update_refused;
-SELECT pg_temp.err(format($q$UPDATE summary.rebuild_queue SET from_day = current_date WHERE rebuild_id = %s$q$, :q1)) LIKE '23000:%' AS ok_from_day_update_refused;
-SELECT pg_temp.err(format($q$UPDATE summary.rebuild_queue SET reason = 'other' WHERE rebuild_id = %s$q$, :q1)) LIKE '23000:%' AS ok_reason_update_refused;
+SELECT pg_temp.err(format($q$UPDATE summary.rebuild_queue SET scope = 'identity', source_identity_id = %s WHERE rebuild_id = %s$q$, :i1, :q1)) LIKE '23000: summary.rebuild_queue rows cannot be changed%' AS ok_scope_and_target_update_refused;
+SELECT pg_temp.err(format($q$UPDATE summary.rebuild_queue SET from_day = current_date WHERE rebuild_id = %s$q$, :q1)) LIKE '23000: summary.rebuild_queue rows cannot be changed%' AS ok_from_day_update_refused;
+SELECT pg_temp.err(format($q$UPDATE summary.rebuild_queue SET reason = 'other' WHERE rebuild_id = %s$q$, :q1)) LIKE '23000: summary.rebuild_queue rows cannot be changed%' AS ok_reason_update_refused;
 SELECT pg_temp.err(format($q$INSERT INTO summary.rebuild_queue (rebuild_id, scope, reason) OVERRIDING SYSTEM VALUE VALUES (%s, 'all_sold', 'x')
   ON CONFLICT (rebuild_id) DO UPDATE SET queued_xid = '99999999999'::xid8$q$, :q1)) LIKE '23000: summary.rebuild_queue rows cannot be changed%' AS ok_on_conflict_do_update_refused;
 SELECT queued_xid = pg_current_xact_id() OR queued_xid < pg_current_xact_id() AS ok_the_row_still_carries_a_real_transaction_id,
@@ -99,8 +99,8 @@ SELECT pg_temp.clear();
 \echo 'EXPECT marking processed still works once, and a processed row cannot be un-processed or re-dated'
 INSERT INTO summary.rebuild_queue (scope, reason) VALUES ('all_sold', 'F5 mark') RETURNING rebuild_id AS q2 \gset
 SELECT pg_temp.err(format($q$UPDATE summary.rebuild_queue SET processed_at = now() WHERE rebuild_id = %s$q$, :q2)) IS NULL AS ok_marking_processed_works;
-SELECT pg_temp.err(format($q$UPDATE summary.rebuild_queue SET processed_at = NULL WHERE rebuild_id = %s$q$, :q2)) LIKE '23000:%' AS ok_unprocessing_refused;
-SELECT pg_temp.err(format($q$UPDATE summary.rebuild_queue SET processed_at = now() + interval '1 day' WHERE rebuild_id = %s$q$, :q2)) LIKE '23000:%' AS ok_redating_refused;
+SELECT pg_temp.err(format($q$UPDATE summary.rebuild_queue SET processed_at = NULL WHERE rebuild_id = %s$q$, :q2)) LIKE '23000: summary.rebuild_queue rows cannot be changed%' AS ok_unprocessing_refused;
+SELECT pg_temp.err(format($q$UPDATE summary.rebuild_queue SET processed_at = now() + interval '1 day' WHERE rebuild_id = %s$q$, :q2)) LIKE '23000: summary.rebuild_queue rows cannot be changed%' AS ok_redating_refused;
 SELECT pg_temp.err(format($q$UPDATE summary.rebuild_queue SET processed_at = processed_at WHERE rebuild_id = %s$q$, :q2)) IS NULL AS ok_rewriting_the_same_time_is_not_a_change;
 INSERT INTO summary.rebuild_queue (scope, from_day, reason) VALUES ('ticket_all_day', :'today'::date - 4, 'F5 claim');
 INSERT INTO summary.rebuild_queue (scope, from_day, reason) VALUES ('ticket_all_day', :'today'::date - 6, 'F5 claim 2');

@@ -366,17 +366,20 @@ DELETE FROM summary.day_state;
 -- A superuser can write anything, so the write is made as a plain role that holds only what a loader of core would get
 -- (usage on the schema, select and insert on its tables; it owns nothing): if a trigger, a rule or a missing grant stopped
 -- a direct write the INSERT below would fail and so would the drift check after it.
-DROP ROLE IF EXISTS r6c_loader;
-CREATE ROLE r6c_loader NOLOGIN;
-GRANT USAGE ON SCHEMA core TO r6c_loader;
-GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA core TO r6c_loader;
-SET ROLE r6c_loader;
+-- (a role is cluster-wide: the name carries the database name, so two runs of the suite in parallel, each in its own
+-- database, do not meet)
+SELECT 'r6c_' || substr(md5(current_database()), 1, 12) AS ldr \gset
+DROP ROLE IF EXISTS :"ldr";
+CREATE ROLE :"ldr" NOLOGIN;
+GRANT USAGE ON SCHEMA core TO :"ldr";
+GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA core TO :"ldr";
+SET ROLE :"ldr";
 SELECT NOT r.rolsuper AS ok_the_writing_role_is_not_a_superuser FROM pg_roles r WHERE r.rolname = current_user;
 INSERT INTO core.cutover_identity_window VALUES ('ticket', :p3ta, :ta, :tb, '-infinity');
 RESET ROLE;
 SELECT (SELECT count(*) FROM core.v_cutover_window_drift) = 1 AS ok_the_drift_view_shows_a_forged_row;
 SELECT core.refresh_cutover_windows() = 1 AS ok_the_refresh_removes_it;
 SELECT (SELECT count(*) FROM core.v_cutover_window_drift) = 0 AS ok_drift_empty_at_the_end, pg_temp.reqs() = 0 AS ok_no_request_row_left_at_the_end;
-DROP OWNED BY r6c_loader;
-DROP ROLE r6c_loader;
+DROP OWNED BY :"ldr";
+DROP ROLE :"ldr";
 \echo END_OF_SCRIPT

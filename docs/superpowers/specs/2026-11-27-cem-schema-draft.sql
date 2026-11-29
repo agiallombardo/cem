@@ -9,7 +9,8 @@
 -- so a function planted in a schema on a caller's path cannot take the place of a built-in. The SQL functions the planner
 -- inlines (core.deal_quantity, utc_today, sf_id18, lookup_by_any_id, sold_line_offering_as_of, sold_quantity_as_of) carry
 -- no SET clause (it would stop the inlining), so their bodies use no operator or call that needs an implicit cast: typed
--- literals (0::numeric, 'UTC'::text) or OPERATOR(pg_catalog.x), so that nothing planted on a caller's path can win.
+-- literals (0::numeric, 'UTC'::text) or OPERATOR(pg_catalog.x), which holds WHEN pg_catalog is searched first (the
+-- default) and, for core.deal_quantity, whatever the path (every operator in it is schema-qualified).
 -- Everything is UTC: every instant is timestamptz, every "day" is a UTC day, and a guard trigger on
 -- every table and every partition refuses an insert, update or delete from a session whose time zone
 -- is not UTC or whose DateStyle is not exactly ISO, MDY (so a timestamp sent without an offset can never be read as
@@ -474,7 +475,7 @@ LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
-  v_up int; v_down int := 0; v_cycle boolean;
+  v_up int; v_down int := 0; v_cycle boolean; v_parent_merged bigint;
   v_override_touched boolean := true;   -- the override columns were written by this statement
   v_origin_written boolean := NEW.parent_override_origin IS NOT NULL;   -- so was the origin (insert: given)
 BEGIN
@@ -505,12 +506,14 @@ BEGIN
      OR (TG_OP = 'UPDATE' AND NEW.parent_customer_id IS NOT DISTINCT FROM OLD.parent_customer_id) THEN
     RETURN NEW;
   END IF;
-  -- The parent is locked shared (CEM3 class 1128615219, key the customer id) before it is read, so a merge mark of that
-  -- parent in another transaction (exclusive on the same key) and this re-parent serialize: whichever comes second
-  -- sees the other's committed state (see core.merge_guard).
-  PERFORM pg_advisory_xact_lock_shared(1128615219, hashint8(NEW.parent_customer_id));
-  IF EXISTS (SELECT 1 FROM core.customer p
-             WHERE p.customer_id = NEW.parent_customer_id AND p.merged_into_customer_id IS NOT NULL) THEN
+  -- The parent row is read FOR KEY SHARE, whatever its state: a merge mark of that parent in another transaction takes
+  -- the row FOR UPDATE before it looks for children (see core.merge_guard), which conflicts with this lock, so a mark
+  -- and this re-parent serialize and whichever comes second sees the other's committed state. A tuple lock occupies no
+  -- slot in the shared lock table (an advisory lock per parent exhausted it on a bulk load of a few thousand
+  -- children) and does not conflict with an ordinary rename of the parent (a non-key update).
+  SELECT p.merged_into_customer_id INTO v_parent_merged
+  FROM core.customer p WHERE p.customer_id = NEW.parent_customer_id FOR KEY SHARE;
+  IF v_parent_merged IS NOT NULL THEN
     RAISE EXCEPTION 'parent % was merged away; use its survivor', NEW.parent_customer_id;
   END IF;
   WITH RECURSIVE up AS (
@@ -670,16 +673,16 @@ BEGIN
       RAISE EXCEPTION 'a link is never repointed; end it and create a new one';
     END IF;
     IF NEW.valid_to IS NULL AND NEW.link_status <> 'rejected' THEN
-      -- The customer is locked with an advisory lock (class 1128615219, 'CEM3', second key the customer id), shared here
-      -- and exclusive in the merge-mark branch below: a mark in another transaction holds it, so this waits for the
-      -- mark to commit and then reads it (a new statement, a new snapshot, under READ COMMITTED); and once this link
-      -- is in, a later mark waits for this transaction. A plain EXISTS would lock nothing and let a pending mark and
-      -- a pending link both pass. The customer row itself is not locked (FOR SHARE would stall every ordinary
-      -- update of the customer, such as a Salesforce rename, and deadlocked two loaders), and link inserts of
-      -- different customers or on the same one do not wait for each other.
-      PERFORM pg_advisory_xact_lock_shared(1128615219, hashint8(NEW.customer_id));
+      -- The customer row is read FOR KEY SHARE, whatever its state: a merge mark in another transaction takes the row
+      -- FOR UPDATE (in the branch below) before it looks for links, which conflicts with this lock, so this waits for
+      -- the mark to commit and then reads it (a new statement, a new snapshot, under READ COMMITTED); and once this
+      -- link is in, a later mark waits for this transaction. A plain EXISTS would lock nothing and let a pending mark
+      -- and a pending link both pass. KEY SHARE does not conflict with an ordinary update of the customer (a
+      -- Salesforce rename is a non-key update), nor with another KEY SHARE (two loaders never wait for each other, and
+      -- the foreign key check of the link takes the same lock anyway). A tuple lock occupies no slot in the shared lock
+      -- table: an advisory lock per customer exhausted it on a load of a few thousand links.
       SELECT c.merged_into_customer_id INTO v_merged_into
-      FROM core.customer c WHERE c.customer_id = NEW.customer_id;
+      FROM core.customer c WHERE c.customer_id = NEW.customer_id FOR KEY SHARE;
       IF v_merged_into IS NOT NULL THEN
         RAISE EXCEPTION 'customer % was merged away; link to its survivor', NEW.customer_id;
       END IF;
@@ -696,9 +699,11 @@ BEGIN
         current_setting('transaction_isolation')
         USING HINT = 'Run core.merge_customer() in a READ COMMITTED transaction, the default.';
     END IF;
-    -- CEM3 lock, exclusive, taken BEFORE the tests: waits for every pending link to this customer and every pending
-    -- child re-parent under it (they hold it shared until they commit), and holds off new ones until this commits.
-    PERFORM pg_advisory_xact_lock(1128615219, hashint8(OLD.customer_id));
+    -- The customer row is locked FOR UPDATE BEFORE the tests (the UPDATE itself only holds the weaker lock of a non-key
+    -- update, which does not conflict with FOR KEY SHARE): this waits for every pending link to this customer and every
+    -- pending child re-parent under it (they hold FOR KEY SHARE until they commit), and holds off new ones until this
+    -- commits.
+    PERFORM 1 FROM core.customer c WHERE c.customer_id = OLD.customer_id FOR UPDATE;
     IF EXISTS (SELECT 1 FROM core.identity_link l
                WHERE l.customer_id = OLD.customer_id AND l.valid_to IS NULL AND l.link_status <> 'rejected')
        OR EXISTS (SELECT 1 FROM core.customer ch
@@ -763,6 +768,7 @@ DECLARE
   v_into_below boolean;      -- the survivor sits under the duplicate
   v_from_below boolean;      -- the duplicate sits under the survivor
   v_marked     bigint[];
+  v_moved      bigint[];     -- identities whose confirmed link moved to the survivor
 BEGIN
   IF p_from = p_into THEN RAISE EXCEPTION 'cannot merge a customer into itself'; END IF;
   SELECT * INTO v_from FROM core.customer WHERE customer_id = p_from FOR UPDATE;
@@ -828,21 +834,36 @@ BEGIN
        SET valid_to = GREATEST(v_now, valid_from + interval '1 microsecond')
     WHERE customer_id = p_from AND valid_to IS NULL AND link_status <> 'rejected'
     RETURNING source_identity_id, confidence, link_status, valid_to
+  ), moved AS (
+    INSERT INTO core.identity_link
+      (source_identity_id, customer_id, match_method, confidence, link_status, valid_from, decided_by, decided_at, note)
+    SELECT source_identity_id, p_into, 'merge', confidence, link_status, valid_to, p_actor, v_now,
+           'moved by merge of customer ' || p_from
+    FROM ended e
+    -- a proposal is not moved when the survivor already holds a confirmed open link for that identity, or when the
+    -- duplicate's own confirmed link for it moves in this same statement (which the NOT EXISTS on the table cannot see:
+    -- it reads the statement's snapshot): it could never be confirmed (one customer per identity at a time); the
+    -- duplicate's proposal is still ended above
+    WHERE e.link_status <> 'proposed'
+       OR (NOT EXISTS (SELECT 1 FROM core.identity_link k
+                       WHERE k.source_identity_id = e.source_identity_id AND k.customer_id = p_into
+                         AND k.link_status = 'confirmed' AND k.valid_to IS NULL)
+           AND NOT EXISTS (SELECT 1 FROM ended c
+                           WHERE c.source_identity_id = e.source_identity_id AND c.link_status = 'confirmed'))
+    -- a proposal the survivor already holds for the same identity is not repeated (the duplicate's was still ended
+    -- above); the conflict target is the open-proposal index only, so any other conflict still raises
+    ON CONFLICT (source_identity_id, customer_id) WHERE link_status = 'proposed' AND valid_to IS NULL DO NOTHING
+    RETURNING source_identity_id, link_status
   )
-  INSERT INTO core.identity_link
-    (source_identity_id, customer_id, match_method, confidence, link_status, valid_from, decided_by, decided_at, note)
-  SELECT source_identity_id, p_into, 'merge', confidence, link_status, valid_to, p_actor, v_now,
-         'moved by merge of customer ' || p_from
-  FROM ended e
-  -- a proposal is not moved when the survivor already holds a confirmed open link for that identity: it could never
-  -- be confirmed (one customer per identity at a time); the duplicate's proposal is still ended above
-  WHERE e.link_status <> 'proposed'
-     OR NOT EXISTS (SELECT 1 FROM core.identity_link k
-                    WHERE k.source_identity_id = e.source_identity_id AND k.customer_id = p_into
-                      AND k.link_status = 'confirmed' AND k.valid_to IS NULL)
-  -- a proposal the survivor already holds for the same identity is not repeated (the duplicate's was still ended
-  -- above); the conflict target is the open-proposal index only, so any other conflict still raises
-  ON CONFLICT (source_identity_id, customer_id) WHERE link_status = 'proposed' AND valid_to IS NULL DO NOTHING;
+  SELECT array_agg(m.source_identity_id) FILTER (WHERE m.link_status = 'confirmed') INTO v_moved FROM moved m;
+  -- the survivor's own open proposal for an identity whose confirmed link it has just received could never be confirmed
+  -- either (the confirmation would overlap the moved link): it is ended, like the duplicate's
+  IF v_moved IS NOT NULL THEN
+    UPDATE core.identity_link p
+       SET valid_to = GREATEST(v_now, p.valid_from + interval '1 microsecond')
+     WHERE p.customer_id = p_into AND p.link_status = 'proposed' AND p.valid_to IS NULL
+       AND p.source_identity_id = ANY (v_moved);
+  END IF;
 
   UPDATE core.customer SET merged_into_customer_id = p_into WHERE customer_id = p_from;
 END $$;
@@ -1246,24 +1267,30 @@ CREATE TRIGGER deal_offering_override_audit AFTER INSERT OR UPDATE OR DELETE ON 
 -- looks at those (NULL = same as the converted figure).
 -- Unpinned and inlined on purpose. Every literal compared with a numeric is typed (0::numeric, 1::numeric): pg_catalog has no
 -- numeric = integer operator, so an untyped 0 would resolve through an implicit cast and an operator planted in another
--- schema with exactly (numeric, integer) would win. With typed literals the exact pg_catalog operator is the only match.
+-- schema with exactly (numeric, integer) would win. With typed literals the exact pg_catalog operator is the only match
+-- WHEN pg_catalog is searched first (the default). That is not enough for a caller whose search_path names a schema
+-- BEFORE pg_catalog: an operator planted there with exactly (numeric, numeric) or (text, text) would win (proof: a
+-- planted numeric = numeric that returns true made core.deal_quantity(NULL, 10, 3) return 3). So every operator and
+-- the one function (abs) below is written OPERATOR(pg_catalog.x) / pg_catalog.abs, which no search path can redirect,
+-- and the mode is tested with a searched CASE (a simple CASE would use the "=" of the search path). The function is
+-- still inlined (an explicit schema on an operator does not stop inlining).
 CREATE FUNCTION core.deal_quantity(p_mode text, p_bundle numeric, p_lines numeric, p_fixed numeric DEFAULT NULL,
                                    p_bundle_typed numeric DEFAULT NULL, p_lines_typed numeric DEFAULT NULL)
 RETURNS numeric
 LANGUAGE sql IMMUTABLE AS $$
-  SELECT CASE COALESCE(p_mode, 'match')
-           WHEN 'sum'         THEN p_bundle + p_lines
-           WHEN 'bundle_only' THEN p_bundle
-           WHEN 'lines_only'  THEN p_lines
-           WHEN 'fixed'       THEN p_fixed
-           WHEN 'ignore'      THEN 0::numeric
-           ELSE CASE WHEN p_bundle = 0::numeric THEN p_lines
-                     WHEN p_lines  = 0::numeric THEN p_bundle
-                     WHEN abs(COALESCE(p_bundle_typed, p_bundle)) = 1::numeric
-                          AND abs(COALESCE(p_lines_typed, p_lines)) > 1::numeric
+  SELECT CASE
+           WHEN p_mode OPERATOR(pg_catalog.=) 'sum'::text         THEN p_bundle OPERATOR(pg_catalog.+) p_lines
+           WHEN p_mode OPERATOR(pg_catalog.=) 'bundle_only'::text THEN p_bundle
+           WHEN p_mode OPERATOR(pg_catalog.=) 'lines_only'::text  THEN p_lines
+           WHEN p_mode OPERATOR(pg_catalog.=) 'fixed'::text       THEN p_fixed
+           WHEN p_mode OPERATOR(pg_catalog.=) 'ignore'::text      THEN 0::numeric
+           ELSE CASE WHEN p_bundle OPERATOR(pg_catalog.=) 0::numeric THEN p_lines
+                     WHEN p_lines  OPERATOR(pg_catalog.=) 0::numeric THEN p_bundle
+                     WHEN pg_catalog.abs(COALESCE(p_bundle_typed, p_bundle)) OPERATOR(pg_catalog.=) 1::numeric
+                          AND pg_catalog.abs(COALESCE(p_lines_typed, p_lines)) OPERATOR(pg_catalog.>) 1::numeric
                        THEN p_lines                                               -- a 1 typed on the bundle: not stated
-                     WHEN abs(COALESCE(p_lines_typed, p_lines)) = 1::numeric
-                          AND abs(COALESCE(p_bundle_typed, p_bundle)) > 1::numeric
+                     WHEN pg_catalog.abs(COALESCE(p_lines_typed, p_lines)) OPERATOR(pg_catalog.=) 1::numeric
+                          AND pg_catalog.abs(COALESCE(p_bundle_typed, p_bundle)) OPERATOR(pg_catalog.>) 1::numeric
                        THEN p_bundle                                              -- a 1 typed on the lines: not stated
                      ELSE GREATEST(p_bundle, p_lines) END   -- equal, or a mismatch counted provisionally
          END
@@ -2220,12 +2247,18 @@ AS $$
   SELECT t.source_identity_id FROM core.ticket t WHERE t.chain_root_ticket_id = p_chain_root AND t.chain_depth > 0
 $$;
 
--- Whether a value of this type can be compared with "=" (so IS DISTINCT FROM and EXCEPT work on it). json, xml and point
--- have no equality operator. The answer errs toward false, which is safe: a column judged not comparable is compared as
--- text, and two equal values never differ as text, so the worst case is a spurious change (an extra queue row), never
--- a missed one or an error. The two callers below test the common case (the type has a "=" of its own) in one set
--- lookup and call this function only for the rest, which keeps the per-statement catalog cost low. A domain is judged by its base type, an array by its element type; enums, ranges and
--- multiranges always compare; any other type needs a "=" operator of its own.
+-- Whether a value of this type can be compared with "=" (so IS DISTINCT FROM and EXCEPT work on it) in the way the
+-- generated comparison needs. json, xml and point have no equality operator, and box has one that compares AREAS (two
+-- different boxes of the same area are "equal", so a real change would go unseen, and EXCEPT cannot hash or sort it).
+-- The test is therefore not "an = operator exists" (any schema may hold one: a role with CREATE anywhere could plant
+-- x.= (json, json) and make the generated SQL fail under the pinned path) but "the type has a DEFAULT btree or hash
+-- operator class in pg_catalog": that class is the type's definition of equality, nobody but the superuser can add to
+-- it, and the "=" the generated SQL resolves (pg_catalog is first on the pinned path) is its operator. The answer errs
+-- toward false, which is safe: a column judged not comparable is compared as text, and two equal values never differ as
+-- text, so the worst case is a spurious change (an extra queue row), never a missed one or an error. The two callers
+-- below test the common case (the type has such a class of its own) in one set lookup and call this function only for the
+-- rest, which keeps the per-statement catalog cost low. A domain is judged by its base type, an array by its element
+-- type; enums, ranges and multiranges always compare; any other type needs such a class.
 CREATE FUNCTION core.type_has_equality(p_type oid) RETURNS boolean
 LANGUAGE sql STABLE
 SET search_path = pg_catalog, pg_temp
@@ -2234,8 +2267,9 @@ AS $$
            WHEN t.typtype = 'd' THEN core.type_has_equality(t.typbasetype)
            WHEN t.typcategory = 'A' AND t.typelem <> 0 THEN core.type_has_equality(t.typelem)
            WHEN t.typtype IN ('e', 'r', 'm') THEN true
-           ELSE EXISTS (SELECT 1 FROM pg_operator o
-                        WHERE o.oprname = '=' AND o.oprleft = t.oid AND o.oprright = t.oid)
+           ELSE EXISTS (SELECT 1 FROM pg_opclass c JOIN pg_am m ON m.oid = c.opcmethod
+                        WHERE c.opcintype = t.oid AND c.opcdefault AND m.amname IN ('btree', 'hash')
+                          AND c.opcnamespace = 'pg_catalog'::regnamespace)
          END
   FROM pg_type t WHERE t.oid = p_type
 $$;
@@ -2255,7 +2289,8 @@ AS $$
   SELECT COALESCE(
     string_agg(format('n.%1$I%3$s %2$s o.%1$I%3$s', a.attname,
                       CASE WHEN p_same THEN 'IS NOT DISTINCT FROM' ELSE 'IS DISTINCT FROM' END,
-                      CASE WHEN a.atttypid IN (SELECT o.oprleft FROM pg_operator o WHERE o.oprname = '=' AND o.oprleft = o.oprright)
+                      CASE WHEN a.atttypid IN (SELECT c.opcintype FROM pg_opclass c JOIN pg_am m ON m.oid = c.opcmethod
+                                                 WHERE c.opcdefault AND m.amname IN ('btree', 'hash') AND c.opcnamespace = 'pg_catalog'::regnamespace)
                            OR core.type_has_equality(a.atttypid) THEN '' ELSE '::text' END),
                CASE WHEN p_same THEN ' AND ' ELSE ' OR ' END ORDER BY a.attnum),
     CASE WHEN p_same THEN 'true' ELSE 'false' END)
@@ -2269,7 +2304,8 @@ CREATE FUNCTION core.row_cols_sql(p_table regclass, p_skip text[]) RETURNS text
 LANGUAGE sql STABLE
 SET search_path = pg_catalog, pg_temp
 AS $$
-  SELECT string_agg(format('%I%s', a.attname, CASE WHEN a.atttypid IN (SELECT o.oprleft FROM pg_operator o WHERE o.oprname = '=' AND o.oprleft = o.oprright)
+  SELECT string_agg(format('%I%s', a.attname, CASE WHEN a.atttypid IN (SELECT c.opcintype FROM pg_opclass c JOIN pg_am m ON m.oid = c.opcmethod
+                                                 WHERE c.opcdefault AND m.amname IN ('btree', 'hash') AND c.opcnamespace = 'pg_catalog'::regnamespace)
                            OR core.type_has_equality(a.atttypid) THEN '' ELSE '::text' END),
                     ', ' ORDER BY a.attnum)
   FROM pg_attribute a
@@ -2306,7 +2342,7 @@ SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
   v_day date; v_deals bigint[];
-  v_e text; v_scope text; v_table text; v_cut timestamptz; v_every boolean;
+  v_e text; v_scope text; v_table text; v_cut timestamptz; v_every boolean; v_fresh boolean;
 BEGIN
   IF TG_TABLE_NAME = 'identity_link' THEN
     IF NEW.link_status = 'confirmed' OR (TG_OP = 'UPDATE' AND OLD.link_status = 'confirmed') THEN
@@ -2348,7 +2384,17 @@ BEGIN
         -- row does not cover and for every record with no identity, and neither has a window row, so the whole
         -- entity is queued from the first completed day. An insert counts as the first row of its pair when no row
         -- of the pair has a lower id (the rows of one statement are all visible here, the lowest id queues).
-        v_every := COALESCE(TG_OP <> 'DELETE' AND NEW.entity = v_e AND NEW.customer_id IS NULL, false)
+        -- The pair tests below run under the pair's exclusive lock (core.cutover_pair_lock, class CEM4) and as a statement
+        -- of their own, so they see what the previous writer of the pair committed: without it two transactions that
+        -- delete the last two rows of a pair each see the other's row and neither queues anything. Not READ COMMITTED:
+        -- the snapshot cannot move, so the entity is queued whatever the test says.
+        v_fresh := core.cutover_pair_lock(ARRAY[
+          CASE WHEN TG_OP <> 'DELETE' AND NEW.entity = v_e
+               THEN core.cutover_pair_key(NEW.entity, NEW.legacy_source_system_id, NEW.successor_source_system_id) END,
+          CASE WHEN TG_OP <> 'INSERT' AND OLD.entity = v_e
+               THEN core.cutover_pair_key(OLD.entity, OLD.legacy_source_system_id, OLD.successor_source_system_id) END]);
+        v_every := NOT v_fresh
+                   OR COALESCE(TG_OP <> 'DELETE' AND NEW.entity = v_e AND NEW.customer_id IS NULL, false)
                    OR COALESCE(TG_OP <> 'INSERT' AND OLD.entity = v_e AND OLD.customer_id IS NULL, false)
                    OR CASE TG_OP
                         WHEN 'INSERT' THEN NEW.entity = v_e AND NOT EXISTS (
@@ -3027,18 +3073,20 @@ $$;
 -- table equal to core.v_cutover_window_expected and applies the difference. Statement triggers on
 -- core.source_cutover, core.identity_link and core.customer do not refresh inline: they record in
 -- core.cutover_refresh_request WHICH customers the transaction touched (or a full marker), and a deferred constraint
--- trigger on that table runs the refresh once, at commit, for the account families of those customers only, under
+-- trigger on core.cutover_refresh_xact (one row per transaction) runs the refresh once, at commit, for the account families of those customers only, under
 -- advisory locks (see there). core.v_cutover_window_drift lists any disagreement (it must be empty); a nightly direct
 -- call of core.refresh_cutover_windows(), which recomputes everything, is the safety net.
 -- Two things to know when reading the windows. (1) A read inside a transaction sees the windows as of the last
 -- commit: this transaction's own changes to cut-over rows, links or the hierarchy show in the views only after it
--- commits (call core.refresh_cutover_windows() in the transaction to see them earlier). (2) The table is writable by
+-- commits (a test may run core.refresh_cutover_windows() or SET CONSTRAINTS core.cutover_refresh_at_commit IMMEDIATE to see them earlier, but both hold the global refresh lock to the end of the transaction and stall every coverage commit: never in application code). (2) The table is writable by
 -- every role that can write the core schema, as every core table is (nothing here is SECURITY DEFINER): a direct
 -- insert or update can forge a window, and the views and rollups then drop or keep records accordingly until the next
--- refresh. No audit trigger is added: a trigger cannot tell the refresh's own writes from a loader's direct write
+-- full refresh (a commit refreshes only the account families it touched, so a forged row in any other family stays until
+-- the nightly full refresh). No audit trigger is added: a trigger cannot tell the refresh's own writes from a loader's direct write
 -- (both run as the same role, and the nightly job calls the function outside any trigger, exactly as a loader calls
 -- an INSERT) without a session setting, which a loader could set too. So core.v_cutover_window_drift MUST be
--- monitored (alert when it has any row); the refresh repairs a tampered row, the audit of who wrote it is not kept.
+-- monitored (alert when it has any row: the alert is mandatory, it is the only thing that tells a forged row from a
+-- refresh not yet run); the nightly refresh repairs a tampered row, the audit of who wrote it is not kept.
 CREATE TABLE core.cutover_identity_window (
   entity                     text NOT NULL CHECK (entity IN ('ticket','alert','health_finding','measure')),
   source_identity_id         bigint NOT NULL REFERENCES core.source_identity,
@@ -3060,6 +3108,10 @@ CREATE INDEX cutover_identity_window_identity_idx ON core.cutover_identity_windo
 -- transaction conflicts with the first and does nothing, and a writer cannot plant a row for another transaction. No
 -- row is ever updated (a trigger refuses it): ON CONFLICT DO UPDATE or a plain UPDATE could otherwise retarget
 -- queued_xid at a future transaction and make that transaction's refresh believe it was already requested.
+-- This table carries NO commit-time trigger: a deferred constraint trigger is FOR EACH ROW, and one firing per touched
+-- customer made a bulk transaction quadratic (every firing after the first counted the rows the first had deleted).
+-- The trigger sits on core.cutover_refresh_xact below, which holds one row per transaction; a statement trigger here
+-- arms it, so a direct insert into this table is picked up too.
 CREATE TABLE core.cutover_refresh_request (
   queued_xid  xid8 NOT NULL DEFAULT pg_current_xact_id(),
   customer_id bigint,                 -- NULL = the full marker: recompute everything
@@ -3086,6 +3138,29 @@ BEGIN
 END $$;
 CREATE TRIGGER cutover_refresh_request_no_update BEFORE UPDATE ON core.cutover_refresh_request
   FOR EACH ROW EXECUTE FUNCTION core.cutover_refresh_request_no_update();
+-- One row per transaction that has request rows waiting: the carrier of the commit-time constraint trigger. The key is
+-- the writer's own transaction (forced like the request rows) and the row is never updated.
+CREATE TABLE core.cutover_refresh_xact (
+  queued_xid xid8 PRIMARY KEY DEFAULT pg_current_xact_id()
+);
+CREATE TRIGGER cutover_refresh_xact_force_xid BEFORE INSERT ON core.cutover_refresh_xact
+  FOR EACH ROW WHEN (NEW.queued_xid IS DISTINCT FROM pg_current_xact_id())
+  EXECUTE FUNCTION core.cutover_refresh_request_force_xid();
+CREATE TRIGGER cutover_refresh_xact_no_update BEFORE UPDATE ON core.cutover_refresh_xact
+  FOR EACH ROW EXECUTE FUNCTION core.cutover_refresh_request_no_update();
+-- Arms the commit-time refresh: after any insert into the request table, makes sure this transaction has its one row
+-- here (a second statement of the same transaction finds it and does nothing, so the constraint trigger below fires
+-- once, however many customers were recorded).
+CREATE FUNCTION core.cutover_refresh_request_arm() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
+BEGIN
+  INSERT INTO core.cutover_refresh_xact (queued_xid) VALUES (pg_catalog.pg_current_xact_id()) ON CONFLICT DO NOTHING;
+  RETURN NULL;
+END $$;
+CREATE TRIGGER cutover_refresh_request_arm AFTER INSERT ON core.cutover_refresh_request
+  FOR EACH STATEMENT EXECUTE FUNCTION core.cutover_refresh_request_arm();
 
 -- Every system pair that has any cut-over row, with the row for everyone (NULL = none).
 CREATE VIEW core.v_cutover_pair AS
@@ -3118,6 +3193,10 @@ GROUP BY r.entity, r.system_id;
 -- whatever system the identity is on: a record may carry an identity of another system (a ticket that references the
 -- Salesforce account), and it must follow its customer's phased cut-over. The recursion goes up from each customer row to the top of its family, then
 -- down through children and merged customers; an identity is covered when its last confirmed link is to one of them.
+-- Every cut-over row of a family covers every identity of the whole family, so the rows are reduced FIRST to the one that
+-- wins per (family top, entity, system pair) (the lowest source_cutover_id) and only that row is joined to the family's
+-- identities: the work is pairs x identities, not cut-over rows x identities (a family of 500 customers with 10,000
+-- cut-over rows took 15 s when every row was joined to every identity and the duplicates were dropped afterwards).
 CREATE VIEW core.v_cutover_window_expected AS
 WITH RECURSIVE up(source_cutover_id, customer_id, lvl) AS (
   SELECT source_cutover_id, customer_id, 0 FROM core.source_cutover WHERE customer_id IS NOT NULL
@@ -3130,42 +3209,48 @@ root AS (
   SELECT DISTINCT ON (source_cutover_id) source_cutover_id, customer_id
   FROM up ORDER BY source_cutover_id, lvl DESC
 ),
-down(source_cutover_id, customer_id, lvl) AS (
-  SELECT source_cutover_id, customer_id, 0 FROM root
+tops AS (SELECT DISTINCT customer_id AS root FROM root),
+down(root, customer_id, lvl) AS (
+  SELECT root, root, 0 FROM tops
   UNION ALL
-  SELECT d.source_cutover_id, c.customer_id, d.lvl + 1
+  SELECT d.root, c.customer_id, d.lvl + 1
   FROM down d
   JOIN core.customer c ON c.merged_into_customer_id = d.customer_id
                        OR (c.parent_customer_id = d.customer_id AND c.merged_into_customer_id IS NULL)
   WHERE d.lvl < 40
 ),
-cover AS (      -- identity, pair and the date of the customer row that covers it (lowest id wins)
-  SELECT DISTINCT ON (sc.entity, c.source_identity_id, sc.legacy_source_system_id, sc.successor_source_system_id)
-         sc.entity, c.source_identity_id, sc.legacy_source_system_id AS lg, sc.successor_source_system_id AS su,
+win AS (        -- the winning cut-over row of each family top, entity and pair (lowest id wins)
+  SELECT DISTINCT ON (r.customer_id, sc.entity, sc.legacy_source_system_id, sc.successor_source_system_id)
+         r.customer_id AS root, sc.entity, sc.legacy_source_system_id AS lg, sc.successor_source_system_id AS su,
          sc.cutover_at
+  FROM root r
+  JOIN core.source_cutover sc ON sc.source_cutover_id = r.source_cutover_id
+  ORDER BY r.customer_id, sc.entity, sc.legacy_source_system_id, sc.successor_source_system_id, sc.source_cutover_id
+),
+ids AS (        -- the identities of each family: their last confirmed link is to a customer of it
+  SELECT DISTINCT d.root, x.source_identity_id
   FROM down d
-  JOIN core.source_cutover sc ON sc.source_cutover_id = d.source_cutover_id
-  JOIN LATERAL (SELECT x.source_identity_id FROM core.identity_link x
-                WHERE x.customer_id = d.customer_id AND x.link_status = 'confirmed') c ON true
+  JOIN core.identity_link x ON x.customer_id = d.customer_id AND x.link_status = 'confirmed'
   JOIN LATERAL (SELECT y.customer_id FROM core.identity_link y        -- the identity's last confirmed link
-                WHERE y.source_identity_id = c.source_identity_id AND y.link_status = 'confirmed'
+                WHERE y.source_identity_id = x.source_identity_id AND y.link_status = 'confirmed'
                 ORDER BY y.valid_to DESC NULLS FIRST LIMIT 1) last_link ON true
   WHERE last_link.customer_id = d.customer_id
-  ORDER BY sc.entity, c.source_identity_id, sc.legacy_source_system_id, sc.successor_source_system_id,
-           sc.source_cutover_id
-),
-covered AS (SELECT DISTINCT entity, source_identity_id FROM cover)
-SELECT cv.entity, cv.source_identity_id, p.legacy_source_system_id, p.successor_source_system_id,
-       COALESCE(c.cutover_at, p.everyone_cutover_at, 'infinity'::timestamptz) AS cutover_at
-FROM covered cv
-JOIN core.v_cutover_pair p ON p.entity = cv.entity
-LEFT JOIN cover c ON c.entity = cv.entity AND c.source_identity_id = cv.source_identity_id
-                 AND c.lg = p.legacy_source_system_id AND c.su = p.successor_source_system_id;
+)
+SELECT e.entity, i.source_identity_id, p.legacy_source_system_id, p.successor_source_system_id,
+       COALESCE(w.cutover_at, p.everyone_cutover_at, 'infinity'::timestamptz) AS cutover_at
+FROM (SELECT DISTINCT root, entity FROM win) e
+JOIN ids i ON i.root = e.root
+JOIN core.v_cutover_pair p ON p.entity = e.entity
+LEFT JOIN win w ON w.root = e.root AND w.entity = p.entity
+               AND w.lg = p.legacy_source_system_id AND w.su = p.successor_source_system_id;
 
 -- Account families. The advisory locks of the cut-over refresh are class 1128615218 ('CEM2'; the four letters are the
--- class, the allocation share check is 'CEM1' = 1128615217 and the customer merge/link lock 'CEM3' = 1128615219):
+-- class; the allocation share check is 'CEM1' = 1128615217 and the pair-set decisions of the cut-over triggers
+-- 'CEM4' = 1128615220, see core.cutover_pair_lock; 'CEM3' = 1128615219 was the customer merge/link lock of an earlier
+-- draft and is no longer used: the customer row itself is locked with FOR KEY SHARE / FOR UPDATE, which takes no slot in
+-- the shared lock table):
 -- key 0 is the global lock (a scoped refresh holds it shared, a full recompute exclusive), any other key is the hash
--- of an account family's root customer (held exclusive by a scoped refresh of that family).
+-- of an account family's root customer or of a touched customer (held exclusive by a scoped refresh).
 -- core.cutover_family_roots: the top of the family of each customer, found the way core.v_cutover_window_expected
 -- finds it (up through the merge target, else the parent in effect), sorted and without duplicates.
 CREATE FUNCTION core.cutover_family_roots(p_customers bigint[]) RETURNS bigint[]
@@ -3186,7 +3271,7 @@ $$;
 -- Every customer of the families with these roots: the root, everything below it, and customers merged into any of
 -- them (the same walk as `down` in core.v_cutover_window_expected).
 CREATE FUNCTION core.cutover_family_customers(p_roots bigint[]) RETURNS TABLE (root bigint, customer_id bigint)
-LANGUAGE sql STABLE ROWS 10
+LANGUAGE sql STABLE
 SET search_path = pg_catalog, pg_temp
 AS $$
   WITH RECURSIVE down(root, customer_id, lvl) AS (
@@ -3200,61 +3285,17 @@ AS $$
   )
   SELECT d.root, d.customer_id FROM down d
 $$;
--- The identities whose last confirmed link is to a customer of these families: the only identities whose window can
--- change when something in those families changes.
-CREATE FUNCTION core.cutover_family_identities(p_roots bigint[]) RETURNS SETOF bigint
-LANGUAGE sql STABLE ROWS 20
-SET search_path = pg_catalog, pg_temp
-AS $$
-  SELECT DISTINCT l.source_identity_id
-  FROM core.cutover_family_customers(p_roots) f
-  JOIN core.identity_link l ON l.customer_id = f.customer_id AND l.link_status = 'confirmed'
-  JOIN LATERAL (SELECT y.customer_id FROM core.identity_link y        -- the identity's last confirmed link
-                WHERE y.source_identity_id = l.source_identity_id AND y.link_status = 'confirmed'
-                ORDER BY y.valid_to DESC NULLS FIRST LIMIT 1) last_link ON true
-  WHERE last_link.customer_id = f.customer_id
-$$;
--- core.v_cutover_window_expected restricted to the families with these roots: the cut-over rows of customers of those
--- families, applied to the identities of those families (an identity is in exactly one family, the one of its last
--- confirmed link, so the rows of other families cannot cover it). The pairs and the rows for everyone are the global
--- ones, as in the view.
-CREATE FUNCTION core.cutover_window_expected_for(p_roots bigint[])
-RETURNS TABLE (entity text, source_identity_id bigint, legacy_source_system_id smallint,
-               successor_source_system_id smallint, cutover_at timestamptz)
-LANGUAGE sql STABLE ROWS 50
-SET search_path = pg_catalog, pg_temp
-AS $$
-  WITH fam AS MATERIALIZED (SELECT f.root, f.customer_id FROM core.cutover_family_customers(p_roots) f),
-  cover AS (
-    SELECT DISTINCT ON (sc.entity, c.source_identity_id, sc.legacy_source_system_id, sc.successor_source_system_id)
-           sc.entity, c.source_identity_id, sc.legacy_source_system_id AS lg, sc.successor_source_system_id AS su,
-           sc.cutover_at
-    FROM fam f
-    JOIN core.source_cutover sc ON sc.customer_id = f.customer_id
-    JOIN fam d ON d.root = f.root
-    JOIN LATERAL (SELECT x.source_identity_id FROM core.identity_link x
-                  WHERE x.customer_id = d.customer_id AND x.link_status = 'confirmed') c ON true
-    JOIN LATERAL (SELECT y.customer_id FROM core.identity_link y
-                  WHERE y.source_identity_id = c.source_identity_id AND y.link_status = 'confirmed'
-                  ORDER BY y.valid_to DESC NULLS FIRST LIMIT 1) last_link ON true
-    WHERE last_link.customer_id = d.customer_id
-    ORDER BY sc.entity, c.source_identity_id, sc.legacy_source_system_id, sc.successor_source_system_id,
-             sc.source_cutover_id
-  ),
-  covered AS (SELECT DISTINCT cv.entity, cv.source_identity_id FROM cover cv)
-  SELECT cv.entity, cv.source_identity_id, p.legacy_source_system_id, p.successor_source_system_id,
-         COALESCE(c.cutover_at, p.everyone_cutover_at, 'infinity'::timestamptz)
-  FROM covered cv
-  JOIN core.v_cutover_pair p ON p.entity = cv.entity
-  LEFT JOIN cover c ON c.entity = cv.entity AND c.source_identity_id = cv.source_identity_id
-                   AND c.lg = p.legacy_source_system_id AND c.su = p.successor_source_system_id
-$$;
-
 -- Recomputes the windows and applies the difference (insert new, update changed, delete gone). Returns the number of
 -- rows changed. p_roots NULL: every window (the expected view against the whole table); otherwise only the identities
--- of the account families with those roots (core.cutover_window_expected_for against the stored rows of the same
--- identities), which gives the same rows a full recompute would, because nothing outside those families changed. The
--- caller holds the advisory locks (core.cutover_refresh_run, core.refresh_cutover_windows). For every identity whose
+-- of the account families with those roots, which gives the same rows a full recompute would, because nothing outside
+-- those families changed. The scoped path is the same computation as core.v_cutover_window_expected restricted to the
+-- families (an identity is in exactly one family, the one of its last confirmed link, so the cut-over rows of other
+-- families cannot cover it; the pairs and the rows for everyone are the global ones), written as ONE statement that
+-- resolves each family's customers and identities once and uses only hashable joins: the family sizes are not known
+-- to the planner, and a nested loop planned for a handful of rows ran for minutes on a hundred families (a full
+-- recompute of the same data takes a fraction of a second; measured in the revision 10 fix round, see
+-- core.cutover_refresh_run for the threshold). The caller holds the advisory locks (core.cutover_refresh_run,
+-- core.refresh_cutover_windows). For every identity whose
 -- ticket or alert window changed, queues a day rebuild of that identity (ticket_day or alert_day, from the earliest
 -- completed day of the rollup: which records count has changed, and no day before the first completed one has been
 -- built; nothing when no day is complete yet). A ticket window change also queues the identities of every migration
@@ -3267,12 +3308,37 @@ AS $$
 DECLARE
   v_changed integer; v_tix bigint[]; v_alr bigint[]; v_day date;
 BEGIN
-  WITH want AS MATERIALIZED (
+  WITH fam AS MATERIALIZED (         -- the customers of the families (the scoped path only; empty for NULL)
+    SELECT f.root, f.customer_id FROM core.cutover_family_customers(p_roots) f WHERE p_roots IS NOT NULL
+  ),
+  ids AS MATERIALIZED (              -- the identities of the families: their last confirmed link is to one of the customers
+    SELECT DISTINCT f.root, x.source_identity_id
+    FROM fam f
+    JOIN core.identity_link x ON x.customer_id = f.customer_id AND x.link_status = 'confirmed'
+    JOIN LATERAL (SELECT y.customer_id FROM core.identity_link y        -- the identity's last confirmed link
+                  WHERE y.source_identity_id = x.source_identity_id AND y.link_status = 'confirmed'
+                  ORDER BY y.valid_to DESC NULLS FIRST LIMIT 1) last_link ON true
+    WHERE last_link.customer_id = f.customer_id
+  ),
+  win AS MATERIALIZED (              -- the winning cut-over row per family, entity and pair (lowest id wins)
+    SELECT DISTINCT ON (f.root, sc.entity, sc.legacy_source_system_id, sc.successor_source_system_id)
+           f.root, sc.entity, sc.legacy_source_system_id AS lg, sc.successor_source_system_id AS su, sc.cutover_at
+    FROM fam f
+    JOIN core.source_cutover sc ON sc.customer_id = f.customer_id
+    ORDER BY f.root, sc.entity, sc.legacy_source_system_id, sc.successor_source_system_id, sc.source_cutover_id
+  ),
+  want AS MATERIALIZED (
     SELECT w.entity, w.source_identity_id, w.legacy_source_system_id, w.successor_source_system_id, w.cutover_at
     FROM core.v_cutover_window_expected w WHERE p_roots IS NULL
     UNION ALL
-    SELECT w.entity, w.source_identity_id, w.legacy_source_system_id, w.successor_source_system_id, w.cutover_at
-    FROM core.cutover_window_expected_for(p_roots) w WHERE p_roots IS NOT NULL
+    SELECT e.entity, i.source_identity_id, p.legacy_source_system_id, p.successor_source_system_id,
+           COALESCE(w.cutover_at, p.everyone_cutover_at, 'infinity'::timestamptz)
+    FROM (SELECT DISTINCT x.root, x.entity FROM win x) e
+    JOIN ids i ON i.root = e.root
+    JOIN core.v_cutover_pair p ON p.entity = e.entity
+    LEFT JOIN win w ON w.root = e.root AND w.entity = p.entity
+                   AND w.lg = p.legacy_source_system_id AND w.su = p.successor_source_system_id
+    WHERE p_roots IS NOT NULL
   ),
   cur AS MATERIALIZED (
     SELECT c.entity, c.source_identity_id, c.legacy_source_system_id, c.successor_source_system_id, c.cutover_at
@@ -3280,7 +3346,7 @@ BEGIN
     UNION ALL
     SELECT c.entity, c.source_identity_id, c.legacy_source_system_id, c.successor_source_system_id, c.cutover_at
     FROM core.cutover_identity_window c
-    WHERE p_roots IS NOT NULL AND c.source_identity_id IN (SELECT i FROM core.cutover_family_identities(p_roots) AS i)
+    WHERE p_roots IS NOT NULL AND c.source_identity_id IN (SELECT i.source_identity_id FROM ids i)
   ),
   diff AS MATERIALIZED (          -- a full join, so the plan does not depend on the table's statistics
     SELECT COALESCE(w.entity, c.entity) AS entity,
@@ -3371,14 +3437,25 @@ BEGIN
 END $$;
 
 -- What the commit-time trigger calls: p_full true recomputes everything (global lock exclusive), otherwise only the
--- account families of the customers. A scoped refresh takes the global lock SHARED and then the lock of each family
--- root exclusive, in ascending root order (so two committers cannot deadlock on each other), and re-resolves the
--- roots after the locks are held: a family that changed while this one waited is locked too (an extra lock can be out
+-- account families of the customers. A scoped refresh takes the global lock SHARED and then one lock per KEY exclusive,
+-- in ascending key order (so two committers cannot deadlock on each other), where the keys are the roots of the
+-- families AND the touched customers themselves: a customer that is re-parented or merged away was the top of its own
+-- family a moment ago, and a committer that cannot see that change yet resolves it as a root and takes its key, so
+-- the two meet on that lock (without the customer's own key they took different locks and ran in parallel, and the
+-- stored windows were left wrong until the nightly refresh). The roots are re-resolved after the locks are held:
+-- a family that changed while this one waited is locked too (an extra lock can be out
 -- of order; a deadlock between two such committers is then detected and one of them fails, the transaction can be
--- retried). A transaction that touched more than 100 families recomputes everything instead (one lock, and the
--- lock table is not exhausted by one advisory lock per family). Only then does it ask whether any cut-over row is on those families or any identity of them has a stored
--- window, and does nothing when none does: the locks come first for the same reason as always (the answer must come
--- from a snapshot that already holds what the previous holder committed; see the commit-time function). There is
+-- retried). A transaction that needs more than 100 keys recomputes everything instead (one lock, and the lock table is
+-- not exhausted by one advisory lock per customer or family). The limit comes from the lock table, not from the speed:
+-- on a data set of 5,000 customers in families of 5 and 20,000 identities with 4,000 cut-over rows, a full recompute
+-- took 80 to 90 ms and the scoped refresh 9 ms for 20 covered families, 19 ms for 100, 31 ms for 200, 52 ms for 400 and 73 ms
+-- for 800 (one link confirmed in each; the plan of the earlier revision took 40 ms, 234 ms and 872 ms for 20, 50 and 100
+-- families, which is why scoping lost to the full recompute from about 30 families on). Only then does it ask whether any cut-over row is on those families
+-- or any identity of them has a stored window, and does nothing when none does: the locks come first for the same
+-- reason as always (the answer must come from a snapshot that already holds what the previous holder committed; see the
+-- commit-time function). The question is answered by a light test (a cut-over row of a family customer, or a stored
+-- window of an identity with any confirmed link to one) that can say yes when the answer is no, never the reverse; the
+-- recomputation then finds nothing to change. There is
 -- deliberately no lock_timeout: waiting for a lock is the normal cost of a concurrent committer of the same
 -- family, and a timeout would roll back the whole business transaction at COMMIT.
 CREATE FUNCTION core.cutover_refresh_run(p_customers bigint[], p_full boolean) RETURNS integer
@@ -3386,13 +3463,16 @@ LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
-  v_locked bigint[] := ARRAY[]::bigint[]; v_new bigint[]; v_roots bigint[]; v_r bigint; v_k integer;
+  v_locked bigint[] := ARRAY[]::bigint[]; v_new bigint[]; v_roots bigint[]; v_keys bigint[]; v_r bigint; v_k integer;
+  v_has boolean;
+  v_max_keys CONSTANT integer := 100;
 BEGIN
   IF NOT p_full THEN
-    -- A transaction that touched many families (a bulk load) recomputes everything instead: each family root is
+    -- A transaction that touched many customers or families (a bulk load) recomputes everything instead: each key is
     -- one advisory lock in the shared lock table, and a few thousand of them would exhaust it.
     v_roots := core.cutover_family_roots(p_customers);
-    IF cardinality(v_roots) > 100 THEN p_full := true; END IF;
+    SELECT count(DISTINCT k) INTO v_k FROM unnest(v_roots || COALESCE(p_customers, ARRAY[]::bigint[])) AS k WHERE k IS NOT NULL;
+    IF v_k > v_max_keys THEN p_full := true; END IF;
   END IF;
   IF p_full THEN
     PERFORM pg_advisory_xact_lock(1128615218, 0);
@@ -3404,7 +3484,9 @@ BEGIN
   PERFORM pg_advisory_xact_lock_shared(1128615218, 0);
   LOOP
     v_roots := core.cutover_family_roots(p_customers);
-    SELECT COALESCE(array_agg(r ORDER BY r), ARRAY[]::bigint[]) INTO v_new FROM unnest(v_roots) r WHERE r <> ALL (v_locked);
+    SELECT COALESCE(array_agg(DISTINCT k ORDER BY k), ARRAY[]::bigint[]) INTO v_keys
+    FROM unnest(v_roots || COALESCE(p_customers, ARRAY[]::bigint[])) AS k WHERE k IS NOT NULL;
+    SELECT COALESCE(array_agg(k ORDER BY k), ARRAY[]::bigint[]) INTO v_new FROM unnest(v_keys) AS k WHERE k <> ALL (v_locked);
     EXIT WHEN cardinality(v_new) = 0;
     FOREACH v_r IN ARRAY v_new LOOP
       v_k := pg_catalog.hashint8(v_r);
@@ -3413,10 +3495,13 @@ BEGIN
     v_locked := v_locked || v_new;
   END LOOP;
   IF cardinality(v_roots) = 0 THEN RETURN 0; END IF;
-  IF EXISTS (SELECT 1 FROM core.source_cutover s
-             WHERE s.customer_id IN (SELECT f.customer_id FROM core.cutover_family_customers(v_roots) f))
-     OR EXISTS (SELECT 1 FROM core.cutover_identity_window w
-                WHERE w.source_identity_id IN (SELECT i FROM core.cutover_family_identities(v_roots) AS i)) THEN
+  WITH fam AS MATERIALIZED (SELECT f.customer_id FROM core.cutover_family_customers(v_roots) f)
+  SELECT EXISTS (SELECT 1 FROM core.source_cutover s WHERE s.customer_id IN (SELECT customer_id FROM fam))
+         OR EXISTS (SELECT 1 FROM core.identity_link l
+                    JOIN core.cutover_identity_window w ON w.source_identity_id = l.source_identity_id
+                    WHERE l.link_status = 'confirmed' AND l.customer_id IN (SELECT customer_id FROM fam))
+    INTO v_has;
+  IF v_has THEN
     RETURN core.cutover_refresh_apply(v_roots);
   END IF;
   RETURN 0;
@@ -3434,6 +3519,37 @@ FULL JOIN core.cutover_identity_window c
       AND c.legacy_source_system_id = e.legacy_source_system_id
       AND c.successor_source_system_id = e.successor_source_system_id
 WHERE e.cutover_at IS DISTINCT FROM c.cutover_at;
+
+-- Whether a system pair has any cut-over row left is decided by the triggers below and by core.queue_rebuild with a test
+-- over the rows of the pair ("first row of the pair", "last row of the pair gone"). Two transactions that each change
+-- a different row of one pair cannot see each other's uncommitted change, so each can conclude that the other's row
+-- keeps the pair alive and neither records the change (proof: two sessions delete the last two rows of a pair; no full
+-- marker and no rebuild is queued although the pair is gone). So the test runs under a transaction-scoped EXCLUSIVE
+-- advisory lock per pair (class 1128615220, 'CEM4' = 0x43454D34, key the hash of entity and both systems), taken in
+-- ascending key order BEFORE the test, and the test is a statement of its own that starts after the lock is held: under
+-- READ COMMITTED it gets a new snapshot that contains whatever the previous holder committed. The lock is held to the
+-- end of the transaction, so writers of the SAME pair take turns (a cut-over row is an administrator's change, not a
+-- bulk load) and writers of different pairs never wait for each other. core.cutover_pair_lock returns false when the
+-- transaction is not READ COMMITTED: the snapshot cannot move there, and the callers then assume the pair set changed
+-- (a full marker, a rebuild of the whole entity), which costs work but is never wrong. A statement that changes rows
+-- of several pairs locks them in key order in the statement triggers; the row trigger of core.queue_rebuild takes the
+-- lock of one row's pair at a time, so two statements that change rows of the same two pairs in opposite orders can
+-- deadlock (detected; one is rolled back and can be retried).
+CREATE FUNCTION core.cutover_pair_key(p_entity text, p_legacy smallint, p_successor smallint) RETURNS integer
+LANGUAGE sql IMMUTABLE
+SET search_path = pg_catalog, pg_temp
+AS $$ SELECT pg_catalog.hashtext(p_entity || ':' || p_legacy::text || ':' || p_successor::text) $$;
+CREATE FUNCTION core.cutover_pair_lock(p_keys integer[]) RETURNS boolean
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE v_k integer;
+BEGIN
+  FOR v_k IN SELECT DISTINCT k FROM unnest(p_keys) AS k WHERE k IS NOT NULL ORDER BY k LOOP
+    PERFORM pg_catalog.pg_advisory_xact_lock(1128615220, v_k);
+  END LOOP;
+  RETURN current_setting('transaction_isolation') = 'read committed';
+END $$;
 
 -- Statement-level triggers. None refreshes inline: each records what the statement touched in
 -- core.cutover_refresh_request (ON CONFLICT DO NOTHING) and the refresh runs at commit. A link or hierarchy change
@@ -3454,10 +3570,15 @@ LANGUAGE sql SET search_path = pg_catalog, pg_temp AS $$
 $$;
 CREATE FUNCTION core.cutover_refresh_after_cutover_ins() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE v_fresh boolean;
 BEGIN
+  -- the pair locks first (see core.cutover_pair_lock), then the tests as a statement of their own
+  v_fresh := core.cutover_pair_lock((SELECT array_agg(core.cutover_pair_key(n.entity, n.legacy_source_system_id,
+                                                                            n.successor_source_system_id)) FROM new_rows n));
   PERFORM core.cutover_refresh_request_add(
     (SELECT array_agg(n.customer_id) FROM new_rows n),
-    EXISTS (SELECT 1 FROM new_rows n
+    NOT v_fresh
+    OR EXISTS (SELECT 1 FROM new_rows n
             WHERE n.customer_id IS NULL
                OR NOT EXISTS (SELECT 1 FROM core.source_cutover s     -- the pair had no row before this statement
                               WHERE s.entity = n.entity AND s.legacy_source_system_id = n.legacy_source_system_id
@@ -3467,10 +3588,14 @@ BEGIN
 END $$;
 CREATE FUNCTION core.cutover_refresh_after_cutover_del() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE v_fresh boolean;
 BEGIN
+  v_fresh := core.cutover_pair_lock((SELECT array_agg(core.cutover_pair_key(o.entity, o.legacy_source_system_id,
+                                                                            o.successor_source_system_id)) FROM old_rows o));
   PERFORM core.cutover_refresh_request_add(
     (SELECT array_agg(o.customer_id) FROM old_rows o),
-    EXISTS (SELECT 1 FROM old_rows o
+    NOT v_fresh
+    OR EXISTS (SELECT 1 FROM old_rows o
             WHERE o.customer_id IS NULL
                OR NOT EXISTS (SELECT 1 FROM core.source_cutover s     -- no row of the pair is left
                               WHERE s.entity = o.entity AND s.legacy_source_system_id = o.legacy_source_system_id
@@ -3553,9 +3678,10 @@ CREATE TRIGGER customer_cutover_windows_upd AFTER UPDATE ON core.customer
   REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
   FOR EACH STATEMENT EXECUTE FUNCTION core.cutover_refresh_after_customer_update();
 
--- Runs at commit (the constraint trigger is deferred). The request rows of the transaction are read and removed on
--- the first firing; a later firing for another request row of the same transaction finds none and does nothing, so
--- the refresh runs once however many rows and statements there were (a merge_customer is a dozen). It takes the
+-- Runs at commit (the constraint trigger on core.cutover_refresh_xact is deferred, and that table holds one row per
+-- transaction, so this fires once however many customers, rows and statements there were: a merge_customer is a dozen
+-- statements, a batched link load tens of thousands of customers). The request rows of the transaction are read and
+-- removed in one pass, together with this transaction's row of core.cutover_refresh_xact. It takes the
 -- advisory locks FIRST (inside core.cutover_refresh_run) and only then asks whether any cut-over row or any stored
 -- window exists for the families: the locks make committers of the same family take turns, and the check that follows
 -- runs on a fresh snapshot (READ COMMITTED) that already contains whatever the previous holder committed. So when two
@@ -3565,7 +3691,9 @@ CREATE TRIGGER customer_cutover_windows_upd AFTER UPDATE ON core.customer
 -- test also covers the last cut-over row being deleted: the stale windows are removed. The locks are held only from
 -- here to the end of the commit, never during the transaction's own statements, so a session that confirms a link does
 -- not wait for another open transaction (SET CONSTRAINTS ... IMMEDIATE takes them mid-transaction and keeps them to
--- its end: do not use it outside tests). There is no lock_timeout on this path.
+-- its end: do not use it outside tests, and give application roles an idle_in_transaction_session_timeout, because a
+-- session left idle after it holds the global key shared and stalls every full recompute). There is no lock_timeout on
+-- this path.
 CREATE FUNCTION core.cutover_refresh_at_commit() RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
@@ -3576,12 +3704,13 @@ BEGIN
          array_agg(r.customer_id) FILTER (WHERE r.customer_id IS NOT NULL)
     INTO v_n, v_full, v_customers
   FROM core.cutover_refresh_request r WHERE r.queued_xid = NEW.queued_xid;
-  IF v_n = 0 THEN RETURN NULL; END IF;       -- an earlier firing of this transaction took them all
+  DELETE FROM core.cutover_refresh_xact WHERE queued_xid = NEW.queued_xid;
+  IF v_n = 0 THEN RETURN NULL; END IF;
   DELETE FROM core.cutover_refresh_request WHERE queued_xid = NEW.queued_xid;
   PERFORM core.cutover_refresh_run(v_customers, v_full);
   RETURN NULL;
 END $$;
-CREATE CONSTRAINT TRIGGER cutover_refresh_at_commit AFTER INSERT ON core.cutover_refresh_request
+CREATE CONSTRAINT TRIGGER cutover_refresh_at_commit AFTER INSERT ON core.cutover_refresh_xact
   DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION core.cutover_refresh_at_commit();
 
 -- The same windows for a person to read: one row per system and covered identity, plus the default row of each

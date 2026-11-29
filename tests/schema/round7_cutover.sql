@@ -238,7 +238,8 @@ SELECT pg_temp.ident('tix_a', 'lk-1', :c1) AS _ \gset
 SET CONSTRAINTS core.cutover_refresh_at_commit IMMEDIATE;
 SELECT count(*) FILTER (WHERE objid = 0 AND mode = 'ShareLock') = 1 AS ok_global_key_held_shared,
        count(*) FILTER (WHERE objid = hashint8(:p1) AND mode = 'ExclusiveLock') = 1 AS ok_the_family_root_key_held_exclusive,
-       count(*) = 2 AS ok_nothing_else,
+       count(*) FILTER (WHERE objid = hashint8(:c1) AND mode = 'ExclusiveLock') = 1 AS ok_the_touched_customers_own_key_held_exclusive,
+       count(*) = 3 AS ok_nothing_else,
        count(*) FILTER (WHERE objsubid <> 2) = 0 AS ok_all_two_key_form
 FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND classid = 1128615218;
 ROLLBACK;

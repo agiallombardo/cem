@@ -47,7 +47,7 @@ INSERT INTO core.source_system (code,name,domain) VALUES
 SELECT source_system_id AS sf FROM core.source_system WHERE code = 'salesforce' \gset
 SELECT source_system_id AS tix FROM core.source_system WHERE code = 'tix' \gset
 
-\echo ######## F2 the link guard locks the customer with an advisory lock, not the row
+\echo ######## F2 the link guard locks the customer row FOR KEY SHARE (revision 10 fix round: no advisory lock, see round8_fixes.sql)
 INSERT INTO core.customer (display_name) VALUES ('F2 A'),('F2 B'),('F2 D1'),('F2 D2'),('F2 P'),('F2 K'),('F2 P2'),('F2 S');
 SELECT customer_id AS f2a FROM core.customer WHERE display_name = 'F2 A' \gset
 SELECT customer_id AS f2b FROM core.customer WHERE display_name = 'F2 B' \gset
@@ -64,8 +64,7 @@ SELECT (:'f2ids'::bigint[])[1] AS i1, (:'f2ids'::bigint[])[2] AS i2, (:'f2ids'::
 -- note: array order is by source_key text, so the four ids are simply four distinct identities
 BEGIN;
 INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, confidence) VALUES (:i1, :f2a, 'name_suggested', 0.5);
-SELECT (SELECT mode FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND classid = 1128615219
-          AND objid = hashint8(:f2a)::oid AND objsubid = 2) = 'ShareLock' AS ok_link_takes_the_customer_lock_shared;
+SELECT (SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()) = 0 AS ok_link_takes_no_advisory_lock_the_customer_row_is_key_shared_instead;
 ROLLBACK;
 SELECT dblink_connect('s1', :'conn'), dblink_connect('s2', :'conn');
 SELECT dblink_exec('s1', 'SET timezone = ''UTC'''), dblink_exec('s2', 'SET timezone = ''UTC''');

@@ -65,8 +65,8 @@ pass or fail. Every boolean assertion is named `ok_*`, otherwise the runner woul
 
 ## Scripts
 
-`run_all.sh` runs the five scripts first, then every `round5_*.sql`, then every `round6_*.sql`, then every `round7_*.sql` (a script
-named like these is picked up without a change to the runner). There are 18 scripts in all.
+`run_all.sh` runs the five scripts first, then every `round5_*.sql`, then every `round6_*.sql`, then every `round7_*.sql`, then every `round8_*.sql` (a script
+named like these is picked up without a change to the runner). There are 19 scripts in all.
 
 | script | covers | needs dblink |
 | --- | --- | --- |
@@ -88,17 +88,19 @@ named like these is picked up without a change to the runner). There are 18 scri
 | `round7_cutover.sql` | F1 what a transaction touched is recorded and only those families are refreshed at commit (lock classes, no lock timeout on the commit path, 180-transaction randomized equivalence with a full recompute, concurrent committers), F3 a per-customer row that changes the set of system pairs queues the whole entity, F5 request rows never updated, F7 a chain with a changed identity is queued whole | yes |
 | `round7_guards.sql` | F2 advisory customer lock (rename not blocked, no two-loader deadlock, mark/link and mark/re-parent in both orders, mark READ COMMITTED only), F6 xref audit on demotion, F7 merge keeps no unconfirmable proposal, F8 share tolerance and feed-health backfills | yes |
 | `round7_queue.sql` | F4 key moves queue both tickets and ticket_id / alert_id changes refused, F5 queue rows immutable except marking processed, F7 whole-chain delete and no-equality column types, F8 empty statements return at once | no |
+| `round8_fixes.sql` | G1 the commit-time refresh fires once per transaction however many customers it touched, G2 no advisory lock per customer or parent (20,000 proposals and 20,000 children in one statement; the F2 properties re-proved), G3 the scoped refresh of 90 families beats the full recompute, G4 one big family is cheap and the rewritten window view equals the old one on a random hierarchy, G5 the old root of a re-parented or merged family is locked (three races), G6 the pair-set decisions run under a per-pair lock (both reviewers' cases, different pairs do not wait), G7 merge_customer and proposals in both directions, G8 comparable types, G9 `deal_quantity` under a planted search path | yes |
 
 dblink: `round5_misc.sql`, `round5_paths.sql`, `round5_queue.sql`, `round6_cutover.sql`, `round6_guards.sql`,
-`round6_queue.sql`, `round7_cutover.sql` and `round7_guards.sql` (the full list is `grep -l dblink *.sql`) run
+`round6_queue.sql`, `round7_cutover.sql`, `round7_guards.sql` and `round8_fixes.sql` (the full list is `grep -l dblink *.sql`) run
 `CREATE EXTENSION IF NOT EXISTS dblink` in their own test database (never in the schema file) and open a second session
 with `dblink_connect` to test what one transaction does or does not see of another's rows. This needs: the dblink
 extension installed on the server (the contrib package; the official postgres image has it), a role allowed to create
 it (dblink is not a trusted extension, so a superuser), and a second connection to the same database that needs no
 password from the server itself (the connection string is `dbname=<db> user=<role>` with no host: a local socket with
-`trust`, or `peer` for the server's own OS user). Without these the eight scripts fail, and the run fails.
-`round6_cutover.sql` also needs a role that may `CREATE ROLE`: it creates a non-superuser role, writes to the window
-table as that role and drops it again.
+`trust`, or `peer` for the server's own OS user). Without these the nine scripts fail, and the run fails.
+`round6_cutover.sql` also needs a role that may `CREATE ROLE`: it creates a non-superuser role (named after the database), writes to the window
+table as that role and drops it again. `round8_fixes.sql` loads 20,000 rows through the customer and link guards (a minute or so in all) and
+asserts the server's `max_locks_per_transaction` is 64 or less, because the point of its G2 items is that no per-customer lock exists.
 
 No script depends on the calendar year or day: years are taken from `core.utc_today()`, and the dates that
 decide a status (`smoke3.sql` T7, the `round5_paths.sql` and `round5_queue.sql` queue days) are relative to it.

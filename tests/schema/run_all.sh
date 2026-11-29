@@ -21,7 +21,7 @@
 #   CEM_KEEP_DB=1       keep the databases (default: drop them at the end)
 #   CEM_SCHEMA          schema file (default: the committed draft)
 # The connecting role must be able to CREATE DATABASE and CREATE EXTENSION (round5_misc, round5_paths, round5_queue,
-# round6_cutover, round6_guards, round6_queue, round7_cutover and round7_guards also need the dblink extension from
+# round6_cutover, round6_guards, round6_queue, round7_cutover, round7_guards and round8_fixes also need the dblink extension from
 # postgresql-contrib to be installable; find them with: grep -l dblink *.sql). round6_cutover also creates and drops
 # a role (it tests a direct write as a non-superuser). Needs bash (3.2 is enough) and psql only.
 set -u
@@ -37,8 +37,8 @@ fs=$(printf '\037')
 if [ $# -gt 0 ]; then psql_cmd=("$@"); else psql_cmd=(psql); fi
 psql_cmd+=(-X -q)
 scripts=(smoke3 smoke4 feed_test round3_regression round4_regression)
-# every further round5_*.sql, round6_*.sql and round7_*.sql script runs after them
-for f in "$here"/round5_*.sql "$here"/round6_*.sql "$here"/round7_*.sql; do [ -e "$f" ] && scripts+=("$(basename "$f" .sql)"); done
+# every further round5_*.sql, round6_*.sql, round7_*.sql and round8_*.sql script runs after them
+for f in "$here"/round5_*.sql "$here"/round6_*.sql "$here"/round7_*.sql "$here"/round8_*.sql; do [ -e "$f" ] && scripts+=("$(basename "$f" .sql)"); done
 
 # Reads one psql output file (-A, field separator 0x1f, NULL shown as NULL, footer ON) and prints one line per
 # problem. The last line is "@@SETS n": the number of ok_* result sets that had at least one valid row.
