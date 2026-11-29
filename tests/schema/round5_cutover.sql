@@ -5,6 +5,14 @@
 \set ON_ERROR_ROLLBACK on
 \set VERBOSITY terse
 BEGIN;
+-- Test setup only: pretend the job claimed the queue and every row belongs to an earlier transaction. The queue
+-- refuses this update for a writer (round7_queue.sql proves it), so the owner switches that trigger off for the statement.
+CREATE FUNCTION pg_temp.r5_age_queue() RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  ALTER TABLE summary.rebuild_queue DISABLE TRIGGER rebuild_queue_refuse_update;
+  UPDATE summary.rebuild_queue SET processed_at = now(), queued_xid = '1'::xid8;
+  ALTER TABLE summary.rebuild_queue ENABLE TRIGGER rebuild_queue_refuse_update;
+END $$;
 SET CONSTRAINTS core.cutover_refresh_at_commit IMMEDIATE;   -- the windows are refreshed at commit; this script reads them inside its transaction, so the refresh runs after each statement
 INSERT INTO core.source_system (code,name,domain) VALUES
  ('salesforce','SF','crm'),('tix_a','A','ticketing'),('tix_b','B','ticketing'),('tix_c','C','ticketing'),('alert_a','AA','alerting'),('alert_b','AB','alerting');
@@ -105,19 +113,19 @@ DELETE FROM core.source_cutover WHERE legacy_source_system_id = :tb AND successo
 \echo '== A6 E4: changes in links, hierarchy and merges that alter coverage queue the rollup rebuild and keep the table current'
 INSERT INTO summary.day_state VALUES ('ticket_daily','2026-02-01','complete',now()),('ticket_daily','2026-02-02','complete',now()),
                                      ('alert_daily','2026-03-01','complete',now());
-UPDATE summary.rebuild_queue SET processed_at = now(), queued_xid = '1'::xid8;   -- the job ran (claimed) and the rows belong to an earlier transaction: later writes queue again
+SELECT pg_temp.r5_age_queue();   -- the job ran (claimed) and the rows belong to an earlier transaction: later writes queue again
 -- hierarchy move: Loose (i3) becomes a child of Fam1
 UPDATE core.customer SET source_parent_customer_id = :p1 WHERE customer_id = :p3;
 SELECT (SELECT count(*) FROM summary.rebuild_queue WHERE scope = 'ticket_day' AND source_identity_id = :i3 AND processed_at IS NULL AND from_day = '2026-02-01') = 1 AS ok_hierarchy_move_queues_ticket_day_for_the_moved_identity,
        (SELECT count(*) FROM summary.rebuild_queue WHERE scope = 'ticket_day' AND processed_at IS NULL) = 1 AS ok_only_that_identity_queued,
        (SELECT cutover_at FROM core.cutover_identity_window WHERE source_identity_id = :i3 AND entity = 'ticket') = '2026-06-01' AS ok_moved_identity_takes_family_date,
        (SELECT count(*) FROM core.v_cutover_window_drift) = 0 AS ok_drift_empty;
-UPDATE summary.rebuild_queue SET processed_at = now(), queued_xid = '1'::xid8;   -- the job ran (claimed) and the rows belong to an earlier transaction: later writes queue again
+SELECT pg_temp.r5_age_queue();   -- the job ran (claimed) and the rows belong to an earlier transaction: later writes queue again
 -- moving it back queues again
 UPDATE core.customer SET source_parent_customer_id = NULL WHERE customer_id = :p3;
 SELECT (SELECT count(*) FROM summary.rebuild_queue WHERE scope = 'ticket_day' AND source_identity_id = :i3 AND processed_at IS NULL) = 1 AS ok_move_back_queues,
        (SELECT count(*) FROM core.cutover_identity_window WHERE source_identity_id = :i3) = 0 AS ok_row_gone;
-UPDATE summary.rebuild_queue SET processed_at = now(), queued_xid = '1'::xid8;   -- the job ran (claimed) and the rows belong to an earlier transaction: later writes queue again
+SELECT pg_temp.r5_age_queue();   -- the job ran (claimed) and the rows belong to an earlier transaction: later writes queue again
 -- a new confirmed link for a new identity of Fam1
 INSERT INTO core.source_identity (source_system_id, source_key, source_name, norm_status) VALUES (:tb,'i4','i4','active') RETURNING source_identity_id AS i4 \gset
 INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, confidence, link_status, decided_by, valid_from) VALUES (:i4,:p1,'manual',1,'proposed',NULL,now());
@@ -125,7 +133,7 @@ SELECT (SELECT count(*) FROM core.cutover_identity_window WHERE source_identity_
 UPDATE core.identity_link SET link_status = 'confirmed', decided_by = 't' WHERE source_identity_id = :i4;
 SELECT (SELECT count(*) FROM core.cutover_identity_window WHERE source_identity_id = :i4) = 1 AS ok_confirmed_link_covers,
        (SELECT count(*) FROM summary.rebuild_queue WHERE scope = 'ticket_day' AND source_identity_id = :i4 AND processed_at IS NULL) = 1 AS ok_confirm_queues_ticket_day;
-UPDATE summary.rebuild_queue SET processed_at = now(), queued_xid = '1'::xid8;   -- the job ran (claimed) and the rows belong to an earlier transaction: later writes queue again
+SELECT pg_temp.r5_age_queue();   -- the job ran (claimed) and the rows belong to an earlier transaction: later writes queue again
 UPDATE core.identity_link SET valid_to = now() + interval '1 second' WHERE source_identity_id = :i4 AND valid_to IS NULL;
 SELECT (SELECT count(*) FROM core.v_cutover_window_drift) = 0 AS ok_drift_empty_after_end;
 -- merge: Loose merged into Fam2 top
@@ -133,10 +141,10 @@ SELECT core.merge_customer(:p3, :p2, 'tester') AS _ \gset
 SELECT (SELECT cutover_at FROM core.cutover_identity_window WHERE source_identity_id = :i3 AND entity = 'ticket') = '2026-09-01' AS ok_merge_moves_identity_into_family2,
        (SELECT count(*) FROM core.v_cutover_window_drift) = 0 AS ok_drift_empty;
 -- alert entity: no alert cut-over rows yet, so alert_day is queued only when alert rows exist
-UPDATE summary.rebuild_queue SET processed_at = now(), queued_xid = '1'::xid8;   -- the job ran (claimed) and the rows belong to an earlier transaction: later writes queue again
+SELECT pg_temp.r5_age_queue();   -- the job ran (claimed) and the rows belong to an earlier transaction: later writes queue again
 INSERT INTO core.source_identity (source_system_id, source_key, source_name, norm_status) VALUES (:al,'ia','ia','active') RETURNING source_identity_id AS ia \gset
 INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, confidence, link_status, decided_by, valid_from) VALUES (:ia,:p1,'manual',1,'confirmed','t','2020-01-01');
-UPDATE summary.rebuild_queue SET processed_at = now(), queued_xid = '1'::xid8;
+SELECT pg_temp.r5_age_queue();
 INSERT INTO core.source_cutover (legacy_source_system_id, successor_source_system_id, entity, customer_id, cutover_at, decided_by)
   VALUES (:al,:alb,'alert',:p1,'2026-06-01','t');
 SELECT (SELECT count(*) FROM summary.rebuild_queue WHERE scope = 'alert_day' AND source_identity_id = :ia AND processed_at IS NULL AND from_day = '2026-03-01') = 1 AS ok_alert_day_queued_for_the_identity_from_earliest_complete_day,
@@ -144,7 +152,7 @@ SELECT (SELECT count(*) FROM summary.rebuild_queue WHERE scope = 'alert_day' AND
 -- without any cut-over row, link and customer changes do no refresh work
 DELETE FROM core.source_cutover;
 SELECT count(*) = 0 AS ok_no_rows_after_delete FROM core.cutover_identity_window;
-UPDATE summary.rebuild_queue SET processed_at = now(), queued_xid = '1'::xid8;   -- the job ran (claimed) and the rows belong to an earlier transaction: later writes queue again
+SELECT pg_temp.r5_age_queue();   -- the job ran (claimed) and the rows belong to an earlier transaction: later writes queue again
 UPDATE core.customer SET source_parent_customer_id = :p1 WHERE customer_id = :p3;
 SELECT (SELECT count(*) FROM summary.rebuild_queue WHERE scope IN ('ticket_day','alert_day','ticket_all_day','alert_all_day') AND processed_at IS NULL) = 0 AS ok_no_queue_without_cutover_rows;
 

@@ -62,7 +62,7 @@ pass or fail. Every boolean assertion is named `ok_*`, otherwise the runner woul
 
 ## Scripts
 
-`run_all.sh` runs the five scripts first, then every `round5_*.sql`, then every `round6_*.sql` (a script named
+`run_all.sh` runs the five scripts first, then every `round5_*.sql`, then every `round6_*.sql` and `round7_*.sql` (a script named
 `round6_*.sql` is picked up like the round 5 ones, without a change to the runner).
 
 | script | covers | needs dblink |
