@@ -900,29 +900,30 @@ INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, c
 \echo '== Q5q EXPECT: a change to core.source_cutover queues a summary rebuild from the earliest affected day'
 INSERT INTO core.source_system (code,name,domain) VALUES ('alert_b','AB','alerting');
 SELECT source_system_id AS alb FROM core.source_system WHERE code='alert_b' \gset
-INSERT INTO core.source_cutover (legacy_source_system_id, successor_source_system_id, entity, customer_id, cutover_at, decided_by) VALUES (:ta, :tb, 'ticket', NULL, '2026-06-01', 't') RETURNING source_cutover_id AS cid \gset
-SELECT (SELECT count(*) = 1 AND min(from_day) = DATE '2026-06-01' FROM summary.rebuild_queue WHERE scope = 'ticket_day') AS ok_insert_queued_from_cutover_day;
-\echo 'moving the date earlier queues the earlier day; moving it later does not queue again'
-UPDATE core.source_cutover SET cutover_at = '2026-05-01' WHERE source_cutover_id = :cid;
-SELECT (SELECT count(*) = 2 AND min(from_day) = DATE '2026-05-01' FROM summary.rebuild_queue WHERE scope = 'ticket_day') AS ok_earlier_queued;
-UPDATE core.source_cutover SET cutover_at = '2026-07-01' WHERE source_cutover_id = :cid;
-SELECT (SELECT count(*) = 2 FROM summary.rebuild_queue WHERE scope = 'ticket_day') AS ok_later_not_queued_again;
-UPDATE core.source_cutover SET note = 'only a note' WHERE source_cutover_id = :cid;
-SELECT (SELECT count(*) = 2 FROM summary.rebuild_queue WHERE scope = 'ticket_day') AS ok_note_change_queues_nothing;
-\echo 'removing the row can change records back to the start of history: from the first built summary day'
 INSERT INTO summary.day_state (summary_table, day, status) VALUES ('ticket_daily', '2026-01-05', 'complete'), ('ticket_daily', '2026-01-06', 'complete');
+INSERT INTO core.source_cutover (legacy_source_system_id, successor_source_system_id, entity, customer_id, cutover_at, decided_by) VALUES (:ta, :tb, 'ticket', NULL, '2026-06-01', 't') RETURNING source_cutover_id AS cid \gset
+-- round 6: a row for everyone queues ticket_all_day from the first completed day, whatever its own date (the scope's cases: round6_queue.sql)
+SELECT (SELECT count(*) = 1 AND min(from_day) = DATE '2026-01-05' FROM summary.rebuild_queue WHERE scope = 'ticket_all_day') AS ok_insert_queued_from_first_built_day;
+\echo 'moving the date, in the same transaction, is covered by the row already queued from the first built day (one row per transaction and scope)'
+UPDATE core.source_cutover SET cutover_at = '2026-05-01' WHERE source_cutover_id = :cid;
+SELECT (SELECT count(*) = 1 FROM summary.rebuild_queue WHERE scope = 'ticket_all_day') AS ok_date_move_covered_by_the_first_row;
+UPDATE core.source_cutover SET cutover_at = '2026-07-01' WHERE source_cutover_id = :cid;
+SELECT (SELECT count(*) = 1 FROM summary.rebuild_queue WHERE scope = 'ticket_all_day') AS ok_later_not_queued_again;
+UPDATE core.source_cutover SET note = 'only a note' WHERE source_cutover_id = :cid;
+SELECT (SELECT count(*) = 1 FROM summary.rebuild_queue WHERE scope = 'ticket_all_day') AS ok_note_change_queues_nothing;
+\echo 'removing the row can change records back to the start of history: from the first built summary day'
 DELETE FROM core.source_cutover WHERE source_cutover_id = :cid;
-SELECT (SELECT count(*) = 3 AND min(from_day) = DATE '2026-01-05' FROM summary.rebuild_queue WHERE scope = 'ticket_day') AS ok_delete_queued_from_first_built_day;
+SELECT (SELECT count(*) = 1 AND min(from_day) = DATE '2026-01-05' FROM summary.rebuild_queue WHERE scope = 'ticket_all_day') AS ok_delete_queued_from_first_built_day;
 \echo 'alerts and measures have their own scopes; health findings have no rollup, so nothing is queued'
+INSERT INTO summary.day_state (summary_table, day, status) VALUES ('alert_daily', '2026-01-05', 'complete');
 INSERT INTO core.source_cutover (legacy_source_system_id, successor_source_system_id, entity, cutover_at, decided_by) VALUES (:al, :alb, 'alert', '2026-06-01', 't'), (:hl, :tc, 'health_finding', '2026-06-01', 't'), (:ta, :tb, 'measure', '2026-06-01', 't');
-SELECT (SELECT count(*) = 1 FROM summary.rebuild_queue WHERE scope = 'alert_day') AS ok_alert_scope,
+SELECT (SELECT count(*) = 1 FROM summary.rebuild_queue WHERE scope = 'alert_all_day') AS ok_alert_scope,
        (SELECT count(*) = 1 FROM summary.rebuild_queue WHERE scope = 'all_sold' AND reason LIKE 'source cut-over%(measure)') AS ok_measure_scope,
        (SELECT count(*) = 0 FROM summary.rebuild_queue WHERE reason LIKE '%health_finding%') AS ok_health_nothing;
 \echo 'changing the customer or the pair of a row is treated as a wider change, from the first built summary day'
-INSERT INTO summary.day_state (summary_table, day, status) VALUES ('alert_daily', '2026-01-05', 'complete');
 INSERT INTO core.customer (display_name) VALUES ('Z') RETURNING customer_id AS cz \gset
 UPDATE core.source_cutover SET customer_id = :cz WHERE entity = 'alert';
-SELECT (SELECT count(*) = 2 FROM summary.rebuild_queue WHERE scope = 'alert_day') AS ok_repoint_queued;
+SELECT (SELECT count(*) = 1 AND min(from_day) = DATE '2026-01-05' FROM summary.rebuild_queue WHERE scope = 'alert_all_day') AS ok_repoint_queued;   -- covered by this transaction's row; the separate-transaction case is in round6_queue.sql
 ROLLBACK;
 \echo
 \echo ######## item X1

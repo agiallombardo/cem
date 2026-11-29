@@ -107,13 +107,13 @@ INSERT INTO summary.day_state VALUES ('ticket_daily','2026-02-01','complete',now
 UPDATE summary.rebuild_queue SET processed_at = now(), queued_xid = '1'::xid8;   -- the job ran (claimed) and the rows belong to an earlier transaction: later writes queue again
 -- hierarchy move: Loose (i3) becomes a child of Fam1
 UPDATE core.customer SET source_parent_customer_id = :p1 WHERE customer_id = :p3;
-SELECT (SELECT count(*) FROM summary.rebuild_queue WHERE scope = 'ticket_day' AND processed_at IS NULL AND from_day = '2026-02-01') >= 1 AS ok_hierarchy_move_queues_ticket_day,
+SELECT (SELECT count(*) FROM summary.rebuild_queue WHERE scope = 'ticket_all_day' AND processed_at IS NULL AND from_day = '2026-02-01') >= 1 AS ok_hierarchy_move_queues_ticket_day,
        (SELECT cutover_at FROM core.cutover_identity_window WHERE source_identity_id = :i3 AND entity = 'ticket') = '2026-06-01' AS ok_moved_identity_takes_family_date,
        (SELECT count(*) FROM core.v_cutover_window_drift) = 0 AS ok_drift_empty;
 UPDATE summary.rebuild_queue SET processed_at = now(), queued_xid = '1'::xid8;   -- the job ran (claimed) and the rows belong to an earlier transaction: later writes queue again
 -- moving it back queues again
 UPDATE core.customer SET source_parent_customer_id = NULL WHERE customer_id = :p3;
-SELECT (SELECT count(*) FROM summary.rebuild_queue WHERE scope = 'ticket_day' AND processed_at IS NULL) >= 1 AS ok_move_back_queues,
+SELECT (SELECT count(*) FROM summary.rebuild_queue WHERE scope = 'ticket_all_day' AND processed_at IS NULL) >= 1 AS ok_move_back_queues,
        (SELECT count(*) FROM core.cutover_identity_window WHERE source_identity_id = :i3) = 0 AS ok_row_gone;
 UPDATE summary.rebuild_queue SET processed_at = now(), queued_xid = '1'::xid8;   -- the job ran (claimed) and the rows belong to an earlier transaction: later writes queue again
 -- a new confirmed link for a new identity of Fam1
@@ -122,7 +122,7 @@ INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, c
 SELECT (SELECT count(*) FROM core.cutover_identity_window WHERE source_identity_id = :i4) = 0 AS ok_proposed_link_covers_nothing;
 UPDATE core.identity_link SET link_status = 'confirmed', decided_by = 't' WHERE source_identity_id = :i4;
 SELECT (SELECT count(*) FROM core.cutover_identity_window WHERE source_identity_id = :i4) = 1 AS ok_confirmed_link_covers,
-       (SELECT count(*) FROM summary.rebuild_queue WHERE scope = 'ticket_day' AND processed_at IS NULL) >= 1 AS ok_confirm_queues_ticket_day;
+       (SELECT count(*) FROM summary.rebuild_queue WHERE scope = 'ticket_all_day' AND processed_at IS NULL) >= 1 AS ok_confirm_queues_ticket_day;
 UPDATE summary.rebuild_queue SET processed_at = now(), queued_xid = '1'::xid8;   -- the job ran (claimed) and the rows belong to an earlier transaction: later writes queue again
 UPDATE core.identity_link SET valid_to = now() + interval '1 second' WHERE source_identity_id = :i4 AND valid_to IS NULL;
 SELECT (SELECT count(*) FROM core.v_cutover_window_drift) = 0 AS ok_drift_empty_after_end;
@@ -134,13 +134,13 @@ SELECT (SELECT cutover_at FROM core.cutover_identity_window WHERE source_identit
 UPDATE summary.rebuild_queue SET processed_at = now(), queued_xid = '1'::xid8;   -- the job ran (claimed) and the rows belong to an earlier transaction: later writes queue again
 INSERT INTO core.source_cutover (legacy_source_system_id, successor_source_system_id, entity, customer_id, cutover_at, decided_by)
   VALUES (:al,:alb,'alert',:p1,'2026-06-01','t');
-SELECT (SELECT count(*) FROM summary.rebuild_queue WHERE scope = 'alert_day' AND processed_at IS NULL AND from_day = '2026-03-01') >= 1 AS ok_alert_day_queued_from_earliest_complete_day;
+SELECT (SELECT count(*) FROM summary.rebuild_queue WHERE scope = 'alert_all_day' AND processed_at IS NULL AND from_day = '2026-03-01') >= 1 AS ok_alert_day_queued_from_earliest_complete_day;
 -- without any cut-over row, link and customer changes do no refresh work
 DELETE FROM core.source_cutover;
 SELECT count(*) = 0 AS ok_no_rows_after_delete FROM core.cutover_identity_window;
 UPDATE summary.rebuild_queue SET processed_at = now(), queued_xid = '1'::xid8;   -- the job ran (claimed) and the rows belong to an earlier transaction: later writes queue again
 UPDATE core.customer SET source_parent_customer_id = :p1 WHERE customer_id = :p3;
-SELECT (SELECT count(*) FROM summary.rebuild_queue WHERE scope IN ('ticket_day','alert_day') AND processed_at IS NULL) = 0 AS ok_no_queue_without_cutover_rows;
+SELECT (SELECT count(*) FROM summary.rebuild_queue WHERE scope IN ('ticket_day','alert_day','ticket_all_day','alert_all_day') AND processed_at IS NULL) = 0 AS ok_no_queue_without_cutover_rows;
 
 \echo '== A7 effective ticket of an alert and of a child follow the chain head through the joined view'
 UPDATE core.customer SET source_parent_customer_id = NULL WHERE customer_id = :p3;
