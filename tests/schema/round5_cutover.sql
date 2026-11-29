@@ -140,7 +140,9 @@ UPDATE summary.rebuild_queue SET processed_at = now(), queued_xid = '1'::xid8;
 INSERT INTO core.source_cutover (legacy_source_system_id, successor_source_system_id, entity, customer_id, cutover_at, decided_by)
   VALUES (:al,:alb,'alert',:p1,'2026-06-01','t');
 SELECT (SELECT count(*) FROM summary.rebuild_queue WHERE scope = 'alert_day' AND source_identity_id = :ia AND processed_at IS NULL AND from_day = '2026-03-01') = 1 AS ok_alert_day_queued_for_the_identity_from_earliest_complete_day,
-       (SELECT count(*) FROM summary.rebuild_queue WHERE processed_at IS NULL AND scope IN ('ticket_day','ticket_all_day','alert_all_day')) = 0 AS ok_only_alert_identity_queued;
+       (SELECT count(*) FROM summary.rebuild_queue WHERE processed_at IS NULL AND scope IN ('ticket_day','ticket_all_day')) = 0 AS ok_nothing_queued_for_tickets,
+       -- the first alert row of the pair changes the set of pairs, so v_cutover_default changes for every other identity: the whole entity is queued (round 7, F3)
+       (SELECT count(*) FROM summary.rebuild_queue WHERE scope = 'alert_all_day' AND processed_at IS NULL AND from_day = '2026-03-01') = 1 AS ok_the_new_alert_pair_queues_the_whole_entity;
 -- without any cut-over row, link and customer changes do no refresh work
 DELETE FROM core.source_cutover;
 SELECT count(*) = 0 AS ok_no_rows_after_delete FROM core.cutover_identity_window;

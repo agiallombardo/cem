@@ -2244,12 +2244,30 @@ BEGIN
       v_table := CASE v_e WHEN 'ticket' THEN 'ticket_daily' WHEN 'alert' THEN 'alert_daily'
                           ELSE 'customer_offering_daily' END;
       IF v_e IN ('ticket', 'alert') THEN
-        -- Only a row for everyone (customer_id NULL) queues here, and it queues every identity from the first
-        -- completed day: whichever way the row changed (added, removed, re-pointed, only its date moved), a chain
-        -- whose successor becomes a shadow switches its counted row on the chain's start day, which can be as old
-        -- as history. A row for one customer queues nothing here: core.refresh_cutover_windows() does it.
+        -- A row for everyone (customer_id NULL) queues every identity from the first completed day: whichever way
+        -- the row changed (added, removed, re-pointed, only its date moved), a chain whose successor becomes a
+        -- shadow switches its counted row on the chain's start day, which can be as old as history. A row for one
+        -- customer queues nothing here while the SET of system pairs stays as it is (core.refresh_cutover_windows()
+        -- queues the covered identities). When the change alters that set (the first row of a pair, the last row of
+        -- a pair gone, a row moved to another pair or entity) core.v_cutover_default changes for every identity the
+        -- row does not cover and for every record with no identity, and neither has a window row, so the whole
+        -- entity is queued from the first completed day. An insert counts as the first row of its pair when no row
+        -- of the pair has a lower id (the rows of one statement are all visible here, the lowest id queues).
         v_every := COALESCE(TG_OP <> 'DELETE' AND NEW.entity = v_e AND NEW.customer_id IS NULL, false)
-                   OR COALESCE(TG_OP <> 'INSERT' AND OLD.entity = v_e AND OLD.customer_id IS NULL, false);
+                   OR COALESCE(TG_OP <> 'INSERT' AND OLD.entity = v_e AND OLD.customer_id IS NULL, false)
+                   OR CASE TG_OP
+                        WHEN 'INSERT' THEN NEW.entity = v_e AND NOT EXISTS (
+                          SELECT 1 FROM core.source_cutover s
+                          WHERE s.entity = NEW.entity AND s.legacy_source_system_id = NEW.legacy_source_system_id
+                            AND s.successor_source_system_id = NEW.successor_source_system_id
+                            AND s.source_cutover_id < NEW.source_cutover_id)
+                        WHEN 'DELETE' THEN OLD.entity = v_e AND NOT EXISTS (
+                          SELECT 1 FROM core.source_cutover s
+                          WHERE s.entity = OLD.entity AND s.legacy_source_system_id = OLD.legacy_source_system_id
+                            AND s.successor_source_system_id = OLD.successor_source_system_id)
+                        ELSE (NEW.entity, NEW.legacy_source_system_id, NEW.successor_source_system_id)
+                             IS DISTINCT FROM (OLD.entity, OLD.legacy_source_system_id, OLD.successor_source_system_id)
+                      END;
         CONTINUE WHEN NOT v_every;
         SELECT min(ds.day) INTO v_day FROM summary.day_state ds
         WHERE ds.summary_table = v_table AND ds.status = 'complete';
@@ -2863,10 +2881,11 @@ $$;
 -- customer has not cut over). Identities covered by no customer row have no row here: they follow the pair's row
 -- for everyone, which core.v_cutover_default carries (a handful of rows). core.refresh_cutover_windows() keeps the
 -- table equal to core.v_cutover_window_expected and applies the difference. Statement triggers on
--- core.source_cutover, core.identity_link and core.customer do not refresh inline: they record one request per
--- transaction in core.cutover_refresh_request, and a deferred constraint trigger on that table runs the refresh once,
--- at commit, under an advisory lock (see there). core.v_cutover_window_drift lists any disagreement (it must be
--- empty); a nightly direct call of core.refresh_cutover_windows() is the safety net.
+-- core.source_cutover, core.identity_link and core.customer do not refresh inline: they record in
+-- core.cutover_refresh_request WHICH customers the transaction touched (or a full marker), and a deferred constraint
+-- trigger on that table runs the refresh once, at commit, for the account families of those customers only, under
+-- advisory locks (see there). core.v_cutover_window_drift lists any disagreement (it must be empty); a nightly direct
+-- call of core.refresh_cutover_windows(), which recomputes everything, is the safety net.
 -- Two things to know when reading the windows. (1) A read inside a transaction sees the windows as of the last
 -- commit: this transaction's own changes to cut-over rows, links or the hierarchy show in the views only after it
 -- commits (call core.refresh_cutover_windows() in the transaction to see them earlier). (2) The table is writable by
@@ -2886,13 +2905,21 @@ CREATE TABLE core.cutover_identity_window (
 );
 CREATE INDEX cutover_identity_window_identity_idx ON core.cutover_identity_window (source_identity_id, entity);
 
--- One row per transaction that changed something the windows depend on, inserted by the statement triggers below
--- and deleted again by the commit-time refresh, so the table is empty outside a transaction's last moments.
--- queued_xid is always the writer's own transaction (forced below, like summary.rebuild_queue), so a second insert
--- in the same transaction conflicts with the first and does nothing: one refresh per transaction, however many
--- statements (a merge_customer is a dozen). A writer cannot plant a row for another transaction.
+-- What a transaction changed that the windows depend on, inserted by the statement triggers below and deleted again
+-- by the commit-time refresh, so the table is empty outside a transaction's last moments. One row per touched
+-- customer (customer_id: the customer of a confirmed or ended link, a customer whose parent in effect or merge
+-- target changed, with its old and new parent and merge target, the customer of a per-customer cut-over row), plus
+-- one row with customer_id NULL, the full marker, for a change that can alter windows outside one account family (a
+-- cut-over row for everyone, or a per-customer row that adds or removes a system pair). The refresh at commit
+-- resolves the customers to account families and recomputes only those. queued_xid is always the writer's own
+-- transaction (forced below, like summary.rebuild_queue), so a second insert of the same customer in the same
+-- transaction conflicts with the first and does nothing, and a writer cannot plant a row for another transaction. No
+-- row is ever updated (a trigger refuses it): ON CONFLICT DO UPDATE or a plain UPDATE could otherwise retarget
+-- queued_xid at a future transaction and make that transaction's refresh believe it was already requested.
 CREATE TABLE core.cutover_refresh_request (
-  queued_xid xid8 PRIMARY KEY DEFAULT pg_current_xact_id()
+  queued_xid  xid8 NOT NULL DEFAULT pg_current_xact_id(),
+  customer_id bigint,                 -- NULL = the full marker: recompute everything
+  UNIQUE NULLS NOT DISTINCT (queued_xid, customer_id)
 );
 CREATE FUNCTION core.cutover_refresh_request_force_xid() RETURNS trigger
 LANGUAGE plpgsql
@@ -2905,6 +2932,16 @@ END $$;
 CREATE TRIGGER cutover_refresh_request_force_xid BEFORE INSERT ON core.cutover_refresh_request
   FOR EACH ROW WHEN (NEW.queued_xid IS DISTINCT FROM pg_current_xact_id())
   EXECUTE FUNCTION core.cutover_refresh_request_force_xid();
+CREATE FUNCTION core.cutover_refresh_request_no_update() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
+BEGIN
+  RAISE EXCEPTION 'rows of core.cutover_refresh_request are never updated'
+    USING ERRCODE = 'restrict_violation';
+END $$;
+CREATE TRIGGER cutover_refresh_request_no_update BEFORE UPDATE ON core.cutover_refresh_request
+  FOR EACH ROW EXECUTE FUNCTION core.cutover_refresh_request_no_update();
 
 -- Every system pair that has any cut-over row, with the row for everyone (NULL = none).
 CREATE VIEW core.v_cutover_pair AS
@@ -2981,24 +3018,125 @@ JOIN core.v_cutover_pair p ON p.entity = cv.entity
 LEFT JOIN cover c ON c.entity = cv.entity AND c.source_identity_id = cv.source_identity_id
                  AND c.lg = p.legacy_source_system_id AND c.su = p.successor_source_system_id;
 
--- Recomputes the expected set and applies it as a difference (insert new, update changed, delete gone). Returns
--- the number of rows changed. For every identity whose ticket or alert window changed, queues a day rebuild of that
--- identity only (ticket_day or alert_day, from the earliest completed day of the rollup: which records count has
--- changed, and no day before the first completed one has been built); nothing when no day is complete yet. Refreshes
--- are serialized by an advisory lock (class 1128746289 'CEM1', second key 1 = the cut-over windows; the allocation
--- check uses the same class with the identity as second key), waited for at most 5 s.
-CREATE FUNCTION core.refresh_cutover_windows() RETURNS integer
+-- Account families. The advisory locks of the cut-over refresh are class 1128615218 ('CEM2'; the four letters are the
+-- class, the allocation share check is 'CEM1' = 1128615217 and the customer merge/link lock 'CEM3' = 1128615219):
+-- key 0 is the global lock (a scoped refresh holds it shared, a full recompute exclusive), any other key is the hash
+-- of an account family's root customer (held exclusive by a scoped refresh of that family).
+-- core.cutover_family_roots: the top of the family of each customer, found the way core.v_cutover_window_expected
+-- finds it (up through the merge target, else the parent in effect), sorted and without duplicates.
+CREATE FUNCTION core.cutover_family_roots(p_customers bigint[]) RETURNS bigint[]
+LANGUAGE sql STABLE
+SET search_path = pg_catalog, pg_temp
+AS $$
+  WITH RECURSIVE up(origin, customer_id, lvl) AS (
+    SELECT DISTINCT x, x, 0 FROM unnest(p_customers) AS x WHERE x IS NOT NULL
+    UNION ALL
+    SELECT u.origin, COALESCE(c.merged_into_customer_id, c.parent_customer_id), u.lvl + 1
+    FROM up u JOIN core.customer c ON c.customer_id = u.customer_id
+    WHERE COALESCE(c.merged_into_customer_id, c.parent_customer_id) IS NOT NULL AND u.lvl < 40
+  ), top AS (
+    SELECT DISTINCT ON (origin) customer_id FROM up ORDER BY origin, lvl DESC
+  )
+  SELECT COALESCE(array_agg(DISTINCT customer_id ORDER BY customer_id), ARRAY[]::bigint[]) FROM top
+$$;
+-- Every customer of the families with these roots: the root, everything below it, and customers merged into any of
+-- them (the same walk as `down` in core.v_cutover_window_expected).
+CREATE FUNCTION core.cutover_family_customers(p_roots bigint[]) RETURNS TABLE (root bigint, customer_id bigint)
+LANGUAGE sql STABLE ROWS 10
+SET search_path = pg_catalog, pg_temp
+AS $$
+  WITH RECURSIVE down(root, customer_id, lvl) AS (
+    SELECT DISTINCT r, r, 0 FROM unnest(p_roots) AS r WHERE r IS NOT NULL
+    UNION ALL
+    SELECT d.root, c.customer_id, d.lvl + 1
+    FROM down d
+    JOIN core.customer c ON c.merged_into_customer_id = d.customer_id
+                         OR (c.parent_customer_id = d.customer_id AND c.merged_into_customer_id IS NULL)
+    WHERE d.lvl < 40
+  )
+  SELECT d.root, d.customer_id FROM down d
+$$;
+-- The identities whose last confirmed link is to a customer of these families: the only identities whose window can
+-- change when something in those families changes.
+CREATE FUNCTION core.cutover_family_identities(p_roots bigint[]) RETURNS SETOF bigint
+LANGUAGE sql STABLE ROWS 20
+SET search_path = pg_catalog, pg_temp
+AS $$
+  SELECT DISTINCT l.source_identity_id
+  FROM core.cutover_family_customers(p_roots) f
+  JOIN core.identity_link l ON l.customer_id = f.customer_id AND l.link_status = 'confirmed'
+  JOIN LATERAL (SELECT y.customer_id FROM core.identity_link y        -- the identity's last confirmed link
+                WHERE y.source_identity_id = l.source_identity_id AND y.link_status = 'confirmed'
+                ORDER BY y.valid_to DESC NULLS FIRST LIMIT 1) last_link ON true
+  WHERE last_link.customer_id = f.customer_id
+$$;
+-- core.v_cutover_window_expected restricted to the families with these roots: the cut-over rows of customers of those
+-- families, applied to the identities of those families (an identity is in exactly one family, the one of its last
+-- confirmed link, so the rows of other families cannot cover it). The pairs and the rows for everyone are the global
+-- ones, as in the view.
+CREATE FUNCTION core.cutover_window_expected_for(p_roots bigint[])
+RETURNS TABLE (entity text, source_identity_id bigint, legacy_source_system_id smallint,
+               successor_source_system_id smallint, cutover_at timestamptz)
+LANGUAGE sql STABLE ROWS 50
+SET search_path = pg_catalog, pg_temp
+AS $$
+  WITH fam AS MATERIALIZED (SELECT f.root, f.customer_id FROM core.cutover_family_customers(p_roots) f),
+  cover AS (
+    SELECT DISTINCT ON (sc.entity, c.source_identity_id, sc.legacy_source_system_id, sc.successor_source_system_id)
+           sc.entity, c.source_identity_id, sc.legacy_source_system_id AS lg, sc.successor_source_system_id AS su,
+           sc.cutover_at
+    FROM fam f
+    JOIN core.source_cutover sc ON sc.customer_id = f.customer_id
+    JOIN fam d ON d.root = f.root
+    JOIN LATERAL (SELECT x.source_identity_id FROM core.identity_link x
+                  WHERE x.customer_id = d.customer_id AND x.link_status = 'confirmed') c ON true
+    JOIN LATERAL (SELECT y.customer_id FROM core.identity_link y
+                  WHERE y.source_identity_id = c.source_identity_id AND y.link_status = 'confirmed'
+                  ORDER BY y.valid_to DESC NULLS FIRST LIMIT 1) last_link ON true
+    WHERE last_link.customer_id = d.customer_id
+    ORDER BY sc.entity, c.source_identity_id, sc.legacy_source_system_id, sc.successor_source_system_id,
+             sc.source_cutover_id
+  ),
+  covered AS (SELECT DISTINCT cv.entity, cv.source_identity_id FROM cover cv)
+  SELECT cv.entity, cv.source_identity_id, p.legacy_source_system_id, p.successor_source_system_id,
+         COALESCE(c.cutover_at, p.everyone_cutover_at, 'infinity'::timestamptz)
+  FROM covered cv
+  JOIN core.v_cutover_pair p ON p.entity = cv.entity
+  LEFT JOIN cover c ON c.entity = cv.entity AND c.source_identity_id = cv.source_identity_id
+                   AND c.lg = p.legacy_source_system_id AND c.su = p.successor_source_system_id
+$$;
+
+-- Recomputes the windows and applies the difference (insert new, update changed, delete gone). Returns the number of
+-- rows changed. p_roots NULL: every window (the expected view against the whole table); otherwise only the identities
+-- of the account families with those roots (core.cutover_window_expected_for against the stored rows of the same
+-- identities), which gives the same rows a full recompute would, because nothing outside those families changed. The
+-- caller holds the advisory locks (core.cutover_refresh_run, core.refresh_cutover_windows). For every identity whose
+-- ticket or alert window changed, queues a day rebuild of that identity (ticket_day or alert_day, from the earliest
+-- completed day of the rollup: which records count has changed, and no day before the first completed one has been
+-- built; nothing when no day is complete yet). A ticket window change also queues the identities of every migration
+-- chain that has a ticket naming a changed identity (core.ticket_chain_identities): the chain's counted row can move to
+-- a hop whose own identity's window did not change.
+CREATE FUNCTION core.cutover_refresh_apply(p_roots bigint[]) RETURNS integer
 LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
-SET lock_timeout = '5s'
 AS $$
 DECLARE
   v_changed integer; v_tix bigint[]; v_alr bigint[]; v_day date;
 BEGIN
-  PERFORM pg_advisory_xact_lock(1128746289, 1);
   WITH want AS MATERIALIZED (
     SELECT w.entity, w.source_identity_id, w.legacy_source_system_id, w.successor_source_system_id, w.cutover_at
-    FROM core.v_cutover_window_expected w
+    FROM core.v_cutover_window_expected w WHERE p_roots IS NULL
+    UNION ALL
+    SELECT w.entity, w.source_identity_id, w.legacy_source_system_id, w.successor_source_system_id, w.cutover_at
+    FROM core.cutover_window_expected_for(p_roots) w WHERE p_roots IS NOT NULL
+  ),
+  cur AS MATERIALIZED (
+    SELECT c.entity, c.source_identity_id, c.legacy_source_system_id, c.successor_source_system_id, c.cutover_at
+    FROM core.cutover_identity_window c WHERE p_roots IS NULL
+    UNION ALL
+    SELECT c.entity, c.source_identity_id, c.legacy_source_system_id, c.successor_source_system_id, c.cutover_at
+    FROM core.cutover_identity_window c
+    WHERE p_roots IS NOT NULL AND c.source_identity_id IN (SELECT i FROM core.cutover_family_identities(p_roots) AS i)
   ),
   diff AS MATERIALIZED (          -- a full join, so the plan does not depend on the table's statistics
     SELECT COALESCE(w.entity, c.entity) AS entity,
@@ -3007,7 +3145,7 @@ BEGIN
            COALESCE(w.successor_source_system_id, c.successor_source_system_id) AS successor_source_system_id,
            w.cutover_at AS new_at, (c.entity IS NULL) AS is_new, (w.entity IS NULL) AS is_gone
     FROM want w
-    FULL JOIN core.cutover_identity_window c
+    FULL JOIN cur c
            ON c.entity = w.entity AND c.source_identity_id = w.source_identity_id
           AND c.legacy_source_system_id = w.legacy_source_system_id
           AND c.successor_source_system_id = w.successor_source_system_id
@@ -3049,6 +3187,17 @@ BEGIN
     SELECT min(ds.day) INTO v_day FROM summary.day_state ds
     WHERE ds.summary_table = 'ticket_daily' AND ds.status = 'complete';
     IF v_day IS NOT NULL THEN         -- nothing has been built yet otherwise, so nothing to rebuild
+      -- the identities of every chain with a ticket on a changed identity (NULL = a member naming none)
+      SELECT array_agg(DISTINCT z.i) INTO v_tix
+      FROM (SELECT unnest(v_tix) AS i
+            UNION ALL
+            SELECT ci.i
+            FROM (SELECT DISTINCT t.chain_root_ticket_id AS root
+                  FROM core.ticket t
+                  WHERE t.source_identity_id = ANY (v_tix)
+                    AND (t.chain_depth > 0
+                         OR EXISTS (SELECT 1 FROM core.ticket s WHERE s.migrated_from_ticket_id = t.ticket_id))) r
+            CROSS JOIN LATERAL core.ticket_chain_identities(r.root) AS ci(i)) z;
       PERFORM core.queue_identity_days('ticket', v_tix, array_fill(v_day, ARRAY[cardinality(v_tix)]),
                                        'cut-over windows changed (ticket)');
     END IF;
@@ -3064,6 +3213,71 @@ BEGIN
   RETURN v_changed;
 END $$;
 
+-- The full recompute, for the nightly safety net and for a person: takes the global lock exclusive (class
+-- 1128615218 'CEM2', key 0), so it waits for every scoped refresh in flight and holds every later one off until
+-- this transaction ends, waited for at most 5 s.
+CREATE FUNCTION core.refresh_cutover_windows() RETURNS integer
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+SET lock_timeout = '5s'
+AS $$
+BEGIN
+  PERFORM pg_advisory_xact_lock(1128615218, 0);
+  RETURN core.cutover_refresh_apply(NULL);
+END $$;
+
+-- What the commit-time trigger calls: p_full true recomputes everything (global lock exclusive), otherwise only the
+-- account families of the customers. A scoped refresh takes the global lock SHARED and then the lock of each family
+-- root exclusive, in ascending root order (so two committers cannot deadlock on each other), and re-resolves the
+-- roots after the locks are held: a family that changed while this one waited is locked too (an extra lock can be out
+-- of order; a deadlock between two such committers is then detected and one of them fails, the transaction can be
+-- retried). A transaction that touched more than 100 families recomputes everything instead (one lock, and the
+-- lock table is not exhausted by one advisory lock per family). Only then does it ask whether any cut-over row is on those families or any identity of them has a stored
+-- window, and does nothing when none does: the locks come first for the same reason as always (the answer must come
+-- from a snapshot that already holds what the previous holder committed; see the commit-time function). There is
+-- deliberately no lock_timeout: waiting for a lock is the normal cost of a concurrent committer of the same
+-- family, and a timeout would roll back the whole business transaction at COMMIT.
+CREATE FUNCTION core.cutover_refresh_run(p_customers bigint[], p_full boolean) RETURNS integer
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+  v_locked bigint[] := ARRAY[]::bigint[]; v_new bigint[]; v_roots bigint[]; v_r bigint; v_k integer;
+BEGIN
+  IF NOT p_full THEN
+    -- A transaction that touched many families (a bulk load) recomputes everything instead: each family root is
+    -- one advisory lock in the shared lock table, and a few thousand of them would exhaust it.
+    v_roots := core.cutover_family_roots(p_customers);
+    IF cardinality(v_roots) > 100 THEN p_full := true; END IF;
+  END IF;
+  IF p_full THEN
+    PERFORM pg_advisory_xact_lock(1128615218, 0);
+    IF EXISTS (SELECT 1 FROM core.source_cutover) OR EXISTS (SELECT 1 FROM core.cutover_identity_window) THEN
+      RETURN core.cutover_refresh_apply(NULL);
+    END IF;
+    RETURN 0;
+  END IF;
+  PERFORM pg_advisory_xact_lock_shared(1128615218, 0);
+  LOOP
+    v_roots := core.cutover_family_roots(p_customers);
+    SELECT COALESCE(array_agg(r ORDER BY r), ARRAY[]::bigint[]) INTO v_new FROM unnest(v_roots) r WHERE r <> ALL (v_locked);
+    EXIT WHEN cardinality(v_new) = 0;
+    FOREACH v_r IN ARRAY v_new LOOP
+      v_k := pg_catalog.hashint8(v_r);
+      PERFORM pg_advisory_xact_lock(1128615218, CASE WHEN v_k = 0 THEN 1 ELSE v_k END);   -- key 0 is the global lock
+    END LOOP;
+    v_locked := v_locked || v_new;
+  END LOOP;
+  IF cardinality(v_roots) = 0 THEN RETURN 0; END IF;
+  IF EXISTS (SELECT 1 FROM core.source_cutover s
+             WHERE s.customer_id IN (SELECT f.customer_id FROM core.cutover_family_customers(v_roots) f))
+     OR EXISTS (SELECT 1 FROM core.cutover_identity_window w
+                WHERE w.source_identity_id IN (SELECT i FROM core.cutover_family_identities(v_roots) AS i)) THEN
+    RETURN core.cutover_refresh_apply(v_roots);
+  END IF;
+  RETURN 0;
+END $$;
+
 -- Rows where the table disagrees with a fresh computation. Must be empty.
 CREATE VIEW core.v_cutover_window_drift AS
 SELECT COALESCE(e.entity, c.entity) AS entity, COALESCE(e.source_identity_id, c.source_identity_id) AS source_identity_id,
@@ -3077,51 +3291,114 @@ FULL JOIN core.cutover_identity_window c
       AND c.successor_source_system_id = e.successor_source_system_id
 WHERE e.cutover_at IS DISTINCT FROM c.cutover_at;
 
--- Statement-level triggers. None refreshes inline: each records the transaction's request (once, ON CONFLICT DO
--- NOTHING) and the refresh runs at commit. A cut-over row change always records one. A link or hierarchy change
--- records one when it can change coverage (a confirmed link was added, ended or changed, or a customer's parent in
--- effect or merge target changed); there is deliberately no "does any cut-over row exist" shortcut here, because
--- this statement cannot see a cut-over row another transaction has not committed yet (see the commit-time function).
-CREATE FUNCTION core.cutover_refresh_request_add() RETURNS void
+-- Statement-level triggers. None refreshes inline: each records what the statement touched in
+-- core.cutover_refresh_request (ON CONFLICT DO NOTHING) and the refresh runs at commit. A link or hierarchy change
+-- records the customers it can affect when it can change coverage (a confirmed link was added, ended or changed, or a
+-- customer's parent in effect or merge target changed: the customer of the link, the customer, its old and new parent
+-- and its old and new merge target). A cut-over row for one customer records that customer; a cut-over row for
+-- everyone, and a per-customer row that adds a system pair or removes the last row of one (a covered identity of
+-- any family has a window row for every pair of the entity), record the full marker. There is deliberately no "does any
+-- cut-over row exist" shortcut here, because this statement cannot see a cut-over row another transaction has not
+-- committed yet (see the commit-time function).
+CREATE FUNCTION core.cutover_refresh_request_add(p_customers bigint[], p_full boolean) RETURNS void
 LANGUAGE sql SET search_path = pg_catalog, pg_temp AS $$
-  INSERT INTO core.cutover_refresh_request DEFAULT VALUES ON CONFLICT DO NOTHING
+  INSERT INTO core.cutover_refresh_request (customer_id)
+  SELECT DISTINCT c FROM unnest(p_customers) AS c WHERE c IS NOT NULL
+  UNION ALL
+  SELECT NULL::bigint WHERE p_full
+  ON CONFLICT DO NOTHING
 $$;
-CREATE FUNCTION core.cutover_refresh_after_cutover() RETURNS trigger
+CREATE FUNCTION core.cutover_refresh_after_cutover_ins() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
-  PERFORM core.cutover_refresh_request_add();
+  PERFORM core.cutover_refresh_request_add(
+    (SELECT array_agg(n.customer_id) FROM new_rows n),
+    EXISTS (SELECT 1 FROM new_rows n
+            WHERE n.customer_id IS NULL
+               OR NOT EXISTS (SELECT 1 FROM core.source_cutover s     -- the pair had no row before this statement
+                              WHERE s.entity = n.entity AND s.legacy_source_system_id = n.legacy_source_system_id
+                                AND s.successor_source_system_id = n.successor_source_system_id
+                                AND s.source_cutover_id NOT IN (SELECT m.source_cutover_id FROM new_rows m))));
+  RETURN NULL;
+END $$;
+CREATE FUNCTION core.cutover_refresh_after_cutover_del() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+  PERFORM core.cutover_refresh_request_add(
+    (SELECT array_agg(o.customer_id) FROM old_rows o),
+    EXISTS (SELECT 1 FROM old_rows o
+            WHERE o.customer_id IS NULL
+               OR NOT EXISTS (SELECT 1 FROM core.source_cutover s     -- no row of the pair is left
+                              WHERE s.entity = o.entity AND s.legacy_source_system_id = o.legacy_source_system_id
+                                AND s.successor_source_system_id = o.successor_source_system_id)));
+  RETURN NULL;
+END $$;
+CREATE FUNCTION core.cutover_refresh_after_cutover_upd() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+  PERFORM core.cutover_refresh_request_add(
+    (SELECT array_agg(c) FROM (SELECT n.customer_id AS c FROM new_rows n JOIN old_rows o USING (source_cutover_id)
+                               WHERE (n.legacy_source_system_id, n.successor_source_system_id, n.entity, n.customer_id, n.cutover_at)
+                                     IS DISTINCT FROM
+                                     (o.legacy_source_system_id, o.successor_source_system_id, o.entity, o.customer_id, o.cutover_at)
+                               UNION ALL
+                               SELECT o.customer_id FROM new_rows n JOIN old_rows o USING (source_cutover_id)
+                               WHERE (n.legacy_source_system_id, n.successor_source_system_id, n.entity, n.customer_id, n.cutover_at)
+                                     IS DISTINCT FROM
+                                     (o.legacy_source_system_id, o.successor_source_system_id, o.entity, o.customer_id, o.cutover_at)) x),
+    EXISTS (SELECT 1 FROM new_rows n JOIN old_rows o USING (source_cutover_id)
+            WHERE (n.legacy_source_system_id, n.successor_source_system_id, n.entity, n.customer_id, n.cutover_at)
+                  IS DISTINCT FROM
+                  (o.legacy_source_system_id, o.successor_source_system_id, o.entity, o.customer_id, o.cutover_at)
+              AND (n.customer_id IS NULL OR o.customer_id IS NULL
+                   OR (n.legacy_source_system_id, n.successor_source_system_id, n.entity)
+                      IS DISTINCT FROM (o.legacy_source_system_id, o.successor_source_system_id, o.entity))));
   RETURN NULL;
 END $$;
 CREATE FUNCTION core.cutover_refresh_after_link_insert() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
-  IF EXISTS (SELECT 1 FROM new_rows n WHERE n.link_status = 'confirmed') THEN
-    PERFORM core.cutover_refresh_request_add();
-  END IF;
+  PERFORM core.cutover_refresh_request_add(
+    (SELECT array_agg(n.customer_id) FROM new_rows n WHERE n.link_status = 'confirmed'), false);
   RETURN NULL;
 END $$;
 CREATE FUNCTION core.cutover_refresh_after_link_update() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
-  IF EXISTS (SELECT 1 FROM new_rows n JOIN old_rows o ON o.identity_link_id = n.identity_link_id
-             WHERE (n.link_status = 'confirmed' OR o.link_status = 'confirmed')
-               AND (n.link_status, n.valid_from, n.valid_to) IS DISTINCT FROM (o.link_status, o.valid_from, o.valid_to)) THEN
-    PERFORM core.cutover_refresh_request_add();
-  END IF;
+  PERFORM core.cutover_refresh_request_add(
+    (SELECT array_agg(c) FROM (
+       SELECT n.customer_id AS c FROM new_rows n JOIN old_rows o ON o.identity_link_id = n.identity_link_id
+       WHERE (n.link_status = 'confirmed' OR o.link_status = 'confirmed')
+         AND (n.link_status, n.valid_from, n.valid_to, n.customer_id)
+             IS DISTINCT FROM (o.link_status, o.valid_from, o.valid_to, o.customer_id)
+       UNION ALL
+       SELECT o.customer_id FROM new_rows n JOIN old_rows o ON o.identity_link_id = n.identity_link_id
+       WHERE (n.link_status = 'confirmed' OR o.link_status = 'confirmed')
+         AND (n.link_status, n.valid_from, n.valid_to, n.customer_id)
+             IS DISTINCT FROM (o.link_status, o.valid_from, o.valid_to, o.customer_id)) x), false);
   RETURN NULL;
 END $$;
 CREATE FUNCTION core.cutover_refresh_after_customer_update() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
-  IF EXISTS (SELECT 1 FROM new_rows n JOIN old_rows o ON o.customer_id = n.customer_id
-             WHERE (n.parent_customer_id, n.merged_into_customer_id)
-                   IS DISTINCT FROM (o.parent_customer_id, o.merged_into_customer_id)) THEN
-    PERFORM core.cutover_refresh_request_add();
-  END IF;
+  PERFORM core.cutover_refresh_request_add(
+    (SELECT array_agg(c) FROM (
+       SELECT unnest(ARRAY[n.customer_id, o.parent_customer_id, n.parent_customer_id,
+                           o.merged_into_customer_id, n.merged_into_customer_id]) AS c
+       FROM new_rows n JOIN old_rows o ON o.customer_id = n.customer_id
+       WHERE (n.parent_customer_id, n.merged_into_customer_id)
+             IS DISTINCT FROM (o.parent_customer_id, o.merged_into_customer_id)) x), false);
   RETURN NULL;
 END $$;
-CREATE TRIGGER source_cutover_windows AFTER INSERT OR UPDATE OR DELETE ON core.source_cutover
-  FOR EACH STATEMENT EXECUTE FUNCTION core.cutover_refresh_after_cutover();
+CREATE TRIGGER source_cutover_windows_ins AFTER INSERT ON core.source_cutover
+  REFERENCING NEW TABLE AS new_rows
+  FOR EACH STATEMENT EXECUTE FUNCTION core.cutover_refresh_after_cutover_ins();
+CREATE TRIGGER source_cutover_windows_upd AFTER UPDATE ON core.source_cutover
+  REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
+  FOR EACH STATEMENT EXECUTE FUNCTION core.cutover_refresh_after_cutover_upd();
+CREATE TRIGGER source_cutover_windows_del AFTER DELETE ON core.source_cutover
+  REFERENCING OLD TABLE AS old_rows
+  FOR EACH STATEMENT EXECUTE FUNCTION core.cutover_refresh_after_cutover_del();
 CREATE TRIGGER identity_link_cutover_windows_ins AFTER INSERT ON core.identity_link
   REFERENCING NEW TABLE AS new_rows
   FOR EACH STATEMENT EXECUTE FUNCTION core.cutover_refresh_after_link_insert();
@@ -3132,27 +3409,32 @@ CREATE TRIGGER customer_cutover_windows_upd AFTER UPDATE ON core.customer
   REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
   FOR EACH STATEMENT EXECUTE FUNCTION core.cutover_refresh_after_customer_update();
 
--- Runs once per transaction, at commit (the constraint trigger is deferred, and fires only for the request row that
--- the transaction's first change inserted). It takes the advisory lock FIRST and only then asks whether any cut-over
--- row or any stored window exists: the lock makes concurrent committers take turns, and the check that follows runs
--- on a fresh snapshot (READ COMMITTED) that already contains whatever the previous holder committed. So when two
+-- Runs at commit (the constraint trigger is deferred). The request rows of the transaction are read and removed on
+-- the first firing; a later firing for another request row of the same transaction finds none and does nothing, so
+-- the refresh runs once however many rows and statements there were (a merge_customer is a dozen). It takes the
+-- advisory locks FIRST (inside core.cutover_refresh_run) and only then asks whether any cut-over row or any stored
+-- window exists for the families: the locks make committers of the same family take turns, and the check that follows
+-- runs on a fresh snapshot (READ COMMITTED) that already contains whatever the previous holder committed. So when two
 -- transactions race, one confirming the first cut-over row and the other a link, whichever commits second sees the
 -- other's rows and refreshes; neither can skip on a stale "no cut-over row" answer. It needs READ COMMITTED for that
 -- reason (as the allocation share check does; under REPEATABLE READ the snapshot would not move). The stored-window
--- test also covers the last cut-over row being deleted: the stale windows are removed. The lock is held only from here
--- to the end of the commit, never during the transaction's own statements, so a session that confirms a link does not
--- wait for another open transaction. The request row is removed afterwards, leaving the table empty.
+-- test also covers the last cut-over row being deleted: the stale windows are removed. The locks are held only from
+-- here to the end of the commit, never during the transaction's own statements, so a session that confirms a link does
+-- not wait for another open transaction (SET CONSTRAINTS ... IMMEDIATE takes them mid-transaction and keeps them to
+-- its end: do not use it outside tests). There is no lock_timeout on this path.
 CREATE FUNCTION core.cutover_refresh_at_commit() RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
-SET lock_timeout = '5s'
 AS $$
+DECLARE v_n bigint; v_full boolean; v_customers bigint[];
 BEGIN
-  PERFORM pg_advisory_xact_lock(1128746289, 1);
-  IF EXISTS (SELECT 1 FROM core.source_cutover) OR EXISTS (SELECT 1 FROM core.cutover_identity_window) THEN
-    PERFORM core.refresh_cutover_windows();
-  END IF;
+  SELECT count(*), COALESCE(bool_or(r.customer_id IS NULL), false),
+         array_agg(r.customer_id) FILTER (WHERE r.customer_id IS NOT NULL)
+    INTO v_n, v_full, v_customers
+  FROM core.cutover_refresh_request r WHERE r.queued_xid = NEW.queued_xid;
+  IF v_n = 0 THEN RETURN NULL; END IF;       -- an earlier firing of this transaction took them all
   DELETE FROM core.cutover_refresh_request WHERE queued_xid = NEW.queued_xid;
+  PERFORM core.cutover_refresh_run(v_customers, v_full);
   RETURN NULL;
 END $$;
 CREATE CONSTRAINT TRIGGER cutover_refresh_at_commit AFTER INSERT ON core.cutover_refresh_request
