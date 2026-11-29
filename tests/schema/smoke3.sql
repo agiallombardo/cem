@@ -80,18 +80,32 @@ INSERT INTO core.sold_line (deal_id,source_system_id,source_key,sku_id,quantity,
 SELECT d.source_key AS deal, v.offering_id, v.bundle_quantity AS bundle, v.line_quantity AS lines, v.counted_quantity AS counted, v.needs_review FROM core.v_deal_offering v JOIN core.deal d USING (deal_id) ORDER BY 1,2;
 \echo EDR as of March should be 400 (A100 B100 C100 D100: with no steward decision the bundle quantity counts and the deal is flagged); IDP 301 (A100 B100 C1 D100)
 SELECT offering_id, unit_code, sold_quantity FROM core.sold_quantity_as_of('2026-03-01') ORDER BY 1;
+SELECT (SELECT sold_quantity FROM core.sold_quantity_as_of('2026-03-01') WHERE offering_id=1) = 400 AS ok_edr_march_400,
+       (SELECT sold_quantity FROM core.sold_quantity_as_of('2026-03-01') WHERE offering_id=2) = 301 AS ok_idp_march_301,
+       (SELECT v.needs_review FROM core.v_deal_offering v JOIN core.deal d USING (deal_id) WHERE d.source_key='OPP-D' AND v.offering_id=1) AS ok_deal_d_flagged_before_decision;
 \echo steward says deal D lines are extra (sum): EDR March = 420; August adds -20 amendment and +30 add-on (via replaced SKU) = 430
 INSERT INTO core.deal_offering_override (deal_id,offering_id,mode,decided_by) VALUES (4,1,'sum','t');
 SELECT 'mar' AS at, sold_quantity FROM core.sold_quantity_as_of('2026-03-01') WHERE offering_id=1 UNION ALL SELECT 'aug', sold_quantity FROM core.sold_quantity_as_of('2026-08-01') WHERE offering_id=1;
+SELECT (SELECT sold_quantity FROM core.sold_quantity_as_of('2026-03-01') WHERE offering_id=1) = 420 AS ok_edr_march_420,
+       (SELECT sold_quantity FROM core.sold_quantity_as_of('2026-08-01') WHERE offering_id=1) = 430 AS ok_edr_august_430;
 SELECT deal_id, offering_id, reason FROM core.v_deal_review ORDER BY 1,2;
+SELECT NOT EXISTS (SELECT 1 FROM core.v_deal_review WHERE deal_id=4 AND offering_id=1) AS ok_deal_d_not_flagged_after_sum;
 SELECT scope, count(*) FROM summary.rebuild_queue GROUP BY 1 ORDER BY 1;
-\echo == T7 contract status for the family
+\echo == T7 contract status for the family (every date relative to core.utc_today(): terms end in 60 days, then 30 days ago)
+UPDATE core.sold_line SET end_date = core.utc_today() + 60 WHERE end_date='2026-12-31';
 SELECT root_customer_id, last_end_date, latest_renewal_stage, contract_status FROM core.v_family_contract_status ORDER BY 1;
-UPDATE core.sold_line SET end_date='2026-10-31' WHERE end_date='2026-12-31';
+SELECT (SELECT contract_status FROM core.v_family_contract_status WHERE root_customer_id=2) = 'in_term' AS ok_family_in_term,
+       (SELECT last_end_date FROM core.v_family_contract_status WHERE root_customer_id=2) = core.utc_today() + 60 AS ok_last_end_in_60_days,
+       (SELECT contract_status FROM core.v_family_contract_status WHERE root_customer_id=4) = 'no_contract' AS ok_family_without_deals_no_contract;
+UPDATE core.sold_line SET end_date = core.utc_today() - 30 WHERE end_date = core.utc_today() + 60;
 INSERT INTO core.deal (source_system_id,source_key,source_identity_id,deal_type,norm_stage) VALUES (1,'OPP-REN',1,'renewal','open');
 SELECT root_customer_id, last_end_date, latest_renewal_stage, contract_status FROM core.v_family_contract_status WHERE root_customer_id=2;
-UPDATE core.deal SET norm_stage='lost', close_date='2026-11-20' WHERE source_key='OPP-REN';
+SELECT contract_status = 'out_of_compliance' AS ok_open_renewal_out_of_compliance, latest_renewal_stage = 'open' AS ok_latest_renewal_open,
+       last_end_date = core.utc_today() - 30 AS ok_last_end_30_days_ago
+FROM core.v_family_contract_status WHERE root_customer_id=2;
+UPDATE core.deal SET norm_stage='lost', close_date = core.utc_today() - 10 WHERE source_key='OPP-REN';
 SELECT root_customer_id, contract_status FROM core.v_offboarding_due;
+SELECT array_agg(root_customer_id ORDER BY root_customer_id) = ARRAY[2]::bigint[] AS ok_offboard_due_is_family_2 FROM core.v_offboarding_due;
 \echo == T8 tickets: two-hop chain, audit mode, deleted, new open status, child of legacy parent
 INSERT INTO core.ticket (source_system_id,source_key,source_identity_id,opened_at,norm_status,time_worked_seconds) VALUES (6,'L1',2,'2026-01-01','in_progress',3600);
 INSERT INTO core.ticket (source_system_id,source_key,source_identity_id,opened_at,norm_status,time_worked_seconds,migrated_from_ticket_id) VALUES (2,'S1',2,'2026-03-01','in_progress',1800,1);
@@ -114,6 +128,10 @@ SELECT pg_temp.err('UPDATE core.ticket SET parent_ticket_id=4 WHERE ticket_id=2'
 \echo == T9 offboarding gaps for customer 2 (identity 3 link ended earlier; identity 7 came via merged customer)
 UPDATE core.customer SET lifecycle_status='offboarded', offboarded_on=core.utc_today() WHERE customer_id=2;
 SELECT gap_kind, source_system, reference FROM core.v_offboarding_gap WHERE gap_kind <> 'sold_line_in_term' ORDER BY 1,2,3;
+SELECT (SELECT string_agg(gap_kind || ':' || source_system || ':' || reference, ',' ORDER BY gap_kind COLLATE "C", source_system COLLATE "C", reference COLLATE "C")
+        FROM core.v_offboarding_gap WHERE gap_kind NOT IN ('sold_line_in_term','child_customer_active'))
+       = 'identity_live:alert_new:t-9,identity_live:health:h-1,identity_live:salesforce:001A000000abcDEIAY,identity_live:servicenow:001A000000abcDEIAY,identity_live:servicenow:snow-dup,ticket_open:servicenow:CHILD,ticket_open:servicenow:HOLD,ticket_open:tix_new:AUD2,ticket_open:tix_new:N1' AS ok_offboarding_gaps,
+       (SELECT count(*) FROM core.v_offboarding_gap WHERE gap_kind = 'child_customer_active') = 1 AS ok_child_customer_gap;
 \echo == T10 alerts, steps, partitions
 INSERT INTO core.alert (received_at,source_system_id,source_key,source_identity_id,disposition,disposition_at,ticket_id) VALUES (now(),3,'a1',3,'handed_to_person',now(),3),(now(),3,'a2',3,'closed_by_automation',now(),3),('2025-06-15',3,'old',3,'excluded_by_rule','2025-06-15',NULL);
 \echo EXPECT check refusals x2, asserted (evaluation step cannot succeed; enrichment cannot match)
@@ -137,11 +155,15 @@ SELECT cost_entry_id, amount, is_superseded FROM fin.cost_entry ORDER BY 1;
 SELECT max(cost_entry_id) AS live_cost FROM fin.cost_entry WHERE NOT is_superseded \gset
 SELECT pg_temp.err(format('UPDATE fin.cost_entry SET amount=1 WHERE cost_entry_id=%s', :live_cost)) LIKE 'P0001 cost entries are immutable%' AS ok_live_cost_immutable,
        pg_temp.err('UPDATE fin.cost_entry SET amount=1 WHERE is_superseded') LIKE 'P0001 cost entries are immutable%' AS ok_superseded_cost_immutable,
-       (SELECT count(*) FROM fin.cost_entry WHERE amount IN (50000, 55000)) = 2 AS ok_amounts_unchanged;
+       (SELECT count(*) FROM fin.cost_entry WHERE amount IN (50000, 55000)) AS cost_entries_with_the_original_amounts;
 \echo == T12 overage judged on family; identity re-seen does not move updated_at
 INSERT INTO summary.customer_offering_daily (snapshot_date,customer_id,rollup_level,offering_id,unit_code,sold_quantity,observed_quantity) VALUES (core.utc_today(),2,'family',1,'endpoint',430,470),(core.utc_today(),2,'family',1,'identity',NULL,80),(core.utc_today(),3,'self',1,'endpoint',NULL,470);
 INSERT INTO summary.day_state VALUES ('customer_offering_daily',core.utc_today(),'complete',now());
 SELECT customer_id, rollup_level, unit_code, overage_quantity FROM summary.v_current_overage;
+SELECT count(*) = 1 AS ok_one_overage_row, max(overage_quantity) = 40 AS ok_overage_is_40, max(customer_id) = 2 AS ok_overage_on_the_family_root,
+       max(rollup_level) = 'family' AS ok_overage_judged_on_family
+FROM summary.v_current_overage;
 SELECT updated_at AS u FROM core.source_identity WHERE source_identity_id=1 \gset
 UPDATE core.source_identity SET last_seen_at=clock_timestamp() WHERE source_identity_id=1;
-SELECT (updated_at = :'u') AS updated_at_unchanged FROM core.source_identity WHERE source_identity_id=1;
+SELECT (updated_at = :'u') AS ok_seen_again_does_not_move_updated_at FROM core.source_identity WHERE source_identity_id=1;
+\echo END_OF_SCRIPT

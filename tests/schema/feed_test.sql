@@ -96,8 +96,8 @@ BEGIN
       RAISE NOTICE 'FAIL % expected % got %', r.e, r.h, (SELECT health FROM landing.v_feed_health WHERE entity=r.e); bad := bad+1;
     ELSE RAISE NOTICE 'PASS % = %', r.e, r.h; END IF;
   END LOOP;
-  IF (SELECT consecutive_failures FROM landing.v_feed_health WHERE entity='f_failing') <> 2 THEN RAISE NOTICE 'FAIL consecutive_failures'; bad:=bad+1; ELSE RAISE NOTICE 'PASS consecutive_failures=2'; END IF;
-  IF (SELECT count(DISTINCT health) FROM landing.v_feed_health) <> 8 THEN RAISE NOTICE 'FAIL not 8 distinct states'; bad:=bad+1; ELSE RAISE NOTICE 'PASS 8 distinct states'; END IF;
+  IF (SELECT consecutive_failures FROM landing.v_feed_health WHERE entity='f_failing') IS DISTINCT FROM 2 THEN RAISE NOTICE 'FAIL consecutive_failures'; bad:=bad+1; ELSE RAISE NOTICE 'PASS consecutive_failures=2'; END IF;
+  IF (SELECT count(DISTINCT health) FROM landing.v_feed_health) IS DISTINCT FROM 8 THEN RAISE NOTICE 'FAIL not 8 distinct states'; bad:=bad+1; ELSE RAISE NOTICE 'PASS 8 distinct states'; END IF;
 END $$;
 
 \echo == CASE 4: v_late_feed (EXPECT stuck, failing, never_loaded, late only)
@@ -133,3 +133,4 @@ SELECT count(*) = 0 AS ok_no_ny_rows_present FROM landing.feed WHERE entity='ny'
 
 \echo == CASE 7: audit trigger wrote feed rows
 SELECT action, count(*) FROM core.audit_log WHERE table_name='landing.feed' GROUP BY 1 ORDER BY 1;
+\echo END_OF_SCRIPT

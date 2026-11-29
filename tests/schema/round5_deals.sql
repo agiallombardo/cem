@@ -118,3 +118,4 @@ SELECT NOT (SELECT needs_review FROM core.v_deal_offering WHERE deal_id = :b71) 
 \echo 'EXPECT ok_as_of_counts t: the dated function counts the same quantities (500 + 500 provisional + 400) on a day inside the term'
 SELECT (SELECT sold_quantity FROM core.sold_quantity_as_of(DATE '2026-03-01') WHERE source_identity_id = :i3 AND offering_id = :oa) = 1400 AS ok_as_of_counts;
 ROLLBACK;
+\echo END_OF_SCRIPT

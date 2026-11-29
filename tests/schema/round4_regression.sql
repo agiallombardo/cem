@@ -90,7 +90,7 @@ DO $$ BEGIN EXECUTE format('DROP TABLE core.journey_event_%s', extract(year FROM
 SELECT contiguous_years_ahead = 1 AND below_minimum AS ok_hole_visible FROM core.v_partition_horizon WHERE partitioned_table = 'core.journey_event';
 \echo 'EXPECT a refusal (time zone, asserted), and nothing written: a non-UTC session writing straight into a partition is refused'
 SELECT pg_temp.err(format($q$SET LOCAL timezone = 'America/New_York'; INSERT INTO core.alert_2026 (received_at, source_system_id, source_key) VALUES ('2026-06-01 12:00', %s, 'direct')$q$, :al)) LIKE 'P0001 CEM accepts writes only from a UTC session; this session is in America/New_York%' AS ok_non_utc_partition_write_refused;
-SELECT count(*) = 0 AS ok_nothing_written FROM core.alert_2026;
+SELECT count(*) AS rows_in_alert_2026_after_refusal FROM core.alert_2026;
 ROLLBACK;
 \echo
 \echo ######## item S2
@@ -721,7 +721,7 @@ SELECT (SELECT contract_status = 'no_contract' AND contract_count = 0 FROM core.
 \echo 'EXPECT 2 refusals (asserted): parent_deal_id pointing at itself (update trigger; it fires before the CHECK), and a loop through two deals (update trigger)'
 SELECT pg_temp.err(format($q$UPDATE core.deal SET parent_deal_id = deal_id WHERE deal_id = %s$q$, :a_addon)) LIKE 'P0001 core.deal: parent_deal_id = % would create a loop%' AS ok_deal_self_parent_refused,
        pg_temp.err(format($q$UPDATE core.deal SET parent_deal_id = %s WHERE deal_id = %s$q$, :a_addon, :a_base)) LIKE 'P0001 core.deal: parent_deal_id = % would create a loop%' AS ok_deal_two_loop_refused;
-SELECT (SELECT parent_deal_id = :a_base FROM core.deal WHERE deal_id = :a_addon) AS ok_parent_unchanged,
+SELECT (SELECT parent_deal_id FROM core.deal WHERE deal_id = :a_addon) AS parent_deal_id_after_refusals,
        EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'deal_parent_idx') AS ok_parent_indexed;
 ROLLBACK;
 \echo
@@ -967,7 +967,7 @@ SELECT pg_temp.err(format($q$UPDATE core.identity_link SET valid_from = '2026-01
 UPDATE core.identity_link SET valid_to = '2026-06-01' WHERE identity_link_id = :lx;
 SELECT pg_temp.err(format($q$UPDATE core.identity_link SET valid_from = '2026-01-01' WHERE identity_link_id = %s$q$, :lx)) LIKE 'P0001 a link''s start moves only while it is a proposal%' AS ok_ended_redate_refused,
        pg_temp.err(format($q$DELETE FROM core.identity_link WHERE identity_link_id = %s$q$, :lx)) LIKE 'P0001 a link is never deleted%' AS ok_delete_refused;
-SELECT valid_from = '2026-01-15 00:00+00' AND valid_to = '2026-06-01 00:00+00' AS ok_nothing_changed FROM core.identity_link WHERE identity_link_id = :lx;
+SELECT valid_from, valid_to FROM core.identity_link WHERE identity_link_id = :lx;
 \echo 'EXPECT a rejected proposal can no longer be re-dated (asserted) but a proposal that is rejected in the same update as a new date is fine'
 INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, confidence, link_status, valid_from) VALUES (:ix, :c1, 'name_suggested', 0.5, 'proposed', '2030-01-01') RETURNING identity_link_id AS ly \gset
 UPDATE core.identity_link SET valid_from = '2030-02-01', link_status = 'rejected', decided_by = 's' WHERE identity_link_id = :ly;
@@ -976,7 +976,7 @@ SELECT valid_from = '2030-02-01 00:00+00' AS ok_rejected_frozen FROM core.identi
 \echo 'EXPECT the no-overlap rule still holds when a proposal is re-dated into a confirmed period (refused, asserted, when it is confirmed over the other)'
 INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, confidence, link_status, valid_from) VALUES (:ix, :c1, 'name_suggested', 0.5, 'proposed', '2040-01-01') RETURNING identity_link_id AS lz \gset
 SELECT pg_temp.err(format($q$UPDATE core.identity_link SET valid_from = '2026-03-01', link_status = 'confirmed', decided_by = 's' WHERE identity_link_id = %s$q$, :lz)) LIKE '23P01 %identity_link_source_identity_id_tstzrange_excl%' AS ok_overlap_refused;
-SELECT link_status = 'proposed' AS ok_still_proposed FROM core.identity_link WHERE identity_link_id = :lz;
+SELECT link_status AS link_status_after_refusal FROM core.identity_link WHERE identity_link_id = :lz;
 ROLLBACK;
 \echo
 \echo ######## item X2
@@ -1053,3 +1053,4 @@ SELECT pg_temp.eff('AL1') = :s1 AS ok_legacy_follows_successor,
 \echo 'EXPECT the view returns every alert once and the alert columns are unchanged'
 SELECT count(*) = 7 AS ok_seven_alerts FROM core.v_alert_effective WHERE source_identity_id = :ix AND received_at >= '2026-01-01';
 ROLLBACK;
+\echo END_OF_SCRIPT

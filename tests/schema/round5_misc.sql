@@ -33,10 +33,11 @@ COMMIT;
 SELECT pg_sleep(0.5);
 SELECT count(*) AS n_result_rows FROM dblink_get_result('c1', false) AS t(r text) \gset
 SELECT dblink_error_message('c1') AS e5msg \gset
-SELECT count(*) AS n_drain FROM dblink_get_result('c1', false) AS t(r text) \gset   -- end of results
+-- end of results
+SELECT count(*) AS n_drain FROM dblink_get_result('c1', false) AS t(r text) \gset
 SELECT dblink_exec('c1', 'COMMIT');
 \echo 'EXPECT: stored total is 0.6 (the second session refused), never 1.2'
-SELECT sum(share) <= 1 AS ok_total_never_above_one, sum(share) AS stored_total FROM core.identity_allocation WHERE source_identity_id = :e5i;
+SELECT sum(share) <= 1 AS ok_total_never_above_one, sum(share) = 0.6 AS ok_stored_total_is_point_six, sum(share) AS stored_total FROM core.identity_allocation WHERE source_identity_id = :e5i;
 SELECT :'e5msg' LIKE '%allocation shares add up to%' AS ok_second_session_refused;
 SELECT dblink_disconnect('c1');
 DELETE FROM core.identity_allocation;
@@ -50,8 +51,8 @@ SELECT source_system_id AS aa FROM core.source_system WHERE code = 'alert_a' \gs
 \echo ######## E6 load_batch: status and finished_at agree, and health looks at the latest real success
 INSERT INTO landing.feed (source_system_id,entity,description,lands_in,expected_interval,late_after)
   VALUES (:tix,'e6','x','landing','1 hour','2 hours');
-SELECT pg_temp.err(format($q$INSERT INTO landing.load_batch (source_system_id,entity,load_kind,status,started_at) VALUES (%s,'e6','delta','succeeded',now())$q$, :tix)) IS NOT NULL AS ok_success_without_finish_refused;
-SELECT pg_temp.err(format($q$INSERT INTO landing.load_batch (source_system_id,entity,load_kind,status,started_at,finished_at) VALUES (%s,'e6','delta','running',now(),now())$q$, :tix)) IS NOT NULL AS ok_running_with_finish_refused;
+SELECT pg_temp.err(format($q$INSERT INTO landing.load_batch (source_system_id,entity,load_kind,status,started_at) VALUES (%s,'e6','delta','succeeded',now())$q$, :tix)) LIKE '%violates check constraint "load_batch_check"%' AS ok_success_without_finish_refused;
+SELECT pg_temp.err(format($q$INSERT INTO landing.load_batch (source_system_id,entity,load_kind,status,started_at,finished_at) VALUES (%s,'e6','delta','running',now(),now())$q$, :tix)) LIKE '%violates check constraint "load_batch_check"%' AS ok_running_with_finish_refused;
 INSERT INTO landing.load_batch (source_system_id,entity,load_kind,status,started_at,finished_at,rows_received) VALUES
   (:tix,'e6','delta','succeeded',now()-interval '30 min',now()-interval '25 min',7);
 SELECT health = 'healthy' AS ok_health_sees_the_success FROM landing.v_feed_health WHERE entity = 'e6';
@@ -141,3 +142,4 @@ UPDATE core.ticket SET migrated_from_ticket_id = :p0 WHERE ticket_id = :p1;
 SELECT (SELECT count(*) FROM p5_updates) = 5 AS ok_one_walk_only;
 SELECT chain_root_ticket_id = :p0 AND chain_depth = 5 AS ok_chain_still_correct FROM core.ticket WHERE ticket_id = :p5;
 ROLLBACK;
+\echo END_OF_SCRIPT

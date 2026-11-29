@@ -162,3 +162,4 @@ SELECT (SELECT effective_parent_ticket_id FROM core.v_ticket_effective WHERE sou
 -- the chain head view has one row per chain root
 SELECT count(*) = count(DISTINCT chain_root_ticket_id) AS ok_one_head_per_chain FROM core.v_ticket_chain_head;
 ROLLBACK;
+\echo END_OF_SCRIPT

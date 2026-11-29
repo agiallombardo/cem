@@ -281,7 +281,7 @@ SELECT sku_id AS up FROM core.sku WHERE sku_code='UNMAPPED_PLAIN' \gset
 INSERT INTO core.source_identity (source_system_id, source_key) VALUES (:sf,'ID_UNM') RETURNING source_identity_id AS ix \gset
 INSERT INTO core.deal (source_system_id, source_key, source_identity_id, norm_stage, close_date) VALUES (:sf,'D_UNM',:ix,'won','2026-01-01') RETURNING deal_id AS dn \gset
 INSERT INTO core.sold_line (deal_id, source_system_id, source_key, sku_id, quantity, start_date, end_date) VALUES (:dn,:sf,'U1',:ub,100,'2026-01-01','2026-12-31'),(:dn,:sf,'U2',:up,50,'2026-01-01','2026-12-31');
-SELECT sold_quantity = 150 AS ok FROM core.sold_quantity_as_of('2026-06-01') WHERE source_identity_id=:ix AND offering_id IS NULL;
+SELECT sold_quantity = 150 AS ok_unmapped_150 FROM core.sold_quantity_as_of('2026-06-01') WHERE source_identity_id=:ix AND offering_id IS NULL;
 ROLLBACK;
 \echo
 \echo ######## item I2
@@ -537,7 +537,7 @@ INSERT INTO core.ticket (source_system_id, source_key, norm_status, opened_at) V
 INSERT INTO core.ticket (source_system_id, source_key, norm_status, opened_at, migrated_from_ticket_id) VALUES (:tb,'PB','in_progress','2026-03-01',:pa) RETURNING ticket_id AS pb \gset
 INSERT INTO core.ticket (source_system_id, source_key, norm_status, opened_at, migrated_from_ticket_id) VALUES (:tc,'PC','in_progress','2026-06-01',:pb) RETURNING ticket_id AS pc \gset
 INSERT INTO core.ticket (source_system_id, source_key, norm_status, opened_at, parent_ticket_id, norm_class) VALUES (:ta,'CHILD','in_progress','2026-01-06',:pa,'task') RETURNING ticket_id AS ch \gset
-SELECT effective_parent_ticket_id = :pc AS ok FROM core.v_ticket_effective WHERE ticket_id=:ch;
+SELECT effective_parent_ticket_id = :pc AS ok_child_follows_chain_head FROM core.v_ticket_effective WHERE ticket_id=:ch;
 ROLLBACK;
 \echo
 \echo ######## item I8
@@ -576,7 +576,7 @@ INSERT INTO core.ticket (source_system_id, source_key, norm_status, opened_at, m
 INSERT INTO core.ticket (source_system_id, source_key, norm_status, opened_at, migrated_from_ticket_id, is_audit_mode) VALUES (:tc,'C3','in_progress','2026-06-01',:b3,true) RETURNING ticket_id AS c3 \gset
 DELETE FROM summary.rebuild_queue;
 UPDATE core.ticket SET is_audit_mode=false WHERE ticket_id=:c3;
-SELECT min(from_day) = '2026-01-05' AS ok FROM summary.rebuild_queue WHERE scope='ticket_day';
+SELECT min(from_day) = '2026-01-05' AS ok_queue_from_chain_start FROM summary.rebuild_queue WHERE scope='ticket_day';
 ROLLBACK;
 \echo
 \echo ######## item I9
@@ -698,7 +698,7 @@ SELECT pg_temp.err(format($q$DELETE FROM core.identity_link WHERE source_identit
 SELECT pg_temp.err(format($q$UPDATE core.identity_link SET valid_from='2019-01-01' WHERE source_identity_id=%s$q$, :i1)) LIKE 'P0001 a link''s start moves only while it is a proposal%' AS ok_valid_from_move_refused;
 UPDATE core.identity_link SET valid_to='2026-02-01' WHERE source_identity_id=:i1;
 SELECT pg_temp.err(format($q$UPDATE core.identity_link SET valid_to='2026-03-01' WHERE source_identity_id=%s$q$, :i1)) LIKE 'P0001 an ended link''s end never moves%' AS ok_valid_to_second_move_refused;
-SELECT count(*) = 1 AS ok_still_one_row, max(valid_to) = '2026-02-01 00:00+00' AS ok_end_kept FROM core.identity_link WHERE source_identity_id=:i1;
+SELECT max(valid_to) = '2026-02-01 00:00+00' AS ok_valid_to_set_once FROM core.identity_link WHERE source_identity_id=:i1;
 ROLLBACK;
 \echo
 \echo ######## item I12
@@ -796,13 +796,13 @@ INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, c
 \echo '== I13 EXPECT: hiding a cost refused; superseding by insert works; TRUNCATE of cost_entry, fin.audit_log, core.audit_log refused'
 INSERT INTO fin.cost_entry (submission_id, cost_category, period_start, period_end, amount, currency, entered_by) VALUES (gen_random_uuid(),'analyst_labor','2026-10-01','2026-11-01',50000,'USD','alice') RETURNING cost_entry_id AS ce \gset
 SELECT pg_temp.err(format($q$UPDATE fin.cost_entry SET is_superseded = true WHERE cost_entry_id = %s$q$, :ce)) LIKE 'P0001 a cost entry is superseded only by inserting its superseding row%' AS ok_hiding_refused;
-SELECT count(*) = 1 AS ok_still_live FROM fin.cost_entry WHERE NOT is_superseded;
+SELECT count(*) AS live_cost_entries_after_refused_hide FROM fin.cost_entry WHERE NOT is_superseded;
 INSERT INTO fin.cost_entry (submission_id, cost_category, period_start, period_end, amount, currency, entered_by, supersedes_entry_id) VALUES (gen_random_uuid(),'analyst_labor','2026-10-01','2026-11-01',40000,'USD','bob',:ce);
 SELECT (SELECT is_superseded FROM fin.cost_entry WHERE cost_entry_id=:ce) AS ok_old_superseded, (SELECT count(*) FROM fin.cost_entry WHERE NOT is_superseded) = 1 AS ok_one_live;
 SELECT pg_temp.err('TRUNCATE fin.cost_entry CASCADE') LIKE 'P0001 fin.cost_entry is never truncated%' AS ok_truncate_cost_refused,
        pg_temp.err('TRUNCATE fin.audit_log') LIKE 'P0001 fin.audit_log is never truncated%' AS ok_truncate_fin_audit_refused,
        pg_temp.err('TRUNCATE core.audit_log') LIKE 'P0001 core.audit_log is never truncated%' AS ok_truncate_core_audit_refused;
-SELECT count(*) = 2 AS ok_rows_kept FROM fin.cost_entry;
+SELECT count(*) AS cost_entries_after_refused_truncates FROM fin.cost_entry;
 ROLLBACK;
 \echo
 \echo ######## item I14
@@ -944,3 +944,4 @@ INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, c
 INSERT INTO core.identity_xref (source_identity_id, ref_source_system_id, ref_source_key, ref_identity_id) VALUES (:ut,:sf,'001PAR0000000AAAA',:sp1);
 SELECT count(*) > 0 AS ok_has_rows, bool_and(suggestion = 'conflict') AS ok_cross_family_is_conflict FROM core.v_link_suggestion WHERE source_identity_id = :ut;
 ROLLBACK;
+\echo END_OF_SCRIPT

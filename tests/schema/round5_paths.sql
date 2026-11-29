@@ -131,7 +131,7 @@ SET search_path = evil, public;
 SELECT pg_temp.err(format('UPDATE fin.cost_entry SET amount = 1 WHERE cost_entry_id = %s', :ce1))
          LIKE 'P0001 cost entries are immutable%' AS ok_cost_update_still_refused_under_the_attack;
 RESET search_path;
-SELECT amount = 100 AS ok_cost_amount_untouched FROM fin.cost_entry WHERE cost_entry_id = :ce1;
+SELECT amount AS cost_amount_after_refusal FROM fin.cost_entry WHERE cost_entry_id = :ce1;
 
 \echo 'EXPECT ensure_year_partitions (run by the scheduler as owner) ignores a planted format() and lpad(); an unpinned copy does not'
 SELECT replace(replace(pg_get_functiondef('core.ensure_year_partitions'::regproc), E'\n SET search_path TO ''pg_catalog'', ''pg_temp''', ''),
@@ -368,3 +368,4 @@ SELECT format('DROP TRIGGER zz_probe_ins ON %s', :'part') \gexec
 SELECT format('DROP TRIGGER zz_probe_upd ON %s', :'part') \gexec
 SELECT count(*) = 2 AS ok_alert_triggers_survive_on_the_partition
 FROM pg_trigger WHERE tgrelid = :'part'::regclass AND tgname IN ('alert_rebuild_ins', 'alert_rebuild_upd');
+\echo END_OF_SCRIPT

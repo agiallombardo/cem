@@ -1,48 +1,78 @@
 #!/usr/bin/env bash
 # Runs every SQL regression script in this directory, each against its own fresh database built from the
-# committed schema, and fails if any ok_* cell is false (or NULL), any ERROR line appears, or a script
-# prints a NOTICE FAIL line.
+# committed schema. A script passes only when ALL of these hold (the rule is also stated in README.md):
+#   1. psql exits 0;
+#   2. the output holds no "ERROR:" / "FATAL:" line, no psql message (invalid command, unterminated quoted
+#      string, no rows returned for \gset, lost connection, ...) and no "NOTICE:  FAIL" line;
+#   3. the last line of the output is END_OF_SCRIPT (every script ends with \echo END_OF_SCRIPT, so a script that
+#      died or was cut off half way cannot pass);
+#   4. every result set with an ok_* column has at least one row, and every ok_* cell in it is t
+#      (f and NULL both fail; a header with no row fails);
+#   5. at least one such result set exists.
+# The output is parsed with the unit separator (0x1f) as field separator, so a "|" in data cannot shift columns.
 #
 # Usage:
 #   ./run_all.sh                                   psql from PATH, connection from PG* environment variables
 #   ./run_all.sh podman exec -i dbarch-pgtest psql -U postgres
-#                                                  any psql command prefix (scripts are fed on stdin)
+#                                                  any psql command prefix (the script is fed with -f -)
 # Environment:
 #   CEM_TEST_DB_PREFIX  prefix of the throw-away databases (default cem_schema_test)
 #   CEM_KEEP_DB=1       keep the databases (default: drop them at the end)
 #   CEM_SCHEMA          schema file (default: the committed draft)
-# The connecting role must be able to CREATE DATABASE and CREATE EXTENSION. Needs bash and psql only.
+# The connecting role must be able to CREATE DATABASE and CREATE EXTENSION (round5_misc, round5_paths and
+# round5_queue also need the dblink extension from postgresql-contrib to be installable). Needs bash (3.2 is
+# enough) and psql only.
 set -u
+# The schema refuses writes from a session that is not UTC / ISO, MDY. The databases below are pinned to both;
+# these exports pin a local psql too (a caller's PGTZ or PGDATESTYLE would otherwise override the database
+# default). A psql run through "podman exec" does not see them, so the effective settings are checked below.
+export PGTZ=UTC
+export PGDATESTYLE='ISO, MDY'
 here=$(cd "$(dirname "$0")" && pwd)
 schema=${CEM_SCHEMA:-$here/../../docs/superpowers/specs/2026-11-27-cem-schema-draft.sql}
 prefix=${CEM_TEST_DB_PREFIX:-cem_schema_test}
+fs=$(printf '\037')
 if [ $# -gt 0 ]; then psql_cmd=("$@"); else psql_cmd=(psql); fi
 psql_cmd+=(-X -q)
 scripts=(smoke3 smoke4 feed_test round3_regression round4_regression)
-# further round5_*.sql scripts, when present, run last
-for f in "$here"/round5_*.sql; do [ -e "$f" ] && scripts+=("$(basename "$f" .sql)"); done
+# every further round5_*.sql and round6_*.sql script runs after them
+for f in "$here"/round5_*.sql "$here"/round6_*.sql; do [ -e "$f" ] && scripts+=("$(basename "$f" .sql)"); done
 
-# Prints one line per problem found in a psql output file (unaligned output: ok_* header line, then rows).
+# Reads one psql output file (-A, field separator 0x1f, NULL shown as NULL, footer off) and prints one line per
+# problem. The last line is "@@SETS n": the number of ok_* result sets that had at least one valid row.
 check_output() {
-  awk -F'|' '
-    /ERROR:  / { print "unexpected error: " $0; next }
+  awk -v FS="$fs" '
+    function close_block() {
+      if (inblock && rows == 0) print "ok_ header with no row: " names
+      inblock = 0
+    }
+    $0 != "" { last = $0 }
+    /ERROR:  |FATAL:  / { print "unexpected error: " $0; next }
     /NOTICE:  FAIL/ { print "failed check: " $0; next }
+    /^psql:.*(error:|invalid command|unterminated|no rows returned|invalid variable|connection to server)/ { print "psql message: " $0; next }
+    /^(invalid command|unterminated quoted|no rows returned|invalid variable|connection to server)/ { print "psql message: " $0; next }
     inblock {
       if (NF == nh && !(NF == 1 && $1 == "")) {
         valid = 1
         for (i = 1; i <= NF; i++) if (isok[i] && $i != "t" && $i != "f" && $i != "NULL") valid = 0
         if (valid) {
+          if (rows == 0) sets++
+          rows++
           for (i = 1; i <= NF; i++) if (isok[i] && $i != "t") print "ok_ cell is " $i ": " name[i]
           next
         }
       }
-      inblock = 0
+      close_block()
     }
     {
       has = 0
       for (i = 1; i <= NF; i++) if ($i ~ /^ok_[A-Za-z0-9_]*$/) has = 1
-      if (has) { nh = NF; inblock = 1; for (i = 1; i <= NF; i++) { isok[i] = ($i ~ /^ok_/); name[i] = $i } }
+      if (has) {
+        nh = NF; inblock = 1; rows = 0; names = ""
+        for (i = 1; i <= NF; i++) { isok[i] = ($i ~ /^ok_/); name[i] = $i; if (isok[i]) names = names " " $i }
+      }
     }
+    END { close_block(); if (last != "END_OF_SCRIPT") print "script did not reach its last line (END_OF_SCRIPT missing)"; print "@@SETS " sets + 0 }
   ' "$1"
 }
 
@@ -52,29 +82,41 @@ status=0
 dbs=()
 cleanup() {
   [ "${CEM_KEEP_DB:-0}" = 1 ] && return
-  for d in "${dbs[@]}"; do run -d postgres -c "DROP DATABASE IF EXISTS \"$d\"" >/dev/null 2>&1; done
+  for d in ${dbs[@]+"${dbs[@]}"}; do run -d postgres -c "DROP DATABASE IF EXISTS \"$d\"" >/dev/null 2>&1; done
 }
 trap cleanup EXIT
 
+if [ ! -f "$schema" ]; then echo "FAIL: schema file $schema not found"; exit 1; fi
 tmp=$(mktemp -d)
 for s in "${scripts[@]}"; do
   db="${prefix}_${s}_$$"
   dbs+=("$db")
-  if ! run -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"$db\"" -c "ALTER DATABASE \"$db\" SET timezone = 'UTC'" >/dev/null; then
+  if ! run -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"$db\"" \
+       -c "ALTER DATABASE \"$db\" SET timezone = 'UTC'" -c "ALTER DATABASE \"$db\" SET datestyle = 'ISO, MDY'" >/dev/null; then
     echo "FAIL $s: cannot create database $db"; status=1; continue
   fi
-  if ! run -d "$db" -v ON_ERROR_STOP=1 < "$schema" > "$tmp/schema.out" 2>&1; then
+  sess=$(run -d "$db" -At -c "SELECT current_setting('timezone') || ' / ' || current_setting('datestyle')" 2>&1)
+  if [ "$sess" != "UTC / ISO, MDY" ]; then
+    echo "FAIL $s: session settings are '$sess', expected 'UTC / ISO, MDY'"; status=1; continue
+  fi
+  if ! run -d "$db" -v ON_ERROR_STOP=1 -f - < "$schema" > "$tmp/schema.out" 2>&1; then
     echo "FAIL $s: schema did not apply"; tail -5 "$tmp/schema.out"; status=1; continue
   fi
-  run -d "$db" -A -P null=NULL -P footer=off < "$here/$s.sql" > "$tmp/$s.out" 2>&1
-  problems=$(check_output "$tmp/$s.out")
-  cells=$(grep -c '^ok_\|[|]ok_' "$tmp/$s.out")
+  run -d "$db" -A -F "$fs" -P null=NULL -P footer=off -f - < "$here/$s.sql" > "$tmp/$s.out" 2>&1
+  rc=$?
+  result=$(check_output "$tmp/$s.out")
+  sets=$(printf '%s\n' "$result" | sed -n 's/^@@SETS //p')
+  problems=$(printf '%s\n' "$result" | grep -v '^@@SETS ')
+  [ "$rc" -ne 0 ] && problems="psql exited with status $rc${problems:+
+$problems}"
+  if [ "${sets:-0}" -eq 0 ]; then
+    problems="no result set with an ok_* column and a valid row in the output (script did not run?)${problems:+
+$problems}"
+  fi
   if [ -n "$problems" ]; then
-    echo "FAIL $s"; echo "$problems" | sed 's/^/    /'; status=1
-  elif [ "$cells" -eq 0 ]; then
-    echo "FAIL $s: no ok_* column found in the output (script did not run?)"; status=1
+    echo "FAIL $s"; printf '%s\n' "$problems" | sed 's/^/    /'; status=1
   else
-    echo "ok   $s ($cells ok_* result sets)"
+    echo "ok   $s ($sets ok_* result sets)"
   fi
 done
 rm -rf "$tmp"

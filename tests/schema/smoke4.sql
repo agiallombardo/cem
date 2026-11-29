@@ -53,3 +53,4 @@ SET timezone='Etc/UTC';
 SELECT pg_temp.err(format('UPDATE core.customer SET display_name=display_name WHERE customer_id=%s', :c1)) = 'none' AS ok_utc_update_accepted;
 SELECT count(*) AS partitions_horizon_rows, min(contiguous_years_ahead) FROM core.v_partition_horizon;
 SELECT count(*) = 5 AS ok_five_partitioned_tables, min(contiguous_years_ahead) >= 3 AS ok_horizon_three_years FROM core.v_partition_horizon;
+\echo END_OF_SCRIPT
