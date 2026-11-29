@@ -31,10 +31,11 @@ CREATE SCHEMA fin;
 -- ---------------------------------------------------------------------------
 -- Shared helpers
 -- ---------------------------------------------------------------------------
--- Today as a UTC day, whatever the session's time zone.
+-- Today as a UTC day, whatever the session's time zone. Unpinned and inlined on purpose (see core.deal_quantity):
+-- every call in the body matches pg_catalog signatures exactly, with no implicit cast (the zone is typed text).
 CREATE FUNCTION core.utc_today() RETURNS date
 LANGUAGE sql STABLE PARALLEL SAFE AS $$
-  SELECT (now() AT TIME ZONE 'UTC')::date
+  SELECT (now() AT TIME ZONE 'UTC'::text)::date
 $$;
 
 -- Refuses a write from a session that is not in UTC, or whose DateStyle is not exactly ISO, MDY. Attached to every
@@ -63,8 +64,8 @@ BEGIN
   RETURN NULL;
 END $$;
 
--- Refuses TRUNCATE. Attached to the audit logs, the cost table, the identity links and the landing change
--- history (parent and every partition), which are never emptied.
+-- Refuses TRUNCATE. Attached to the audit logs, the cost table, the identity links, the cut-over rows and the landing
+-- change history (parent and every partition), which are never emptied.
 CREATE FUNCTION core.refuse_truncate() RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
@@ -215,16 +216,21 @@ END $$;
 
 -- Salesforce 15-character ids are case-sensitive; the 18-character form is not. Loaders store the
 -- 18-character form; this converts a 15-character id typed into a lookup.
+-- No SET search_path, deliberately: the function is an index expression (source_identity_sfkey_idx) and a
+-- clause would stop the planner folding it into the calling query. It is safe unpinned because nothing in the body
+-- needs an implicit cast: every operator has int4 or text on both sides, every call (length, ascii, substr,
+-- generate_series, string_agg) takes exactly the types it is given, and the literals are typed. A planted
+-- operator or function in another schema therefore never beats the pg_catalog one (tests/schema/round6_guards.sql).
 CREATE FUNCTION core.sf_id18(p text) RETURNS text
 LANGUAGE sql IMMUTABLE AS $$
   SELECT CASE WHEN length(p) <> 15 THEN p ELSE p || (
     SELECT string_agg(
-             substr('ABCDEFGHIJKLMNOPQRSTUVWXYZ012345',
+             substr('ABCDEFGHIJKLMNOPQRSTUVWXYZ012345'::text,
                     1 + (SELECT COALESCE(sum(1 << (i - 1)), 0)::int
                          FROM generate_series(1, 5) AS i
                          WHERE ascii(substr(p, c * 5 + i, 1)) BETWEEN 65 AND 90),
                     1),
-             '' ORDER BY c)
+             ''::text ORDER BY c)
     FROM generate_series(0, 2) AS c)
   END
 $$;
@@ -632,15 +638,21 @@ CREATE FUNCTION core.merge_guard() RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
 AS $$
+DECLARE v_merged_into bigint;
 BEGIN
   IF TG_TABLE_NAME = 'identity_link' THEN
     IF TG_OP = 'UPDATE' AND (NEW.customer_id <> OLD.customer_id OR NEW.source_identity_id <> OLD.source_identity_id) THEN
       RAISE EXCEPTION 'a link is never repointed; end it and create a new one';
     END IF;
-    IF NEW.valid_to IS NULL AND NEW.link_status <> 'rejected' AND EXISTS (
-         SELECT 1 FROM core.customer c
-         WHERE c.customer_id = NEW.customer_id AND c.merged_into_customer_id IS NOT NULL) THEN
-      RAISE EXCEPTION 'customer % was merged away; link to its survivor', NEW.customer_id;
+    IF NEW.valid_to IS NULL AND NEW.link_status <> 'rejected' THEN
+      -- The customer row is read FOR SHARE, whatever its state: a merge mark in another transaction holds the row
+      -- for update, so this waits for it and then sees the mark; and once this link is in, a later mark waits for
+      -- this transaction. A plain EXISTS would lock nothing and let a pending mark and a pending link both pass.
+      SELECT c.merged_into_customer_id INTO v_merged_into
+      FROM core.customer c WHERE c.customer_id = NEW.customer_id FOR SHARE;
+      IF v_merged_into IS NOT NULL THEN
+        RAISE EXCEPTION 'customer % was merged away; link to its survivor', NEW.customer_id;
+      END IF;
     END IF;
   ELSIF NEW.merged_into_customer_id IS DISTINCT FROM OLD.merged_into_customer_id THEN
     IF OLD.merged_into_customer_id IS NOT NULL OR NEW.merged_into_customer_id IS NULL THEN
@@ -780,7 +792,10 @@ BEGIN
     (source_identity_id, customer_id, match_method, confidence, link_status, valid_from, decided_by, decided_at, note)
   SELECT source_identity_id, p_into, 'merge', confidence, link_status, valid_to, p_actor, v_now,
          'moved by merge of customer ' || p_from
-  FROM ended;
+  FROM ended
+  -- a proposal the survivor already holds for the same identity is not repeated (the duplicate's was still ended
+  -- above); the conflict target is the open-proposal index only, so any other conflict still raises
+  ON CONFLICT (source_identity_id, customer_id) WHERE link_status = 'proposed' AND valid_to IS NULL DO NOTHING;
 
   UPDATE core.customer SET merged_into_customer_id = p_into WHERE customer_id = p_from;
 END $$;
@@ -817,12 +832,23 @@ CREATE TRIGGER identity_allocation_audit AFTER INSERT OR UPDATE OR DELETE ON cor
 CREATE FUNCTION core.identity_allocation_share_check() RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
+SET lock_timeout = '5s'
 AS $$
 DECLARE v_day date; v_total numeric;
 BEGIN
+  -- The check relies on seeing a concurrent session's committed rows once it holds the lock, which only a fresh
+  -- snapshot per statement gives: under REPEATABLE READ or SERIALIZABLE both sessions could pass and together exceed 1.
+  IF current_setting('transaction_isolation') <> 'read committed' THEN
+    RAISE EXCEPTION 'identity allocations must be written in a READ COMMITTED transaction (this one is %)',
+      current_setting('transaction_isolation')
+      USING HINT = 'Run the statement in a READ COMMITTED transaction, the default.';
+  END IF;
   -- Serialize checks per identity: a concurrent transaction's commit-time check waits here, then sees our
-  -- committed rows, so two sessions cannot each pass and together exceed 1.
-  PERFORM pg_advisory_xact_lock(NEW.source_identity_id);
+  -- committed rows, so two sessions cannot each pass and together exceed 1. Two-key form: the first key is the CEM
+  -- class (1128746289, 'CEM1'), the second the identity folded to int4, so a session that takes advisory locks of its own
+  -- on small numbers cannot hold this one; a collision of two identities only serializes them. Waits at most 5 s
+  -- (the function's lock_timeout) and then fails, instead of stalling every writer behind a lock someone holds.
+  PERFORM pg_advisory_xact_lock(1128746289, hashint8(NEW.source_identity_id));
   FOR v_day IN
     SELECT NEW.valid_from
     UNION
@@ -879,6 +905,9 @@ CREATE TRIGGER source_cutover_updated BEFORE UPDATE ON core.source_cutover
   FOR EACH ROW EXECUTE FUNCTION core.set_updated_at();
 CREATE TRIGGER source_cutover_audit AFTER INSERT OR UPDATE OR DELETE ON core.source_cutover
   FOR EACH ROW EXECUTE FUNCTION core.audit_row('source_cutover_id');
+-- A TRUNCATE would leave the stored windows stale, queue nothing and write no audit row: delete rows instead.
+CREATE TRIGGER source_cutover_no_truncate BEFORE TRUNCATE ON core.source_cutover
+  FOR EACH STATEMENT EXECUTE FUNCTION core.refuse_truncate();
 
 -- ===========================================================================
 -- CORE: people and teams (our own staff only; also the basis for labor cost)
@@ -912,7 +941,11 @@ CREATE TABLE core.assignee (
 CREATE INDEX assignee_team_idx ON core.assignee (team_id);
 CREATE TRIGGER assignee_updated BEFORE UPDATE ON core.assignee
   FOR EACH ROW EXECUTE FUNCTION core.set_updated_at();
--- Audited where a steward decides (team_id) and on delete; a loader refreshing names does not write audit rows.
+-- Audited where a steward decides (team_id: on insert when it is set, and when it changes) and on delete; a loader
+-- refreshing names, or inserting an assignee with no team, does not write audit rows.
+CREATE TRIGGER assignee_audit_ins AFTER INSERT ON core.assignee
+  FOR EACH ROW WHEN (NEW.team_id IS NOT NULL)
+  EXECUTE FUNCTION core.audit_row('assignee_id');
 CREATE TRIGGER assignee_audit_upd AFTER UPDATE ON core.assignee
   FOR EACH ROW WHEN (NEW.team_id IS DISTINCT FROM OLD.team_id)
   EXECUTE FUNCTION core.audit_row('assignee_id');
@@ -996,7 +1029,11 @@ CREATE TABLE core.sku (
 CREATE INDEX sku_replaced_by_idx ON core.sku (replaced_by_sku_id) WHERE replaced_by_sku_id IS NOT NULL;
 CREATE TRIGGER sku_updated BEFORE UPDATE ON core.sku
   FOR EACH ROW EXECUTE FUNCTION core.set_updated_at();
--- Audited where a steward decides (is_ignored, replaced_by_sku_id) and on delete; loader refreshes are not.
+-- Audited where a steward decides (is_ignored, replaced_by_sku_id: on insert when either is set, and when either
+-- changes) and on delete; loader refreshes and plain inserts are not.
+CREATE TRIGGER sku_audit_ins AFTER INSERT ON core.sku
+  FOR EACH ROW WHEN (NEW.is_ignored OR NEW.replaced_by_sku_id IS NOT NULL)
+  EXECUTE FUNCTION core.audit_row('sku_id');
 CREATE TRIGGER sku_audit_upd AFTER UPDATE ON core.sku
   FOR EACH ROW WHEN ((NEW.is_ignored, NEW.replaced_by_sku_id) IS DISTINCT FROM (OLD.is_ignored, OLD.replaced_by_sku_id))
   EXECUTE FUNCTION core.audit_row('sku_id');
@@ -1159,6 +1196,9 @@ CREATE TRIGGER deal_offering_override_audit AFTER INSERT OR UPDATE OR DELETE ON 
 -- p_bundle and p_lines are the converted quantities (ratio and unit conversion applied). p_bundle_typed and
 -- p_lines_typed are the totals as typed on the lines, before any conversion; the "1 means not stated" test
 -- looks at those (NULL = same as the converted figure).
+-- Unpinned and inlined on purpose. Every literal compared with a numeric is typed (0::numeric, 1::numeric): pg_catalog has no
+-- numeric = integer operator, so an untyped 0 would resolve through an implicit cast and an operator planted in another
+-- schema with exactly (numeric, integer) would win. With typed literals the exact pg_catalog operator is the only match.
 CREATE FUNCTION core.deal_quantity(p_mode text, p_bundle numeric, p_lines numeric, p_fixed numeric DEFAULT NULL,
                                    p_bundle_typed numeric DEFAULT NULL, p_lines_typed numeric DEFAULT NULL)
 RETURNS numeric
@@ -1168,12 +1208,14 @@ LANGUAGE sql IMMUTABLE AS $$
            WHEN 'bundle_only' THEN p_bundle
            WHEN 'lines_only'  THEN p_lines
            WHEN 'fixed'       THEN p_fixed
-           WHEN 'ignore'      THEN 0
-           ELSE CASE WHEN p_bundle = 0 THEN p_lines
-                     WHEN p_lines  = 0 THEN p_bundle
-                     WHEN abs(COALESCE(p_bundle_typed, p_bundle)) = 1 AND abs(COALESCE(p_lines_typed, p_lines)) > 1
+           WHEN 'ignore'      THEN 0::numeric
+           ELSE CASE WHEN p_bundle = 0::numeric THEN p_lines
+                     WHEN p_lines  = 0::numeric THEN p_bundle
+                     WHEN abs(COALESCE(p_bundle_typed, p_bundle)) = 1::numeric
+                          AND abs(COALESCE(p_lines_typed, p_lines)) > 1::numeric
                        THEN p_lines                                               -- a 1 typed on the bundle: not stated
-                     WHEN abs(COALESCE(p_lines_typed, p_lines)) = 1 AND abs(COALESCE(p_bundle_typed, p_bundle)) > 1
+                     WHEN abs(COALESCE(p_lines_typed, p_lines)) = 1::numeric
+                          AND abs(COALESCE(p_bundle_typed, p_bundle)) > 1::numeric
                        THEN p_bundle                                              -- a 1 typed on the lines: not stated
                      ELSE GREATEST(p_bundle, p_lines) END   -- equal, or a mismatch counted provisionally
          END
@@ -1797,6 +1839,7 @@ CREATE TABLE landing.load_batch (
   watermark_to     text,                            -- cursor reached by this batch
   error            text,
   CHECK ((status = 'running') = (finished_at IS NULL)),
+  CHECK (finished_at IS NULL OR finished_at >= started_at),
   FOREIGN KEY (source_system_id, entity) REFERENCES landing.feed (source_system_id, entity)
 );
 CREATE INDEX load_batch_source_idx ON landing.load_batch (source_system_id, entity, started_at DESC);
@@ -3095,14 +3138,14 @@ LANGUAGE sql STABLE PARALLEL SAFE AS $$
 WITH line AS (
   SELECT sl.sold_line_id, sl.deal_id, d.source_identity_id, sl.sku_id, s.is_bundle, s.is_ignored,
          sl.quantity, sl.unit_code AS line_unit_code, sl.end_date,
-         COALESCE(sl.start_date, d.close_date, (sl.created_at AT TIME ZONE 'UTC')::date) AS start_date,
+         COALESCE(sl.start_date, d.close_date, (sl.created_at AT TIME ZONE 'UTC'::text)::date) AS start_date,
          (sl.start_date IS NULL AND d.close_date IS NULL) AS start_is_fallback
   FROM core.sold_line sl
   JOIN core.deal d ON d.deal_id = sl.deal_id
   JOIN core.sku s ON s.sku_id = sl.sku_id
   WHERE sl.source_deleted_at IS NULL AND d.source_deleted_at IS NULL AND NOT s.is_ignored
     AND (p_day IS NULL
-         OR (COALESCE(sl.start_date, d.close_date, (sl.created_at AT TIME ZONE 'UTC')::date) <= p_day
+         OR (COALESCE(sl.start_date, d.close_date, (sl.created_at AT TIME ZONE 'UTC'::text)::date) <= p_day
              AND (sl.end_date IS NULL OR sl.end_date >= p_day)))
 ),
 cm AS (         -- every mapping row reachable from each SKU along its replacement chain
@@ -3547,12 +3590,13 @@ WITH today AS (
 )
 SELECT t.source_identity_id, 'shares_not_one'::text AS issue, t.share_total, NULL::bigint AS customer_id
 FROM today t
-WHERE abs(1 - t.share_total) >= 0.00001   -- three equal thirds (0.999999) count as one
+WHERE abs(1 - t.share_total) > 0.00001   -- a total within 0.00001 of 1, the bound included, counts as 1 (three thirds: 0.999999)
 UNION ALL
 SELECT a.source_identity_id, 'customer_outside_linked_family', NULL::numeric, a.customer_id
 FROM core.identity_allocation a
+JOIN core.v_customer_resolved cr ON cr.customer_id = a.customer_id   -- an allocation naming a merged-away customer follows the merge
 LEFT JOIN core.v_identity_last_customer lc ON lc.source_identity_id = a.source_identity_id
-LEFT JOIN core.v_customer_tree t ON t.customer_id = a.customer_id
+LEFT JOIN core.v_customer_tree t ON t.customer_id = cr.resolved_customer_id
 WHERE a.valid_from <= core.utc_today() AND (a.valid_to IS NULL OR a.valid_to > core.utc_today())
   AND (lc.customer_id IS NULL OR t.customer_id IS NULL OR NOT (lc.customer_id = ANY (t.path)));
 
@@ -3613,7 +3657,7 @@ LEFT JOIN core.v_identity_last_customer lc ON lc.source_identity_id = d.source_i
 CROSS JOIN LATERAL (SELECT COALESCE(sum(a.share), 0) AS total FROM core.identity_allocation a
                     WHERE a.source_identity_id = d.source_identity_id
                       AND a.valid_from <= d.activity_date AND (a.valid_to IS NULL OR a.valid_to > d.activity_date)) r
-WHERE 1 - r.total >= 0.00001;
+WHERE 1 - r.total > 0.00001;   -- a remainder of 0.00001 or less is rounding, not a share
 
 CREATE VIEW summary.v_alert_daily_allocated AS
 SELECT d.alert_daily_id, d.activity_date, d.source_system_id, d.source_identity_id, d.offering_id, d.norm_severity,
@@ -3644,7 +3688,7 @@ LEFT JOIN core.v_identity_last_customer lc ON lc.source_identity_id = d.source_i
 CROSS JOIN LATERAL (SELECT COALESCE(sum(a.share), 0) AS total FROM core.identity_allocation a
                     WHERE a.source_identity_id = d.source_identity_id
                       AND a.valid_from <= d.activity_date AND (a.valid_to IS NULL OR a.valid_to > d.activity_date)) r
-WHERE 1 - r.total >= 0.00001;
+WHERE 1 - r.total > 0.00001;   -- a remainder of 0.00001 or less is rounding, not a share
 
 -- Read-only monitor: the work still waiting for the rollup job, one row per scope and target (an identity, a
 -- customer, or everything), with the earliest day to rebuild from (NULL when any of the rows asks for the whole
