@@ -1,4 +1,4 @@
--- CEM (Customer Enterprise Management) hub schema -- DRAFT target state, revision 8
+-- CEM (Customer Enterprise Management) hub schema -- DRAFT target state, revision 9
 -- Target: Azure Database for PostgreSQL flexible server, PostgreSQL 17+.
 -- Layers: landing (as-received changes) -> core (normalized) -> summary (rollups); fin (money).
 -- Philosophy: metadata + correlation + link back to the source. No ticket/alert/finding content,
@@ -14,6 +14,8 @@
 -- local time). Local-time display, saved views, tokens and user accounts belong to the web app's own
 -- database, not this one.
 -- Everything is retained: no partition is ever dropped by this schema.
+-- Cut-over windows are refreshed once per transaction, at commit; summary rollups are rebuilt from an identity-targeted
+-- rebuild queue that every change to a ticket, alert or service-target result feeds.
 
 BEGIN;
 
