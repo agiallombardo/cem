@@ -362,7 +362,8 @@ SELECT (extract(year FROM :'today'::date) >= 2026) AS has_prev \gset
   FROM summary.rebuild_queue WHERE processed_at IS NULL AND scope = 'alert_noid_day';
   SELECT pg_temp.clear();
 \else
-  SELECT true AS ok_two_partitions_one_row, true AS ok_earliest_is_last_years_day, true AS ok_row_movement_queued_once;
+  \echo 'last year has no partition, so the two-partition checks cannot run: reported as failed'
+  SELECT false AS ok_two_partitions_one_row, false AS ok_earliest_is_last_years_day, false AS ok_row_movement_queued_once;
 \endif
 DROP TRIGGER zz_probe_ins ON core.alert;
 DROP TRIGGER zz_probe_upd ON core.alert;
