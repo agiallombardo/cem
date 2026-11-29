@@ -1,4 +1,4 @@
--- Round 8 (fourth cold review, revision 10 fix rounds, items G1-G9, H1-H5 and L1-L4): run against a fresh database loaded with the schema,
+-- Round 8 (fourth cold review, revision 10 fix rounds, items G1-G9, H1-H5, L1-L4 and M1-M6): run against a fresh database loaded with the schema,
 -- session in UTC. dblink is created here, in the TEST database only (never in the schema file); the two-session items need it.
 --   podman exec -i dbarch-pgtest psql -U postgres -d <db> -X -q < round8_fixes.sql
 -- Items: G1 (one commit-time firing per transaction however many customers it touched), G2 (no advisory lock per customer or
@@ -9,7 +9,12 @@
 -- G9 (deal_quantity cannot be redirected by the search path), H1 (every change of a cut-over row outside READ COMMITTED is
 -- refused, zero-row statements pass), H2 (date moves of one pair take no lock), H3 (a transaction that records nothing arms
 -- nothing), H5 (key threshold), L1 (a re-point takes the old and the new pair lock; two-session race against a delete),
--- L2 (date-only and customer-only updates are refused outside READ COMMITTED too), L4c (exactly 100 keys scoped, 101 full). Every "ok_*" column must be true. The script runs in
+-- L2 and M3 (every UPDATE that matches a cut-over row is refused outside READ COMMITTED, whatever column it sets, a note
+-- too; a statement that matches no row passes), L4c (exactly 100 keys scoped, 101 full), M1 (the id of a cut-over row cannot
+-- change), M2 (the statement trigger locks the old and the new pair of a re-point of a health-finding, measure, ticket or
+-- alert row: two-session races against a delete in both orders, lock sets), M5 (two ticket re-points in opposite orders do
+-- not deadlock). M4 (one pass over the transition tables) is a timing change with no assertion of its own: the requests it
+-- records are the ones the L tests already check. Every "ok_*" column must be true. The script runs in
 -- autocommit mode on purpose: what matters is what happens at commit and what one transaction does or does not see of
 -- another's. Needs max_locks_per_transaction of 64 (the default) or less for the G2 items to prove anything. Dates are
 -- relative to core.utc_today().
@@ -733,7 +738,6 @@ ROLLBACK;
 BEGIN ISOLATION LEVEL REPEATABLE READ;
 SELECT pg_temp.err(format($q$UPDATE core.source_cutover SET cutover_at = now() - interval '9 days' WHERE customer_id = %s$q$, :h2a))
      = 'P0001: core.source_cutover must be changed in a READ COMMITTED transaction (this one is repeatable read)' AS ok_l2_a_date_move_is_refused_outside_read_committed;
-SELECT count(*) = 0 AS ok_l2_and_the_refusal_took_no_pair_lock FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND classid = 1128615220;
 ROLLBACK;
 BEGIN ISOLATION LEVEL REPEATABLE READ;
 SELECT pg_temp.err(format($q$UPDATE core.source_cutover SET customer_id = NULL WHERE customer_id = %s$q$, :h2a))
@@ -745,7 +749,6 @@ SELECT pg_temp.err(format($q$UPDATE core.source_cutover SET cutover_at = now() -
 ROLLBACK;
 BEGIN ISOLATION LEVEL REPEATABLE READ;
 SELECT pg_temp.err('UPDATE core.source_cutover SET cutover_at = now() WHERE customer_id = -1') IS NULL AS ok_l2_a_zero_row_update_under_repeatable_read_passes;
-SELECT pg_temp.err('UPDATE core.source_cutover SET cutover_at = cutover_at, note = note') IS NULL AS ok_l2_an_update_that_changes_no_covered_column_passes;
 SELECT pg_temp.rq() = ARRAY[]::bigint[] AS ok_l2_the_passing_statements_record_nothing;
 ROLLBACK;
 BEGIN;
@@ -913,6 +916,265 @@ SET CONSTRAINTS core.cutover_refresh_at_commit IMMEDIATE;
 SELECT count(*) = 1 AND bool_and(objid = 0 AND mode = 'ExclusiveLock') AS ok_l4_101_keys_are_full_under_the_exclusive_global_lock
 FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND classid = 1128615218;
 ROLLBACK;
+SELECT pg_temp.clear();
+
+\echo ######## M fixtures: three customers A, B, C (A and B on pair P = (tix_a, tix_b), C on pair Q = (tix_a, tix_c)); identity K is linked to C
+INSERT INTO core.customer (display_name) VALUES ('M A'),('M B'),('M C');
+SELECT customer_id AS ma FROM core.customer WHERE display_name = 'M A' \gset
+SELECT customer_id AS mb FROM core.customer WHERE display_name = 'M B' \gset
+SELECT customer_id AS mc FROM core.customer WHERE display_name = 'M C' \gset
+SELECT pg_temp.ident('tix_a', 'M-K', :mc) AS mk \gset
+-- rows of one entity on P (A and B) and Q (C), the windows refreshed, the queue empty
+CREATE FUNCTION pg_temp.m_fixture(p_entity text) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE a bigint; b bigint; c bigint; xa smallint; xb smallint; xc smallint;
+BEGIN
+  SELECT customer_id INTO a FROM core.customer WHERE display_name = 'M A';
+  SELECT customer_id INTO b FROM core.customer WHERE display_name = 'M B';
+  SELECT customer_id INTO c FROM core.customer WHERE display_name = 'M C';
+  SELECT source_system_id INTO xa FROM core.source_system WHERE code = 'tix_a';
+  SELECT source_system_id INTO xb FROM core.source_system WHERE code = 'tix_b';
+  SELECT source_system_id INTO xc FROM core.source_system WHERE code = 'tix_c';
+  DELETE FROM core.source_cutover;
+  INSERT INTO core.source_cutover (legacy_source_system_id, successor_source_system_id, entity, customer_id, cutover_at, decided_by) VALUES
+    (xa, xb, p_entity, a, core.utc_today() - 30, 'r8'), (xa, xb, p_entity, b, core.utc_today() - 30, 'r8'),
+    (xa, xc, p_entity, c, core.utc_today() - 30, 'r8');
+  PERFORM core.refresh_cutover_windows();
+  UPDATE summary.rebuild_queue SET processed_at = now() WHERE processed_at IS NULL;
+END $$;
+-- a statement that changes B's row of an entity, by kind
+CREATE FUNCTION pg_temp.m_sql(p_kind text, p_entity text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE b bigint; xc smallint; v_set text;
+BEGIN
+  SELECT customer_id INTO b FROM core.customer WHERE display_name = 'M B';
+  SELECT source_system_id INTO xc FROM core.source_system WHERE code = 'tix_c';
+  v_set := CASE p_kind
+    WHEN 'id_date'      THEN 'source_cutover_id = DEFAULT, cutover_at = cutover_at - interval ''1 day'''
+    WHEN 'id_successor' THEN 'source_cutover_id = DEFAULT, successor_source_system_id = ' || xc
+    WHEN 'id_only'      THEN 'source_cutover_id = DEFAULT'
+    WHEN 'id_value'     THEN 'source_cutover_id = 999999'
+    WHEN 'date'         THEN 'cutover_at = cutover_at - interval ''1 day'''
+    WHEN 'successor'    THEN 'successor_source_system_id = ' || xc
+    WHEN 'customer'     THEN 'customer_id = NULL'
+    WHEN 'note'         THEN 'note = ''m3 a new note'''
+    WHEN 'note_same'    THEN 'note = note'
+    WHEN 'decided_by'   THEN 'decided_by = ''m3'''
+  END;
+  RETURN format('UPDATE core.source_cutover SET %s WHERE customer_id = %s AND entity = %L', v_set, b, p_entity);
+END $$;
+CREATE FUNCTION pg_temp.m_sig() RETURNS text LANGUAGE sql AS $$
+  SELECT md5(COALESCE(string_agg(t::text, ',' ORDER BY source_cutover_id), '')) FROM core.source_cutover t $$;
+
+\echo ######## M1 core.source_cutover.source_cutover_id cannot be changed: UPDATE ... SET source_cutover_id = DEFAULT used to skip the isolation refusal, the pair locks and the refresh recording
+\echo 'EXPECT every statement below is refused with 23000, at READ COMMITTED and under REPEATABLE READ, and no row changes'
+SELECT pg_temp.m_fixture('ticket');
+SELECT pg_temp.m_sig() AS m1sig \gset
+SELECT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'core.source_cutover'::regclass AND tgname = 'source_cutover_id_immutable' AND NOT tgisinternal) AS ok_m1_the_trigger_exists;
+SELECT pg_temp.err(pg_temp.m_sql('id_date', 'ticket')) LIKE '23000: core.source_cutover.source_cutover_id cannot be changed (source_cutover % -> %)' AS ok_m1_rc_id_and_date_is_refused,
+       pg_temp.err(pg_temp.m_sql('id_successor', 'ticket')) LIKE '23000: core.source_cutover.source_cutover_id cannot be changed (source_cutover % -> %)' AS ok_m1_rc_id_and_ticket_re_point_is_refused,
+       pg_temp.err(pg_temp.m_sql('id_only', 'ticket')) LIKE '23000: core.source_cutover.source_cutover_id cannot be changed (source_cutover % -> %)' AS ok_m1_rc_id_only_is_refused,
+       pg_temp.err(pg_temp.m_sql('id_value', 'ticket')) LIKE '428C9: %' AS ok_m1_rc_an_explicit_id_is_still_refused_by_generated_always;
+SELECT pg_temp.m_sig() = :'m1sig' AS ok_m1_rc_no_row_changed, pg_temp.rq() = ARRAY[]::bigint[] AS ok_m1_rc_nothing_recorded,
+       (SELECT count(*) FROM core.v_cutover_window_drift) = 0 AS ok_m1_rc_no_drift;
+SELECT pg_temp.m_fixture('measure');
+SELECT pg_temp.m_sig() AS m1sig \gset
+SELECT pg_temp.err(pg_temp.m_sql('id_successor', 'measure')) LIKE '23000: core.source_cutover.source_cutover_id cannot be changed (source_cutover % -> %)' AS ok_m1_rc_id_and_measure_re_point_is_refused,
+       pg_temp.err(pg_temp.m_sql('id_date', 'measure')) LIKE '23000: %' AS ok_m1_rc_id_and_measure_date_is_refused,
+       pg_temp.m_sig() = :'m1sig' AS ok_m1_rc_no_measure_row_changed;
+SELECT pg_temp.m_fixture('health_finding');
+SELECT pg_temp.m_sig() AS m1sig \gset
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT pg_temp.err(pg_temp.m_sql('id_successor', 'health_finding')) LIKE '23000: core.source_cutover.source_cutover_id cannot be changed (source_cutover % -> %)' AS ok_m1_rr_id_and_health_finding_re_point_is_refused,
+       pg_temp.err(pg_temp.m_sql('id_date', 'health_finding')) LIKE '23000: %' AS ok_m1_rr_id_and_health_finding_date_is_refused,
+       pg_temp.err(pg_temp.m_sql('id_only', 'health_finding')) LIKE '23000: %' AS ok_m1_rr_id_only_is_refused;
+SELECT pg_temp.m_sig() = :'m1sig' AS ok_m1_rr_no_row_changed, pg_temp.rq() = ARRAY[]::bigint[] AS ok_m1_rr_nothing_recorded;
+ROLLBACK;
+SELECT pg_temp.m_fixture('measure');
+SELECT pg_temp.m_sig() AS m1sig \gset
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT pg_temp.err(pg_temp.m_sql('id_successor', 'measure')) LIKE '23000: %' AS ok_m1_rr_id_and_measure_re_point_is_refused,
+       pg_temp.err(pg_temp.m_sql('id_date', 'measure')) LIKE '23000: %' AS ok_m1_rr_id_and_measure_date_is_refused;
+SELECT pg_temp.m_sig() = :'m1sig' AS ok_m1_rr_no_measure_row_changed;
+ROLLBACK;
+SELECT pg_temp.m_fixture('ticket');
+SELECT count(*) = 0 AS ok_m1_no_drift_at_the_end FROM core.v_cutover_window_drift;
+
+\echo ######## M3 every UPDATE of core.source_cutover that matches a row is refused outside READ COMMITTED, whatever column it changes
+-- fixture: rows of the ticket entity on P for A and B and on Q for C, a measure row and a health_finding row for A, a row for everyone
+INSERT INTO core.source_cutover (legacy_source_system_id, successor_source_system_id, entity, customer_id, cutover_at, decided_by) VALUES
+  (:ta, :tb, 'measure', :ma, :'today'::date - 30, 'r8'), (:ta, :tb, 'health_finding', :ma, :'today'::date - 30, 'r8'),
+  (:tb, :tc, 'ticket', NULL, :'today'::date - 40, 'r8');
+SELECT core.refresh_cutover_windows() >= 0 AS _m3_fixture;
+SELECT pg_temp.clear();
+SELECT pg_temp.m_sig() AS m3sig \gset
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT pg_temp.err(pg_temp.m_sql('note', 'ticket')) = 'P0001: core.source_cutover must be changed in a READ COMMITTED transaction (this one is repeatable read)' AS ok_m3_a_note_change_is_refused_under_repeatable_read,
+       pg_temp.err(pg_temp.m_sql('decided_by', 'ticket')) = 'P0001: core.source_cutover must be changed in a READ COMMITTED transaction (this one is repeatable read)' AS ok_m3_a_decided_by_change_is_refused_under_repeatable_read,
+       pg_temp.err(pg_temp.m_sql('note_same', 'ticket')) = 'P0001: core.source_cutover must be changed in a READ COMMITTED transaction (this one is repeatable read)' AS ok_m3_an_update_that_changes_nothing_is_refused_too_when_it_matches_a_row,
+       pg_temp.err(pg_temp.m_sql('date', 'ticket')) = 'P0001: core.source_cutover must be changed in a READ COMMITTED transaction (this one is repeatable read)' AS ok_m3_a_date_move_is_refused,
+       pg_temp.err(pg_temp.m_sql('customer', 'ticket')) = 'P0001: core.source_cutover must be changed in a READ COMMITTED transaction (this one is repeatable read)' AS ok_m3_a_customer_only_move_is_refused,
+       pg_temp.err(pg_temp.m_sql('successor', 'ticket')) = 'P0001: core.source_cutover must be changed in a READ COMMITTED transaction (this one is repeatable read)' AS ok_m3_a_ticket_re_point_is_refused;
+SELECT pg_temp.err(format($q$UPDATE core.source_cutover SET cutover_at = cutover_at - interval '1 day' WHERE customer_id IS NULL AND entity = 'ticket'$q$))
+         = 'P0001: core.source_cutover must be changed in a READ COMMITTED transaction (this one is repeatable read)' AS ok_m3_a_date_move_of_the_row_for_everyone_is_refused,
+       pg_temp.err(format($q$UPDATE core.source_cutover SET cutover_at = cutover_at - interval '1 day' WHERE customer_id = %s AND entity = 'measure'$q$, :ma))
+         = 'P0001: core.source_cutover must be changed in a READ COMMITTED transaction (this one is repeatable read)' AS ok_m3_a_date_move_of_a_measure_row_is_refused,
+       pg_temp.err(format($q$UPDATE core.source_cutover SET cutover_at = cutover_at - interval '1 day' WHERE customer_id = %s AND entity = 'health_finding'$q$, :ma))
+         = 'P0001: core.source_cutover must be changed in a READ COMMITTED transaction (this one is repeatable read)' AS ok_m3_a_date_move_of_a_health_finding_row_is_refused,
+       pg_temp.err(format($q$UPDATE core.source_cutover SET successor_source_system_id = %s WHERE customer_id = %s AND entity = 'measure'$q$, :tc, :ma))
+         = 'P0001: core.source_cutover must be changed in a READ COMMITTED transaction (this one is repeatable read)' AS ok_m3_a_measure_re_point_is_refused,
+       pg_temp.err(format($q$UPDATE core.source_cutover SET successor_source_system_id = %s WHERE customer_id = %s AND entity = 'health_finding'$q$, :tc, :ma))
+         = 'P0001: core.source_cutover must be changed in a READ COMMITTED transaction (this one is repeatable read)' AS ok_m3_a_health_finding_re_point_is_refused,
+       pg_temp.err('UPDATE core.source_cutover SET note = ''x'' WHERE customer_id = -1') IS NULL AS ok_m3_a_statement_that_matches_no_row_passes;
+SELECT pg_temp.m_sig() = :'m3sig' AS ok_m3_no_row_changed_under_repeatable_read, pg_temp.rq() = ARRAY[]::bigint[] AS ok_m3_and_nothing_is_recorded;
+ROLLBACK;
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+SELECT pg_temp.err(pg_temp.m_sql('note', 'ticket')) = 'P0001: core.source_cutover must be changed in a READ COMMITTED transaction (this one is serializable)' AS ok_m3_a_note_change_is_refused_under_serializable,
+       pg_temp.err(pg_temp.m_sql('successor', 'ticket')) = 'P0001: core.source_cutover must be changed in a READ COMMITTED transaction (this one is serializable)' AS ok_m3_a_re_point_is_refused_under_serializable,
+       pg_temp.err(pg_temp.m_sql('customer', 'ticket')) = 'P0001: core.source_cutover must be changed in a READ COMMITTED transaction (this one is serializable)' AS ok_m3_a_customer_only_move_is_refused_under_serializable,
+       pg_temp.err(pg_temp.m_sql('decided_by', 'ticket')) = 'P0001: core.source_cutover must be changed in a READ COMMITTED transaction (this one is serializable)' AS ok_m3_a_decided_by_change_is_refused_under_serializable;
+ROLLBACK;
+\echo 'EXPECT at READ COMMITTED a note change passes, records no refresh and takes no pair lock'
+BEGIN;
+SELECT pg_temp.err(pg_temp.m_sql('note', 'ticket')) IS NULL AS ok_m3_a_note_change_passes_at_read_committed,
+       pg_temp.rq() = ARRAY[]::bigint[] AS ok_m3_and_records_no_refresh,
+       (SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND classid = 1128615220) = 0 AS ok_m3_and_takes_no_pair_lock;
+ROLLBACK;
+SELECT pg_temp.m_fixture('ticket');
+
+\echo ######## M2 the statement-trigger pair locks of a re-point: a delete of the other row of the old pair waits (health_finding and measure rows, legacy, successor and entity re-points), and drift stays empty
+SELECT dblink_connect('s1', :'conn'), dblink_connect('s2', :'conn');
+SELECT dblink_exec('s1', 'SET timezone = ''UTC'''), dblink_exec('s2', 'SET timezone = ''UTC''');
+-- First statement in s1 (uncommitted), second in s2: waited = s2 is blocked behind s1, done = it finishes once s1 committed.
+-- order 'repoint_first': s1 re-points B's row out of P, s2 deletes A's row of P; order 'delete_first': the other way round.
+CREATE FUNCTION pg_temp.m2_race(p_entity text, p_kind text, p_order text, OUT waited boolean, OUT done boolean, OUT first_ok boolean, OUT drift bigint)
+LANGUAGE plpgsql AS $$
+DECLARE a bigint; b bigint; xb smallint; xc smallint; v_move text; v_del text; v_first text; v_second text; v_r text;
+BEGIN
+  SELECT customer_id INTO a FROM core.customer WHERE display_name = 'M A';
+  SELECT customer_id INTO b FROM core.customer WHERE display_name = 'M B';
+  SELECT source_system_id INTO xb FROM core.source_system WHERE code = 'tix_b';
+  SELECT source_system_id INTO xc FROM core.source_system WHERE code = 'tix_c';
+  v_move := format('UPDATE core.source_cutover SET %s WHERE customer_id = %s AND entity = %L',
+                   CASE p_kind WHEN 'legacy' THEN 'legacy_source_system_id = ' || xc
+                               WHEN 'successor' THEN 'successor_source_system_id = ' || xc
+                               ELSE format('entity = %L', CASE p_entity WHEN 'measure' THEN 'health_finding' ELSE 'measure' END) END,
+                   b, p_entity);
+  v_del := format('DELETE FROM core.source_cutover WHERE customer_id = %s AND entity = %L AND successor_source_system_id = %s', a, p_entity, xb);
+  v_first := CASE p_order WHEN 'repoint_first' THEN v_move ELSE v_del END;
+  v_second := CASE p_order WHEN 'repoint_first' THEN v_del ELSE v_move END;
+  PERFORM dblink_exec('s1', 'BEGIN'); PERFORM dblink_exec('s2', 'BEGIN');
+  first_ok := pg_temp.q('s1', v_first) = 'OK';
+  v_r := pg_temp.q('s2', v_second, 1);
+  waited := v_r = 'busy';
+  PERFORM dblink_exec('s1', 'COMMIT');
+  done := pg_temp.fin('s2', 10) = 'OK';
+  PERFORM dblink_exec('s2', 'COMMIT');
+  SELECT count(*) INTO drift FROM core.v_cutover_window_drift;
+END $$;
+SELECT pg_temp.m_fixture('health_finding');
+SELECT r.first_ok AS ok_m2_hf_legacy_first_statement_ran, r.waited AS ok_m2_hf_legacy_re_point_then_delete_the_delete_waits, r.done AS ok_m2_hf_legacy_the_delete_finishes_after_the_commit, r.drift = 0 AS ok_m2_hf_legacy_no_drift FROM pg_temp.m2_race('health_finding', 'legacy', 'repoint_first') r;
+SELECT pg_temp.m_fixture('health_finding');
+SELECT r.first_ok AS ok_m2_hf_successor_first_statement_ran, r.waited AS ok_m2_hf_successor_re_point_then_delete_the_delete_waits, r.done AS ok_m2_hf_successor_the_delete_finishes_after_the_commit, r.drift = 0 AS ok_m2_hf_successor_no_drift FROM pg_temp.m2_race('health_finding', 'successor', 'repoint_first') r;
+SELECT pg_temp.m_fixture('health_finding');
+SELECT r.first_ok AS ok_m2_hf_entity_first_statement_ran, r.waited AS ok_m2_hf_entity_change_then_delete_the_delete_waits, r.done AS ok_m2_hf_entity_the_delete_finishes_after_the_commit, r.drift = 0 AS ok_m2_hf_entity_no_drift FROM pg_temp.m2_race('health_finding', 'entity', 'repoint_first') r;
+SELECT pg_temp.m_fixture('health_finding');
+SELECT r.first_ok AS ok_m2_hf_delete_first_statement_ran, r.waited AS ok_m2_hf_delete_then_successor_re_point_the_re_point_waits, r.done AS ok_m2_hf_delete_first_the_re_point_finishes_after_the_commit, r.drift = 0 AS ok_m2_hf_delete_first_no_drift FROM pg_temp.m2_race('health_finding', 'successor', 'delete_first') r;
+SELECT pg_temp.m_fixture('measure');
+SELECT r.first_ok AS ok_m2_m_legacy_first_statement_ran, r.waited AS ok_m2_m_legacy_re_point_then_delete_the_delete_waits, r.done AS ok_m2_m_legacy_the_delete_finishes_after_the_commit, r.drift = 0 AS ok_m2_m_legacy_no_drift FROM pg_temp.m2_race('measure', 'legacy', 'repoint_first') r;
+SELECT pg_temp.m_fixture('measure');
+SELECT r.first_ok AS ok_m2_m_successor_first_statement_ran, r.waited AS ok_m2_m_successor_re_point_then_delete_the_delete_waits, r.done AS ok_m2_m_successor_the_delete_finishes_after_the_commit, r.drift = 0 AS ok_m2_m_successor_no_drift FROM pg_temp.m2_race('measure', 'successor', 'repoint_first') r;
+SELECT pg_temp.m_fixture('measure');
+SELECT r.first_ok AS ok_m2_m_entity_first_statement_ran, r.waited AS ok_m2_m_entity_change_then_delete_the_delete_waits, r.done AS ok_m2_m_entity_the_delete_finishes_after_the_commit, r.drift = 0 AS ok_m2_m_entity_no_drift FROM pg_temp.m2_race('measure', 'entity', 'repoint_first') r;
+SELECT pg_temp.m_fixture('measure');
+SELECT r.first_ok AS ok_m2_m_delete_first_statement_ran, r.waited AS ok_m2_m_delete_then_successor_re_point_the_re_point_waits, r.done AS ok_m2_m_delete_first_the_re_point_finishes_after_the_commit, r.drift = 0 AS ok_m2_m_delete_first_no_drift FROM pg_temp.m2_race('measure', 'successor', 'delete_first') r;
+\echo 'the same race for ticket and alert rows, both orders (their re-point no longer locks in its row trigger, the statement trigger does)'
+SELECT pg_temp.m_fixture('ticket');
+SELECT r.first_ok AS ok_m2_t_successor_first_statement_ran, r.waited AS ok_m2_t_successor_re_point_then_delete_the_delete_waits, r.done AS ok_m2_t_successor_the_delete_finishes_after_the_commit, r.drift = 0 AS ok_m2_t_successor_no_drift FROM pg_temp.m2_race('ticket', 'successor', 'repoint_first') r;
+SELECT pg_temp.m_fixture('ticket');
+SELECT r.first_ok AS ok_m2_t_delete_first_statement_ran, r.waited AS ok_m2_t_delete_then_successor_re_point_the_re_point_waits, r.done AS ok_m2_t_delete_first_the_re_point_finishes_after_the_commit, r.drift = 0 AS ok_m2_t_delete_first_no_drift FROM pg_temp.m2_race('ticket', 'successor', 'delete_first') r;
+SELECT pg_temp.m_fixture('alert');
+SELECT r.first_ok AS ok_m2_a_successor_first_statement_ran, r.waited AS ok_m2_a_successor_re_point_then_delete_the_delete_waits, r.done AS ok_m2_a_successor_the_delete_finishes_after_the_commit, r.drift = 0 AS ok_m2_a_successor_no_drift FROM pg_temp.m2_race('alert', 'successor', 'repoint_first') r;
+SELECT pg_temp.m_fixture('alert');
+SELECT r.first_ok AS ok_m2_a_delete_first_statement_ran, r.waited AS ok_m2_a_delete_then_successor_re_point_the_re_point_waits, r.done AS ok_m2_a_delete_first_the_re_point_finishes_after_the_commit, r.drift = 0 AS ok_m2_a_delete_first_no_drift FROM pg_temp.m2_race('alert', 'successor', 'delete_first') r;
+SELECT dblink_disconnect('s1'), dblink_disconnect('s2');
+\echo 'the lock set of a re-point: the old AND the new pair, and nothing else (health_finding and measure rows, legacy and successor re-points)'
+SELECT pg_temp.m_fixture('health_finding');
+BEGIN;
+UPDATE core.source_cutover SET successor_source_system_id = :tc WHERE customer_id = :mb AND entity = 'health_finding';
+SELECT count(*) FILTER (WHERE objid = core.cutover_pair_key('health_finding', :ta::smallint, :tb::smallint)::oid AND mode = 'ExclusiveLock') = 1 AS ok_m2_a_health_finding_successor_re_point_locks_the_old_pair,
+       count(*) FILTER (WHERE objid = core.cutover_pair_key('health_finding', :ta::smallint, :tc::smallint)::oid AND mode = 'ExclusiveLock') = 1 AS ok_m2_and_its_new_pair,
+       count(*) = 2 AS ok_m2_and_only_those_two
+FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND classid = 1128615220;
+ROLLBACK;
+BEGIN;
+UPDATE core.source_cutover SET legacy_source_system_id = :tc WHERE customer_id = :mb AND entity = 'health_finding';
+SELECT count(*) FILTER (WHERE objid = core.cutover_pair_key('health_finding', :ta::smallint, :tb::smallint)::oid AND mode = 'ExclusiveLock') = 1 AS ok_m2_a_health_finding_legacy_re_point_locks_the_old_pair,
+       count(*) FILTER (WHERE objid = core.cutover_pair_key('health_finding', :tc::smallint, :tb::smallint)::oid AND mode = 'ExclusiveLock') = 1 AS ok_m2_and_its_new_pair_g,
+       count(*) = 2 AS ok_m2_and_only_those_two_g
+FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND classid = 1128615220;
+ROLLBACK;
+SELECT pg_temp.m_fixture('measure');
+BEGIN;
+UPDATE core.source_cutover SET successor_source_system_id = :tc WHERE customer_id = :mb AND entity = 'measure';
+SELECT count(*) FILTER (WHERE objid = core.cutover_pair_key('measure', :ta::smallint, :tb::smallint)::oid AND mode = 'ExclusiveLock') = 1 AS ok_m2_a_measure_successor_re_point_locks_the_old_pair,
+       count(*) FILTER (WHERE objid = core.cutover_pair_key('measure', :ta::smallint, :tc::smallint)::oid AND mode = 'ExclusiveLock') = 1 AS ok_m2_and_its_new_pair_m,
+       count(*) = 2 AS ok_m2_and_only_those_two_m
+FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND classid = 1128615220;
+ROLLBACK;
+BEGIN;
+UPDATE core.source_cutover SET legacy_source_system_id = :tc WHERE customer_id = :mb AND entity = 'measure';
+SELECT count(*) FILTER (WHERE objid = core.cutover_pair_key('measure', :ta::smallint, :tb::smallint)::oid AND mode = 'ExclusiveLock') = 1 AS ok_m2_a_measure_legacy_re_point_locks_the_old_pair,
+       count(*) FILTER (WHERE objid = core.cutover_pair_key('measure', :tc::smallint, :tb::smallint)::oid AND mode = 'ExclusiveLock') = 1 AS ok_m2_and_its_new_pair_mg,
+       count(*) = 2 AS ok_m2_and_only_those_two_mg
+FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND classid = 1128615220;
+ROLLBACK;
+BEGIN;
+UPDATE core.source_cutover SET entity = 'health_finding' WHERE customer_id = :mb AND entity = 'measure';
+SELECT count(*) FILTER (WHERE objid = core.cutover_pair_key('measure', :ta::smallint, :tb::smallint)::oid AND mode = 'ExclusiveLock') = 1 AS ok_m2_a_measure_to_health_finding_change_locks_the_old_pair,
+       count(*) FILTER (WHERE objid = core.cutover_pair_key('health_finding', :ta::smallint, :tb::smallint)::oid AND mode = 'ExclusiveLock') = 1 AS ok_m2_and_the_new_pair_of_the_new_entity,
+       count(*) = 2 AS ok_m2_and_only_those_two_e
+FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND classid = 1128615220;
+ROLLBACK;
+BEGIN;
+UPDATE core.source_cutover SET cutover_at = cutover_at - interval '1 day' WHERE customer_id = :mb AND entity = 'measure';
+SELECT count(*) = 0 AS ok_m2_a_date_move_takes_no_lock FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND classid = 1128615220;
+ROLLBACK;
+SELECT pg_temp.m_fixture('ticket');
+
+\echo ######## M5 two statements that re-point ticket rows of the same two pairs in opposite orders no longer deadlock (the row trigger took the pair locks row by row)
+-- A test-only AFTER row trigger sleeps after each row's rebuild trigger, so the first statement holds the locks of its first row
+-- while the second statement takes those of its own first row. Rows (insertion = scan order, customer ids ascending):
+-- r1 (C1, P1), r2 (C2, P2) for s1 and r3 (C3, P2), r4 (C4, P1) for s2: s1 meets P1 then P2, s2 meets P2 then P1.
+CREATE FUNCTION public.m5_delay() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(1.0); RETURN NULL; END $$;
+CREATE TRIGGER source_cutover_zz_delay AFTER UPDATE ON core.source_cutover FOR EACH ROW EXECUTE FUNCTION public.m5_delay();
+INSERT INTO core.customer (display_name) VALUES ('M5 1'),('M5 2'),('M5 3'),('M5 4');
+SELECT customer_id AS m51 FROM core.customer WHERE display_name = 'M5 1' \gset
+SELECT customer_id AS m52 FROM core.customer WHERE display_name = 'M5 2' \gset
+SELECT customer_id AS m53 FROM core.customer WHERE display_name = 'M5 3' \gset
+SELECT customer_id AS m54 FROM core.customer WHERE display_name = 'M5 4' \gset
+DELETE FROM core.source_cutover;
+INSERT INTO core.source_cutover (legacy_source_system_id, successor_source_system_id, entity, customer_id, cutover_at, decided_by) VALUES
+  (:ta, :tb, 'ticket', :m51, :'today'::date - 30, 'r8'), (:ta, :tc, 'ticket', :m52, :'today'::date - 30, 'r8'),
+  (:ta, :tc, 'ticket', :m53, :'today'::date - 30, 'r8'), (:ta, :tb, 'ticket', :m54, :'today'::date - 30, 'r8');
+SELECT core.refresh_cutover_windows() >= 0 AS _m5_fixture;
+SELECT pg_temp.clear();
+SELECT (SELECT ctid FROM core.source_cutover WHERE customer_id = :m51) < (SELECT ctid FROM core.source_cutover WHERE customer_id = :m52)
+   AND (SELECT ctid FROM core.source_cutover WHERE customer_id = :m53) < (SELECT ctid FROM core.source_cutover WHERE customer_id = :m54) AS ok_m5_the_fixture_rows_are_in_the_scan_order_the_race_needs;
+SELECT dblink_connect('s1', :'conn'), dblink_connect('s2', :'conn');
+SELECT dblink_exec('s1', 'SET timezone = ''UTC'''), dblink_exec('s2', 'SET timezone = ''UTC''');
+SELECT dblink_send_query('s1', format('UPDATE core.source_cutover SET legacy_source_system_id = %s WHERE customer_id IN (%s, %s)', :sf, :m51, :m52));
+SELECT pg_sleep(0.4);
+SELECT dblink_send_query('s2', format('UPDATE core.source_cutover SET legacy_source_system_id = %s WHERE customer_id IN (%s, %s)', :al, :m53, :m54));
+SELECT pg_temp.fin('s1', 30) AS m5_s1 \gset
+SELECT pg_temp.fin('s2', 30) AS m5_s2 \gset
+SELECT :'m5_s1' AS m5_s1_result, :'m5_s2' AS m5_s2_result;
+SELECT :'m5_s1' = 'OK' AS ok_m5_the_first_statement_succeeded, :'m5_s2' = 'OK' AS ok_m5_the_second_statement_succeeded_no_deadlock;
+SELECT count(*) = 4 AS ok_m5_all_four_rows_were_re_pointed FROM core.source_cutover WHERE legacy_source_system_id IN (:sf, :al);
+SELECT count(*) = 0 AS ok_m5_no_drift FROM core.v_cutover_window_drift;
+SELECT dblink_disconnect('s1'), dblink_disconnect('s2');
+DROP TRIGGER source_cutover_zz_delay ON core.source_cutover;
+DROP FUNCTION public.m5_delay();
+DELETE FROM core.source_cutover;
+SELECT core.refresh_cutover_windows() >= 0 AS _m_cleanup;
 SELECT pg_temp.clear();
 
 \echo ######## the schema keeps its invariants after all of the above
