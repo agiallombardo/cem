@@ -221,7 +221,7 @@ INSERT INTO core.cutover_refresh_xact VALUES (('99999999999'::text)::xid8);
 SELECT (SELECT queued_xid FROM core.cutover_refresh_xact) = pg_current_xact_id() AS ok_a_future_xid_is_forced_to_the_writers_own;
 ROLLBACK;
 SELECT pg_temp.err($q$INSERT INTO core.cutover_refresh_xact DEFAULT VALUES; UPDATE core.cutover_refresh_xact SET queued_xid = ('99999999999'::text)::xid8$q$)
-       = '23001: rows of core.cutover_refresh_request are never updated' AS ok_the_trigger_row_is_never_updated;
+       = '23001: rows of core.cutover_refresh_xact are never updated' AS ok_the_trigger_row_is_never_updated_and_the_message_names_its_table;
 \echo 'EXPECT a transaction that arms the trigger, commits through SET CONSTRAINTS IMMEDIATE and writes again is refreshed again'
 BEGIN;
 SELECT pg_temp.ident('tix_a', 'G1-SC-1', (SELECT customer_id FROM core.customer WHERE display_name = 'G1 cust 1')) AS g1sc1 \gset
@@ -557,18 +557,42 @@ SELECT dblink_exec('s1', 'COMMIT'), dblink_exec('s2', 'COMMIT');
 SELECT dblink_disconnect('s1'), dblink_disconnect('s2');
 SELECT count(*) = 0 AS ok_no_drift_g6c FROM core.v_cutover_window_drift;
 SELECT pg_temp.clear();
-\echo 'EXPECT a transaction that is not READ COMMITTED assumes the pair set changed (its snapshot cannot move)'
+\echo 'EXPECT a change of a cut-over row outside READ COMMITTED is refused (H1: its snapshot cannot see what another writer committed, so no fallback is right), a statement that changes no row passes at any level, READ COMMITTED is unchanged'
 INSERT INTO core.source_cutover (legacy_source_system_id, successor_source_system_id, entity, customer_id, cutover_at, decided_by) VALUES
   (:tb, :tc, 'ticket', :g6d, :'today'::date - 30, 'r8'), (:tb, :tc, 'ticket', :g6e, :'today'::date - 30, 'r8');
 SELECT pg_temp.clear();
 BEGIN ISOLATION LEVEL REPEATABLE READ;
-DELETE FROM core.source_cutover WHERE customer_id = :g6e AND entity = 'ticket' AND legacy_source_system_id = :tb;
-SELECT EXISTS (SELECT 1 FROM core.cutover_refresh_request WHERE customer_id IS NULL) AS ok_repeatable_read_records_the_full_marker;
+SELECT pg_temp.err(format($q$DELETE FROM core.source_cutover WHERE customer_id = %s AND entity = 'ticket' AND legacy_source_system_id = %s$q$, :g6e, :tb))
+     = 'P0001: core.source_cutover must be changed in a READ COMMITTED transaction (this one is repeatable read)' AS ok_h1_a_delete_under_repeatable_read_is_refused;
+SELECT pg_temp.err(format($q$INSERT INTO core.source_cutover (legacy_source_system_id, successor_source_system_id, entity, customer_id, cutover_at, decided_by) VALUES (%s, %s, 'ticket', %s, now(), 'r8')$q$, :tc, :ta, :g6e))
+     = 'P0001: core.source_cutover must be changed in a READ COMMITTED transaction (this one is repeatable read)' AS ok_h1_an_insert_under_repeatable_read_is_refused;
+SELECT pg_temp.err('DELETE FROM core.source_cutover WHERE customer_id = -1') IS NULL AS ok_h1_a_zero_row_delete_under_repeatable_read_passes;
+SELECT pg_temp.err('INSERT INTO core.source_cutover (legacy_source_system_id, successor_source_system_id, entity, customer_id, cutover_at, decided_by) SELECT 1, 2, ''ticket'', 1, now(), ''r8'' WHERE false') IS NULL AS ok_h1_a_zero_row_insert_under_repeatable_read_passes;
+SELECT pg_temp.rq() = ARRAY[]::bigint[] AS ok_h1_the_zero_row_statements_record_nothing;
+ROLLBACK;
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+SELECT pg_temp.err(format($q$DELETE FROM core.source_cutover WHERE customer_id = %s AND entity = 'ticket' AND legacy_source_system_id = %s$q$, :g6e, :tb))
+     = 'P0001: core.source_cutover must be changed in a READ COMMITTED transaction (this one is serializable)' AS ok_h1_a_delete_under_serializable_is_refused;
 ROLLBACK;
 BEGIN;
 DELETE FROM core.source_cutover WHERE customer_id = :g6e AND entity = 'ticket' AND legacy_source_system_id = :tb;
 SELECT pg_temp.rq() = ARRAY[:g6e]::bigint[] AS ok_read_committed_records_the_customer_only;
 ROLLBACK;
+\echo 'H1 case (the reviewer): s1 (READ COMMITTED) deletes one row of pair (tb, tc), s2 (REPEATABLE READ, snapshot taken first) deletes the other; s2 is refused, nothing is lost'
+SELECT dblink_connect('s1', :'conn'), dblink_connect('s2', :'conn');
+SELECT dblink_exec('s1', 'SET timezone = ''UTC'''), dblink_exec('s2', 'SET timezone = ''UTC''');
+SELECT dblink_exec('s2', 'SET lock_timeout = ''3s''');
+SELECT dblink_exec('s1', 'BEGIN'), dblink_exec('s2', 'BEGIN ISOLATION LEVEL REPEATABLE READ');
+SELECT pg_temp.q('s2', 'SELECT count(*) FROM core.source_cutover') = 'OK' AS ok_h1_s2_has_its_snapshot;
+SELECT pg_temp.q('s1', format('DELETE FROM core.source_cutover WHERE customer_id = %s AND entity = ''ticket'' AND legacy_source_system_id = %s', :g6d, :tb)) = 'OK' AS ok_h1_s1_deletes_one_row;
+SELECT pg_temp.err(format($q$SELECT dblink_exec('s2', 'DELETE FROM core.source_cutover WHERE customer_id = %s AND entity = ''ticket'' AND legacy_source_system_id = %s')$q$, :g6e, :tb))
+     = 'P0001: core.source_cutover must be changed in a READ COMMITTED transaction (this one is repeatable read)' AS ok_h1_s2_is_refused_at_once_not_after_a_wait;
+SELECT dblink_exec('s1', 'COMMIT');
+SELECT dblink_exec('s2', 'ROLLBACK');
+SELECT dblink_disconnect('s1'), dblink_disconnect('s2');
+SELECT count(*) = 1 AS ok_h1_exactly_the_other_row_of_the_pair_is_left FROM core.source_cutover WHERE entity = 'ticket' AND legacy_source_system_id = :tb AND successor_source_system_id = :tc AND customer_id = :g6e;
+SELECT count(*) = 0 AS ok_h1_no_drift FROM core.v_cutover_window_drift;
+SELECT pg_temp.rq() = ARRAY[]::bigint[] AS ok_h1_no_request_left;
 DELETE FROM core.source_cutover;
 SELECT core.refresh_cutover_windows() >= 0 AS _g6_cleanup;
 SELECT pg_temp.clear();
@@ -684,6 +708,81 @@ DROP OPERATOR g9evil.> (numeric, numeric);
 DROP OPERATOR g9evil.+ (numeric, numeric);
 DROP OPERATOR g9evil.= (text, text);
 DROP SCHEMA g9evil CASCADE;
+
+\echo ######## H2 date moves for different customers on one pair do not wait for each other (an UPDATE takes no pair lock)
+INSERT INTO core.customer (display_name) VALUES ('H2 A'),('H2 B');
+SELECT customer_id AS h2a FROM core.customer WHERE display_name = 'H2 A' \gset
+SELECT customer_id AS h2b FROM core.customer WHERE display_name = 'H2 B' \gset
+INSERT INTO core.source_cutover (legacy_source_system_id, successor_source_system_id, entity, customer_id, cutover_at, decided_by) VALUES
+  (:ta, :tb, 'ticket', :h2a, :'today'::date - 30, 'r8'), (:ta, :tb, 'ticket', :h2b, :'today'::date - 30, 'r8');
+SELECT pg_temp.clear();
+SELECT dblink_connect('s1', :'conn'), dblink_connect('s2', :'conn');
+SELECT dblink_exec('s1', 'SET timezone = ''UTC'''), dblink_exec('s2', 'SET timezone = ''UTC''');
+SELECT dblink_exec('s1', 'BEGIN'), dblink_exec('s2', 'BEGIN');
+SELECT pg_temp.q('s1', format($q$UPDATE core.source_cutover SET cutover_at = now() - interval '20 days' WHERE customer_id = %s$q$, :h2a)) = 'OK' AS ok_h2_s1_moves_a_date_on_the_pair;
+SELECT pg_temp.q('s2', format($q$UPDATE core.source_cutover SET cutover_at = now() - interval '25 days' WHERE customer_id = %s$q$, :h2b), 2) = 'OK' AS ok_h2_s2_moves_a_date_on_the_same_pair_without_waiting;
+SELECT dblink_exec('s1', 'COMMIT'), dblink_exec('s2', 'COMMIT');
+SELECT dblink_disconnect('s1'), dblink_disconnect('s2');
+BEGIN;
+UPDATE core.source_cutover SET cutover_at = now() - interval '10 days' WHERE customer_id = :h2a;
+SELECT count(*) = 0 AS ok_h2_an_update_takes_no_pair_lock FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND classid = 1128615220;
+ROLLBACK;
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT pg_temp.err(format($q$UPDATE core.source_cutover SET cutover_at = now() - interval '9 days' WHERE customer_id = %s$q$, :h2a)) IS NULL AS ok_h2_a_date_move_is_not_refused_outside_read_committed;
+ROLLBACK;
+SELECT count(*) = 0 AS ok_h2_no_drift FROM core.v_cutover_window_drift;
+DELETE FROM core.source_cutover;
+SELECT core.refresh_cutover_windows() >= 0 AS _h2_cleanup;
+SELECT pg_temp.clear();
+
+\echo ######## H3 a transaction that records nothing arms nothing (no cutover_refresh_xact row, no deferred trigger)
+INSERT INTO core.customer (display_name) VALUES ('H3 A');
+SELECT customer_id AS h3a FROM core.customer WHERE display_name = 'H3 A' \gset
+SELECT pg_temp.ident('tix_a', 'H3-I', NULL) AS h3i \gset
+BEGIN;
+UPDATE core.customer SET display_name = 'H3 renamed' WHERE customer_id = :h3a;
+SELECT (SELECT count(*) FROM core.cutover_refresh_xact) = 0 AS ok_h3_a_rename_writes_no_xact_row,
+       pg_temp.rq() = ARRAY[]::bigint[] AS ok_h3_and_no_request_row;
+ROLLBACK;
+BEGIN;
+INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, confidence) VALUES (:h3i, :h3a, 'name_suggested', 0.5);
+SELECT (SELECT count(*) FROM core.cutover_refresh_xact) = 0 AS ok_h3_a_proposal_writes_no_xact_row;
+ROLLBACK;
+BEGIN;
+INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, confidence, link_status, decided_by, valid_from)
+  VALUES (:h3i, :h3a, 'manual', 1, 'confirmed', 'r8', '2020-01-01');
+SELECT (SELECT count(*) FROM core.cutover_refresh_xact) = 1 AS ok_h3_a_confirmed_link_still_arms_the_refresh_once,
+       pg_temp.rq() = ARRAY[:h3a]::bigint[] AS ok_h3_and_records_its_customer;
+SELECT pg_temp.err('UPDATE core.cutover_refresh_xact SET queued_xid = queued_xid')
+       = '23001: rows of core.cutover_refresh_xact are never updated' AS ok_h3_the_xact_table_names_itself_when_an_update_is_refused;
+ROLLBACK;
+SELECT pg_temp.clear();
+
+\echo ######## H5 the scoped refresh takes one key per family root and per touched customer: 61 keys are scoped, 102 are full (threshold 100)
+INSERT INTO core.customer (display_name) VALUES ('H5 root');
+SELECT customer_id AS h5r FROM core.customer WHERE display_name = 'H5 root' \gset
+INSERT INTO core.customer (display_name, source_parent_customer_id) SELECT 'H5 child ' || g, :h5r FROM generate_series(1, 101) g;
+INSERT INTO core.source_identity (source_system_id, source_key, source_name, norm_status)
+  SELECT :ta, 'H5-' || customer_id, 'h5', 'active' FROM core.customer WHERE display_name LIKE 'H5 child %';
+SELECT pg_temp.clear();
+BEGIN;
+INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, confidence, link_status, decided_by, valid_from)
+  SELECT si.source_identity_id, substr(si.source_key, 4)::bigint, 'manual', 1, 'confirmed', 'r8', '2020-01-01'
+  FROM core.source_identity si WHERE si.source_key LIKE 'H5-%' ORDER BY si.source_identity_id LIMIT 60;
+SET CONSTRAINTS core.cutover_refresh_at_commit IMMEDIATE;
+SELECT count(*) = 62 AS ok_h5_60_customers_of_one_family_take_the_shared_global_key_the_root_and_60_keys,
+       count(*) FILTER (WHERE objid = 0 AND mode = 'ShareLock') = 1 AS ok_h5_and_the_global_key_is_shared
+FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND classid = 1128615218;
+ROLLBACK;
+BEGIN;
+INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, confidence, link_status, decided_by, valid_from)
+  SELECT si.source_identity_id, substr(si.source_key, 4)::bigint, 'manual', 1, 'confirmed', 'r8', '2020-01-01'
+  FROM core.source_identity si WHERE si.source_key LIKE 'H5-%';
+SET CONSTRAINTS core.cutover_refresh_at_commit IMMEDIATE;
+SELECT count(*) = 1 AND bool_and(objid = 0 AND mode = 'ExclusiveLock') AS ok_h5_101_customers_of_one_family_need_102_keys_and_recompute_everything_under_one_lock
+FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND classid = 1128615218;
+ROLLBACK;
+SELECT pg_temp.clear();
 
 \echo ######## the schema keeps its invariants after all of the above
 SELECT count(*) = 0 AS ok_no_table_lacks_the_utc_guard FROM core.v_missing_utc_guard;

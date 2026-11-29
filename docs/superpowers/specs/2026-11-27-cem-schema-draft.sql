@@ -2342,7 +2342,7 @@ SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
   v_day date; v_deals bigint[];
-  v_e text; v_scope text; v_table text; v_cut timestamptz; v_every boolean; v_fresh boolean;
+  v_e text; v_scope text; v_table text; v_cut timestamptz; v_every boolean;
 BEGIN
   IF TG_TABLE_NAME = 'identity_link' THEN
     IF NEW.link_status = 'confirmed' OR (TG_OP = 'UPDATE' AND OLD.link_status = 'confirmed') THEN
@@ -2387,14 +2387,15 @@ BEGIN
         -- The pair tests below run under the pair's exclusive lock (core.cutover_pair_lock, class CEM4) and as a statement
         -- of their own, so they see what the previous writer of the pair committed: without it two transactions that
         -- delete the last two rows of a pair each see the other's row and neither queues anything. Not READ COMMITTED:
-        -- the snapshot cannot move, so the entity is queued whatever the test says.
-        v_fresh := core.cutover_pair_lock(ARRAY[
-          CASE WHEN TG_OP <> 'DELETE' AND NEW.entity = v_e
+        -- the snapshot cannot move, so core.cutover_pair_lock refuses the change. Only an INSERT (the pair of the new row)
+        -- and a DELETE (the pair of the old row) read the table; an UPDATE compares NEW with OLD and takes no lock, so
+        -- date moves for different customers on one pair do not wait for each other.
+        PERFORM core.cutover_pair_lock(ARRAY[
+          CASE WHEN TG_OP = 'INSERT' AND NEW.entity = v_e
                THEN core.cutover_pair_key(NEW.entity, NEW.legacy_source_system_id, NEW.successor_source_system_id) END,
-          CASE WHEN TG_OP <> 'INSERT' AND OLD.entity = v_e
+          CASE WHEN TG_OP = 'DELETE' AND OLD.entity = v_e
                THEN core.cutover_pair_key(OLD.entity, OLD.legacy_source_system_id, OLD.successor_source_system_id) END]);
-        v_every := NOT v_fresh
-                   OR COALESCE(TG_OP <> 'DELETE' AND NEW.entity = v_e AND NEW.customer_id IS NULL, false)
+        v_every := COALESCE(TG_OP <> 'DELETE' AND NEW.entity = v_e AND NEW.customer_id IS NULL, false)
                    OR COALESCE(TG_OP <> 'INSERT' AND OLD.entity = v_e AND OLD.customer_id IS NULL, false)
                    OR CASE TG_OP
                         WHEN 'INSERT' THEN NEW.entity = v_e AND NOT EXISTS (
@@ -3133,7 +3134,7 @@ LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
 AS $$
 BEGIN
-  RAISE EXCEPTION 'rows of core.cutover_refresh_request are never updated'
+  RAISE EXCEPTION 'rows of %.% are never updated', TG_TABLE_SCHEMA, TG_TABLE_NAME
     USING ERRCODE = 'restrict_violation';
 END $$;
 CREATE TRIGGER cutover_refresh_request_no_update BEFORE UPDATE ON core.cutover_refresh_request
@@ -3150,16 +3151,21 @@ CREATE TRIGGER cutover_refresh_xact_no_update BEFORE UPDATE ON core.cutover_refr
   FOR EACH ROW EXECUTE FUNCTION core.cutover_refresh_request_no_update();
 -- Arms the commit-time refresh: after any insert into the request table, makes sure this transaction has its one row
 -- here (a second statement of the same transaction finds it and does nothing, so the constraint trigger below fires
--- once, however many customers were recorded).
+-- once, however many customers were recorded). A statement that wrote no request row (the transition table is empty:
+-- a rename, a proposal, an INSERT ... ON CONFLICT DO NOTHING that found its row) arms nothing: no row here, no deferred
+-- trigger, no extra heap and index write and WAL per ordinary write transaction.
 CREATE FUNCTION core.cutover_refresh_request_arm() RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
 AS $$
 BEGIN
-  INSERT INTO core.cutover_refresh_xact (queued_xid) VALUES (pg_catalog.pg_current_xact_id()) ON CONFLICT DO NOTHING;
+  INSERT INTO core.cutover_refresh_xact (queued_xid)
+  SELECT pg_catalog.pg_current_xact_id() WHERE EXISTS (SELECT 1 FROM new_rows)
+  ON CONFLICT DO NOTHING;
   RETURN NULL;
 END $$;
 CREATE TRIGGER cutover_refresh_request_arm AFTER INSERT ON core.cutover_refresh_request
+  REFERENCING NEW TABLE AS new_rows
   FOR EACH STATEMENT EXECUTE FUNCTION core.cutover_refresh_request_arm();
 
 -- Every system pair that has any cut-over row, with the row for everyone (NULL = none).
@@ -3292,8 +3298,8 @@ $$;
 -- families (an identity is in exactly one family, the one of its last confirmed link, so the cut-over rows of other
 -- families cannot cover it; the pairs and the rows for everyone are the global ones), written as ONE statement that
 -- resolves each family's customers and identities once and uses only hashable joins: the family sizes are not known
--- to the planner, and a nested loop planned for a handful of rows ran for minutes on a hundred families (a full
--- recompute of the same data takes a fraction of a second; measured in the revision 10 fix round, see
+-- to the planner, and a nested loop planned for a handful of rows took 872 ms for 100 families, against 165 ms for a full
+-- recompute of the same data (measured in the revision 10 fix round, the same set as design 5.2 items 37 and 54; see
 -- core.cutover_refresh_run for the threshold). The caller holds the advisory locks (core.cutover_refresh_run,
 -- core.refresh_cutover_windows). For every identity whose
 -- ticket or alert window changed, queues a day rebuild of that identity (ticket_day or alert_day, from the earliest
@@ -3529,9 +3535,11 @@ WHERE e.cutover_at IS DISTINCT FROM c.cutover_at;
 -- ascending key order BEFORE the test, and the test is a statement of its own that starts after the lock is held: under
 -- READ COMMITTED it gets a new snapshot that contains whatever the previous holder committed. The lock is held to the
 -- end of the transaction, so writers of the SAME pair take turns (a cut-over row is an administrator's change, not a
--- bulk load) and writers of different pairs never wait for each other. core.cutover_pair_lock returns false when the
--- transaction is not READ COMMITTED: the snapshot cannot move there, and the callers then assume the pair set changed
--- (a full marker, a rebuild of the whole entity), which costs work but is never wrong. A statement that changes rows
+-- bulk load) and writers of different pairs never wait for each other. core.cutover_pair_lock RAISES when it has a pair
+-- to lock and the transaction is not READ COMMITTED: the snapshot cannot move there, so the test (and the full recompute
+-- at commit, which runs on the same old snapshot) could not see what the previous holder committed. A "full marker"
+-- fallback was tried and is wrong: the recompute at commit on a stale snapshot misses a concurrent writer's committed
+-- change and leaves drift. A statement that changes no row has no pair to lock and passes at any level. A statement that changes rows
 -- of several pairs locks them in key order in the statement triggers; the row trigger of core.queue_rebuild takes the
 -- lock of one row's pair at a time, so two statements that change rows of the same two pairs in opposite orders can
 -- deadlock (detected; one is rolled back and can be retried).
@@ -3539,16 +3547,20 @@ CREATE FUNCTION core.cutover_pair_key(p_entity text, p_legacy smallint, p_succes
 LANGUAGE sql IMMUTABLE
 SET search_path = pg_catalog, pg_temp
 AS $$ SELECT pg_catalog.hashtext(p_entity || ':' || p_legacy::text || ':' || p_successor::text) $$;
-CREATE FUNCTION core.cutover_pair_lock(p_keys integer[]) RETURNS boolean
+CREATE FUNCTION core.cutover_pair_lock(p_keys integer[]) RETURNS void
 LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE v_k integer;
 BEGIN
   FOR v_k IN SELECT DISTINCT k FROM unnest(p_keys) AS k WHERE k IS NOT NULL ORDER BY k LOOP
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+      RAISE EXCEPTION 'core.source_cutover must be changed in a READ COMMITTED transaction (this one is %)',
+        current_setting('transaction_isolation')
+        USING HINT = 'Run the statement in a READ COMMITTED transaction, the default.';
+    END IF;
     PERFORM pg_catalog.pg_advisory_xact_lock(1128615220, v_k);
   END LOOP;
-  RETURN current_setting('transaction_isolation') = 'read committed';
 END $$;
 
 -- Statement-level triggers. None refreshes inline: each records what the statement touched in
@@ -3561,24 +3573,28 @@ END $$;
 -- cut-over row exist" shortcut here, because this statement cannot see a cut-over row another transaction has not
 -- committed yet (see the commit-time function).
 CREATE FUNCTION core.cutover_refresh_request_add(p_customers bigint[], p_full boolean) RETURNS void
-LANGUAGE sql SET search_path = pg_catalog, pg_temp AS $$
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+  -- nothing to record (no customer, no full marker): no statement, so no trigger and no write at all
+  IF NOT COALESCE(p_full, false)
+     AND NOT EXISTS (SELECT 1 FROM unnest(p_customers) AS c WHERE c IS NOT NULL) THEN
+    RETURN;
+  END IF;
   INSERT INTO core.cutover_refresh_request (customer_id)
   SELECT DISTINCT c FROM unnest(p_customers) AS c WHERE c IS NOT NULL
   UNION ALL
   SELECT NULL::bigint WHERE p_full
-  ON CONFLICT DO NOTHING
-$$;
+  ON CONFLICT DO NOTHING;
+END $$;
 CREATE FUNCTION core.cutover_refresh_after_cutover_ins() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
-DECLARE v_fresh boolean;
 BEGIN
   -- the pair locks first (see core.cutover_pair_lock), then the tests as a statement of their own
-  v_fresh := core.cutover_pair_lock((SELECT array_agg(core.cutover_pair_key(n.entity, n.legacy_source_system_id,
+  PERFORM core.cutover_pair_lock((SELECT array_agg(core.cutover_pair_key(n.entity, n.legacy_source_system_id,
                                                                             n.successor_source_system_id)) FROM new_rows n));
   PERFORM core.cutover_refresh_request_add(
     (SELECT array_agg(n.customer_id) FROM new_rows n),
-    NOT v_fresh
-    OR EXISTS (SELECT 1 FROM new_rows n
+    EXISTS (SELECT 1 FROM new_rows n
             WHERE n.customer_id IS NULL
                OR NOT EXISTS (SELECT 1 FROM core.source_cutover s     -- the pair had no row before this statement
                               WHERE s.entity = n.entity AND s.legacy_source_system_id = n.legacy_source_system_id
@@ -3588,14 +3604,12 @@ BEGIN
 END $$;
 CREATE FUNCTION core.cutover_refresh_after_cutover_del() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
-DECLARE v_fresh boolean;
 BEGIN
-  v_fresh := core.cutover_pair_lock((SELECT array_agg(core.cutover_pair_key(o.entity, o.legacy_source_system_id,
+  PERFORM core.cutover_pair_lock((SELECT array_agg(core.cutover_pair_key(o.entity, o.legacy_source_system_id,
                                                                             o.successor_source_system_id)) FROM old_rows o));
   PERFORM core.cutover_refresh_request_add(
     (SELECT array_agg(o.customer_id) FROM old_rows o),
-    NOT v_fresh
-    OR EXISTS (SELECT 1 FROM old_rows o
+    EXISTS (SELECT 1 FROM old_rows o
             WHERE o.customer_id IS NULL
                OR NOT EXISTS (SELECT 1 FROM core.source_cutover s     -- no row of the pair is left
                               WHERE s.entity = o.entity AND s.legacy_source_system_id = o.legacy_source_system_id

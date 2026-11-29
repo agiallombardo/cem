@@ -218,7 +218,7 @@ SELECT :a5 = :a4 + 1 AS ok_one_full_recompute,
        (SELECT count(*) FROM core.v_cutover_window_drift) = 0 AS ok_drift_empty;
 DELETE FROM core.source_cutover WHERE customer_id IS NULL;
 RESET track_functions;
--- a transaction that touched more than 100 families recomputes everything, with one lock
+-- a transaction that needs more than 100 lock keys (family roots plus touched customers) recomputes everything, with one lock
 INSERT INTO core.customer (display_name) SELECT 'R7 bulk ' || g FROM generate_series(1, 130) g;
 BEGIN;
 INSERT INTO core.source_identity (source_system_id, source_key, source_name, norm_status)
@@ -232,7 +232,7 @@ FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND classid
 ROLLBACK;
 DELETE FROM core.identity_link WHERE source_identity_id IN (SELECT source_identity_id FROM core.source_identity WHERE source_key LIKE 'bulk-%') AND false;
 
-\echo ######## F1 locks: class 1128615218 (CEM2): the global key 0 shared plus the family root exclusive for a scoped refresh, key 0 exclusive for a full one
+\echo ######## F1 locks: class 1128615218 (CEM2): the global key 0 shared, then the family root and each touched customer exclusive, for a scoped refresh, key 0 exclusive for a full one
 BEGIN;
 SELECT pg_temp.ident('tix_a', 'lk-1', :c1) AS _ \gset
 SET CONSTRAINTS core.cutover_refresh_at_commit IMMEDIATE;
