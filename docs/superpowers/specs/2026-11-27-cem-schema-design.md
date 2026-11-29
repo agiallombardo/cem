@@ -445,7 +445,10 @@ Three were considered.
     time it fires, so a column added later queues by default, and a test fails until every column of `core.ticket`
     and `core.alert` is classified.
 43. **The commit-time refresh needs READ COMMITTED and the schema does not enforce it.** It is documented here
-    and in section 11. The allocation share check, in contrast, refuses any other level.
+    and in section 11. The allocation share check, in contrast, refuses any other level. The reason for the
+    difference: the refresh runs on every link and hierarchy write, so refusing other levels would reject those
+    writes under REPEATABLE READ even when no cut-over row exists. Loaders and the app use the default, READ
+    COMMITTED.
 44. **The window table has no audit trigger.** Every role that writes `core` can write `core.cutover_identity_window`.
     A trigger cannot tell the refresh from a direct write without a session setting, and no guard may depend on
     one (38). So `core.v_cutover_window_drift` must be monitored, with an alert on any row. The refresh repairs a
