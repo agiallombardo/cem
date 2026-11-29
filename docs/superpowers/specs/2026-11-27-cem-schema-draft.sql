@@ -2387,13 +2387,20 @@ BEGIN
         -- The pair tests below run under the pair's exclusive lock (core.cutover_pair_lock, class CEM4) and as a statement
         -- of their own, so they see what the previous writer of the pair committed: without it two transactions that
         -- delete the last two rows of a pair each see the other's row and neither queues anything. Not READ COMMITTED:
-        -- the snapshot cannot move, so core.cutover_pair_lock refuses the change. Only an INSERT (the pair of the new row)
-        -- and a DELETE (the pair of the old row) read the table; an UPDATE compares NEW with OLD and takes no lock, so
-        -- date moves for different customers on one pair do not wait for each other.
+        -- the snapshot cannot move, so core.cutover_pair_lock refuses the change. An INSERT locks the pair of the new
+        -- row, a DELETE the pair of the old row, and an UPDATE that moves a row to another pair or entity locks BOTH
+        -- its old and its new pair (a re-point is a delete from one pair and an insert into the other: without the lock
+        -- it races a delete of the old pair's other row, and the pair that lost its last row is never noticed). An UPDATE
+        -- that keeps the pair (only the date or the customer changed) takes no lock, so date moves for different
+        -- customers on one pair do not wait for each other; the statement trigger refuses it outside READ COMMITTED.
         PERFORM core.cutover_pair_lock(ARRAY[
-          CASE WHEN TG_OP = 'INSERT' AND NEW.entity = v_e
+          CASE WHEN TG_OP <> 'DELETE' AND NEW.entity = v_e
+                AND (TG_OP = 'INSERT' OR (NEW.entity, NEW.legacy_source_system_id, NEW.successor_source_system_id)
+                                         IS DISTINCT FROM (OLD.entity, OLD.legacy_source_system_id, OLD.successor_source_system_id))
                THEN core.cutover_pair_key(NEW.entity, NEW.legacy_source_system_id, NEW.successor_source_system_id) END,
-          CASE WHEN TG_OP = 'DELETE' AND OLD.entity = v_e
+          CASE WHEN TG_OP <> 'INSERT' AND OLD.entity = v_e
+                AND (TG_OP = 'DELETE' OR (NEW.entity, NEW.legacy_source_system_id, NEW.successor_source_system_id)
+                                         IS DISTINCT FROM (OLD.entity, OLD.legacy_source_system_id, OLD.successor_source_system_id))
                THEN core.cutover_pair_key(OLD.entity, OLD.legacy_source_system_id, OLD.successor_source_system_id) END]);
         v_every := COALESCE(TG_OP <> 'DELETE' AND NEW.entity = v_e AND NEW.customer_id IS NULL, false)
                    OR COALESCE(TG_OP <> 'INSERT' AND OLD.entity = v_e AND OLD.customer_id IS NULL, false)
@@ -3539,7 +3546,10 @@ WHERE e.cutover_at IS DISTINCT FROM c.cutover_at;
 -- to lock and the transaction is not READ COMMITTED: the snapshot cannot move there, so the test (and the full recompute
 -- at commit, which runs on the same old snapshot) could not see what the previous holder committed. A "full marker"
 -- fallback was tried and is wrong: the recompute at commit on a stale snapshot misses a concurrent writer's committed
--- change and leaves drift. A statement that changes no row has no pair to lock and passes at any level. A statement that changes rows
+-- change and leaves drift. A statement that changes no row has no pair to lock and passes at any level. An UPDATE that
+-- keeps the pair of every row (only the date or the customer moved) takes no lock but is refused outside READ COMMITTED
+-- by core.cutover_refresh_after_cutover_upd (a change at a stale snapshot would drift just the same); an UPDATE that
+-- moves a row to another pair or entity locks the old and the new pair. A statement that changes rows
 -- of several pairs locks them in key order in the statement triggers; the row trigger of core.queue_rebuild takes the
 -- lock of one row's pair at a time, so two statements that change rows of the same two pairs in opposite orders can
 -- deadlock (detected; one is rolled back and can be retried).
@@ -3619,6 +3629,29 @@ END $$;
 CREATE FUNCTION core.cutover_refresh_after_cutover_upd() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
+  -- Any change of a row (the pair, the entity, the customer or the date) is refused outside READ COMMITTED, with no
+  -- lock: a statement that changed no row passes. Only a row that moves to another pair or entity takes the pair
+  -- locks below (both its old and its new pair, in key order), so date-only and customer-only moves stay lock-free.
+  IF current_setting('transaction_isolation') <> 'read committed'
+     AND EXISTS (SELECT 1 FROM new_rows n JOIN old_rows o USING (source_cutover_id)
+                 WHERE (n.legacy_source_system_id, n.successor_source_system_id, n.entity, n.customer_id, n.cutover_at)
+                       IS DISTINCT FROM
+                       (o.legacy_source_system_id, o.successor_source_system_id, o.entity, o.customer_id, o.cutover_at)) THEN
+    RAISE EXCEPTION 'core.source_cutover must be changed in a READ COMMITTED transaction (this one is %)',
+      current_setting('transaction_isolation')
+      USING HINT = 'Run the statement in a READ COMMITTED transaction, the default.';
+  END IF;
+  PERFORM core.cutover_pair_lock((
+    SELECT array_agg(k) FROM (
+      SELECT core.cutover_pair_key(n.entity, n.legacy_source_system_id, n.successor_source_system_id) AS k
+      FROM new_rows n JOIN old_rows o USING (source_cutover_id)
+      WHERE (n.entity, n.legacy_source_system_id, n.successor_source_system_id)
+            IS DISTINCT FROM (o.entity, o.legacy_source_system_id, o.successor_source_system_id)
+      UNION ALL
+      SELECT core.cutover_pair_key(o.entity, o.legacy_source_system_id, o.successor_source_system_id)
+      FROM new_rows n JOIN old_rows o USING (source_cutover_id)
+      WHERE (n.entity, n.legacy_source_system_id, n.successor_source_system_id)
+            IS DISTINCT FROM (o.entity, o.legacy_source_system_id, o.successor_source_system_id)) x));
   PERFORM core.cutover_refresh_request_add(
     (SELECT array_agg(c) FROM (SELECT n.customer_id AS c FROM new_rows n JOIN old_rows o USING (source_cutover_id)
                                WHERE (n.legacy_source_system_id, n.successor_source_system_id, n.entity, n.customer_id, n.cutover_at)

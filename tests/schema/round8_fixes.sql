@@ -1,4 +1,4 @@
--- Round 8 (fourth cold review, revision 10 fix round, items G1-G9): run against a fresh database loaded with the schema,
+-- Round 8 (fourth cold review, revision 10 fix rounds, items G1-G9, H1-H5 and L1-L4): run against a fresh database loaded with the schema,
 -- session in UTC. dblink is created here, in the TEST database only (never in the schema file); the two-session items need it.
 --   podman exec -i dbarch-pgtest psql -U postgres -d <db> -X -q < round8_fixes.sql
 -- Items: G1 (one commit-time firing per transaction however many customers it touched), G2 (no advisory lock per customer or
@@ -6,7 +6,10 @@
 -- many families beats the full recompute and gives the same rows), G4 (a family with many cut-over rows is cheap, and the
 -- rewritten view equals the old one), G5 (the old root of a re-parented or merged family is locked), G6 (the pair-set
 -- decisions run under a per-pair lock), G7 (merge_customer leaves no unconfirmable proposal), G8 (comparable types),
--- G9 (deal_quantity cannot be redirected by the search path). Every "ok_*" column must be true. The script runs in
+-- G9 (deal_quantity cannot be redirected by the search path), H1 (every change of a cut-over row outside READ COMMITTED is
+-- refused, zero-row statements pass), H2 (date moves of one pair take no lock), H3 (a transaction that records nothing arms
+-- nothing), H5 (key threshold), L1 (a re-point takes the old and the new pair lock; two-session race against a delete),
+-- L2 (date-only and customer-only updates are refused outside READ COMMITTED too), L4c (exactly 100 keys scoped, 101 full). Every "ok_*" column must be true. The script runs in
 -- autocommit mode on purpose: what matters is what happens at commit and what one transaction does or does not see of
 -- another's. Needs max_locks_per_transaction of 64 (the default) or less for the G2 items to prove anything. Dates are
 -- relative to core.utc_today().
@@ -728,7 +731,26 @@ UPDATE core.source_cutover SET cutover_at = now() - interval '10 days' WHERE cus
 SELECT count(*) = 0 AS ok_h2_an_update_takes_no_pair_lock FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND classid = 1128615220;
 ROLLBACK;
 BEGIN ISOLATION LEVEL REPEATABLE READ;
-SELECT pg_temp.err(format($q$UPDATE core.source_cutover SET cutover_at = now() - interval '9 days' WHERE customer_id = %s$q$, :h2a)) IS NULL AS ok_h2_a_date_move_is_not_refused_outside_read_committed;
+SELECT pg_temp.err(format($q$UPDATE core.source_cutover SET cutover_at = now() - interval '9 days' WHERE customer_id = %s$q$, :h2a))
+     = 'P0001: core.source_cutover must be changed in a READ COMMITTED transaction (this one is repeatable read)' AS ok_l2_a_date_move_is_refused_outside_read_committed;
+SELECT count(*) = 0 AS ok_l2_and_the_refusal_took_no_pair_lock FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND classid = 1128615220;
+ROLLBACK;
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT pg_temp.err(format($q$UPDATE core.source_cutover SET customer_id = NULL WHERE customer_id = %s$q$, :h2a))
+     = 'P0001: core.source_cutover must be changed in a READ COMMITTED transaction (this one is repeatable read)' AS ok_l2_a_customer_only_move_is_refused_outside_read_committed;
+ROLLBACK;
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+SELECT pg_temp.err(format($q$UPDATE core.source_cutover SET cutover_at = now() - interval '9 days' WHERE customer_id = %s$q$, :h2a))
+     = 'P0001: core.source_cutover must be changed in a READ COMMITTED transaction (this one is serializable)' AS ok_l2_a_date_move_is_refused_under_serializable;
+ROLLBACK;
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT pg_temp.err('UPDATE core.source_cutover SET cutover_at = now() WHERE customer_id = -1') IS NULL AS ok_l2_a_zero_row_update_under_repeatable_read_passes;
+SELECT pg_temp.err('UPDATE core.source_cutover SET cutover_at = cutover_at, note = note') IS NULL AS ok_l2_an_update_that_changes_no_covered_column_passes;
+SELECT pg_temp.rq() = ARRAY[]::bigint[] AS ok_l2_the_passing_statements_record_nothing;
+ROLLBACK;
+BEGIN;
+UPDATE core.source_cutover SET cutover_at = now() - interval '8 days' WHERE customer_id = :h2a;
+SELECT count(*) = 0 AS ok_l2_a_read_committed_date_move_takes_no_pair_lock FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND classid = 1128615220;
 ROLLBACK;
 SELECT count(*) = 0 AS ok_h2_no_drift FROM core.v_cutover_window_drift;
 DELETE FROM core.source_cutover;
@@ -780,6 +802,115 @@ INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, c
   FROM core.source_identity si WHERE si.source_key LIKE 'H5-%';
 SET CONSTRAINTS core.cutover_refresh_at_commit IMMEDIATE;
 SELECT count(*) = 1 AND bool_and(objid = 0 AND mode = 'ExclusiveLock') AS ok_h5_101_customers_of_one_family_need_102_keys_and_recompute_everything_under_one_lock
+FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND classid = 1128615218;
+ROLLBACK;
+SELECT pg_temp.clear();
+
+\echo ######## L1 an UPDATE that moves a cut-over row to another pair or entity takes the old and the new pair lock (it races a delete of the old pair)
+INSERT INTO core.customer (display_name) VALUES ('L1 A'),('L1 B'),('L1 C');
+SELECT customer_id AS l1a FROM core.customer WHERE display_name = 'L1 A' \gset
+SELECT customer_id AS l1b FROM core.customer WHERE display_name = 'L1 B' \gset
+SELECT customer_id AS l1c FROM core.customer WHERE display_name = 'L1 C' \gset
+-- pair P = (ta, tb) rows for A and B; pair Q = (ta, tc) a row for C; identity K linked to C holds a window for P (infinity) and Q
+CREATE FUNCTION pg_temp.l1_fixture() RETURNS void LANGUAGE plpgsql AS $$
+DECLARE a bigint; b bigint; c bigint; xa smallint; xb smallint; xc smallint;
+BEGIN
+  SELECT customer_id INTO a FROM core.customer WHERE display_name = 'L1 A';
+  SELECT customer_id INTO b FROM core.customer WHERE display_name = 'L1 B';
+  SELECT customer_id INTO c FROM core.customer WHERE display_name = 'L1 C';
+  SELECT source_system_id INTO xa FROM core.source_system WHERE code = 'tix_a';
+  SELECT source_system_id INTO xb FROM core.source_system WHERE code = 'tix_b';
+  SELECT source_system_id INTO xc FROM core.source_system WHERE code = 'tix_c';
+  DELETE FROM core.source_cutover;
+  INSERT INTO core.source_cutover (legacy_source_system_id, successor_source_system_id, entity, customer_id, cutover_at, decided_by) VALUES
+    (xa, xb, 'ticket', a, core.utc_today() - 30, 'r8'), (xa, xb, 'ticket', b, core.utc_today() - 30, 'r8'),
+    (xa, xc, 'ticket', c, core.utc_today() - 30, 'r8');
+  PERFORM core.refresh_cutover_windows();
+  UPDATE summary.rebuild_queue SET processed_at = now() WHERE processed_at IS NULL;
+END $$;
+SELECT pg_temp.ident('tix_a', 'L1-K', :l1c) AS l1k \gset
+SELECT pg_temp.l1_fixture();
+SELECT count(*) = 1 AS ok_l1_k_holds_a_window_for_each_pair_before_the_race FROM core.cutover_identity_window WHERE source_identity_id = :l1k AND cutover_at = 'infinity' AND successor_source_system_id = :tb;
+SELECT dblink_connect('s1', :'conn'), dblink_connect('s2', :'conn');
+SELECT dblink_exec('s1', 'SET timezone = ''UTC'''), dblink_exec('s2', 'SET timezone = ''UTC''');
+\echo 'case (a) a LEGACY re-point of B''s row waits for a delete of A''s row of the old pair, and the stored windows match at the end'
+SELECT dblink_exec('s1', 'BEGIN'), dblink_exec('s2', 'BEGIN');
+SELECT pg_temp.q('s1', format('DELETE FROM core.source_cutover WHERE customer_id = %s AND entity = ''ticket'' AND successor_source_system_id = %s', :l1a, :tb)) = 'OK' AS ok_l1_a_s1_deletes_a_row_of_p;
+SELECT pg_temp.q('s2', format('UPDATE core.source_cutover SET legacy_source_system_id = %s WHERE customer_id = %s AND entity = ''ticket''', :tc, :l1b), 1) = 'busy' AS ok_l1_a_s2_legacy_re_point_waits_for_the_old_pair_lock;
+SELECT dblink_exec('s1', 'COMMIT');
+SELECT pg_temp.fin('s2', 10) = 'OK' AS ok_l1_a_s2_proceeds_after_s1_committed;
+SELECT dblink_exec('s2', 'COMMIT');
+SELECT count(*) = 0 AS ok_l1_a_no_drift_after_a_legacy_re_point_vs_delete FROM core.v_cutover_window_drift;
+SELECT count(*) FILTER (WHERE scope = 'ticket_all_day') >= 1 AS ok_l1_a_the_whole_entity_is_queued FROM pg_temp.pend;
+\echo 'case (b) a SUCCESSOR re-point of B''s row to pair Q waits for a delete of A''s row of P'
+SELECT pg_temp.l1_fixture();
+SELECT dblink_exec('s1', 'BEGIN'), dblink_exec('s2', 'BEGIN');
+SELECT pg_temp.q('s1', format('DELETE FROM core.source_cutover WHERE customer_id = %s AND entity = ''ticket'' AND successor_source_system_id = %s', :l1a, :tb)) = 'OK' AS ok_l1_b_s1_deletes_a_row_of_p;
+SELECT pg_temp.q('s2', format('UPDATE core.source_cutover SET successor_source_system_id = %s WHERE customer_id = %s AND entity = ''ticket''', :tc, :l1b), 1) = 'busy' AS ok_l1_b_s2_successor_re_point_waits_for_the_old_pair_lock;
+SELECT dblink_exec('s1', 'COMMIT');
+SELECT pg_temp.fin('s2', 10) = 'OK' AS ok_l1_b_s2_proceeds_after_s1_committed;
+SELECT dblink_exec('s2', 'COMMIT');
+SELECT count(*) = 0 AS ok_l1_b_no_drift_after_a_successor_re_point_vs_delete FROM core.v_cutover_window_drift;
+\echo 'case (c) an ENTITY change of B''s row waits for a delete of A''s row of P'
+SELECT pg_temp.l1_fixture();
+SELECT dblink_exec('s1', 'BEGIN'), dblink_exec('s2', 'BEGIN');
+SELECT pg_temp.q('s1', format('DELETE FROM core.source_cutover WHERE customer_id = %s AND entity = ''ticket'' AND successor_source_system_id = %s', :l1a, :tb)) = 'OK' AS ok_l1_c_s1_deletes_a_row_of_p;
+SELECT pg_temp.q('s2', format('UPDATE core.source_cutover SET entity = ''health_finding'' WHERE customer_id = %s AND entity = ''ticket'' AND successor_source_system_id = %s', :l1b, :tb), 1) = 'busy' AS ok_l1_c_s2_entity_change_waits_for_the_old_pair_lock;
+SELECT dblink_exec('s1', 'COMMIT');
+SELECT pg_temp.fin('s2', 10) = 'OK' AS ok_l1_c_s2_proceeds_after_s1_committed;
+SELECT dblink_exec('s2', 'COMMIT');
+SELECT count(*) = 0 AS ok_l1_c_no_drift_after_an_entity_change_vs_delete FROM core.v_cutover_window_drift;
+\echo 'case (d) the re-point takes the old AND the new pair lock; a date-only move takes none'
+SELECT pg_temp.l1_fixture();
+BEGIN;
+UPDATE core.source_cutover SET successor_source_system_id = :tc WHERE customer_id = :l1b AND entity = 'ticket';
+SELECT count(*) FILTER (WHERE objid = core.cutover_pair_key('ticket', :ta::smallint, :tb::smallint)::oid AND mode = 'ExclusiveLock') = 1 AS ok_l1_d_the_old_pair_is_locked,
+       count(*) FILTER (WHERE objid = core.cutover_pair_key('ticket', :ta::smallint, :tc::smallint)::oid AND mode = 'ExclusiveLock') = 1 AS ok_l1_d_the_new_pair_is_locked,
+       count(*) = 2 AS ok_l1_d_and_only_those_two
+FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND classid = 1128615220;
+ROLLBACK;
+BEGIN;
+UPDATE core.source_cutover SET entity = 'health_finding' WHERE customer_id = :l1b AND entity = 'ticket' AND successor_source_system_id = :tb;
+SELECT count(*) FILTER (WHERE objid = core.cutover_pair_key('ticket', :ta::smallint, :tb::smallint)::oid) = 1 AS ok_l1_d_an_entity_change_locks_the_old_pair,
+       count(*) FILTER (WHERE objid = core.cutover_pair_key('health_finding', :ta::smallint, :tb::smallint)::oid) = 1 AS ok_l1_d_and_the_new_pair_of_a_health_finding
+FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND classid = 1128615220;
+ROLLBACK;
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT pg_temp.err(format($q$UPDATE core.source_cutover SET successor_source_system_id = %s WHERE customer_id = %s AND entity = 'ticket'$q$, :tc, :l1b))
+     = 'P0001: core.source_cutover must be changed in a READ COMMITTED transaction (this one is repeatable read)' AS ok_l2_a_re_point_under_repeatable_read_is_refused;
+SELECT pg_temp.err(format($q$UPDATE core.source_cutover SET entity = 'alert' WHERE customer_id = %s AND entity = 'ticket' AND successor_source_system_id = %s$q$, :l1b, :tb))
+     = 'P0001: core.source_cutover must be changed in a READ COMMITTED transaction (this one is repeatable read)' AS ok_l2_an_entity_change_under_repeatable_read_is_refused;
+ROLLBACK;
+\echo 'the L2 race: s2 (REPEATABLE READ, snapshot first) re-points B''s row after s1 deleted A''s and committed: refused, nothing lost'
+SELECT pg_temp.l1_fixture();
+SELECT dblink_exec('s1', 'BEGIN'), dblink_exec('s2', 'BEGIN ISOLATION LEVEL REPEATABLE READ');
+SELECT pg_temp.q('s2', 'SELECT count(*) FROM core.source_cutover') = 'OK' AS ok_l2_s2_has_its_snapshot;
+SELECT pg_temp.q('s1', format('DELETE FROM core.source_cutover WHERE customer_id = %s AND entity = ''ticket'' AND successor_source_system_id = %s', :l1a, :tb)) = 'OK' AS ok_l2_s1_deletes_a_row_of_p;
+SELECT dblink_exec('s1', 'COMMIT');
+SELECT pg_temp.q('s2', format('UPDATE core.source_cutover SET successor_source_system_id = %s WHERE customer_id = %s AND entity = ''ticket''', :tc, :l1b), 2) LIKE '%must be changed in a READ COMMITTED transaction%' AS ok_l2_s2_is_refused;
+SELECT dblink_exec('s2', 'ROLLBACK');
+SELECT count(*) = 0 AS ok_l2_no_drift FROM core.v_cutover_window_drift;
+SELECT dblink_disconnect('s1'), dblink_disconnect('s2');
+DELETE FROM core.source_cutover;
+SELECT core.refresh_cutover_windows() >= 0 AS _l1_cleanup;
+SELECT pg_temp.clear();
+
+\echo ######## L4c the scoped refresh keeps its boundary exactly: 100 keys (99 customers and the root) are scoped, 101 keys are full
+BEGIN;
+INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, confidence, link_status, decided_by, valid_from)
+  SELECT si.source_identity_id, substr(si.source_key, 4)::bigint, 'manual', 1, 'confirmed', 'r8', '2020-01-01'
+  FROM core.source_identity si WHERE si.source_key LIKE 'H5-%' ORDER BY si.source_identity_id LIMIT 99;
+SET CONSTRAINTS core.cutover_refresh_at_commit IMMEDIATE;
+SELECT count(*) = 101 AS ok_l4_exactly_100_keys_are_scoped_100_keys_and_the_shared_global_key,
+       count(*) FILTER (WHERE objid = 0 AND mode = 'ShareLock') = 1 AS ok_l4_and_the_global_key_is_shared
+FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND classid = 1128615218;
+ROLLBACK;
+BEGIN;
+INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, confidence, link_status, decided_by, valid_from)
+  SELECT si.source_identity_id, substr(si.source_key, 4)::bigint, 'manual', 1, 'confirmed', 'r8', '2020-01-01'
+  FROM core.source_identity si WHERE si.source_key LIKE 'H5-%' ORDER BY si.source_identity_id LIMIT 100;
+SET CONSTRAINTS core.cutover_refresh_at_commit IMMEDIATE;
+SELECT count(*) = 1 AND bool_and(objid = 0 AND mode = 'ExclusiveLock') AS ok_l4_101_keys_are_full_under_the_exclusive_global_lock
 FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND classid = 1128615218;
 ROLLBACK;
 SELECT pg_temp.clear();
