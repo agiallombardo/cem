@@ -1,0 +1,1 @@
+CREATE TABLE tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt (id bigint PRIMARY KEY, ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc_amount real, created_at timestamptz);

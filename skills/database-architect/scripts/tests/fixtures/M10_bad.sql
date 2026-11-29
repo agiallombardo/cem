@@ -1,0 +1,3 @@
+CREATE TABLE ev (id bigint, at timestamptz NOT NULL, created_at timestamptz, PRIMARY KEY (id, at)) PARTITION BY RANGE (at);
+CREATE TABLE ev_2026 PARTITION OF ev FOR VALUES FROM ('2026-01-01') TO ('2027-01-01') PARTITION BY HASH (id);
+CREATE INDEX CONCURRENTLY ev_2026_idx ON ev_2026 (id);

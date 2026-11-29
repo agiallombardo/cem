@@ -1,0 +1,6 @@
+SET lock_timeout = '3s';
+ALTER TABLE t ADD COLUMN a int CHECK (a > 0);
+ALTER TABLE t ADD COLUMN b text UNIQUE;
+ALTER TABLE t ADD COLUMN c bigint PRIMARY KEY;
+ALTER TABLE t ADD COLUMN d uuid DEFAULT uuid_generate_v7();
+ALTER TABLE t ADD COLUMN e text DEFAULT my_func();

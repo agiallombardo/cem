@@ -1,0 +1,5 @@
+CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC
+  SELECT 1 AS "end";
+  UPDATE accounts SET balance = 0;
+END;
+SELECT 1;

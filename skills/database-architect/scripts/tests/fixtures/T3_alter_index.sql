@@ -1,0 +1,5 @@
+ALTER INDEX orders_pkey SET TABLESPACE fast;
+BEGIN;
+CALL p();
+COMMIT;
+CALL q();

@@ -1,0 +1,11 @@
+UPDATE users SET a = 1 WHERE slug = 'x';
+UPDATE users SET a = 1 WHERE uuid = 'u-1';
+UPDATE users SET a = 1 WHERE key = 'k';
+UPDATE users SET a = 1 WHERE account_id = 5;
+UPDATE users SET a = 1 WHERE u.id = ANY($1);
+UPDATE users SET a = 1 WHERE id IN (1, 2, 3);
+UPDATE users SET a = 1 WHERE id = (SELECT max(id) FROM x);
+UPDATE users SET a = 1 WHERE id = :pid;
+UPDATE users SET a = 1 WHERE id = $1;
+UPDATE users SET a = 1 WHERE ts >= '2020-01-01' AND ts < '2021-01-01';
+UPDATE users SET a = 1 WHERE tenant_id = 5 AND id = 7;

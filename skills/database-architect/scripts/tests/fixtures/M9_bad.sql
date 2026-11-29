@@ -1,0 +1,2 @@
+SET lock_timeout = '3s';
+ALTER TABLE x ADD COLUMN p bigint NOT NULL REFERENCES t (id) ON DELETE SET DEFAULT;

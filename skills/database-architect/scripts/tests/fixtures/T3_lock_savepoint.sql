@@ -1,0 +1,11 @@
+BEGIN;
+SAVEPOINT s1;
+SET LOCAL lock_timeout = '3s';
+ROLLBACK TO SAVEPOINT s1;
+ALTER TABLE b ADD COLUMN y int;
+SET LOCAL lock_timeout = '3s';
+SAVEPOINT s2;
+SET LOCAL lock_timeout = '0';
+ROLLBACK TO s2;
+ALTER TABLE c ADD COLUMN z int;
+COMMIT;

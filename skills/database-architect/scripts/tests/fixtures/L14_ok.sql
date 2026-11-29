@@ -1,0 +1,11 @@
+SET lock_timeout = '3s';
+VACUUM (ANALYZE) orders;
+REINDEX INDEX CONCURRENTLY orders_pkey;
+ALTER TABLE events DETACH PARTITION events_2026_01 CONCURRENTLY;
+ALTER TABLE orders ADD COLUMN placed timestamptz DEFAULT '2026-01-01';
+UPDATE invoices SET status = 'open' WHERE id BETWEEN 1 AND 5000 AND status IS NULL;
+CREATE TABLE fresh (id bigint PRIMARY KEY, created_at timestamptz);
+ALTER TABLE fresh ADD COLUMN seq bigint GENERATED ALWAYS AS IDENTITY;
+TRUNCATE fresh;
+DROP TABLE fresh;
+CREATE INDEX events_x_idx ON ONLY events (x);

@@ -1,0 +1,11 @@
+CREATE TABLE s (id bigint PRIMARY KEY, created_at timestamptz,
+  price_elasticity real,
+  cost_coefficient real,
+  revenue_growth real,
+  fee_multiplier real,
+  query_cost real,
+  price_index real,
+  amount_ml real,
+  price_tier real,
+  price_rank real,
+  cost_center real);

@@ -1,0 +1,6 @@
+CREATE TABLE a (tenant_id bigint, id bigint PRIMARY KEY, created_at timestamptz);
+ALTER TABLE a FORCE ROW LEVEL SECURITY;
+CREATE TABLE b (tenant_id bigint, id bigint PRIMARY KEY, created_at timestamptz);
+ALTER TABLE b ENABLE ROW LEVEL SECURITY;
+ALTER TABLE b FORCE ROW LEVEL SECURITY;
+ALTER TABLE b DISABLE ROW LEVEL SECURITY;
