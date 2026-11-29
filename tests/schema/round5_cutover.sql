@@ -5,6 +5,7 @@
 \set ON_ERROR_ROLLBACK on
 \set VERBOSITY terse
 BEGIN;
+SET CONSTRAINTS core.cutover_refresh_at_commit IMMEDIATE;   -- the windows are refreshed at commit; this script reads them inside its transaction, so the refresh runs after each statement
 INSERT INTO core.source_system (code,name,domain) VALUES
  ('salesforce','SF','crm'),('tix_a','A','ticketing'),('tix_b','B','ticketing'),('tix_c','C','ticketing'),('alert_a','AA','alerting'),('alert_b','AB','alerting');
 SELECT source_system_id AS ta FROM core.source_system WHERE code='tix_a' \gset
@@ -17,10 +18,10 @@ INSERT INTO core.customer (display_name) VALUES ('Fam1 top') RETURNING customer_
 INSERT INTO core.customer (display_name, source_parent_customer_id) VALUES ('Fam1 child', :p1) RETURNING customer_id AS c1 \gset
 INSERT INTO core.customer (display_name) VALUES ('Fam2 top') RETURNING customer_id AS p2 \gset
 INSERT INTO core.customer (display_name) VALUES ('Loose') RETURNING customer_id AS p3 \gset
-INSERT INTO core.source_identity (source_system_id, source_key, source_name, norm_status) VALUES (:ta,'i1','i1','active') RETURNING source_identity_id AS i1 \gset
-INSERT INTO core.source_identity (source_system_id, source_key, source_name, norm_status) VALUES (:ta,'ic','ic','active') RETURNING source_identity_id AS ic \gset
-INSERT INTO core.source_identity (source_system_id, source_key, source_name, norm_status) VALUES (:ta,'i2','i2','active') RETURNING source_identity_id AS i2 \gset
-INSERT INTO core.source_identity (source_system_id, source_key, source_name, norm_status) VALUES (:ta,'i3','i3','active') RETURNING source_identity_id AS i3 \gset
+INSERT INTO core.source_identity (source_system_id, source_key, source_name, norm_status) VALUES (:tb,'i1','i1','active') RETURNING source_identity_id AS i1 \gset
+INSERT INTO core.source_identity (source_system_id, source_key, source_name, norm_status) VALUES (:tb,'ic','ic','active') RETURNING source_identity_id AS ic \gset
+INSERT INTO core.source_identity (source_system_id, source_key, source_name, norm_status) VALUES (:tb,'i2','i2','active') RETURNING source_identity_id AS i2 \gset
+INSERT INTO core.source_identity (source_system_id, source_key, source_name, norm_status) VALUES (:tb,'i3','i3','active') RETURNING source_identity_id AS i3 \gset
 INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, confidence, link_status, decided_by, valid_from) VALUES
  (:i1,:p1,'manual',1,'confirmed','t','2020-01-01'),(:ic,:c1,'manual',1,'confirmed','t','2020-01-01'),
  (:i2,:p2,'manual',1,'confirmed','t','2020-01-01'),(:i3,:p3,'manual',1,'confirmed','t','2020-01-01');
@@ -107,22 +108,23 @@ INSERT INTO summary.day_state VALUES ('ticket_daily','2026-02-01','complete',now
 UPDATE summary.rebuild_queue SET processed_at = now(), queued_xid = '1'::xid8;   -- the job ran (claimed) and the rows belong to an earlier transaction: later writes queue again
 -- hierarchy move: Loose (i3) becomes a child of Fam1
 UPDATE core.customer SET source_parent_customer_id = :p1 WHERE customer_id = :p3;
-SELECT (SELECT count(*) FROM summary.rebuild_queue WHERE scope = 'ticket_all_day' AND processed_at IS NULL AND from_day = '2026-02-01') >= 1 AS ok_hierarchy_move_queues_ticket_day,
+SELECT (SELECT count(*) FROM summary.rebuild_queue WHERE scope = 'ticket_day' AND source_identity_id = :i3 AND processed_at IS NULL AND from_day = '2026-02-01') = 1 AS ok_hierarchy_move_queues_ticket_day_for_the_moved_identity,
+       (SELECT count(*) FROM summary.rebuild_queue WHERE scope = 'ticket_day' AND processed_at IS NULL) = 1 AS ok_only_that_identity_queued,
        (SELECT cutover_at FROM core.cutover_identity_window WHERE source_identity_id = :i3 AND entity = 'ticket') = '2026-06-01' AS ok_moved_identity_takes_family_date,
        (SELECT count(*) FROM core.v_cutover_window_drift) = 0 AS ok_drift_empty;
 UPDATE summary.rebuild_queue SET processed_at = now(), queued_xid = '1'::xid8;   -- the job ran (claimed) and the rows belong to an earlier transaction: later writes queue again
 -- moving it back queues again
 UPDATE core.customer SET source_parent_customer_id = NULL WHERE customer_id = :p3;
-SELECT (SELECT count(*) FROM summary.rebuild_queue WHERE scope = 'ticket_all_day' AND processed_at IS NULL) >= 1 AS ok_move_back_queues,
+SELECT (SELECT count(*) FROM summary.rebuild_queue WHERE scope = 'ticket_day' AND source_identity_id = :i3 AND processed_at IS NULL) = 1 AS ok_move_back_queues,
        (SELECT count(*) FROM core.cutover_identity_window WHERE source_identity_id = :i3) = 0 AS ok_row_gone;
 UPDATE summary.rebuild_queue SET processed_at = now(), queued_xid = '1'::xid8;   -- the job ran (claimed) and the rows belong to an earlier transaction: later writes queue again
 -- a new confirmed link for a new identity of Fam1
-INSERT INTO core.source_identity (source_system_id, source_key, source_name, norm_status) VALUES (:ta,'i4','i4','active') RETURNING source_identity_id AS i4 \gset
+INSERT INTO core.source_identity (source_system_id, source_key, source_name, norm_status) VALUES (:tb,'i4','i4','active') RETURNING source_identity_id AS i4 \gset
 INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, confidence, link_status, decided_by, valid_from) VALUES (:i4,:p1,'manual',1,'proposed',NULL,now());
 SELECT (SELECT count(*) FROM core.cutover_identity_window WHERE source_identity_id = :i4) = 0 AS ok_proposed_link_covers_nothing;
 UPDATE core.identity_link SET link_status = 'confirmed', decided_by = 't' WHERE source_identity_id = :i4;
 SELECT (SELECT count(*) FROM core.cutover_identity_window WHERE source_identity_id = :i4) = 1 AS ok_confirmed_link_covers,
-       (SELECT count(*) FROM summary.rebuild_queue WHERE scope = 'ticket_all_day' AND processed_at IS NULL) >= 1 AS ok_confirm_queues_ticket_day;
+       (SELECT count(*) FROM summary.rebuild_queue WHERE scope = 'ticket_day' AND source_identity_id = :i4 AND processed_at IS NULL) = 1 AS ok_confirm_queues_ticket_day;
 UPDATE summary.rebuild_queue SET processed_at = now(), queued_xid = '1'::xid8;   -- the job ran (claimed) and the rows belong to an earlier transaction: later writes queue again
 UPDATE core.identity_link SET valid_to = now() + interval '1 second' WHERE source_identity_id = :i4 AND valid_to IS NULL;
 SELECT (SELECT count(*) FROM core.v_cutover_window_drift) = 0 AS ok_drift_empty_after_end;
@@ -132,9 +134,13 @@ SELECT (SELECT cutover_at FROM core.cutover_identity_window WHERE source_identit
        (SELECT count(*) FROM core.v_cutover_window_drift) = 0 AS ok_drift_empty;
 -- alert entity: no alert cut-over rows yet, so alert_day is queued only when alert rows exist
 UPDATE summary.rebuild_queue SET processed_at = now(), queued_xid = '1'::xid8;   -- the job ran (claimed) and the rows belong to an earlier transaction: later writes queue again
+INSERT INTO core.source_identity (source_system_id, source_key, source_name, norm_status) VALUES (:al,'ia','ia','active') RETURNING source_identity_id AS ia \gset
+INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, confidence, link_status, decided_by, valid_from) VALUES (:ia,:p1,'manual',1,'confirmed','t','2020-01-01');
+UPDATE summary.rebuild_queue SET processed_at = now(), queued_xid = '1'::xid8;
 INSERT INTO core.source_cutover (legacy_source_system_id, successor_source_system_id, entity, customer_id, cutover_at, decided_by)
   VALUES (:al,:alb,'alert',:p1,'2026-06-01','t');
-SELECT (SELECT count(*) FROM summary.rebuild_queue WHERE scope = 'alert_all_day' AND processed_at IS NULL AND from_day = '2026-03-01') >= 1 AS ok_alert_day_queued_from_earliest_complete_day;
+SELECT (SELECT count(*) FROM summary.rebuild_queue WHERE scope = 'alert_day' AND source_identity_id = :ia AND processed_at IS NULL AND from_day = '2026-03-01') = 1 AS ok_alert_day_queued_for_the_identity_from_earliest_complete_day,
+       (SELECT count(*) FROM summary.rebuild_queue WHERE processed_at IS NULL AND scope IN ('ticket_day','ticket_all_day','alert_all_day')) = 0 AS ok_only_alert_identity_queued;
 -- without any cut-over row, link and customer changes do no refresh work
 DELETE FROM core.source_cutover;
 SELECT count(*) = 0 AS ok_no_rows_after_delete FROM core.cutover_identity_window;

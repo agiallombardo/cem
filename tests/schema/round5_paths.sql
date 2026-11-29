@@ -242,13 +242,14 @@ INSERT INTO core.source_cutover (legacy_source_system_id, successor_source_syste
   VALUES (:al, :al2, 'alert', :qp, :'today'::date - 30, 't');
 SELECT pg_temp.clear();
 BEGIN;
+SET CONSTRAINTS core.cutover_refresh_at_commit IMMEDIATE;   -- the windows are refreshed at commit; this script reads them inside its transaction, so the refresh runs after each statement
 SELECT now() AS t0 \gset
 SELECT dblink_exec('c1', format($q$INSERT INTO summary.rebuild_queue (scope, from_day, reason, requested_at) VALUES ('alert_all_day', '%s', 'other session', '%s')$q$, :'today'::date - 100, :'t0'));
 INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, confidence, link_status, decided_by, valid_from)
   VALUES (:ib, :qp, 'manual', 1, 'confirmed', 't', now());
 SELECT count(*) = 1 AS ok_cutover_refresh_queued_by_this_transaction,
        min(from_day) = :'today'::date - 60 AS ok_from_the_earliest_complete_day
-FROM summary.rebuild_queue WHERE queued_xid = pg_current_xact_id() AND scope = 'alert_all_day';
+FROM summary.rebuild_queue WHERE queued_xid = pg_current_xact_id() AND scope = 'alert_day' AND source_identity_id = :ib;   -- per identity since round 6: only the identity whose window changed
 SELECT count(*) = 1 AS ok_window_row_added FROM core.cutover_identity_window WHERE source_identity_id = :ib;
 COMMIT;
 SELECT pg_temp.clear();
@@ -259,13 +260,14 @@ INSERT INTO core.source_identity (source_system_id, source_key, source_name, nor
 INSERT INTO core.source_identity (source_system_id, source_key, source_name, norm_status) VALUES (:al,'Q-ID-D','Q','active')
   RETURNING source_identity_id AS id4 \gset
 BEGIN;
+SET CONSTRAINTS core.cutover_refresh_at_commit IMMEDIATE;   -- the windows are refreshed at commit; this script reads them inside its transaction, so the refresh runs after each statement
 INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, confidence, link_status, decided_by, valid_from)
   VALUES (:ic, :qp, 'manual', 1, 'confirmed', 't', now());
 SELECT count(*) AS claimed FROM summary.claim_rebuild() \gset
 INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, confidence, link_status, decided_by, valid_from)
   VALUES (:id4, :qp, 'manual', 1, 'confirmed', 't', now());
 SELECT :claimed >= 1 AS ok_the_claim_took_the_first_row,
-       (SELECT count(*) FROM summary.rebuild_queue WHERE processed_at IS NULL AND queued_xid = pg_current_xact_id() AND scope = 'alert_all_day') = 1
+       (SELECT count(*) FROM summary.rebuild_queue WHERE processed_at IS NULL AND queued_xid = pg_current_xact_id() AND scope = 'alert_day' AND source_identity_id = :id4) = 1
          AS ok_refresh_queued_again_after_the_claim;
 COMMIT;
 SELECT pg_temp.clear();
