@@ -62,8 +62,8 @@ pass or fail. Every boolean assertion is named `ok_*`, otherwise the runner woul
 
 ## Scripts
 
-`run_all.sh` runs the five scripts first, then every `round5_*.sql`, then every `round6_*.sql` (a script named
-`round6_*.sql` is picked up like the round 5 ones, without a change to the runner).
+`run_all.sh` runs the five scripts first, then every `round5_*.sql`, then every `round6_*.sql`, then every `round7_*.sql` (a script
+named like these is picked up without a change to the runner).
 
 | script | covers | needs dblink |
 | --- | --- | --- |
@@ -77,6 +77,7 @@ pass or fail. Every boolean assertion is named `ok_*`, otherwise the runner woul
 | `round5_guards.sql` | S2-S6, E1, E7, E13: cost and merge guards, link status one way, TRUNCATE refusals, URL checks, audit, merges, Salesforce id matching, chain propagation | no |
 | `round5_misc.sql` | E5 two sessions in the share check, E6 load_batch, E8-E12, E15, B8, P5 | yes |
 | `round5_paths.sql` | S1 pinned function search paths and the planted-function attack, the queue key by transaction id, alert triggers on partitions | yes |
+| `round7_guards.sql` | F2 advisory customer lock (rename not blocked, no two-loader deadlock, mark/link and mark/re-parent in both orders, mark READ COMMITTED only), F6 xref audit on demotion, F7 merge keeps no unconfirmable proposal, F8 share tolerance and feed-health backfills | yes |
 | `round5_queue.sql` | E2, E3, B3, P3, R5, B10, P4: the summary rebuild queue and its claim | yes |
 
 dblink: `round5_misc.sql`, `round5_paths.sql` and `round5_queue.sql` run `CREATE EXTENSION IF NOT EXISTS dblink` in

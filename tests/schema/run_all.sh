@@ -35,8 +35,8 @@ fs=$(printf '\037')
 if [ $# -gt 0 ]; then psql_cmd=("$@"); else psql_cmd=(psql); fi
 psql_cmd+=(-X -q)
 scripts=(smoke3 smoke4 feed_test round3_regression round4_regression)
-# every further round5_*.sql and round6_*.sql script runs after them
-for f in "$here"/round5_*.sql "$here"/round6_*.sql; do [ -e "$f" ] && scripts+=("$(basename "$f" .sql)"); done
+# every further round5_*.sql, round6_*.sql and round7_*.sql script runs after them
+for f in "$here"/round5_*.sql "$here"/round6_*.sql "$here"/round7_*.sql; do [ -e "$f" ] && scripts+=("$(basename "$f" .sql)"); done
 
 # Reads one psql output file (-A, field separator 0x1f, NULL shown as NULL, footer off) and prints one line per
 # problem. The last line is "@@SETS n": the number of ok_* result sets that had at least one valid row.
