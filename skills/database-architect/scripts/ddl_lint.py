@@ -555,7 +555,7 @@ _POINT = re.compile(
     _KEYCOL + rf"\s*(?:=\s*(?:{_LIT}|\(\s*select\b|any\s*\(\s*(?:\$\d+|:\w+)\s*\))"
     rf"|in\s*\(\s*{_LIT}(?:\s*,\s*{_LIT})*\s*\))")
 _CMP = r"(?<![<>=\-])(>=|<=|>|<)(?![>=])"
-_COL = r"(?:\w+\.)?\w+"
+_COL = r"(?:\w+\.){0,2}\w+"
 
 
 def _point_update(cond):
@@ -965,6 +965,19 @@ def lint(sql, implicit_txn=True):
             if ks is not None:
                 key = []
                 for part in split_top(rest[ks + 1 : paren_span(rest, ks) - 1]):
+                    if part.lstrip().startswith("("):  # `((at))` is the simple column `at`: peel parens around a lone identifier
+                        part = part.lstrip()
+                        end = paren_span(part, 0)
+                        core = part[:end]
+                        for _ in range(8):  # bounded: stays linear on pathological nesting
+                            if not core.endswith(")"):
+                                break
+                            core = core[1:-1].strip()
+                            if re.fullmatch(IDENT, core):
+                                part = core + part[end:]
+                                break
+                            if not (core.startswith("(") and paren_span(core, 0) == len(core)):
+                                break
                     km = re.match(rf"({IDENT})(?:\s+collate\s+{QNAME})?(?:\s+{QNAME})?\s*$", part, re.I)
                     if km and "(" not in part:
                         key.append(norm(km.group(1)))
@@ -1281,6 +1294,9 @@ def main(argv):
         print("Usage: python3 -I ddl_lint.py [--strict] [--no-implicit-txn] [--] schema.sql [more.sql ...]", file=sys.stderr)
         print("       python3 -I ddl_lint.py [options] -        (read SQL from stdin)", file=sys.stderr)
         return 2
+    if paths.count("-") > 1:
+        print("ddl_lint: '-' (stdin) may be given only once", file=sys.stderr)
+        return 2
     worst, unreadable = 0, False
     order = {"ERROR": 0, "WARN": 1, "INFO": 2}
     totals = {k: 0 for k in order}
@@ -1288,7 +1304,12 @@ def main(argv):
         sp = "<stdin>" if p == "-" else san(p, 200)
         try:
             if p == "-":
-                raw = sys.stdin.buffer.read()
+                if sys.stdin is None:
+                    raise OSError(0, "stdin is closed")
+                try:
+                    raw = sys.stdin.buffer.read()
+                except ValueError:
+                    raise OSError(0, "stdin is closed")
             else:
                 with open(p, "rb") as fh:
                     raw = fh.read()

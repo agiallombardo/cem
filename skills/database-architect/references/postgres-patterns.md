@@ -16,7 +16,8 @@ CREATE ROLE audit_owner NOLOGIN;            -- owns audit_log, its partitions + 
 CREATE ROLE schema_owner NOLOGIN;           -- owns app tables and their trigger functions
 CREATE ROLE runner LOGIN;                   -- migrations and the partition job; first statement: SET ROLE schema_owner
 GRANT schema_owner TO runner WITH INHERIT FALSE;   -- PG16+ only: PG14/15 reject the syntax and abort the script
--- PG14/15: delete the line above and use instead:  GRANT schema_owner TO runner;  ALTER ROLE runner NOINHERIT;
+-- PG14/15: delete the line above and use instead, in THIS order:  ALTER ROLE runner NOINHERIT;  GRANT schema_owner TO runner;
+--   (order-sensitive: on PG16+ a GRANT copies the member's rolinherit at grant time, so NOINHERIT after the GRANT is silently ignored)
 CREATE ROLE app_role LOGIN NOBYPASSRLS;     -- the application: RLS-bound, owns nothing
 CREATE ROLE maint_role LOGIN BYPASSRLS;     -- signup + admin jobs only; table grants live with each table
 CREATE ROLE backfill_role LOGIN BYPASSRLS;  -- CALLs backfill procedures; NOT a member of schema_owner
@@ -25,9 +26,9 @@ CREATE EXTENSION IF NOT EXISTS citext;      -- extensions as superuser (or GRANT
 CREATE EXTENSION IF NOT EXISTS btree_gist;
 ```
 
-**Version:** use the `WITH INHERIT FALSE` line on PG16+, the two-statement `NOINHERIT` variant on PG14/15 (swap the commented line in before piping this block into `psql -v ON_ERROR_STOP=1` against your production major version).
+**Version:** use the `WITH INHERIT FALSE` line on PG16+, the two-statement `NOINHERIT` variant on PG14/15 (`ALTER ROLE … NOINHERIT` must come before the `GRANT`; the reverse order leaves `runner` inheriting on PG16+) (swap the commented line in before piping this block into `psql -v ON_ERROR_STOP=1` against your production major version).
 
-**Managed Postgres (Azure Flexible Server, RDS, Cloud SQL, …):** there is no true superuser. The provider's admin role (`azure_pg_admin`, `rds_superuser`, `cloudsqlsuperuser`) stands in wherever this section says "superuser" — the Roles block, audit Part 1 ("runs once as a superuser") and the `audit_owner` break-glass role. Check on the provider before relying on any of it: (1) whether the admin role may grant `BYPASSRLS` (on PG16+ a `CREATEROLE` admin can grant an attribute only if it holds it itself, and what the admin roles hold varies by provider) — if not, give `maint_role` and `backfill_role` explicit RLS policies instead of `BYPASSRLS`; (2) extensions (`citext`, `btree_gist`) may need allow-listing in a server parameter (Azure uses `azure.extensions`) before `CREATE EXTENSION` works; (3) `GRANT CREATE ON SCHEMA public` and ownership behave as above only if the admin role can do them. Run the Verify step against the provider's own engine (or a container) and state which one you used.
+**Managed Postgres (Azure Flexible Server, RDS, Cloud SQL, …):** there is no true superuser. The provider's admin role (`azure_pg_admin`, `rds_superuser`, `cloudsqlsuperuser`) stands in wherever this section says "superuser" — the Roles block, audit Part 1 ("runs once as a superuser") and the `audit_owner` break-glass role. Check on the provider before relying on any of it: (1) whether the admin role may grant `BYPASSRLS` (on PG14/15 only a superuser can grant `BYPASSRLS`; on PG16+ a `CREATEROLE` admin can only if it holds it itself, and what the admin roles hold varies by provider) — if not, give `maint_role` and `backfill_role` explicit RLS policies instead of `BYPASSRLS`; (2) extensions (`citext`, `btree_gist`) may need allow-listing in a server parameter (Azure uses `azure.extensions`) before `CREATE EXTENSION` works; (3) `GRANT CREATE ON SCHEMA public` and ownership behave as above only if the admin role can do them. Run the Verify step against the provider's own engine (or a container) and state which one you used.
 
 What each role can still do (checked on PG17) — state the residual risk in the deliverable:
 - `runner`: `WITH INHERIT FALSE` only stops *implicit* use; after `SET ROLE schema_owner` it can do anything to app tables — DROP/DISABLE TRIGGER, `DISABLE`/`NO FORCE ROW LEVEL SECURITY`, TRUNCATE. **Anyone who can SET ROLE to schema_owner can disable RLS on app tables.** It cannot DELETE, TRUNCATE, DROP or ALTER `audit_log` or its partitions. So the audit trail is tamper-evident against the app role, **not against the schema owner**: schema_owner can drop the audit triggers on its own tables (and fire `audit()` from triggers it creates, writing rows of its choosing). Watch for trigger drops (event trigger or schema diff in CI).
@@ -217,26 +218,37 @@ WHERE relname LIKE 'audit_log%' AND relkind IN ('r','p','S');
 
 ## Immutable financial records
 
-Once `status` leaves `draft` the invoice is frozen: status moves only forward (`draft → open → paid | void`, never back to `draft`) and every other column except `updated_at` is immutable. Whitelisting the transitions matters: a trigger that only watches `total` is bypassed in two statements (`SET status = 'draft'`, then edit the amount). Deleting an issued invoice is a separate path — add a `BEFORE DELETE` trigger that raises, or do not grant `DELETE`.
+Once `status` leaves `draft` the invoice is frozen: status moves only forward (`draft → open → paid | void`, never back to `draft`) and every other column except `updated_at` is immutable. Whitelisting the transitions matters: a trigger that only watches `total` is bypassed in two statements (`SET status = 'draft'`, then edit the amount). Deleting an issued invoice is a separate path, closed by the `BEFORE DELETE` trigger below (the multi-tenant section grants `DELETE` to `app_role`). The freeze runs as an `AFTER UPDATE` trigger on purpose: in a `BEFORE` trigger `NEW` has no value yet for `STORED` generated columns (PG18 virtual ones too), so a whole-row comparison against `OLD` would reject every update once the table has one.
 ```sql
 SET lock_timeout = '3s';   -- CREATE TRIGGER takes SHARE ROW EXCLUSIVE on a live table
 CREATE FUNCTION forbid_issued_edit() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   IF OLD.status = 'draft' THEN
-    RETURN NEW;                                  -- drafts are editable; draft -> open is the issue step
+    RETURN NULL;                                 -- drafts are editable; draft -> open is the issue step
   END IF;
   IF NEW.status IS DISTINCT FROM OLD.status AND NOT (OLD.status = 'open' AND NEW.status IN ('paid', 'void')) THEN
     RAISE EXCEPTION 'invoice %: status % -> % is not allowed', OLD.id, OLD.status, NEW.status;
   END IF;
-  -- every column except status (checked above) and updated_at is frozen; new columns are covered automatically
+  -- every column except status (checked above) and updated_at is frozen; new columns are covered automatically.
+  -- AFTER trigger: NEW already carries computed values for generated columns, so they compare equal to OLD
   IF to_jsonb(NEW) - 'status' - 'updated_at' IS DISTINCT FROM to_jsonb(OLD) - 'status' - 'updated_at' THEN
     RAISE EXCEPTION 'invoice % is issued; issue a credit note instead', OLD.id;
   END IF;
-  RETURN NEW;
+  RETURN NULL;
 END $$;
-CREATE TRIGGER invoices_forbid_issued_edit BEFORE UPDATE ON invoices
+CREATE TRIGGER invoices_forbid_issued_edit AFTER UPDATE ON invoices
   FOR EACH ROW EXECUTE FUNCTION forbid_issued_edit();
+CREATE FUNCTION forbid_issued_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF OLD.status <> 'draft' THEN
+    RAISE EXCEPTION 'invoice % is issued; void it or issue a credit note instead', OLD.id;
+  END IF;
+  RETURN OLD;
+END $$;
+CREATE TRIGGER invoices_forbid_issued_delete BEFORE DELETE ON invoices
+  FOR EACH ROW EXECUTE FUNCTION forbid_issued_delete();
 ALTER FUNCTION forbid_issued_edit() OWNER TO schema_owner;
+ALTER FUNCTION forbid_issued_delete() OWNER TO schema_owner;
 ```
 
 ## Partial payments / allocations (many-to-many with amounts)
@@ -293,7 +305,7 @@ CREATE TABLE events_2026_11 PARTITION OF events FOR VALUES FROM ('2026-11-01 00:
   ALTER TABLE events ATTACH PARTITION events_default DEFAULT;
   COMMIT;
   ```
-  For a large default partition run the same steps without the wrapping transaction: DETACH alone is the short lock; then the DO block; then move the rows in batches outside any lock on the parent, one transaction per batch; finally ATTACH the empty table. Batch by physical block range with an advancing cursor, not `WHERE ctid IN (SELECT ctid … LIMIT n)`: that subquery re-scans from block 0 every batch and walks every page the earlier batches emptied, so total work grows quadratically. A range `ctid >= … AND ctid < …` is a TID Range Scan (PG14+) that reads only its own blocks. Get the block count once with `SELECT pg_relation_size('events_default') / current_setting('block_size')::int;`, then run the statement for `b = 0, 50, 100, …` until `b` passes it (list the columns explicitly — `*` depends on column order). Run `VACUUM events_default` before ATTACH so the validation scan does not walk the emptied pages (it does not change batch cost — only bloat). Until a row is moved it is invisible to every read of the parent, so schedule this for a quiet window:
+  For a large default partition run the same steps without the wrapping transaction: DETACH alone is the short lock; then the DO block; then move the rows in batches outside any lock on the parent, one transaction per batch; finally ATTACH the empty table. Batch by physical block range with an advancing cursor, not `WHERE ctid IN (SELECT ctid … LIMIT n)`: that subquery re-scans from block 0 every batch and walks every page the earlier batches emptied, so total work grows quadratically. A range `ctid >= … AND ctid < …` is a TID Range Scan (PG14+) that reads only its own blocks. Get the block count once with `SELECT pg_relation_size('events_default') / current_setting('block_size')::int;`, then run the statement for `b = 0, 50, 100, …` until `b` passes it, and before ATTACH confirm `SELECT count(*) FROM events_default` is 0 — if not, re-run the sweep from `b = 0` (a failed batch, or rows written after the block count, are otherwise left behind, and rows that fit no partition would be silently re-attached to the default) (list the columns explicitly — `*` depends on column order). Run `VACUUM events_default` before ATTACH so the validation scan does not walk the emptied pages (it does not change batch cost — only bloat). Until a row is moved it is invisible to every read of the parent, so schedule this for a quiet window:
   ```sql
   -- b = 0 here; each pass adds 50 to both bounds
   WITH moved AS (DELETE FROM events_default WHERE ctid >= '(0,0)'::tid AND ctid < '(50,0)'::tid RETURNING tenant_id, id, at, payload)

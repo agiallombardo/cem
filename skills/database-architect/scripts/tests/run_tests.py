@@ -578,6 +578,18 @@ class Round5(Case):
         # normal bounded forms still recognised
         rc, out = self.lint_text("DELETE FROM t WHERE id2 > 5 AND id2 <= 10;\nDELETE FROM t WHERE 5 < ts AND ts < 10;\n")
         self.assertNotIn("unbatched", out)
+        # three-part names (R2-R1) stay recognised
+        rc, out = self.lint_text("DELETE FROM s.t WHERE s.t.id >= 1 AND s.t.id < 100;\nDELETE FROM s.t WHERE 1 <= s.t.id AND s.t.id < 100;\n")
+        self.assertNotIn("unbatched", out)
+        self.assertEqual(rc, 0, out)
+        for text in ("DELETE FROM t WHERE " + "a.b." * 60000 + "c >= 1;\n", "DELETE FROM t WHERE 1 < " + "a." * 100000 + "c;\n"):
+            with tempfile.NamedTemporaryFile("w", suffix=".sql", delete=False, encoding="utf-8") as fh:
+                fh.write(text)
+            try:
+                rc, out, secs = run(fh.name)
+            finally:
+                os.unlink(fh.name)
+            self.assertLess(secs, 2.0, f"took {secs:.2f}s")
 
     # ---- E1: undecodable / UTF-16 / CR-only input must not pass silently
     def test_E1_utf16_with_bom_is_decoded(self):
@@ -686,9 +698,16 @@ class Round5(Case):
         self.assertNotIn("ERROR", out)
 
     def test_B2_version_and_emptiness_dependent_are_warn(self):
-        rc, out = self.lint_text("-- ddl-lint: ignore targeting PG18\nALTER TABLE p ADD CONSTRAINT f FOREIGN KEY (a) REFERENCES b (id) NOT VALID;\n"
-                                 "CREATE TABLE p (id bigint, a bigint, created_at timestamptz, PRIMARY KEY (id)) PARTITION BY RANGE (id);\n")
-        self.assertNotIn("ERROR", out)
+        # CREATE first, so the finding really fires (and must be a suppressible WARN, not an ERROR)
+        fk = ("CREATE TABLE p (id bigint, a bigint, created_at timestamptz, PRIMARY KEY (id)) PARTITION BY RANGE (id);\n"
+              "{}ALTER TABLE p ADD CONSTRAINT f FOREIGN KEY (a) REFERENCES b (id) NOT VALID;\n")
+        rc, out = self.lint_text(fk.format(""), "--strict")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("WARN  [p] NOT VALID FK on a partitioned", out)
+        rc, out = self.lint_text(fk.format("-- ddl-lint: ignore targeting PG18\n"), "--strict")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("suppressed", out)
+        self.assertNotIn("NOT VALID FK on a partitioned", out)
         rc, out = self.lint_text("CREATE TABLE nopk (a int, created_at timestamptz);\n")
         self.assertEqual(rc, 0, out)
         self.assertIn("WARN  [nopk] no PRIMARY KEY", out)
@@ -697,6 +716,26 @@ class Round5(Case):
         rc, out = self.lint_text("SET lock_timeout='3s';\nALTER TABLE e ADD COLUMN x text NOT NULL;\n")
         self.assertEqual(rc, 0, out)
         self.assertIn("WARN  [e] ADD COLUMN NOT NULL without DEFAULT fails on a non-empty table (fine only if the table is empty)", out)
+
+    def test_R2B1_parenthesised_plain_column_partition_key(self):
+        for key in ("((at))", "(( at ))", "(((at)))"):
+            rc, out = self.lint_text(f"CREATE TABLE p (id bigint, at date, created_at timestamptz, PRIMARY KEY (id, at), UNIQUE (id, at)) PARTITION BY RANGE {key};\n")
+            self.assertNotIn("expression", out, key)
+            self.assertNotIn("ERROR", out, key)
+            self.assertEqual(rc, 0, out)
+        rc, out = self.lint_text("CREATE TABLE p (id bigint, at date, created_at timestamptz, PRIMARY KEY (id, at)) PARTITION BY RANGE ((at + 1));\n")
+        self.assertIn("ERROR [p] PRIMARY KEY is not allowed when the partition key is an expression", out)
+
+    def test_R2B2_stdin_closed_and_repeated(self):
+        p = subprocess.run([sys.executable, "-I", LINT, "-"], capture_output=True, preexec_fn=lambda: os.close(0))
+        out = (p.stdout + p.stderr).decode()
+        self.assertEqual(p.returncode, 2, out)
+        self.assertIn("<stdin>: cannot read: stdin is closed", out)
+        self.assertNotIn("Traceback", out)
+        p = subprocess.run([sys.executable, "-I", LINT, "-", "-"], input=b"SELECT 1;\n", capture_output=True)
+        out = (p.stdout + p.stderr).decode()
+        self.assertEqual(p.returncode, 2, out)
+        self.assertIn("only once", out)
 
     def test_B2_certain_failures_stay_error_and_unsuppressible(self):
         rc, out = self.lint_text("-- ddl-lint: ignore please\nCREATE TABLE ev (id bigint PRIMARY KEY, at timestamptz, created_at timestamptz) PARTITION BY RANGE (at);\n")
