@@ -729,6 +729,7 @@ ROLLBACK;
 \set ON_ERROR_ROLLBACK on
 \set VERBOSITY terse
 BEGIN;
+SET CONSTRAINTS core.cutover_refresh_at_commit IMMEDIATE;   -- the windows are refreshed at commit; this script reads them inside its transaction, so the refresh runs after each statement
 INSERT INTO core.source_system (code,name,domain) VALUES
  ('salesforce','SF','crm'),('tix_a','A','ticketing'),('tix_b','B','ticketing'),('tix_c','C','ticketing'),('alert_a','AA','alerting'),('health','H','health');
 SELECT source_system_id AS sf FROM core.source_system WHERE code='salesforce' \gset
@@ -762,7 +763,7 @@ SELECT source_system_id AS hlb FROM core.source_system WHERE code='health_b' \gs
 CREATE FUNCTION pg_temp.fam(p_name text, p_parent bigint DEFAULT NULL) RETURNS TABLE (cust bigint, ident bigint) LANGUAGE plpgsql AS $$
 BEGIN
   INSERT INTO core.customer (display_name, source_parent_customer_id) VALUES (p_name, p_parent) RETURNING customer_id INTO cust;
-  INSERT INTO core.source_identity (source_system_id, source_key, source_name) VALUES ((SELECT source_system_id FROM core.source_system WHERE code = 'salesforce'), 'ID_' || p_name, p_name) RETURNING source_identity_id INTO ident;
+  INSERT INTO core.source_identity (source_system_id, source_key, source_name) VALUES ((SELECT source_system_id FROM core.source_system WHERE code = 'tix_a'), 'ID_' || p_name, p_name) RETURNING source_identity_id INTO ident;
   INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, confidence, link_status, decided_by, valid_from) VALUES (ident, cust, 'manual', 1, 'confirmed', 't', '2018-01-01');
   RETURN NEXT;
 END $$;
@@ -841,12 +842,17 @@ BEGIN
     ('2026-03-01', v_a, p_prefix || '_LB', p_ident), ('2026-10-01', v_a, p_prefix || '_LA', p_ident),
     ('2026-03-15', v_b, p_prefix || '_SB', p_ident), ('2026-10-15', v_b, p_prefix || '_SA', p_ident);
 END $$;
-SELECT pg_temp.alerts('A1', :i1x) AS _ \gset
-SELECT pg_temp.alerts('A3', :i3x) AS _ \gset
+-- the alerts' identities live on the alert system (since round 6 a pair's window rows exist only for identities of its own two systems)
+INSERT INTO core.source_identity (source_system_id, source_key, source_name) VALUES (:al, 'ID_A1', 'A1') RETURNING source_identity_id AS ia1 \gset
+INSERT INTO core.source_identity (source_system_id, source_key, source_name) VALUES (:al, 'ID_A3', 'A3') RETURNING source_identity_id AS ia3 \gset
+INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, confidence, link_status, decided_by, valid_from) VALUES
+  (:ia1, :p1, 'manual', 1, 'confirmed', 't', '2018-01-01'), (:ia3, :p3, 'manual', 1, 'confirmed', 't', '2018-01-01');
+SELECT pg_temp.alerts('A1', :ia1) AS _ \gset
+SELECT pg_temp.alerts('A3', :ia3) AS _ \gset
 INSERT INTO core.source_cutover (legacy_source_system_id, successor_source_system_id, entity, customer_id, cutover_at, decided_by)
   VALUES (:al, :alb, 'alert', :p1, '2026-06-01', 't');
-SELECT (SELECT string_agg(source_key, ',' ORDER BY source_key COLLATE "C") FROM core.v_alert_effective WHERE source_identity_id = :i1x AND received_at >= '2026-01-01') = 'A1_LB,A1_SA' AS ok_alert_p1,
-       (SELECT string_agg(source_key, ',' ORDER BY source_key COLLATE "C") FROM core.v_alert_effective WHERE source_identity_id = :i3x AND received_at >= '2026-01-01') = 'A3_LA,A3_LB' AS ok_alert_p3_not_cut_over,
+SELECT (SELECT string_agg(source_key, ',' ORDER BY source_key COLLATE "C") FROM core.v_alert_effective WHERE source_identity_id = :ia1 AND received_at >= '2026-01-01') = 'A1_LB,A1_SA' AS ok_alert_p1,
+       (SELECT string_agg(source_key, ',' ORDER BY source_key COLLATE "C") FROM core.v_alert_effective WHERE source_identity_id = :ia3 AND received_at >= '2026-01-01') = 'A3_LA,A3_LB' AS ok_alert_p3_not_cut_over,
        (SELECT string_agg(source_key, ',' ORDER BY source_key COLLATE "C") FROM core.v_after_cutover_record WHERE entity = 'alert') = 'A1_LA' AS ok_alert_after_cutover_listed;
 \echo '-- health findings: one pair with a row for everyone (06-01): legacy after and successor before are out'
 INSERT INTO core.health_finding (source_system_id, source_key, source_identity_id, finding_type, detected_at) VALUES
