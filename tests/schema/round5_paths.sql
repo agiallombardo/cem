@@ -196,14 +196,14 @@ SELECT dblink_exec('c1', 'SET timezone = ''UTC''');
 -- ticket branch
 BEGIN;
 SELECT now() AS t0 \gset
-SELECT dblink_exec('c1', format($q$INSERT INTO summary.rebuild_queue (scope, from_day, reason, requested_at) VALUES ('ticket_day', '%s', 'other session', '%s')$q$, :'today'::date - 100, :'t0'));
+SELECT dblink_exec('c1', format($q$INSERT INTO summary.rebuild_queue (scope, from_day, reason, requested_at) VALUES ('ticket_noid_day', '%s', 'other session', '%s')$q$, :'today'::date - 100, :'t0'));
 INSERT INTO core.ticket (source_system_id, source_key, opened_at) VALUES (:tx, 'Q-T1', :'today'::date - 10);
 INSERT INTO core.ticket (source_system_id, source_key, opened_at) VALUES (:tx, 'Q-T2', :'today'::date - 5);   -- covered by the first
 SELECT count(*) = 1 AS ok_ticket_day_queued_once_by_this_transaction,
        min(from_day) = :'today'::date - 10 AS ok_ticket_day_from_its_own_day
-FROM summary.rebuild_queue WHERE queued_xid = pg_current_xact_id() AND scope = 'ticket_day';
+FROM summary.rebuild_queue WHERE queued_xid = pg_current_xact_id() AND scope = 'ticket_noid_day';
 COMMIT;
-SELECT count(*) = 2 AS ok_both_ticket_day_rows_pending FROM summary.rebuild_queue WHERE processed_at IS NULL AND scope = 'ticket_day';
+SELECT count(*) = 2 AS ok_both_ticket_day_rows_pending FROM summary.rebuild_queue WHERE processed_at IS NULL AND scope = 'ticket_noid_day';
 SELECT pg_temp.clear();
 -- identity branch (link) and customer branch (hierarchy)
 INSERT INTO core.customer (display_name) VALUES ('Q cust') RETURNING customer_id AS qc \gset
@@ -223,11 +223,11 @@ SELECT pg_temp.clear();
 -- alert branch
 BEGIN;
 SELECT now() AS t0 \gset
-SELECT dblink_exec('c1', format($q$INSERT INTO summary.rebuild_queue (scope, from_day, reason, requested_at) VALUES ('alert_day', '%s', 'other session', '%s')$q$, :'today'::date - 100, :'t0'));
+SELECT dblink_exec('c1', format($q$INSERT INTO summary.rebuild_queue (scope, from_day, reason, requested_at) VALUES ('alert_noid_day', '%s', 'other session', '%s')$q$, :'today'::date - 100, :'t0'));
 INSERT INTO core.alert (received_at, source_system_id, source_key) VALUES (:'today'::date - 3 + time '10:00', :al, 'Q-A1');
 INSERT INTO core.alert (received_at, source_system_id, source_key) VALUES (:'today'::date - 2 + time '10:00', :al, 'Q-A2');   -- covered
 SELECT count(*) = 1 AS ok_alert_day_queued_once_by_this_transaction
-FROM summary.rebuild_queue WHERE queued_xid = pg_current_xact_id() AND scope = 'alert_day';
+FROM summary.rebuild_queue WHERE queued_xid = pg_current_xact_id() AND scope = 'alert_noid_day';
 COMMIT;
 SELECT pg_temp.clear();
 -- cut-over refresh branch: a customer-specific alert cut-over exists; a new confirmed link of that customer changes coverage
@@ -243,12 +243,12 @@ INSERT INTO core.source_cutover (legacy_source_system_id, successor_source_syste
 SELECT pg_temp.clear();
 BEGIN;
 SELECT now() AS t0 \gset
-SELECT dblink_exec('c1', format($q$INSERT INTO summary.rebuild_queue (scope, from_day, reason, requested_at) VALUES ('alert_day', '%s', 'other session', '%s')$q$, :'today'::date - 100, :'t0'));
+SELECT dblink_exec('c1', format($q$INSERT INTO summary.rebuild_queue (scope, from_day, reason, requested_at) VALUES ('alert_all_day', '%s', 'other session', '%s')$q$, :'today'::date - 100, :'t0'));
 INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, confidence, link_status, decided_by, valid_from)
   VALUES (:ib, :qp, 'manual', 1, 'confirmed', 't', now());
 SELECT count(*) = 1 AS ok_cutover_refresh_queued_by_this_transaction,
        min(from_day) = :'today'::date - 60 AS ok_from_the_earliest_complete_day
-FROM summary.rebuild_queue WHERE queued_xid = pg_current_xact_id() AND scope = 'alert_day';
+FROM summary.rebuild_queue WHERE queued_xid = pg_current_xact_id() AND scope = 'alert_all_day';
 SELECT count(*) = 1 AS ok_window_row_added FROM core.cutover_identity_window WHERE source_identity_id = :ib;
 COMMIT;
 SELECT pg_temp.clear();
@@ -265,7 +265,7 @@ SELECT count(*) AS claimed FROM summary.claim_rebuild() \gset
 INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, confidence, link_status, decided_by, valid_from)
   VALUES (:id4, :qp, 'manual', 1, 'confirmed', 't', now());
 SELECT :claimed >= 1 AS ok_the_claim_took_the_first_row,
-       (SELECT count(*) FROM summary.rebuild_queue WHERE processed_at IS NULL AND queued_xid = pg_current_xact_id() AND scope = 'alert_day') = 1
+       (SELECT count(*) FROM summary.rebuild_queue WHERE processed_at IS NULL AND queued_xid = pg_current_xact_id() AND scope = 'alert_all_day') = 1
          AS ok_refresh_queued_again_after_the_claim;
 COMMIT;
 SELECT pg_temp.clear();
@@ -279,23 +279,24 @@ BEGIN INSERT INTO pg_temp.probe VALUES (TG_TABLE_NAME, 'U'); RETURN NULL; END $$
 SELECT format('core.alert_%s', extract(year FROM :'today'::date - 9)::int) AS part \gset
 SELECT format('core.alert_%s', extract(year FROM :'today'::date)::int) AS part0 \gset
 
-\echo 'EXPECT every partition of core.alert, existing and created later, has both triggers with their transition tables; no other table has them'
-SELECT count(*) = 0 AS ok_every_alert_partition_has_both_triggers
+\echo 'EXPECT every partition of core.alert, existing and created later, has all three triggers (insert, update, delete) with their transition tables; no other table has them'
+SELECT count(*) = 0 AS ok_every_alert_partition_has_all_three_triggers
 FROM pg_inherits i
 WHERE i.inhparent = 'core.alert'::regclass
   AND (SELECT count(*) FROM pg_trigger t
        WHERE t.tgrelid = i.inhrelid AND NOT t.tgisinternal
          AND ((t.tgname = 'alert_rebuild_ins' AND t.tgnewtable = 'new_rows' AND t.tgoldtable IS NULL AND (t.tgtype & 4) = 4 AND (t.tgtype & 1) = 0)
-           OR (t.tgname = 'alert_rebuild_upd' AND t.tgnewtable = 'new_rows' AND t.tgoldtable = 'old_rows' AND (t.tgtype & 16) = 16 AND (t.tgtype & 1) = 0))
-         AND t.tgfoid = 'core.queue_alert_rebuild'::regproc) <> 2;
+           OR (t.tgname = 'alert_rebuild_upd' AND t.tgnewtable = 'new_rows' AND t.tgoldtable = 'old_rows' AND (t.tgtype & 16) = 16 AND (t.tgtype & 1) = 0)
+           OR (t.tgname = 'alert_rebuild_del' AND t.tgnewtable IS NULL AND t.tgoldtable = 'old_rows' AND (t.tgtype & 8) = 8 AND (t.tgtype & 1) = 0))
+         AND t.tgfoid = 'core.queue_alert_rebuild'::regproc) <> 3;
 SELECT count(*) > 3 AS ok_there_are_alert_partitions FROM pg_inherits WHERE inhparent = 'core.alert'::regclass;
 SELECT core.ensure_year_partitions('core.alert'::regclass, 2071, 1) AS made_alert \gset
 SELECT core.ensure_year_partitions('core.alert_step'::regclass, 2071, 1) AS made_step \gset
 SELECT :made_alert = 1 AS ok_partition_created,
-       (SELECT count(*) FROM pg_trigger WHERE tgrelid = 'core.alert_2071'::regclass AND tgname IN ('alert_rebuild_ins', 'alert_rebuild_upd')) = 2 AS ok_new_partition_has_both_triggers,
-       (SELECT count(*) FROM pg_trigger WHERE tgrelid = 'core.alert_step_2071'::regclass AND tgname IN ('alert_rebuild_ins', 'alert_rebuild_upd')) = 0 AS ok_other_tables_partition_has_neither,
+       (SELECT count(*) FROM pg_trigger WHERE tgrelid = 'core.alert_2071'::regclass AND tgname IN ('alert_rebuild_ins', 'alert_rebuild_upd', 'alert_rebuild_del')) = 3 AS ok_new_partition_has_all_three_triggers,
+       (SELECT count(*) FROM pg_trigger WHERE tgrelid = 'core.alert_step_2071'::regclass AND tgname IN ('alert_rebuild_ins', 'alert_rebuild_upd', 'alert_rebuild_del')) = 0 AS ok_other_tables_partition_has_none,
        (SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
-        WHERE t.tgname IN ('alert_rebuild_ins', 'alert_rebuild_upd')
+        WHERE t.tgname IN ('alert_rebuild_ins', 'alert_rebuild_upd', 'alert_rebuild_del')
           AND c.oid <> 'core.alert'::regclass
           AND c.oid NOT IN (SELECT inhrelid FROM pg_inherits WHERE inhparent = 'core.alert'::regclass)) = 0 AS ok_no_stray_alert_triggers;
 
@@ -307,37 +308,38 @@ SELECT format('CREATE TRIGGER zz_probe_upd AFTER UPDATE ON %s REFERENCING OLD TA
 SELECT pg_temp.clear();
 INSERT INTO core.alert (received_at, source_system_id, source_key) VALUES (:'today'::date - 9 + time '10:00', :al, 'P-PARENT');
 SELECT (SELECT string_agg(rel || op, ',' ORDER BY rel) FROM probe) = 'alertI' AS ok_parent_insert_fires_parent_only,
-       (SELECT count(*) FROM summary.rebuild_queue WHERE processed_at IS NULL AND scope = 'alert_day') = 1 AS ok_parent_insert_queued_once,
-       (SELECT min(from_day) FROM summary.rebuild_queue WHERE processed_at IS NULL AND scope = 'alert_day') = :'today'::date - 9 AS ok_parent_insert_from_its_day;
+       (SELECT count(*) FROM summary.rebuild_queue WHERE processed_at IS NULL AND scope = 'alert_noid_day') = 1 AS ok_parent_insert_queued_once,
+       (SELECT min(from_day) FROM summary.rebuild_queue WHERE processed_at IS NULL AND scope = 'alert_noid_day') = :'today'::date - 9 AS ok_parent_insert_from_its_day;
 TRUNCATE probe;
 SELECT pg_temp.clear();
 UPDATE core.alert SET norm_severity = 'high' WHERE source_key = 'P-PARENT';
 SELECT (SELECT string_agg(rel || op, ',' ORDER BY rel) FROM probe) = 'alertU' AS ok_parent_update_fires_parent_only,
-       (SELECT count(*) FROM summary.rebuild_queue WHERE processed_at IS NULL AND scope = 'alert_day') = 1 AS ok_parent_update_queued_once;
+       (SELECT count(*) FROM summary.rebuild_queue WHERE processed_at IS NULL AND scope = 'alert_noid_day') = 1 AS ok_parent_update_queued_once;
 TRUNCATE probe;
 SELECT pg_temp.clear();
 SELECT format($q$INSERT INTO %s (received_at, source_system_id, source_key) VALUES ('%s', %s, 'P-DIRECT')$q$, :'part', :'today'::date - 9 + time '11:00', :al) \gexec
 SELECT (SELECT string_agg(rel || op, ',' ORDER BY rel) FROM probe) = (split_part(:'part', '.', 2) || 'I') AS ok_direct_insert_fires_the_partition_only,
-       (SELECT count(*) FROM summary.rebuild_queue WHERE processed_at IS NULL AND scope = 'alert_day') = 1 AS ok_direct_insert_queued_once,
-       (SELECT min(from_day) FROM summary.rebuild_queue WHERE processed_at IS NULL AND scope = 'alert_day') = :'today'::date - 9 AS ok_direct_insert_from_its_day;
+       (SELECT count(*) FROM summary.rebuild_queue WHERE processed_at IS NULL AND scope = 'alert_noid_day') = 1 AS ok_direct_insert_queued_once,
+       (SELECT min(from_day) FROM summary.rebuild_queue WHERE processed_at IS NULL AND scope = 'alert_noid_day') = :'today'::date - 9 AS ok_direct_insert_from_its_day;
 TRUNCATE probe;
 SELECT pg_temp.clear();
 SELECT format($q$UPDATE %s SET norm_severity = 'low' WHERE source_key = 'P-DIRECT'$q$, :'part') \gexec
 SELECT (SELECT string_agg(rel || op, ',' ORDER BY rel) FROM probe) = (split_part(:'part', '.', 2) || 'U') AS ok_direct_update_fires_the_partition_only,
-       (SELECT count(*) FROM summary.rebuild_queue WHERE processed_at IS NULL AND scope = 'alert_day') = 1 AS ok_direct_update_queued_once,
-       (SELECT min(from_day) FROM summary.rebuild_queue WHERE processed_at IS NULL AND scope = 'alert_day') = :'today'::date - 9 AS ok_direct_update_from_its_day;
+       (SELECT count(*) FROM summary.rebuild_queue WHERE processed_at IS NULL AND scope = 'alert_noid_day') = 1 AS ok_direct_update_queued_once,
+       (SELECT min(from_day) FROM summary.rebuild_queue WHERE processed_at IS NULL AND scope = 'alert_noid_day') = :'today'::date - 9 AS ok_direct_update_from_its_day;
 TRUNCATE probe;
 SELECT pg_temp.clear();
-\echo 'EXPECT a direct write of today or a change that touches no rolled-up column stays silent (same rule as through the parent)'
+\echo 'EXPECT (round 6) a direct write of today queues like any other; a change that touches only housekeeping columns stays silent'
 SELECT format($q$INSERT INTO %s (received_at, source_system_id, source_key) VALUES (now(), %s, 'P-TODAY')$q$, :'part0', :al) \gexec
 SELECT format($q$UPDATE %s SET source_metrics = '{"k": 1}' WHERE source_key = 'P-DIRECT'$q$, :'part') \gexec
-SELECT count(*) = 0 AS ok_silent_cases_queue_nothing FROM summary.rebuild_queue WHERE processed_at IS NULL;
+SELECT count(*) = 1 AS ok_only_the_insert_of_today_queues, min(from_day) = :'today'::date AS ok_it_is_from_today FROM summary.rebuild_queue WHERE processed_at IS NULL;
+SELECT pg_temp.clear();
 \echo 'EXPECT one transaction that writes through the parent and straight to a partition queues the day once'
 BEGIN;
 INSERT INTO core.alert (received_at, source_system_id, source_key) VALUES (:'today'::date - 9 + time '12:00', :al, 'P-BOTH1');
 SELECT format($q$INSERT INTO %s (received_at, source_system_id, source_key) VALUES ('%s', %s, 'P-BOTH2')$q$, :'part', :'today'::date - 9 + time '13:00', :al) \gexec
 SELECT count(*) = 1 AS ok_parent_plus_partition_one_row
-FROM summary.rebuild_queue WHERE processed_at IS NULL AND scope = 'alert_day' AND queued_xid = pg_current_xact_id();
+FROM summary.rebuild_queue WHERE processed_at IS NULL AND scope = 'alert_noid_day' AND queued_xid = pg_current_xact_id();
 COMMIT;
 SELECT pg_temp.clear();
 \echo 'EXPECT a bulk write through the parent that lands in two partitions queues once, from the earliest day'
@@ -350,14 +352,14 @@ SELECT (extract(year FROM :'today'::date) >= 2026) AS has_prev \gset
     FROM generate_series(1, 6) g;
   SELECT count(*) = 1 AS ok_two_partitions_one_row,
          min(from_day) = make_date(extract(year FROM :'today'::date)::int - 1, 12, 15) AS ok_earliest_is_last_years_day
-  FROM summary.rebuild_queue WHERE processed_at IS NULL AND scope = 'alert_day';
+  FROM summary.rebuild_queue WHERE processed_at IS NULL AND scope = 'alert_noid_day';
   SELECT pg_temp.clear();
   \echo 'EXPECT an update through the parent that moves a row to another partition queues once, from the earlier of the old and new day'
   UPDATE core.alert SET received_at = make_timestamptz(extract(year FROM :'today'::date)::int - 1, 12, 20, 10, 0, 0, 'UTC')
     WHERE source_key = 'P-SPAN6';
   SELECT count(*) = 1 AS ok_row_movement_queued_once,
          min(from_day) = make_date(extract(year FROM :'today'::date)::int - 1, 12, 20) AS ok_row_movement_from_the_earlier_day
-  FROM summary.rebuild_queue WHERE processed_at IS NULL AND scope = 'alert_day';
+  FROM summary.rebuild_queue WHERE processed_at IS NULL AND scope = 'alert_noid_day';
   SELECT pg_temp.clear();
 \else
   SELECT true AS ok_two_partitions_one_row, true AS ok_earliest_is_last_years_day, true AS ok_row_movement_queued_once;
@@ -366,5 +368,5 @@ DROP TRIGGER zz_probe_ins ON core.alert;
 DROP TRIGGER zz_probe_upd ON core.alert;
 SELECT format('DROP TRIGGER zz_probe_ins ON %s', :'part') \gexec
 SELECT format('DROP TRIGGER zz_probe_upd ON %s', :'part') \gexec
-SELECT count(*) = 2 AS ok_alert_triggers_survive_on_the_partition
-FROM pg_trigger WHERE tgrelid = :'part'::regclass AND tgname IN ('alert_rebuild_ins', 'alert_rebuild_upd');
+SELECT count(*) = 3 AS ok_alert_triggers_survive_on_the_partition
+FROM pg_trigger WHERE tgrelid = :'part'::regclass AND tgname IN ('alert_rebuild_ins', 'alert_rebuild_upd', 'alert_rebuild_del');

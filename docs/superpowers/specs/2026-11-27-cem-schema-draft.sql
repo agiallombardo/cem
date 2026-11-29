@@ -181,6 +181,9 @@ BEGIN
         EXECUTE format('CREATE OR REPLACE TRIGGER alert_rebuild_upd AFTER UPDATE ON %I.%I '
                        'REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows '
                        'FOR EACH STATEMENT EXECUTE FUNCTION core.queue_alert_rebuild()', v_nsp, v_part);
+        EXECUTE format('CREATE OR REPLACE TRIGGER alert_rebuild_del AFTER DELETE ON %I.%I '
+                       'REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION core.queue_alert_rebuild()',
+                       v_nsp, v_part);
       END IF;
       v_made := v_made + 1;
     EXCEPTION WHEN OTHERS THEN
@@ -1987,25 +1990,36 @@ CREATE TABLE summary.day_state (
 );
 
 -- Work for the rollup job, filled by triggers whenever something changes that past rollups depend on.
--- A trigger fires only when a column that matters changes. A trigger never looks at another transaction's
--- rows: it skips a row only when the same transaction already queued the same scope and target (queued_xid =
--- pg_current_xact_id(), and for a day-based scope an earlier or equal from_day), so a bulk load does not flood the queue and no
--- change is ever lost to a row that belongs to someone else. The job calls summary.claim_rebuild(): ONE statement
--- that marks every unprocessed row processed and returns them coalesced to one row per scope and target (the
--- earliest from_day, the number of rows behind it). A row a writer has not yet committed is not claimed; it
--- stays unprocessed and is claimed by the next call, together with the data change it belongs to. Run the claim
--- and the rebuild in one transaction so a failed run rolls the claim back; a job that commits the claim first
--- must re-queue what it was handed when it fails. summary.v_rebuild_pending is a read-only monitor of what is
--- still waiting and must not be used to claim.
+-- A trigger skips nothing it cannot prove irrelevant: every insert, delete and update of a ticket or alert queues
+-- the identities it touches, unless an update changed nothing but housekeeping columns (core.queue_ticket_rebuild
+-- and core.queue_alert_rebuild state those lists). A trigger never looks at another transaction's rows: it
+-- skips a row only when the same transaction already queued the same scope and target (queued_xid =
+-- pg_current_xact_id(), and for a day-based scope an earlier or equal from_day), so a bulk load does not flood the
+-- queue and no change is ever lost to a row that belongs to someone else. The job calls summary.claim_rebuild():
+-- ONE statement that marks every unprocessed row processed and returns them coalesced to one row per scope and
+-- target (the earliest from_day, the number of rows behind it). A row a writer has not yet committed is not
+-- claimed; it stays unprocessed and is claimed by the next call, together with the data change it belongs to. Run
+-- the claim and the rebuild in one transaction so a failed run rolls the claim back; a job that commits the claim
+-- first must re-queue what it was handed when it fails. summary.v_rebuild_pending is a read-only monitor of what
+-- is still waiting and must not be used to claim. summary.purge_rebuild_queue() deletes processed rows after 30 days.
+--
+-- What the job rebuilds for each scope:
+--   ticket_day / alert_day            rebuild that source identity's rows of ticket_daily / alert_daily from from_day
+--   ticket_noid_day / alert_noid_day  the same for the rows whose source_identity_id is NULL (records that name no customer)
+--   ticket_all_day / alert_all_day    rebuild every identity from from_day (a cut-over for everyone moved)
 CREATE TABLE summary.rebuild_queue (
   rebuild_id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   scope              text NOT NULL CHECK (scope IN
                        ('identity',    -- sold-vs-observed for one identity's customer: its link, deals or sold lines changed
                         'customer',    -- a customer moved in the hierarchy or was merged: rebuild it and both family totals
-                        'ticket_day',  -- a ticket changed in a way that rewrites past days (migration link, audit mode,
-                                       -- deleted in source, customer, parent, open time, status) or a ticket cut-over
-                                       -- changed: rebuild ticket_daily from from_day
-                        'alert_day',   -- an alert cut-over changed: rebuild alert_daily from from_day
+                        'ticket_day',  -- a ticket of source_identity_id was inserted, changed or deleted, or a service-time
+                                       -- result of one changed: rebuild that identity's ticket_daily from from_day
+                        'ticket_noid_day',   -- the same for a ticket that names no identity (ticket_daily rows with NULL identity)
+                        'ticket_all_day',    -- an everyone cut-over for tickets changed: rebuild every identity from from_day
+                        'alert_day',   -- an alert of source_identity_id was inserted, changed or deleted: rebuild that
+                                       -- identity's alert_daily from from_day
+                        'alert_noid_day',    -- the same for an alert that names no identity
+                        'alert_all_day',     -- an everyone cut-over for alerts changed: rebuild every identity from from_day
                         'all_sold')),  -- a SKU, mapping, unit conversion, measure definition, deal override or measure
                                        -- cut-over changed: rebuild sold-vs-observed
   source_identity_id bigint REFERENCES core.source_identity,
@@ -2014,7 +2028,11 @@ CREATE TABLE summary.rebuild_queue (
   reason             text NOT NULL,
   requested_at       timestamptz NOT NULL DEFAULT now(),    -- for the monitor (oldest waiting); never a key
   queued_xid         xid8 NOT NULL DEFAULT pg_current_xact_id(),   -- the writer's transaction: the de-duplication key
-  processed_at       timestamptz
+  processed_at       timestamptz,
+  -- the target of each scope: a day scope for one identity names it; every other ticket or alert scope and all_sold name none
+  CHECK (scope NOT IN ('ticket_day', 'alert_day') OR source_identity_id IS NOT NULL),
+  CHECK (scope NOT IN ('ticket_noid_day', 'alert_noid_day', 'ticket_all_day', 'alert_all_day', 'all_sold')
+         OR (source_identity_id IS NULL AND customer_id IS NULL))
 );
 CREATE INDEX rebuild_queue_open_idx ON summary.rebuild_queue (requested_at) WHERE processed_at IS NULL;
 -- The triggers' same-transaction probe (scope, queued_xid = pg_current_xact_id(), from_day <= day) and the identity
@@ -2026,6 +2044,40 @@ CREATE INDEX rebuild_queue_identity_idx ON summary.rebuild_queue (source_identit
   WHERE processed_at IS NULL AND source_identity_id IS NOT NULL;
 CREATE INDEX rebuild_queue_customer_idx ON summary.rebuild_queue (customer_id, queued_xid)
   WHERE processed_at IS NULL AND customer_id IS NOT NULL;
+-- For summary.purge_rebuild_queue(): the processed rows, oldest first.
+CREATE INDEX rebuild_queue_done_idx ON summary.rebuild_queue (processed_at) WHERE processed_at IS NOT NULL;
+
+-- A writer cannot choose its de-duplication key: queued_xid is always the writer's own transaction and a new row is
+-- always unprocessed. Without this a writer could plant rows carrying the ids of transactions yet to come, and
+-- those transactions would skip queuing because they believed they had already queued.
+CREATE FUNCTION summary.rebuild_queue_force_xid() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
+BEGIN
+  NEW.queued_xid := pg_catalog.pg_current_xact_id();
+  NEW.processed_at := NULL;
+  RETURN NEW;
+END $$;
+-- WHEN: the function runs only for a row that was given another id or a processed time. The triggers' own rows carry
+-- the defaults and skip it, which keeps a bulk queue insert from paying a function call per row.
+CREATE TRIGGER rebuild_queue_force_xid BEFORE INSERT ON summary.rebuild_queue
+  FOR EACH ROW WHEN (NEW.queued_xid IS DISTINCT FROM pg_current_xact_id() OR NEW.processed_at IS NOT NULL)
+  EXECUTE FUNCTION summary.rebuild_queue_force_xid();
+
+-- Deletes rows the job processed more than p_keep ago. Schedule it daily; returns the number of rows deleted.
+-- Unprocessed rows are never deleted.
+CREATE FUNCTION summary.purge_rebuild_queue(p_keep interval DEFAULT interval '30 days') RETURNS bigint
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE v_n bigint;
+BEGIN
+  DELETE FROM summary.rebuild_queue q
+  WHERE q.processed_at IS NOT NULL AND q.processed_at < pg_catalog.now() - p_keep;
+  GET DIAGNOSTICS v_n = ROW_COUNT;
+  RETURN v_n;
+END $$;
 
 -- The earliest open time in a ticket's whole migration chain (every hop, earlier and later). A change to any
 -- hop can alter the days from the start of the chain onward. Takes the chain root; the root row is read by
@@ -2041,13 +2093,68 @@ AS $$
   ) x
 $$;
 
+-- Every source identity named by a member of a migration chain (NULL once when a member names none). A change to
+-- any member can move the chain's counted row from one identity's rollup to another's, so each of them is queued.
+CREATE FUNCTION core.ticket_chain_identities(p_chain_root bigint) RETURNS SETOF bigint
+LANGUAGE sql STABLE
+SET search_path = pg_catalog, pg_temp
+AS $$
+  SELECT t.source_identity_id FROM core.ticket t WHERE t.ticket_id = p_chain_root
+  UNION
+  SELECT t.source_identity_id FROM core.ticket t WHERE t.chain_root_ticket_id = p_chain_root AND t.chain_depth > 0
+$$;
+
+-- The comparison the update triggers on tickets and alerts use, written from the CATALOG each time they fire, so a
+-- column added later is compared with no change to a trigger. Returns a boolean SQL expression over the aliases n (new
+-- row) and o (old row) for every column of p_table except the ones in p_skip: with p_same false, "some column
+-- differs"; with p_same true, "every column is the same". Comparing the columns directly costs a fraction of
+-- converting both rows to jsonb (measured: 100,000 changed rows, 3.5 s against 0.2 s). A column of a type with no
+-- equality operator cannot be compared, but nor can core.set_updated_at() (NEW IS DISTINCT FROM OLD) run on such a
+-- table, so none exists.
+CREATE FUNCTION core.row_compare_sql(p_table regclass, p_skip text[], p_same boolean) RETURNS text
+LANGUAGE sql STABLE
+SET search_path = pg_catalog, pg_temp
+AS $$
+  SELECT COALESCE(
+    string_agg(format('n.%1$I %2$s o.%1$I', a.attname,
+                      CASE WHEN p_same THEN 'IS NOT DISTINCT FROM' ELSE 'IS DISTINCT FROM' END),
+               CASE WHEN p_same THEN ' AND ' ELSE ' OR ' END ORDER BY a.attnum),
+    CASE WHEN p_same THEN 'true' ELSE 'false' END)
+  FROM pg_attribute a
+  WHERE a.attrelid = p_table AND a.attnum > 0 AND NOT a.attisdropped AND a.attname <> ALL (p_skip)
+$$;
+
+-- Queues one day-scope row per target for the triggers on tickets and alerts. p_kind is 'ticket' or 'alert'; the
+-- arrays are parallel: the source identity (NULL = a record that names none, which gets the _noid_day scope) and
+-- the earliest day to rebuild for it. A target is skipped only when THIS transaction already queued it from the
+-- same or an earlier day and the row is still unprocessed.
+CREATE FUNCTION core.queue_identity_days(p_kind text, p_ids bigint[], p_days date[], p_reason text) RETURNS void
+LANGUAGE sql
+SET search_path = pg_catalog, pg_temp
+AS $$
+  INSERT INTO summary.rebuild_queue (scope, source_identity_id, from_day, reason)
+  SELECT p_kind || '_day', x.i, x.d, p_reason
+  FROM unnest(p_ids, p_days) AS x(i, d)
+  WHERE x.i IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM summary.rebuild_queue q
+                    WHERE q.source_identity_id = x.i AND q.scope = p_kind || '_day'
+                      AND q.processed_at IS NULL AND q.queued_xid = pg_current_xact_id() AND q.from_day <= x.d)
+  UNION ALL
+  SELECT p_kind || '_noid_day', NULL, x.d, p_reason
+  FROM unnest(p_ids, p_days) AS x(i, d)
+  WHERE x.i IS NULL
+    AND NOT EXISTS (SELECT 1 FROM summary.rebuild_queue q
+                    WHERE q.scope = p_kind || '_noid_day'
+                      AND q.processed_at IS NULL AND q.queued_xid = pg_current_xact_id() AND q.from_day <= x.d)
+$$;
+
 CREATE FUNCTION core.queue_rebuild() RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
-  v_start timestamptz; v_day date; v_today date; v_deals bigint[];
-  v_e text; v_scope text; v_table text; v_cut timestamptz;
+  v_day date; v_deals bigint[];
+  v_e text; v_scope text; v_table text; v_cut timestamptz; v_every boolean;
 BEGIN
   IF TG_TABLE_NAME = 'identity_link' THEN
     IF NEW.link_status = 'confirmed' OR (TG_OP = 'UPDATE' AND OLD.link_status = 'confirmed') THEN
@@ -2075,11 +2182,22 @@ BEGIN
                                                WHEN 'DELETE' THEN ARRAY[OLD.entity]
                                                ELSE ARRAY[NEW.entity, OLD.entity] END) AS e
     LOOP
-      v_scope := CASE v_e WHEN 'ticket' THEN 'ticket_day' WHEN 'alert' THEN 'alert_day' WHEN 'measure' THEN 'all_sold' END;
+      v_scope := CASE v_e WHEN 'ticket' THEN 'ticket_all_day' WHEN 'alert' THEN 'alert_all_day' WHEN 'measure' THEN 'all_sold' END;
       CONTINUE WHEN v_scope IS NULL;      -- health findings have no rollup
       v_table := CASE v_e WHEN 'ticket' THEN 'ticket_daily' WHEN 'alert' THEN 'alert_daily'
                           ELSE 'customer_offering_daily' END;
-      IF TG_OP = 'UPDATE'
+      IF v_e IN ('ticket', 'alert') THEN
+        -- Only a row for everyone (customer_id NULL) queues here, and it queues every identity from the first
+        -- completed day: whichever way the row changed (added, removed, re-pointed, only its date moved), a chain
+        -- whose successor becomes a shadow switches its counted row on the chain's start day, which can be as old
+        -- as history. A row for one customer queues nothing here: core.refresh_cutover_windows() does it.
+        v_every := COALESCE(TG_OP <> 'DELETE' AND NEW.entity = v_e AND NEW.customer_id IS NULL, false)
+                   OR COALESCE(TG_OP <> 'INSERT' AND OLD.entity = v_e AND OLD.customer_id IS NULL, false);
+        CONTINUE WHEN NOT v_every;
+        SELECT min(ds.day) INTO v_day FROM summary.day_state ds
+        WHERE ds.summary_table = v_table AND ds.status = 'complete';
+        CONTINUE WHEN v_day IS NULL;      -- nothing has been built yet, so nothing to rebuild
+      ELSIF TG_OP = 'UPDATE'
          AND (NEW.legacy_source_system_id, NEW.successor_source_system_id, NEW.entity, NEW.customer_id)
              IS NOT DISTINCT FROM
              (OLD.legacy_source_system_id, OLD.successor_source_system_id, OLD.entity, OLD.customer_id) THEN
@@ -2103,51 +2221,6 @@ BEGIN
       AND NOT EXISTS (SELECT 1 FROM summary.rebuild_queue q
                       WHERE q.customer_id = c AND q.scope = 'customer'
                         AND q.processed_at IS NULL AND q.queued_xid = pg_current_xact_id());
-  ELSIF TG_TABLE_NAME = 'ticket' THEN
-    -- The first day whose rollup row this change can alter. A change to the chain, audit mode, deleted flag,
-    -- identity, parent or open time reaches back to the start of the whole migration chain (old and new). A
-    -- change to a grouping column (severity, class, offering) or to time worked touches the ticket's own days:
-    -- the earliest of its old and new opened, resolved and closed days. A status, resolved or closed change
-    -- touches the current day and the old and new resolved and closed days. An insert (late, backfilled or
-    -- migrated) is the chain start for a migrated ticket and the ticket's own days otherwise.
-    v_today := core.utc_today();
-    IF TG_OP = 'INSERT' THEN
-      v_day := (LEAST(CASE WHEN NEW.migrated_from_ticket_id IS NOT NULL
-                           THEN core.ticket_chain_start(NEW.chain_root_ticket_id) END,
-                      NEW.opened_at, NEW.resolved_at, NEW.closed_at) AT TIME ZONE 'UTC')::date;
-    ELSE
-      v_day := NULL;
-      IF (NEW.migrated_from_ticket_id, NEW.is_audit_mode, NEW.source_deleted_at, NEW.source_identity_id,
-          NEW.parent_ticket_id, NEW.opened_at)
-         IS DISTINCT FROM
-         (OLD.migrated_from_ticket_id, OLD.is_audit_mode, OLD.source_deleted_at, OLD.source_identity_id,
-          OLD.parent_ticket_id, OLD.opened_at) THEN
-        v_start := LEAST(core.ticket_chain_start(NEW.chain_root_ticket_id), OLD.opened_at);
-        IF OLD.chain_root_ticket_id IS DISTINCT FROM NEW.chain_root_ticket_id THEN
-          v_start := LEAST(v_start, core.ticket_chain_start(OLD.chain_root_ticket_id));
-        END IF;
-        v_day := (v_start AT TIME ZONE 'UTC')::date;
-      END IF;
-      IF (NEW.norm_severity, NEW.norm_class, NEW.offering_id, NEW.time_worked_seconds)
-         IS DISTINCT FROM
-         (OLD.norm_severity, OLD.norm_class, OLD.offering_id, OLD.time_worked_seconds) THEN
-        v_day := LEAST(v_day, (LEAST(OLD.opened_at, NEW.opened_at, OLD.resolved_at, NEW.resolved_at,
-                                     OLD.closed_at, NEW.closed_at) AT TIME ZONE 'UTC')::date);
-      END IF;
-      IF (NEW.norm_status, NEW.resolved_at, NEW.closed_at)
-         IS DISTINCT FROM
-         (OLD.norm_status, OLD.resolved_at, OLD.closed_at) THEN
-        v_day := LEAST(v_day, v_today,
-                       (LEAST(OLD.resolved_at, NEW.resolved_at, OLD.closed_at, NEW.closed_at) AT TIME ZONE 'UTC')::date);
-      END IF;
-    END IF;
-    -- not queued again by this transaction while one of its own rows already starts on or before this day
-    INSERT INTO summary.rebuild_queue (scope, from_day, reason)
-    SELECT 'ticket_day', v_day, 'ticket ' || NEW.ticket_id || ' changed (' || lower(TG_OP) || ')'
-    WHERE v_day IS NOT NULL
-      AND NOT EXISTS (SELECT 1 FROM summary.rebuild_queue q
-                      WHERE q.scope = 'ticket_day' AND q.processed_at IS NULL AND q.queued_xid = pg_current_xact_id()
-                        AND q.from_day <= v_day);
   ELSIF TG_TABLE_NAME IN ('deal', 'sold_line') THEN
     IF TG_TABLE_NAME = 'deal' THEN
       INSERT INTO summary.rebuild_queue (scope, source_identity_id, reason)
@@ -2201,20 +2274,179 @@ CREATE TRIGGER customer_rebuild AFTER UPDATE ON core.customer
   FOR EACH ROW WHEN (NEW.parent_customer_id IS DISTINCT FROM OLD.parent_customer_id
                      OR NEW.merged_into_customer_id IS DISTINCT FROM OLD.merged_into_customer_id)
   EXECUTE FUNCTION core.queue_rebuild();
--- A ticket inserted with an open day before today (late or backfilled) or a migrated ticket rewrites past days.
+-- Tickets: statement-level triggers with transition tables, so a bulk load queues once per identity and day. Nothing
+-- is filtered by date (an insert dated today queues too: a transaction that started before midnight and commits after
+-- it can insert rows of a day the job has already completed) and a delete queues like any other change.
+--
+-- One queue row per (identity, statement), from the earliest day the statement can have changed for that identity.
+-- The first day of one ticket is the earliest of its opened, resolved and closed UTC days and, when the ticket is in
+-- a migration chain (a later hop, or a legacy ticket with a successor), the start of the whole chain: a migrated
+-- ticket is counted at the chain's start (core.v_ticket_effective), and every hop's identity is queued, because the
+-- counted row moves between identities when hops name different ones. An update queues the old and the new
+-- identity, the old and the new days and both chains.
+--
+-- An UPDATE row is skipped only when nothing changed outside this list of housekeeping columns, which feed neither a
+-- key nor a measure of summary.ticket_daily (its key is the source system, identity, offering, class and severity;
+-- its measures come from status, the open, acknowledged, first response, resolved and closed times, reopen count,
+-- time worked, the parent, audit mode, the deleted flag and core.ticket_sla_result):
+--   updated_at, created_at, source_updated_at   bookkeeping
+--   source_url, source_number                   links and labels for people
+--   source_product, source_class, source_severity, source_priority, norm_priority
+--                                               verbatim or unused: only the normalized class and severity key the rollup
+--   assignee_id, team_id, on_hold_seconds, reassignment_count, opened_at_is_estimated
+--                                               not in any rollup column
+--   source_metrics                              the source's own measures, verbatim
+-- Everything else, including every column added later, queues: the columns to compare are read from the catalog each
+-- time the trigger fires (core.row_compare_sql), so no list of rollup columns exists to fall out of date.
+--
+-- EXCEPTION, so that hourly status churn stays cheap: when the only columns that changed outside that list are
+-- norm_status, source_status, resolved_at and closed_at, the day is the current UTC day or the old or new resolved or
+-- closed day, whichever is earliest, with no chain start.
+CREATE FUNCTION core.queue_ticket_rebuild() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+  v_ignore text[] := ARRAY['updated_at', 'created_at', 'source_updated_at', 'source_url', 'source_number',
+                           'source_product', 'source_class', 'source_severity', 'source_priority', 'norm_priority',
+                           'assignee_id', 'team_id', 'on_hold_seconds', 'reassignment_count', 'source_metrics',
+                           'opened_at_is_estimated'];
+  v_status text[] := ARRAY['norm_status', 'source_status', 'resolved_at', 'closed_at'];
+  v_today date := core.utc_today();
+  v_ids bigint[]; v_days date[]; v_changed text; v_rest text;
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+    WITH r AS (
+      SELECT n.source_identity_id AS i, n.chain_root_ticket_id AS root, n.chain_depth > 0 AS chained,
+             (LEAST(n.opened_at, n.resolved_at, n.closed_at,
+                    CASE WHEN n.chain_depth > 0 THEN core.ticket_chain_start(n.chain_root_ticket_id) END)
+              AT TIME ZONE 'UTC')::date AS d
+      FROM new_rows n
+    ), c AS (
+      SELECT r.i, r.d FROM r
+      UNION ALL
+      SELECT ci.i, r.d FROM r CROSS JOIN LATERAL core.ticket_chain_identities(r.root) AS ci(i) WHERE r.chained
+    )
+    SELECT array_agg(x.i), array_agg(x.d) INTO v_ids, v_days
+    FROM (SELECT c.i, min(c.d) AS d FROM c GROUP BY c.i) x;
+  ELSIF TG_OP = 'DELETE' THEN
+    WITH r AS (
+      SELECT o.source_identity_id AS i, o.chain_root_ticket_id AS root, o.chain_depth > 0 AS chained,
+             (LEAST(o.opened_at, o.resolved_at, o.closed_at,
+                    CASE WHEN o.chain_depth > 0 THEN core.ticket_chain_start(o.chain_root_ticket_id) END)
+              AT TIME ZONE 'UTC')::date AS d
+      FROM old_rows o
+    ), c AS (
+      SELECT r.i, r.d FROM r
+      UNION ALL
+      SELECT ci.i, r.d FROM r CROSS JOIN LATERAL core.ticket_chain_identities(r.root) AS ci(i) WHERE r.chained
+    )
+    SELECT array_agg(x.i), array_agg(x.d) INTO v_ids, v_days
+    FROM (SELECT c.i, min(c.d) AS d FROM c GROUP BY c.i) x;
+  ELSE
+    v_changed := core.row_compare_sql('core.ticket'::regclass, v_ignore, false);
+    v_rest := core.row_compare_sql('core.ticket'::regclass, v_ignore || v_status, true);
+    EXECUTE format($q$
+    WITH j AS MATERIALIZED (            -- the rows that changed outside the housekeeping list
+      SELECT n.source_identity_id AS ni, o.source_identity_id AS oi,
+             n.chain_root_ticket_id AS nroot, o.chain_root_ticket_id AS oroot,
+             n.opened_at AS n_opened, o.opened_at AS o_opened,
+             n.resolved_at AS n_res, o.resolved_at AS o_res, n.closed_at AS n_clo, o.closed_at AS o_clo,
+             (%2$s) AS status_only,        -- nothing changed but status, resolved and closed (and housekeeping)
+             n.chain_depth > 0 OR EXISTS (SELECT 1 FROM core.ticket s WHERE s.migrated_from_ticket_id = n.ticket_id) AS nchained
+      FROM new_rows n
+      JOIN old_rows o ON o.ticket_id = n.ticket_id
+      WHERE %1$s
+    ), r AS (
+      SELECT j.*,
+             CASE WHEN j.status_only
+                  THEN LEAST($1, (LEAST(j.o_res, j.n_res, j.o_clo, j.n_clo) AT TIME ZONE 'UTC')::date)
+                  ELSE (LEAST(j.o_opened, j.n_opened, j.o_res, j.n_res, j.o_clo, j.n_clo,
+                              CASE WHEN j.nchained THEN core.ticket_chain_start(j.nroot) END,
+                              CASE WHEN j.oroot IS DISTINCT FROM j.nroot THEN core.ticket_chain_start(j.oroot) END)
+                        AT TIME ZONE 'UTC')::date END AS d
+      FROM j
+    ), c AS (
+      SELECT r.ni AS i, r.d FROM r
+      UNION ALL
+      SELECT r.oi, r.d FROM r WHERE r.oi IS DISTINCT FROM r.ni
+      UNION ALL
+      SELECT ci.i, r.d FROM r CROSS JOIN LATERAL core.ticket_chain_identities(r.nroot) AS ci(i)
+      WHERE NOT r.status_only AND r.nchained
+      UNION ALL
+      SELECT ci.i, r.d FROM r CROSS JOIN LATERAL core.ticket_chain_identities(r.oroot) AS ci(i)
+      WHERE NOT r.status_only AND r.oroot IS DISTINCT FROM r.nroot
+    )
+    SELECT array_agg(x.i), array_agg(x.d)
+    FROM (SELECT c.i, min(c.d) AS d FROM c GROUP BY c.i) x$q$, v_changed, v_rest)
+    INTO v_ids, v_days USING v_today;
+  END IF;
+  IF v_ids IS NOT NULL THEN
+    PERFORM core.queue_identity_days('ticket', v_ids, v_days, 'ticket ' || lower(TG_OP));
+  END IF;
+  RETURN NULL;
+END $$;
 CREATE TRIGGER ticket_rebuild_ins AFTER INSERT ON core.ticket
-  FOR EACH ROW WHEN (NEW.migrated_from_ticket_id IS NOT NULL
-                     OR (NEW.opened_at AT TIME ZONE 'UTC')::date < core.utc_today())
-  EXECUTE FUNCTION core.queue_rebuild();
+  REFERENCING NEW TABLE AS new_rows
+  FOR EACH STATEMENT EXECUTE FUNCTION core.queue_ticket_rebuild();
 CREATE TRIGGER ticket_rebuild_upd AFTER UPDATE ON core.ticket
-  FOR EACH ROW WHEN ((NEW.migrated_from_ticket_id, NEW.is_audit_mode, NEW.source_deleted_at, NEW.source_identity_id,
-                      NEW.parent_ticket_id, NEW.opened_at, NEW.norm_status, NEW.norm_severity, NEW.norm_class,
-                      NEW.offering_id, NEW.resolved_at, NEW.closed_at, NEW.time_worked_seconds)
-                     IS DISTINCT FROM
-                     (OLD.migrated_from_ticket_id, OLD.is_audit_mode, OLD.source_deleted_at, OLD.source_identity_id,
-                      OLD.parent_ticket_id, OLD.opened_at, OLD.norm_status, OLD.norm_severity, OLD.norm_class,
-                      OLD.offering_id, OLD.resolved_at, OLD.closed_at, OLD.time_worked_seconds))
-  EXECUTE FUNCTION core.queue_rebuild();
+  REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
+  FOR EACH STATEMENT EXECUTE FUNCTION core.queue_ticket_rebuild();
+CREATE TRIGGER ticket_rebuild_del AFTER DELETE ON core.ticket
+  REFERENCING OLD TABLE AS old_rows
+  FOR EACH STATEMENT EXECUTE FUNCTION core.queue_ticket_rebuild();
+
+-- Service-time results feed sla_met_count and sla_missed_count. A result that is inserted or deleted queues its
+-- ticket's identities from the ticket's first day (the earliest of its opened, resolved and closed days and, in a
+-- migration chain, the chain's start); so does an update that changes any column but evaluated_at (a re-evaluation
+-- that changes nothing else is silent). Columns are compared from the catalog, so a new column queues by default.
+CREATE FUNCTION core.queue_ticket_sla_rebuild() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+  v_t bigint[]; v_ids bigint[]; v_days date[];
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+    SELECT array_agg(DISTINCT n.ticket_id) INTO v_t FROM new_rows n;
+  ELSIF TG_OP = 'DELETE' THEN
+    SELECT array_agg(DISTINCT o.ticket_id) INTO v_t FROM old_rows o;
+  ELSE
+    EXECUTE format('SELECT array_agg(DISTINCT n.ticket_id) FROM new_rows n JOIN old_rows o ON o.ticket_id = n.ticket_id AND o.sla_policy_id = n.sla_policy_id WHERE %s',
+                   core.row_compare_sql('core.ticket_sla_result'::regclass, ARRAY['evaluated_at'], false))
+    INTO v_t;
+  END IF;
+  IF v_t IS NULL THEN RETURN NULL; END IF;
+  WITH b AS (
+    SELECT t.source_identity_id AS i, t.chain_root_ticket_id AS root, ch.chained,
+           (LEAST(t.opened_at, t.resolved_at, t.closed_at,
+                  CASE WHEN ch.chained THEN core.ticket_chain_start(t.chain_root_ticket_id) END)
+            AT TIME ZONE 'UTC')::date AS d
+    FROM unnest(v_t) AS u(ticket_id)
+    JOIN core.ticket t ON t.ticket_id = u.ticket_id
+    CROSS JOIN LATERAL (SELECT t.chain_depth > 0
+                               OR EXISTS (SELECT 1 FROM core.ticket s WHERE s.migrated_from_ticket_id = t.ticket_id) AS chained) ch
+  ), c AS (
+    SELECT b.i, b.d FROM b
+    UNION ALL
+    SELECT ci.i, b.d FROM b CROSS JOIN LATERAL core.ticket_chain_identities(b.root) AS ci(i) WHERE b.chained
+  )
+  SELECT array_agg(x.i), array_agg(x.d) INTO v_ids, v_days
+  FROM (SELECT c.i, min(c.d) AS d FROM c GROUP BY c.i) x;
+  IF v_ids IS NOT NULL THEN
+    PERFORM core.queue_identity_days('ticket', v_ids, v_days, 'ticket service-time result ' || lower(TG_OP));
+  END IF;
+  RETURN NULL;
+END $$;
+CREATE TRIGGER ticket_sla_result_rebuild_ins AFTER INSERT ON core.ticket_sla_result
+  REFERENCING NEW TABLE AS new_rows
+  FOR EACH STATEMENT EXECUTE FUNCTION core.queue_ticket_sla_rebuild();
+CREATE TRIGGER ticket_sla_result_rebuild_upd AFTER UPDATE ON core.ticket_sla_result
+  REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
+  FOR EACH STATEMENT EXECUTE FUNCTION core.queue_ticket_sla_rebuild();
+CREATE TRIGGER ticket_sla_result_rebuild_del AFTER DELETE ON core.ticket_sla_result
+  REFERENCING OLD TABLE AS old_rows
+  FOR EACH STATEMENT EXECUTE FUNCTION core.queue_ticket_sla_rebuild();
 CREATE TRIGGER deal_rebuild_upd AFTER UPDATE ON core.deal
   FOR EACH ROW WHEN ((NEW.norm_stage, NEW.source_identity_id, NEW.source_deleted_at, NEW.close_date)
                      IS DISTINCT FROM
@@ -2251,13 +2483,26 @@ CREATE TRIGGER measure_definition_rebuild_upd AFTER UPDATE ON core.measure_defin
                       OLD.valid_to, OLD.is_active))
   EXECUTE FUNCTION core.queue_rebuild();
 
--- Alerts: statement-level triggers with transition tables, so a bulk load queues once. They queue ONE alert_day
--- row from the earliest received UTC day among the rows that rewrite a past day: inserted rows dated before the
--- current UTC day (late or backfilled), or updated rows whose rolled-up columns changed (their old and new day).
+-- Alerts: statement-level triggers with transition tables, so a bulk load queues once per identity. Every insert, delete
+-- and update queues the identities it touches from the earliest received UTC day involved (an update: the old and the
+-- new day, the old and the new identity). Nothing is filtered by date: an insert dated today queues too.
+--
+-- An UPDATE row is skipped only when nothing changed outside this list of housekeeping columns, which feed neither a
+-- key nor a measure of summary.alert_daily (key: source system, identity, offering, severity; measures: received_at,
+-- the disposition, its time and the time to it; summary.alert_step_daily is built from core.alert_step, not from
+-- these columns):
+--   updated_at, source_updated_at   bookkeeping
+--   source_url, source_metrics      links and the source's own measures, verbatim
+--   source_product, alert_type, source_severity
+--                                   verbatim labels: only the normalized severity and the resolved offering key the rollup
+--   source_status, norm_status      an alert's status feeds no rollup column
+-- Everything else, including every column added later, queues: the columns to compare are read from the catalog each
+-- time the trigger fires (core.row_compare_sql), so a column nobody thought of is covered by default.
+--
 -- Two sets of triggers cover the two ways to write. A write through the partitioned parent (core.alert) fires the
 -- parent's statement triggers and only those: the partitions' own statement triggers are not run for rows routed
--- from the parent (verified, for insert and update), so one statement queues once. A write addressed straight to a
--- partition (core.alert_2026) fires that partition's statement triggers, which are the same two triggers:
+-- from the parent (verified, for insert, update and delete), so one statement queues once. A write addressed straight to
+-- a partition (core.alert_2026) fires that partition's statement triggers, which are the same three triggers:
 -- core.ensure_year_partitions attaches them to every alert partition it creates, and the block after the
 -- partitions are created attaches them to the ones that exist. A partition added by hand needs them too. Should both
 -- ever fire in one transaction, the queue's per-transaction check queues a day once.
@@ -2266,28 +2511,37 @@ LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
-  v_day date;
+  v_ignore text[] := ARRAY['updated_at', 'source_updated_at', 'source_url', 'source_metrics', 'source_product',
+                           'alert_type', 'source_severity', 'source_status', 'norm_status'];
+  v_ids bigint[]; v_days date[]; v_changed text;
 BEGIN
   IF TG_OP = 'INSERT' THEN
-    SELECT min((n.received_at AT TIME ZONE 'UTC')::date) INTO v_day
-    FROM new_rows n
-    WHERE (n.received_at AT TIME ZONE 'UTC')::date < core.utc_today();
+    SELECT array_agg(x.i), array_agg(x.d) INTO v_ids, v_days
+    FROM (SELECT n.source_identity_id AS i, min((n.received_at AT TIME ZONE 'UTC')::date) AS d
+          FROM new_rows n GROUP BY n.source_identity_id) x;
+  ELSIF TG_OP = 'DELETE' THEN
+    SELECT array_agg(x.i), array_agg(x.d) INTO v_ids, v_days
+    FROM (SELECT o.source_identity_id AS i, min((o.received_at AT TIME ZONE 'UTC')::date) AS d
+          FROM old_rows o GROUP BY o.source_identity_id) x;
   ELSE
-    SELECT min(LEAST((o.received_at AT TIME ZONE 'UTC')::date, (n.received_at AT TIME ZONE 'UTC')::date)) INTO v_day
-    FROM old_rows o
-    JOIN new_rows n ON n.alert_id = o.alert_id
-    WHERE (n.received_at, n.source_system_id, n.source_identity_id, n.offering_id, n.norm_severity, n.disposition,
-           n.disposition_at, n.ticket_id, n.closed_at)
-          IS DISTINCT FROM
-          (o.received_at, o.source_system_id, o.source_identity_id, o.offering_id, o.norm_severity, o.disposition,
-           o.disposition_at, o.ticket_id, o.closed_at);
+    v_changed := core.row_compare_sql('core.alert'::regclass, v_ignore, false);
+    EXECUTE format($q$
+    SELECT array_agg(x.i), array_agg(x.d)
+    FROM (SELECT c.i, min(c.d) AS d FROM (
+            SELECT n.source_identity_id AS i,
+                   LEAST((o.received_at AT TIME ZONE 'UTC')::date, (n.received_at AT TIME ZONE 'UTC')::date) AS d
+            FROM new_rows n JOIN old_rows o ON o.alert_id = n.alert_id
+            WHERE %1$s
+            UNION ALL
+            SELECT o.source_identity_id,
+                   LEAST((o.received_at AT TIME ZONE 'UTC')::date, (n.received_at AT TIME ZONE 'UTC')::date)
+            FROM new_rows n JOIN old_rows o ON o.alert_id = n.alert_id
+            WHERE o.source_identity_id IS DISTINCT FROM n.source_identity_id AND (%1$s)
+          ) c GROUP BY c.i) x$q$, v_changed)
+    INTO v_ids, v_days;
   END IF;
-  IF v_day IS NOT NULL THEN
-    INSERT INTO summary.rebuild_queue (scope, from_day, reason)
-    SELECT 'alert_day', v_day, 'alert ' || lower(TG_OP)
-    WHERE NOT EXISTS (SELECT 1 FROM summary.rebuild_queue q
-                      WHERE q.scope = 'alert_day' AND q.processed_at IS NULL AND q.queued_xid = pg_current_xact_id()
-                        AND q.from_day <= v_day);
+  IF v_ids IS NOT NULL THEN
+    PERFORM core.queue_identity_days('alert', v_ids, v_days, 'alert ' || lower(TG_OP));
   END IF;
   RETURN NULL;
 END $$;
@@ -2296,6 +2550,9 @@ CREATE TRIGGER alert_rebuild_ins AFTER INSERT ON core.alert
   FOR EACH STATEMENT EXECUTE FUNCTION core.queue_alert_rebuild();
 CREATE TRIGGER alert_rebuild_upd AFTER UPDATE ON core.alert
   REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
+  FOR EACH STATEMENT EXECUTE FUNCTION core.queue_alert_rebuild();
+CREATE TRIGGER alert_rebuild_del AFTER DELETE ON core.alert
+  REFERENCING OLD TABLE AS old_rows
   FOR EACH STATEMENT EXECUTE FUNCTION core.queue_alert_rebuild();
 
 -- Yearly partitions from 2025 (18 months of backfill before go-live) through the current UTC year plus 2.
@@ -2694,7 +2951,7 @@ BEGIN
 
   FOREACH v_e IN ARRAY COALESCE(v_ent, ARRAY[]::text[]) LOOP
     CONTINUE WHEN v_e NOT IN ('ticket', 'alert');
-    v_scope := CASE v_e WHEN 'ticket' THEN 'ticket_day' ELSE 'alert_day' END;
+    v_scope := CASE v_e WHEN 'ticket' THEN 'ticket_all_day' ELSE 'alert_all_day' END;
     v_table := CASE v_e WHEN 'ticket' THEN 'ticket_daily' ELSE 'alert_daily' END;
     SELECT min(ds.day) INTO v_day FROM summary.day_state ds
     WHERE ds.summary_table = v_table AND ds.status = 'complete';
@@ -3647,13 +3904,14 @@ CROSS JOIN LATERAL (SELECT COALESCE(sum(a.share), 0) AS total FROM core.identity
 WHERE 1 - r.total >= 0.00001;
 
 -- Read-only monitor: the work still waiting for the rollup job, one row per scope and target (an identity, a
--- customer, or everything), with the earliest day to rebuild from (NULL when any of the rows asks for the whole
+-- customer, the records that name no identity, or everything), with the earliest day to rebuild from (NULL when any of the rows asks for the whole
 -- history) and how many queue rows it stands for. It does not claim anything: the job calls
 -- summary.claim_rebuild() below, which marks and returns the rows in one statement.
 CREATE VIEW summary.v_rebuild_pending AS
 SELECT x.scope,
        CASE WHEN x.source_identity_id IS NOT NULL THEN 'identity'
-            WHEN x.customer_id IS NOT NULL THEN 'customer' ELSE 'all' END AS target,
+            WHEN x.customer_id IS NOT NULL THEN 'customer'
+            WHEN x.scope IN ('ticket_noid_day', 'alert_noid_day') THEN 'no_identity' ELSE 'all' END AS target,
        x.source_identity_id, x.customer_id,
        CASE WHEN bool_or(x.from_day IS NULL) THEN NULL ELSE min(x.from_day) END AS from_day,
        count(*) AS queued_rows,
@@ -3667,7 +3925,7 @@ GROUP BY x.scope, x.source_identity_id, x.customer_id;
 
 -- The job's claim. ONE statement marks every unprocessed row processed and returns what it marked, coalesced
 -- to one row per scope and target (customer_id is set only for the 'customer' scope; an identity is one target
--- whatever customer its link named) with the earliest from_day (NULL when any row asks for the whole history)
+-- whatever customer its link named, and the ticket_day and alert_day scopes carry the identity to rebuild) with the earliest from_day (NULL when any row asks for the whole history)
 -- and the number of rows behind it. Only rows already committed are seen, so a writer's row that commits later
 -- is claimed by the next call, and a writer never has to look at the queue. The job rebuilds from what this
 -- returns, in the same transaction.
@@ -3932,6 +4190,9 @@ BEGIN
     EXECUTE format('CREATE OR REPLACE TRIGGER alert_rebuild_upd AFTER UPDATE ON %I.%I '
                    'REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows '
                    'FOR EACH STATEMENT EXECUTE FUNCTION core.queue_alert_rebuild()', r.nspname, r.relname);
+    EXECUTE format('CREATE OR REPLACE TRIGGER alert_rebuild_del AFTER DELETE ON %I.%I '
+                   'REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION core.queue_alert_rebuild()',
+                   r.nspname, r.relname);
   END LOOP;
 END $$;
 
