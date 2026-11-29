@@ -223,7 +223,7 @@ BEGIN;
 INSERT INTO core.identity_allocation (source_identity_id, customer_id, share, valid_from, decided_by) VALUES (:s10i, :s10a, 0.5, '2026-01-01', 't');
 SET CONSTRAINTS ALL IMMEDIATE;
 SELECT count(*) = 1 AS ok_two_key_lock_taken_with_the_cem_class
-FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND classid = 1128746289 AND objsubid = 2;
+FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND classid = 1128615217 AND objsubid = 2;
 SELECT count(*) = 0 AS ok_no_single_key_advisory_lock
 FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND objsubid = 1;
 ROLLBACK;
@@ -236,7 +236,7 @@ SELECT count(*) AS held FROM dblink('s1', format('SELECT pg_advisory_xact_lock(%
 SELECT pg_temp.err(format($q$INSERT INTO core.identity_allocation (source_identity_id, customer_id, share, valid_from, decided_by) VALUES (%s, %s, 0.5, '2026-01-01', 't'); SET CONSTRAINTS ALL IMMEDIATE$q$, :s10i, :s10a)) = 'none' AS ok_old_single_key_lock_does_not_stall_the_check;
 SELECT dblink_exec('s1', 'COMMIT');
 SELECT dblink_exec('s1', 'BEGIN');
-SELECT count(*) AS held FROM dblink('s1', format('SELECT pg_advisory_xact_lock(1128746289, hashint8(%s::bigint))', :s10i)) AS t(x text) \gset
+SELECT count(*) AS held FROM dblink('s1', format('SELECT pg_advisory_xact_lock(1128615217, hashint8(%s::bigint))', :s10i)) AS t(x text) \gset
 SELECT clock_timestamp() AS t0 \gset
 SELECT pg_temp.err(format($q$INSERT INTO core.identity_allocation (source_identity_id, customer_id, share, valid_from, decided_by) VALUES (%s, %s, 0.5, '2026-01-01', 't'); SET CONSTRAINTS ALL IMMEDIATE$q$, :s10i, :s10a)) AS s10_err \gset
 SELECT (clock_timestamp() - :'t0'::timestamptz) AS s10_waited \gset
