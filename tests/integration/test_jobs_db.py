@@ -322,6 +322,34 @@ async def test_expired_lease_is_requeued_and_its_batch_closed(
     assert finished is not None
 
 
+async def test_reclaim_can_leave_one_owners_expired_leases_alone(
+    engine: AsyncEngine, quiet_queue: None
+) -> None:
+    """W1: a bundle's refill reclaims with ``exclude_owner`` = its own slot: that slot's lapsed
+    job (still running in its process) stays 'running' with no attempt counted, while another
+    owner's lapsed job is reclaimed as usual; a plain reclaim (the slot's next claim) takes both."""
+    own_feed = await register_feed(engine)
+    other_feed = await register_feed(engine)
+    own = (await _enqueue(engine, own_feed, max_attempts=3)).job_id
+    other = (await _enqueue(engine, other_feed, max_attempts=3)).job_id
+    await _claim(engine, "w:0", limit=1, lease_s=-60)  # takes one of the two (expired lease)
+    await _claim(engine, "w:1", limit=1, lease_s=-60)
+    owners = {j: (await _row(engine, j))["lease_owner"] for j in (own, other)}
+    mine = next(j for j, o in owners.items() if o == "w:0")
+    theirs = next(j for j, o in owners.items() if o == "w:1")
+
+    async with transaction(engine, "w") as conn:
+        assert await JobStore(conn).reclaim_expired(exclude_owner="w:0") == [theirs]
+    kept = await _row(engine, mine)
+    assert (kept["status"], kept["lease_owner"], kept["attempts"]) == ("running", "w:0", 0)
+    taken = await _row(engine, theirs)
+    assert (taken["status"], taken["attempts"]) == ("queued", 1)
+
+    async with transaction(engine, "w") as conn:
+        assert await JobStore(conn).reclaim_expired() == [mine]  # no exclusion: both owners
+    assert (await _row(engine, mine))["status"] == "queued"
+
+
 async def test_expired_lease_with_attempts_exhausted_fails_the_job(
     engine: AsyncEngine, quiet_queue: None
 ) -> None:

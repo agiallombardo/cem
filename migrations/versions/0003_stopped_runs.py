@@ -58,10 +58,16 @@ def upgrade() -> None:
     with raw.cursor() as cur:  # type: ignore[union-attr]
         cur.execute(SQL_FILE.read_text(encoding="utf-8"))
     with op.get_context().autocommit_block():
-        if op.get_bind().execute(sa.text(_INVALID_INDEX_SQL)).first() is not None:
-            op.execute(f"DROP INDEX CONCURRENTLY IF EXISTS landing.{_INDEX_NAME}")
-        op.execute(_INDEX_SQL)
-        op.execute(_VALIDATE_SQL)
+        # Session-level (this autocommit connection): bound every lock wait of the steps below, and
+        # put it back afterwards whatever happens.
+        op.execute("SET lock_timeout = '5s'")
+        try:
+            if op.get_bind().execute(sa.text(_INVALID_INDEX_SQL)).first() is not None:
+                op.execute(f"DROP INDEX CONCURRENTLY IF EXISTS landing.{_INDEX_NAME}")
+            op.execute(_INDEX_SQL)
+            op.execute(_VALIDATE_SQL)
+        finally:
+            op.execute("RESET lock_timeout")
 
 
 def downgrade() -> None:

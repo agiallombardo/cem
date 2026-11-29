@@ -126,7 +126,9 @@ class Settings(BaseSettings):
     ingest_heartbeat_s: float = Field(30.0, gt=0)
     ingest_poll_s: float = Field(5.0, gt=0)  # idle worker sleep
     ingest_scheduler_tick_s: float = Field(30.0, gt=0)
-    ingest_bundle_max: int = Field(5, ge=1)  # jobs of one source system a worker claims together
+    ingest_bundle_max: int = Field(
+        5, ge=1
+    )  # places of a worker slot: jobs it runs at once (a new bundle is one source system's)
     ingest_max_attempts: int = Field(5, ge=1)
     # Caps on what a caller (API or CLI) may ask for when starting a job.
     ingest_backfill_max_days: int = Field(

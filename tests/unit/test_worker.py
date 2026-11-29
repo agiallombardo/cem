@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -189,14 +190,43 @@ async def test_a_deferred_run_is_requeued_with_a_delay_and_costs_no_attempt(
 
     stub_execute(monkeypatch, fn)
     w = make_worker(db)
-    for _ in range(4):
+    for n in range(5):
         db.jobs[1].not_before = None
         t0 = datetime.now(UTC)
         await w.run_bundle("w:0", await w.claim_bundle("w:0"))
         r = db.jobs[1]
         assert (r.status, r.attempts, r.last_error, r.lease_owner) == ("queued", 0, "busy", None)
-        assert r.not_before is not None and 5 <= (r.not_before - t0).total_seconds() <= 10.5
+        ceiling = min(100, 10 * 2**n)  # base 10s doubling per consecutive deferral, capped at 100s
+        assert r.not_before is not None
+        assert ceiling / 2 <= (r.not_before - t0).total_seconds() <= ceiling + 0.5
     assert db.refused == []
+
+
+async def test_a_job_deferred_for_over_an_hour_is_logged_at_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The deferral count lives in the worker; a job deferred for more than an hour in total logs
+    ``job_deferred`` at ERROR, shorter ones at WARNING; any other outcome resets the count."""
+    db = FakeJobDB()
+    db.add(1)
+    results = [ok("failed", error="busy", deferred=True)] * 3 + [ok()]
+    now = [0.0]
+
+    async def fn(job: JobRow) -> RunResult:
+        return results.pop(0)
+
+    stub_execute(monkeypatch, fn)
+    w = make_worker(db, clock=lambda: now[0])
+    with captured() as events:
+        for t in (0.0, 1800.0, 3601.0):
+            now[0], db.jobs[1].not_before = t, None
+            await w.run_bundle("w:0", await w.claim_bundle("w:0"))
+        now[0], db.jobs[1].not_before = 3700.0, None
+        await w.run_bundle("w:0", await w.claim_bundle("w:0"))  # succeeds: the count is dropped
+    levels = [e["log_level"] for e in named(events, "job_deferred")]
+    assert levels == ["warning", "warning", "error"]
+    assert [e["deferrals"] for e in named(events, "job_deferred")] == [1, 2, 3]
+    assert w._deferrals == {}
 
 
 async def test_max_attempts_counts_failed_attempts_not_claims(
@@ -603,11 +633,12 @@ async def test_a_bundle_is_one_source_system_up_to_bundle_max(
     assert [n for _, n in db.claims if n] == [2, 1, 1]
 
 
-async def test_a_finished_job_is_replaced_by_more_due_jobs_of_the_same_system(
+async def test_a_finished_job_is_replaced_by_more_due_jobs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """One long job must not leave the bundle's other places idle: as the short ones end, more due
-    jobs of the same source system are claimed into their places, never above bundle_max."""
+    jobs (the same system's first, then the lowest-priority other system's, through the global
+    claim) are claimed into their places, never above bundle_max."""
     db = FakeJobDB()
     db.add(1, source_system="salesforce", priority=300)  # the long one
     for i in (2, 3, 4, 5):
@@ -774,6 +805,195 @@ async def test_a_refill_claims_any_source_system_and_reclaims_while_a_long_job_r
     assert ran_while_long == [2, 3]  # job 3 ran while job 1 was still running
     assert ran[:3] == [1, 2, 3]
     assert db.reclaims >= 3  # the initial claim and each refill reclaim first
+
+
+async def test_a_refill_does_not_reclaim_its_own_slots_lapsed_job_and_run_it_twice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """W1: job 1's DB lease lapsed mid-fetch (its heartbeat has not come round). When sibling job 2
+    ends, the refill's reclaim must not take job 1 back and the claim must not hand it to the same
+    slot as a second concurrent run."""
+    db = FakeJobDB()
+    db.add(1, priority=300)
+    db.add(2)
+    release = asyncio.Event()
+    running: dict[int, int] = {}
+    peak: dict[int, int] = {}
+    started: list[int] = []
+
+    async def fn(job: JobRow) -> RunResult:
+        started.append(job.job_id)
+        running[job.job_id] = running.get(job.job_id, 0) + 1
+        peak[job.job_id] = max(peak.get(job.job_id, 0), running[job.job_id])
+        try:
+            if job.job_id == 1:
+                db.jobs[1].lease_until = datetime.now(UTC) - timedelta(seconds=5)  # lapsed
+                await release.wait()
+                db.jobs[1].status = "succeeded"
+            else:
+                await asyncio.sleep(0.05)
+                db.jobs[job.job_id].status = "succeeded"
+            return ok()
+        finally:
+            running[job.job_id] -= 1
+
+    stub_execute(monkeypatch, fn)
+    w = make_worker(db, settings=settings(ingest_bundle_max=2, ingest_heartbeat_s=15))
+    run = asyncio.create_task(w.run(once=True))
+    await asyncio.sleep(0.3)  # job 2 ended, the refill ran (a poll tick or two)
+    release.set()
+    await asyncio.wait_for(run, 3)
+    assert started.count(1) == 1 and peak[1] == 1  # one run of job 1, never two at once
+    assert db.reclaimed == [] and db.jobs[1].attempts == 0
+
+
+async def test_a_job_id_that_is_still_running_is_never_spawned_twice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """W1(b): a claim that returns a job id with a live task is released (owner-fenced, no
+    attempt) and logged, not run alongside the first run."""
+    from tests.unit.fakes_orchestration import FakeJobStore
+
+    db = FakeJobDB()
+    db.add(1, priority=300)
+    db.add(2)
+    release = asyncio.Event()
+    running = peak = 0
+
+    async def fn(job: JobRow) -> RunResult:
+        nonlocal running, peak
+        if job.job_id == 1:
+            running += 1
+            peak = max(peak, running)
+            try:
+                await release.wait()
+            finally:
+                running -= 1
+        else:
+            db.jobs[2].status = "succeeded"
+        return ok()
+
+    stub_execute(monkeypatch, fn)
+    real_claim = FakeJobStore.claim
+    calls = [0]
+
+    async def claim(self: FakeJobStore, owner: str, lease_s: float, limit: int) -> list[JobRow]:
+        calls[0] += 1
+        if calls[0] == 2:  # the refill after job 2: wrongly returns the running job 1 again
+            return [db.jobs[1].row]
+        return await real_claim(self, owner, lease_s, limit)
+
+    monkeypatch.setattr(FakeJobStore, "claim", claim)
+    w = make_worker(db, settings=settings(ingest_bundle_max=2))
+    with captured() as events:
+        run = asyncio.create_task(w.run(once=True))
+        await asyncio.sleep(0.2)
+        release.set()
+        await asyncio.wait_for(run, 3)
+    assert peak == 1  # never two runs of job 1 at once
+    assert named(events, "job_claimed_twice")[0]["job_id"] == 1
+    assert ("release", 1) not in db.refused  # the release was ours to make
+
+
+async def test_a_later_due_job_of_another_system_is_claimed_within_a_poll_while_a_long_job_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P4: free places refill on the poll tick, not only when a job ends: one long job in the
+    bundle must not keep a later-due job (another system) waiting until it ends."""
+    db = FakeJobDB()
+    db.add(1, source_system="salesforce", priority=300)  # the long one
+    due_at = datetime.now(UTC) + timedelta(seconds=0.15)
+    db.add(2, source_system="servicenow", source_system_id=20, priority=50).not_before = due_at
+    release = asyncio.Event()
+    lag: list[float] = []
+
+    async def fn(job: JobRow) -> RunResult:
+        if job.job_id == 1:
+            await release.wait()
+        else:
+            lag.append((datetime.now(UTC) - due_at).total_seconds())
+            db.jobs[2].status = "succeeded"
+            release.set()
+        return ok()
+
+    stub_execute(monkeypatch, fn)
+    w = make_worker(db, settings=settings(ingest_bundle_max=2, ingest_poll_s=0.05))
+    await asyncio.wait_for(w.run(once=True), 3)  # never ends if the refill waits for job 1
+    assert 0 <= lag[0] < 0.5  # about one poll interval after it became due
+
+
+async def test_a_refill_does_not_hide_failing_sibling_heartbeats(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """W1(c): a refill claim proves the database reachable, not that the heartbeats work: it must
+    not reset ``last_ok``, so a whole lease without a successful renewal still fences the bundle."""
+    db = FakeJobDB()
+    for i in (1, 2, 3):
+        db.add(i, priority=400 - i)
+    db.always_fail_ops["heartbeat"] = ConnectionError("db down")
+    now = [0.0]
+
+    async def fn(job: JobRow) -> RunResult:
+        if job.job_id == 2:
+            now[0] = 100.0  # more than a lease (60s) passes, then the place is refilled
+            db.jobs[2].status = "succeeded"
+            return ok()
+        await asyncio.sleep(30)  # jobs 1 and 3 run until fenced
+        return ok()
+
+    stub_execute(monkeypatch, fn)
+    w = make_worker(
+        db, clock=lambda: now[0], settings=settings(ingest_bundle_max=2, ingest_heartbeat_s=0.2)
+    )
+    with captured() as events:
+        await asyncio.wait_for(w.run(once=True), 3)
+    assert named(events, "lease_expired_unrenewed")
+    assert {completed(events, i)["result"] for i in (1, 3)} == {"lost"}
+
+
+async def test_a_run_unwinding_as_lost_does_not_taint_the_next_claim_of_the_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """W1(d): generation 1 was cancelled as lost but is still unwinding when generation 2 of the
+    same id runs; a later shutdown cancel of generation 2 is a plain cancel, not a lost lease."""
+    db = FakeJobDB()
+    db.add(1)
+    unwind = asyncio.Event()
+    gen2_started = asyncio.Event()
+    calls = [0]
+
+    async def fn(job: JobRow) -> RunResult:
+        calls[0] += 1
+        if calls[0] == 1:
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                await unwind.wait()  # slow to unwind
+                raise
+        gen2_started.set()
+        await asyncio.sleep(30)
+        return ok()
+
+    stub_execute(monkeypatch, fn)
+    w = make_worker(db)
+    job = replace(db.jobs[1].row, lease_owner="w:0")
+    active = {1: 1}
+    tasks: dict[int, asyncio.Task[None]] = {}
+    with captured() as events:
+        t1 = asyncio.create_task(w._run_one("w:0", job, active, None, 1))
+        tasks[1] = t1
+        await asyncio.sleep(0.01)
+        w._cancel_lost(tasks, 1, 1)  # type: ignore[call-arg]
+        await asyncio.sleep(0.01)  # t1 is unwinding, not yet done
+        active[1] = 2  # the id is claimed again
+        t2 = asyncio.create_task(w._run_one("w:0", job, active, None, 2))
+        await gen2_started.wait()
+        t2.cancel()  # a shutdown cancel of generation 2
+        unwind.set()
+        await asyncio.gather(t1, t2, return_exceptions=True)
+    results = [e["result"] for e in named(events, "job_completed")]
+    assert sorted(results) == ["cancelled", "lost"]
+    assert w._lost == set()
 
 
 async def test_a_claim_error_does_not_kill_the_slot(monkeypatch: pytest.MonkeyPatch) -> None:

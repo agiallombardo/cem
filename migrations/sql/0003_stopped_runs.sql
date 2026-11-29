@@ -28,7 +28,7 @@
 -- CONCURRENTLY IF NOT EXISTS, and VALIDATEs the CHECK, AFTER this transaction committed, in its
 -- own (autocommit) step, under SHARE UPDATE EXCLUSIVE only, which does not block loaders (the
 -- view works without the index; it only makes the last-success lookup an index probe). lock_timeout
--- bounds the waits. Widening the allowed set cannot fail validation. CREATE OR REPLACE VIEW keeps
+-- (SET LOCAL '5s' here; SET '5s' ... RESET in that autocommit step, in a finally) bounds the waits. Widening the allowed set cannot fail validation. CREATE OR REPLACE VIEW keeps
 -- the column list, so dependent views and grants are untouched.
 -- No BEGIN/COMMIT: migrations/versions/0003_stopped_runs.py runs this inside Alembic's transaction.
 --

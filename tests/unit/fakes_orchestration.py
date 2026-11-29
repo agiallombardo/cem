@@ -35,6 +35,7 @@ class FakeJobDB:
     jobs: dict[int, Rec] = field(default_factory=dict)
     claims: list[tuple[str, int]] = field(default_factory=list)  # (owner, n jobs claimed)
     reclaims: int = 0  # calls of reclaim_expired
+    reclaimed: list[int] = field(default_factory=list)  # job ids reclaimed for an expired lease
     heartbeats: list[tuple[str, list[int], datetime]] = field(default_factory=list)
     refused: list[tuple[str, int]] = field(default_factory=list)  # writes the owner guard blocked
     fail_ops: dict[str, Exception] = field(default_factory=dict)  # op name -> raise once
@@ -81,10 +82,25 @@ class FakeJobStore:
 
     # ---- worker -------------------------------------------------------------------------------
 
-    async def reclaim_expired(self) -> list[int]:
-        self.db._maybe_raise("reclaim")
-        self.db.reclaims += 1
-        return []
+    async def reclaim_expired(self, exclude_owner: str | None = None) -> list[int]:
+        """Models ``_RECLAIM``: a running job whose lease lapsed (database clock) goes back to
+        'queued' at once, costing an attempt; ``exclude_owner``'s rows are left alone."""
+        db = self.db
+        db._maybe_raise("reclaim")
+        db.reclaims += 1
+        now = db.now()
+        out: list[int] = []
+        for r in db.jobs.values():
+            if r.status != "running" or r.lease_until is None or r.lease_until >= now:
+                continue
+            if exclude_owner is not None and r.lease_owner == exclude_owner:
+                continue
+            r.status, r.lease_owner, r.lease_until = "queued", None, None
+            r.attempts += 1
+            r.not_before, r.last_error = now, "worker lease expired"
+            out.append(r.row.job_id)
+        db.reclaimed.extend(out)
+        return out
 
     async def claim(self, owner: str, lease_s: float, limit: int) -> list[JobRow]:
         db = self.db

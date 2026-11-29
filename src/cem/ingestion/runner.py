@@ -1053,11 +1053,20 @@ async def run_job(
         error = describe_error(exc)
         retryable = bool(getattr(exc, "retryable", True))
         deferred = isinstance(exc, RunDeferredError)
-        blog.error(
-            "load_failed", outcome="failure", retryable=retryable, rows_received=counts.received,
-            duration_ms=took(), attempt=attempt, **error_fields(exc, error_code=_error_code(exc)),
-            exc_info=exc,
-        )  # fmt: skip
+        if deferred:
+            # Not a failure: the shadow partition's lock timed out behind a purge; the worker
+            # requeues the job with a delay and no attempt.
+            blog.warning(
+                "load_deferred", outcome="cancelled", retryable=retryable,
+                rows_received=counts.received, duration_ms=took(), attempt=attempt,
+                **error_fields(exc, error_code=_error_code(exc)),
+            )  # fmt: skip
+        else:
+            blog.error(
+                "load_failed", outcome="failure", retryable=retryable,
+                rows_received=counts.received, duration_ms=took(), attempt=attempt,
+                **error_fields(exc, error_code=_error_code(exc)), exc_info=exc,
+            )  # fmt: skip
         # Own transaction: the data transaction above is already rolled back.
         await _close_failed(uow, actor, batch_id, counts, error)
         if not retryable and job is not None and owner:

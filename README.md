@@ -164,7 +164,7 @@ different request (another backfill window, other parity sides or mode, another 
 refused with 409 `conflicting_active_job`, naming the `active_job_id`.
 
 **Bundling and per-source limits.** A worker claims up to `CEM_INGEST_BUNDLE_MAX` due jobs of one source
-system together and runs them concurrently under one shared gate: at most
+system (the highest-priority due job's) together and runs them concurrently under one shared gate: at most
 `CEM_INGEST_SOURCE_MAX_CONCURRENCY` in-flight requests and a token bucket of
 `CEM_INGEST_SOURCE_RATE_PER_S` requests per second (0 = unlimited). `CEM_INGEST_SOURCE_LIMITS` (JSON keyed by
 source system code, `max_concurrency` and `rate_per_s`) overrides them per source system. **These limits are per process.**
@@ -173,13 +173,16 @@ On SIGTERM a worker lets running jobs finish their current page for `CEM_INGEST_
 the open page rolls back, the batch is closed and the job is released at once (back to `queued`, no attempt
 counted) to resume from its checkpoint. If the release itself fails, the lease expires and the job is reclaimed. `CEM_INGEST_HEARTBEAT_S` must be at most `CEM_INGEST_LEASE_S / 3`. Loaders that declare the same `bundle_key` share one
 HTTP client (auth, connection pool); a loader without one gets its own. `cem ingest worker --concurrency N` runs N bundles at once.
-When a job of a bundle ends, its place is refilled at once through the same global, priority-ordered claim a new
-bundle uses (any source system, after reclaiming expired leases; never more than `CEM_INGEST_BUNDLE_MAX` running at a
-time, so the connection sizing below still holds): one long job (a multi-day backfill, a full_compare sweep) neither
-leaves the other places idle nor keeps more urgent jobs of other systems waiting, and a crashed worker's jobs are
-reclaimed even while every slot is in a long bundle. A shadow run whose partition lock times out behind a running
+Free places of a bundle are refilled when a job ends and every `CEM_INGEST_POLL_S` while places are free, through
+the same global, priority-ordered claim a new bundle uses (any source system, after reclaiming expired leases; never
+more than `CEM_INGEST_BUNDLE_MAX` running at a time, so the connection sizing below still holds): one long job (a
+multi-day backfill, a full_compare sweep) neither leaves the other places idle nor keeps more urgent or later-due
+jobs of other systems waiting, and a crashed worker's jobs are reclaimed even while every slot is in a long bundle.
+That reclaim skips the slot's own lapsed leases (a job still running here is left to the heartbeat, never claimed a
+second time), and a bundle never runs one job twice. A shadow run whose partition lock times out behind a running
 purge (`DETACH ... CONCURRENTLY` waits for old snapshots, without a time limit) is deferred: requeued with a
-backoff delay and **no attempt counted**, so a long purge only delays shadow jobs. A
+backoff delay that grows with the job's consecutive deferrals (capped at `CEM_INGEST_RETRY_MAX_S`; logged at ERROR
+after an hour in total) and **no attempt counted**, so a long purge only delays shadow jobs. A
 shutdown or cancel closes a load batch `stopped`, not `failed`, so it does not count as a failed run; a run
 that fails and is requeued (or ends failed) also closes any batch of the job still `running`.
 

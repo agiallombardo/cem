@@ -499,8 +499,14 @@ async def test_a_lock_timeout_ensuring_the_partition_is_a_deferral_not_an_escape
     world = World()
     world.ensure_error = OperationalError("SELECT", {}, FakePgError("lock timeout", "55P03"))
     loader = PagedLoader([[rec("a")]])
-    result = await run(world, loader, make_job("shadow", job_id=43))
+    from structlog.testing import capture_logs
+
+    with capture_logs() as events:
+        result = await run(world, loader, make_job("shadow", job_id=43))
     assert result.status == "failed" and result.retryable and result.deferred
+    (deferred_ev,) = [e for e in events if e["event"] in ("load_deferred", "load_failed")]
+    assert deferred_ev["event"] == "load_deferred" and deferred_ev["log_level"] == "warning"
+    assert deferred_ev["outcome"] == "cancelled" and "exc_info" not in deferred_ev
     assert result.error is not None and "busy" in result.error
     assert world.failed_jobs == [] and world.ended == [] and world.shadow == []
 

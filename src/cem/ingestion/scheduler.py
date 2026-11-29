@@ -104,7 +104,12 @@ async def purge_shadow(engine: AsyncEngine, days: int, actor: str = "scheduler")
                     raise exc from None  # cannot tell: report the detach's own error
                 if again is not None and _detach_sql(job_id, str(again[1])) is not None:
                     raise
-                log.info("shadow_detach_handled_elsewhere", job_id=job_id, partition_state=state)
+                log.info(
+                    "shadow_detach_handled_elsewhere",
+                    job_id=job_id,
+                    partition_state=str(again[1]) if again is not None else "none",
+                    previous_state=state,
+                )
                 if again is None:
                     continue  # nothing left of this job for us (stamped by the other purger)
         async with transaction(engine, actor) as conn:

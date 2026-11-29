@@ -385,7 +385,15 @@ async def test_a_detach_that_lost_a_race_with_another_purger_is_not_a_failure(
     db = _ShadowDb(monkeypatch, [(7, "attached"), (9, "attached"), (11, "attached")])
     db.detach_errors = [RuntimeError("is not a partition"), RuntimeError("no such partition")]
     db.reread = [(7, "detached"), None]
-    total = await scheduler.purge_shadow(db.engine, 30)  # type: ignore[arg-type]
+    from structlog.testing import capture_logs
+
+    with capture_logs() as events:
+        total = await scheduler.purge_shadow(db.engine, 30)  # type: ignore[arg-type]
+    handled = [e for e in events if e["event"] == "shadow_detach_handled_elsewhere"]
+    assert [(e["partition_state"], e["previous_state"]) for e in handled] == [
+        ("detached", "attached"),  # the re-read state, then the state before the detach
+        ("none", "attached"),  # no row any more
+    ]
     assert db.steps() == [
         "begin", "autocommit", "reread", "finish",  # detached meanwhile: finish it
         "begin", "autocommit", "reread",  # stamped by the other purger: nothing left, no finish

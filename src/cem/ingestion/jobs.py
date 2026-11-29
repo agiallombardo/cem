@@ -136,6 +136,10 @@ _DROPPED = (
 _RECLAIM = text(
     "WITH old AS (SELECT job_id, control_request, control_requested_by, attempts, max_attempts "
     "FROM landing.ingest_job WHERE status = 'running' AND lease_until < now() "
+    # A refill passes its own slot's owner: that slot's lapsed rows belong to jobs its own tasks may
+    # still be running (fenced by the heartbeat / gate), never re-claimed straight back as a second run.
+    "AND (CAST(:exclude_owner AS text) IS NULL OR lease_owner IS DISTINCT FROM "
+    "CAST(:exclude_owner AS text)) "
     "FOR UPDATE SKIP LOCKED), "
     # A pause is dropped, not honoured, when the attempts ran out (the job fails instead).
     + _HONOURED.format(when=" AND (control_request = 'cancel' OR attempts + 1 < max_attempts)")
@@ -455,11 +459,15 @@ class JobStore:
 
     # ---- worker ------------------------------------------------------------------------------
 
-    async def reclaim_expired(self) -> list[int]:
+    async def reclaim_expired(self, exclude_owner: str | None = None) -> list[int]:
         """Crash recovery: expired leases (database clock) go back to 'queued' (or 'failed' when
         attempts ran out; a pending pause/cancel is applied) and each costs an attempt. Only then
-        are the dead runs' still-'running' load batches closed, for exactly the reclaimed jobs."""
-        ids = [int(r[0]) for r in await self.conn.execute(_RECLAIM)]
+        are the dead runs' still-'running' load batches closed, for exactly the reclaimed jobs.
+        ``exclude_owner`` leaves that lease owner's rows alone (a bundle's refill: its own lapsed
+        jobs may still be running in this process and are left to the heartbeat fence)."""
+        ids = [
+            int(r[0]) for r in await self.conn.execute(_RECLAIM, {"exclude_owner": exclude_owner})
+        ]
         if ids:
             await self.conn.execute(_CLOSE_DEAD_BATCHES, {"ids": ids})
         return ids
