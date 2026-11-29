@@ -1,6 +1,6 @@
 # CEM hub schema — design
 
-Date: 2026-11-27 · Status: draft for approval, revision 9 ·
+Date: 2026-11-27 · Status: draft for approval, revision 10 ·
 Schema file: [2026-11-27-cem-schema-draft.sql](2026-11-27-cem-schema-draft.sql)
 
 Revision 3 followed two rounds of cold adversarial review and the owner's answers to the calls and open
@@ -13,6 +13,7 @@ Revision 6 applies the third review's data-model findings.
 Revision 7 adds the third review's scale fixes (yearly partitions, a stored ticket chain, discovery that skips hubs) and the owner's answers to the open questions (phased cut-over, splits of shared identities, add-ons and renewals as contracts).
 Revision 8 applies the findings of the pre-push review of revision 7 (section 13.1).
 Revision 9 applies the findings of the second pre-push review, which reviewed revision 8 (section 13.1): the rebuild queue now names the identity it rebuilds, the cut-over dates refresh once at commit, and migration 0003 and two more audited tables are folded in.
+Revision 10 applies the findings of the third pre-push review, which reviewed revision 9 (section 13.1): the cut-over dates refresh only for the account families a transaction touched, a customer lock replaces the share lock on the customer row, the rebuild queue and the refresh requests cannot be edited, and the queue now sees every change that moves a ticket, an alert or a service-target result.
 
 ## 1. Intent
 
@@ -77,9 +78,14 @@ rules in sections 5 and 11. Everything in the non-goals list is a later plan of 
 - **Azure Database for PostgreSQL flexible server, version 17 or later**, reached through a web app.
   - There is no superuser. Extensions must be allow-listed in the server's `azure.extensions` parameter.
   - The scheduler extension (`pg_cron`) needs `shared_preload_libraries`, which means a restart.
-  - The built-in connection pooler pools per transaction, so the app must set the audit actor per
+  - The built-in connection pooler (PgBouncer) pools per transaction, so the app must set the audit actor per
     transaction, not per session.
-- Three migrations are in flight for the next year; legacy and new systems must coexist in every table.
+  - Every advisory lock in the schema is transaction-scoped (`pg_advisory_xact_lock` and
+    `pg_advisory_xact_lock_shared`) and is released at commit or rollback, so all of them are safe behind PgBouncer
+    in transaction mode. The schema takes no session-level advisory lock.
+- Three source-system migrations (ticketing and alerting platforms moving to new ones) are in flight for the next
+  year; legacy and new systems must coexist in every table. (These are not database migrations: those are in
+  section 12.)
 - Eight years of inconsistent SKU history; the same bundle is sold with quantity in different places.
 - Costs are entered by hand through a form for now.
 - The unit of sale and measurement is the endpoint (workstations and servers). It may move to identities,
@@ -187,7 +193,7 @@ Three were considered.
 **Feeds**
 
 - CEM tracks every feed's expected cadence, last success and health, and lists late feeds.
-- A load run has the status `stopped` when a pause or cancel ended it before the end of its data. It is neither a success nor a failure, and it needs a finish time. A backfill run never counts as a feed's last success. The owner approved both rules on 2026-11-28.
+- A load run has the status `stopped` when a pause or cancel ended it before the end of its data. It is neither a success nor a failure, and it needs a finish time. A backfill run never counts as a feed's last success, and never counts as a failure in a row: `consecutive_failures` counts only the failed runs that are not backfills after the last run that is not a backfill and succeeded (`last_failure_at` and `last_error` still show a failed backfill). The owner approved the first two rules on 2026-11-28; the last is a call of revision 10 (5.2, item 52).
 
 **Money and scope**
 
@@ -198,7 +204,7 @@ Three were considered.
 
 **Migrations**
 
-- The migrations in `migrations/` are owned by the API project. Migration 0001 is the reviewed baseline, which is revision 7 of this schema. Each later revision ships as a new migration, numbered 0007 and up. The schema file is the target state those migrations converge to.
+- The database migrations in `migrations/` live in the API project, not in this repository, and are owned by it. Migration 0001 is the reviewed baseline, which is revision 7 of this schema. Each later revision of the schema ships as a new migration numbered 0007 or higher, in the order the API project assigns; the numbers 0002 to 0006 are the API project's own and are not revisions of this schema (migration 0003, approved by the owner on 2026-11-28, was folded into the file at revision 9). Revision numbers and migration numbers are two separate sequences: revision 10 is not migration 0010. The schema file is the target state those migrations converge to.
 
 ### 5.2 Calls made on your behalf — check these
 
@@ -259,9 +265,15 @@ Three were considered.
    as a merge override and gives way the next time Salesforce changes the parent; a steward's own override
    stays until a steward removes it. It marks the duplicate merged last. The database accepts that mark only
    when no open link and no child customer still points at the duplicate, and no session setting can switch
-   the check off. A link inserted at the same moment waits for the mark, because the link guard reads the customer
-   with a share lock, so a merged customer cannot gain a current link. If the survivor already holds an open
-   proposal for an identity that the duplicate also had, the duplicate's proposal is ended and not repeated. A
+   the check off. The mark takes an advisory customer lock (class `CEM3`, keyed on the customer) exclusively before it
+   looks, and every insert or update of a current link, and every child that names the customer as its parent, takes it
+   shared, so a link or a re-parent that is pending when the mark runs makes the mark wait for it, and one that arrives
+   after waits for the mark. A merged customer therefore cannot gain a current link or a child. The customer row is
+   not locked, so an ordinary update of the customer (a Salesforce rename) never waits for a link. The mark is
+   refused outside READ COMMITTED, because under a stronger level its checks could run on a stale snapshot. If the survivor
+   already holds an open proposal for an identity that the duplicate also had, the duplicate's proposal is ended and
+   not repeated; if it holds a confirmed open link for that identity, the duplicate's proposal is ended and no proposal
+   is moved, because one could never be confirmed. A
    link that has not started yet is ended one microsecond after its start. Everything else that still names the
    duplicate (ended links, costs, service targets, past summaries) resolves to the survivor when read.
 10. **Salesforce IDs are stored in 18-character form.** A 15-character ID typed into a lookup is converted.
@@ -335,14 +347,23 @@ Three were considered.
     list changed (see 42). A ticket or alert rebuild names the source identity whose daily rows the job deletes and
     rebuilds from a start day; a record that names no identity has its own scope. A ticket's start day is the
     earliest of its opened, resolved and closed days and, for a migrated ticket, the start of its chain, and the
-    identity of every hop of the chain is queued, because the counted row can move from one identity to another. An
-    update that changes only status, resolved time or closed time starts from the earliest of today and the old and
-    new resolved and closed days. A change to which records a cut-over covers (a cut-over row for everyone, a
-    confirmed link, the hierarchy or a merge, when it alters coverage) queues a ticket or alert rebuild from the
-    earliest complete day: every identity for a row for everyone, and each identity whose window changed for the
-    rest (see 37). One transaction queues the same identity or scope once for the same or a later start day. The
-    job claims the queue with `summary.claim_rebuild()` (see 36). `summary.v_rebuild_pending` is a read-only
-    monitor with one row per scope and target.
+    identity of every hop of the chain is queued, because the counted row can move from one identity to another.
+    Deleting a whole chain in one statement does the same: the chain start is worked out from the deleted rows and
+    the rows that remain. An update that changes only status, resolved time or closed time starts from the earliest of
+    today and the old and new resolved and closed days. A service-target result that is updated queues every
+    ticket named by a row that has no identical counterpart on the other side (the whole row but `evaluated_at`),
+    so moving a result to another ticket or another policy queues both tickets. The key of a ticket and of an alert
+    can never change (an update of `ticket_id` or `alert_id` is refused), because a changed key would look like two
+    rows to these triggers. A change to which records a cut-over covers queues a ticket or alert rebuild from the
+    earliest complete day. A cut-over row for everyone queues every identity (`ticket_all_day`, `alert_all_day`). A
+    per-customer row that adds a system pair, removes the last row of a pair or moves a row to another pair or entity
+    does too, because it changes what every uncovered identity and every record with no identity is measured
+    against (see 34). Every other change (a confirmed link, the hierarchy or a merge, a per-customer row that only
+    moves a date) queues each identity whose window changed, and every identity of any migration chain that has a ticket
+    on such an identity (see 37). One transaction queues the same identity or scope once for the same or a later
+    start day. The job claims the queue with `summary.claim_rebuild()` (see 36), and a row for every identity
+    supersedes the single-identity rows of the same entity from the same day on (see 49). `summary.v_rebuild_pending`
+    is a read-only monitor with one row per scope and target.
 29. **High-volume streams (alerts, steps, journey events, measures) skip the landing layer.** Landing keeps
     the change history of record-type entities.
 
@@ -359,8 +380,9 @@ Three were considered.
 32. **Allocation shares may add up to less than 1.** The database refuses a total above 1 (checked at commit,
     on every day a share starts). A total below 1 is allowed: the rest stays with the linked customer in
     the allocated views, and `core.v_allocation_issue` lists the identity so a steward can confirm it. A total within 0.00001 of 1, the
-    bound included, counts as 1, in the check and in the views alike. The check takes an advisory lock for the
-    identity and gives up after 5 seconds. It refuses to run under any isolation level except READ COMMITTED,
+    bound included, counts as 1, in the check and in the views alike: the check refuses only when the total is above
+    1.00001, so three shares of 0.333334 are accepted. The check takes an advisory lock for the
+    identity (class `CEM1`) and gives up after 5 seconds. It refuses to run under any isolation level except READ COMMITTED,
     because under a stronger level it could not see a share that another session has just committed. The issue
     view resolves merged customers before it tests the family.
 33. **A won add-on or amendment with no parent deal, or whose parent is deleted or not won, counts as a
@@ -371,8 +393,11 @@ Three were considered.
     If two rows cover one identity, the lower row number wins. A row for everyone queues a ticket or alert
     rebuild of every identity from the first day that has a built summary, whether it is added, removed,
     re-pointed or only moved in date, because a migrated ticket whose successor becomes a shadow switches its
-    counted row on the start of its chain, which can be as old as history. A row for one customer queues nothing
-    itself: the window refresh queues the identities whose windows changed (see 37). A row for a measure queues
+    counted row on the start of its chain, which can be as old as history. A row for one customer queues the
+    identities whose windows changed (see 37), and also the whole entity from the first complete day when it changes the
+    set of system pairs: the first row of a pair makes every uncovered successor record a shadow, the last row of a
+    pair going back or a row moving to another pair or entity flips them again, and an identity that no row covers has
+    no window to notice, nor does a record with no identity. A row for a measure queues
     a sold-versus-observed rebuild from the first built day, or from the earlier of the old and new date when only
     the date moved. A measure has no effective view, so the summary job must apply the table to
     `core.measure_daily`. Health findings have no rollup, so nothing is queued for them.
@@ -391,27 +416,44 @@ Three were considered.
     target from an earlier or equal day. A skip based on another transaction's row would lose a change if the
     job claimed that row before the writer committed. The target of a row is an identity for a day scope, a
     customer for a customer scope, and nothing for the scopes that cover everyone. A trigger on the queue sets the
-    de-duplication key to the writer's own transaction, so a writer cannot plant a key that makes another
-    transaction skip. Processed rows stay until `summary.purge_rebuild_queue()` deletes the ones older than 30
-    days; it runs daily.
+    de-duplication key to the writer's own transaction, and a second trigger refuses any later change to a queue row
+    except marking it processed (`processed_at` from NULL to a value, which is all the claim does), so a writer cannot
+    plant a key, or move one to a future transaction, that makes another transaction skip (see 50). Processed rows
+    stay until `summary.purge_rebuild_queue()` deletes the ones older than 30 days; it runs daily. To test the purge
+    with an old processed row a test must disable the trigger `rebuild_queue_refuse_update` as the table owner.
 
 **Calls made in revision 8 that you did not state**
 
-37. **Cut-over dates are stored, not computed per query, and refreshed once at commit.** The date that applies
+37. **Cut-over dates are stored, not computed per query, and refreshed once at commit, for the families a
+    transaction touched.** The date that applies
     to an identity depends on its customer's account family, and computing it for every row was far too slow once
     cut-over rows existed. `core.cutover_identity_window` holds one row per covered identity and system pair, and
     `core.refresh_cutover_windows()` keeps it equal to what the cut-over rows give. Statement triggers on
-    `core.source_cutover`, `core.identity_link` and `core.customer` do not refresh inline. They record one request
-    per transaction in `core.cutover_refresh_request`, and a deferred constraint trigger runs the refresh once
-    when the transaction commits. A bulk load of links, or a merge, refreshes once. The refresh takes an advisory
-    lock for the commit only, waits for it at most 5 seconds, and only then looks for any cut-over row or stored
-    window. Two transactions that commit together take turns, and neither can skip on a stale answer: the race
-    between the first cut-over row and a link change is closed in both orders. A read inside a transaction sees
-    the windows as of the last commit. The refresh queues a rebuild for each identity whose window changed, only
-    for the entity whose window changed, from the earliest complete day, and queues nothing when no day is
-    complete. A nightly refresh and a check that `core.v_cutover_window_drift` is empty are the safety net. A
-    commit that changes coverage still recomputes the whole window set, which takes 0.2 to 0.4 s at 4,000 to
-    8,000 cut-over rows.
+    `core.source_cutover`, `core.identity_link` and `core.customer` do not refresh inline. They record in
+    `core.cutover_refresh_request` which customers the transaction touched (the customer of a confirmed or ended link;
+    a customer whose parent or merge target changed, with the old and new parent and merge target; the customer of a
+    per-customer cut-over row), or one row with no customer, a full marker, when the change can alter windows outside one
+    account family (a cut-over row for everyone, or a per-customer row that adds a pair, removes the last row of a pair or
+    moves a row to another pair or entity). A deferred constraint trigger runs the refresh once when the transaction
+    commits, and recomputes only the account families of the recorded customers. A bulk load of links, or a merge,
+    refreshes once. The refresh takes its advisory locks first and only then looks for any cut-over row on those families, or any stored
+    window of their identities, and does nothing when there is none: a skip before the locks would reopen the race
+    between the first cut-over row and a link change, which this closes in both orders. (A commit that touches a customer therefore takes the family locks even when no cut-over row exists
+    anywhere near it; this was decided by the schema owner's session and accepted.) A read inside a
+    transaction sees the windows as of the last commit. The refresh queues a rebuild for each identity whose window
+    changed, only for the entity whose window changed, from the earliest complete day, plus every identity of any
+    migration chain that has a ticket on a changed identity, and queues nothing when no day is complete. A nightly full
+    refresh and a check that `core.v_cutover_window_drift` is empty are the safety net. The locks and the retry rule are in 47.
+    Measured on the revision 9 schema and on this one, for a fixture of families of a top customer and three children
+    with 2 identities per customer: with 4,000 cut-over rows, one insert and commit of a link on a warm connection took
+    108 ms for a covered customer and 109 ms for an uncovered one, and now takes 2.1 ms and 1.0 ms; on a fresh connection
+    126 to 147 ms (covered) and 128 to 136 ms (uncovered) became 7.8 to 11.9 ms and 4.7 to 7.3 ms. With 8,000 rows on
+    a fresh connection 282 to 328 ms (covered) and 264 to 316 ms (uncovered) became 7.5 to 11.5 ms and 4.7 to 7.5 ms.
+    The reviewers measured 403 to 420 ms at 4,000 rows and 670 to 681 ms at 8,000 for one confirmed link, 19.2 s and
+    33.6 s for 50 links in separate transactions, and, with 12 concurrent committers at 8,000 rows, 4 commits failing
+    on the old 5 second lock timeout. The lighter harness used here did not reproduce those 12-way failures, but 12
+    concurrent committers on 12 different families, and 12 on one family, all succeeded after the change. The earlier
+    0.2 to 0.4 s per coverage-changing commit no longer holds, and the doc no longer claims it.
 38. **No guard depends on a session setting.** Any session can set a custom setting, so a guard that reads one
     can be switched off by the session it guards. The cost-entry, merge and hierarchy guards work from the
     rows and triggers alone.
@@ -427,7 +469,9 @@ Three were considered.
     rules, unit conversions, service-target policies, measure definitions, exchange rates and sold-line prices. On
     `sku` the audit fires for a change to `is_ignored` or `replaced_by_sku_id`, for an insert that sets either, and
     for deletes. On `assignee` it fires for a change to `team_id`, for an insert that sets it, and for deletes. On
-    `identity_xref` it covers only manual evidence. A loader's refresh of the other columns is not audited.
+    `identity_xref` it covers manual evidence: an insert of a manual row, an update when the row is manual before or
+    after it (so demoting a manual row to a field reference is recorded) and a delete of a row that was manual. A
+    loader's refresh of the other columns is not audited.
 
 **Calls made in revision 9 that you did not state**
 
@@ -443,7 +487,14 @@ Three were considered.
     Alert: `updated_at`, `source_updated_at`, `source_url`, `source_metrics`, `source_product`, `alert_type`,
     `source_severity`, `source_status`, `norm_status`. The trigger reads the column list from the catalog each
     time it fires, so a column added later queues by default, and a test fails until every column of `core.ticket`
-    and `core.alert` is classified.
+    and `core.alert` is classified. A column whose type has no equality operator (`json`, `xml`, `point`, and arrays or
+    domains of them) is compared as text, so an update of such a column never errors. One thing is not covered:
+    `core.set_updated_at()` compares whole rows and would fail on such a column, so none may be added to a table that
+    carries that trigger without changing that function first. The statement triggers return at once when their
+    transition table is empty (an update that touches no row costs 0.005 to 0.01 ms, down from 0.1 to 0.25 ms); a
+    statement that changes rows costs about the same as before, 0.03 to 0.16 ms more. No cache of the comparison
+    is safe against a planted object, so the comparison is built again each time a trigger fires, which is why loaders
+    should write multi-row statements (see 51).
 43. **The commit-time refresh needs READ COMMITTED and the schema does not enforce it.** It is documented here
     and in section 11. The allocation share check, in contrast, refuses any other level. The reason for the
     difference: the refresh runs on every link and hierarchy write, so refusing other levels would reject those
@@ -453,9 +504,60 @@ Three were considered.
     A trigger cannot tell the refresh from a direct write without a session setting, and no guard may depend on
     one (38). So `core.v_cutover_window_drift` must be monitored, with an alert on any row. The refresh repairs a
     forged row, but nothing records who wrote it.
-45. **Advisory locks are two-key locks with a 5 second timeout.** The first key is a CEM class number, so another
-    role's single-key locks never meet ours. A stalled writer fails after 5 seconds instead of waiting. Any role
-    that can connect can still take an advisory lock of its own, and the schema cannot prevent that (section 11).
+45. **Advisory locks are two-key locks of three classes, all transaction-scoped.** The first key is a CEM class number,
+    so another role's single-key locks never meet ours: `CEM1` (1128615217) is the allocation share check, keyed on the
+    identity; `CEM2` (1128615218) is the cut-over refresh, with key 0 the global lock and any other key the hash of an
+    account family's root customer; `CEM3` (1128615219) is the customer lock of links, re-parenting and the merge
+    mark, keyed on the customer. (The old class 1128746289 spelled 'CGM1', not 'CEM1', and is gone.) All are taken
+    with `pg_advisory_xact_lock` or its shared form and released at commit or rollback. The share check and the nightly
+    `core.refresh_cutover_windows()` give up after 5 seconds. The commit-time refresh and the `CEM3` customer lock have
+    no timeout, because waiting is their normal cost and a timeout would roll back the whole business transaction. Any
+    role that can connect can still take an advisory lock of its own, and the schema cannot prevent that (section 11):
+    a lock held on a `CEM2` or `CEM3` key can stall writers until its holder ends, so infrastructure should grant
+    connect only to roles it trusts.
+
+**Calls made in revision 10 that you did not state**
+
+46. **A commit recomputes only the account families it touched.** The requests record the touched customers (37), the
+    refresh resolves them to the root of each account family and takes the locks first: `CEM2` key 0 shared, then
+    the lock of each family root exclusively, in ascending root order, so two committers of different families
+    do not wait for each other and two of the same family take turns. The roots are found again once the locks are held,
+    and a family that changed while the refresh waited is locked too. A full marker, or the nightly call, takes key 0
+    exclusively and so waits for every scoped refresh in flight and holds off every later one. A transaction that
+    touched more than 100 families recomputes everything under the global lock instead, so that a bulk load does not
+    exhaust the shared lock table with one advisory lock per family. The cost is that such a load serializes
+    with every other committer for its duration. Accepted.
+47. **The commit-time refresh has no lock timeout, and what to do about that.** A timeout there would roll back the
+    whole transaction at `COMMIT`. A deadlock between two committers whose extra roots were found out of order is
+    detected by the server and one fails with 40P01; the transaction can be retried. Loaders should batch link
+    changes into one transaction (each transaction that changes coverage takes the locks once), retry on 40P01, and
+    never run `SET CONSTRAINTS ALL IMMEDIATE` outside tests: it runs the refresh in the middle of the transaction and keeps
+    its locks until the transaction ends, so one idle session holding them would make every later commit on those
+    families wait.
+48. **The customer is locked with an advisory lock, not a row lock.** A link guard that read the customer `FOR SHARE`
+    made a Salesforce rename wait for the link transaction (2.99 s measured) and deadlocked two loaders that took
+    the customers in opposite order. The `CEM3` lock replaces it (see 9), a link of a customer or a child naming a
+    parent takes it shared, and the merge mark takes it exclusively, and is refused outside READ COMMITTED. This also
+    closes the case that a mark under REPEATABLE READ, or a child re-parented through the foreign key alone, could leave
+    a merged customer with a current link or child.
+49. **The rollup job may drop rows an `*_all_day` row supersedes.** A change for everyone queues `ticket_all_day` or
+    `alert_all_day`, and the refresh can queue single-identity rows for the same change. A row for every identity of an
+    entity supersedes the `*_day` and `*_noid_day` rows of the same entity whose `from_day` is not earlier than its own,
+    and the job may drop them rather than rebuild twice.
+50. **Queue and request rows cannot be edited.** `summary.rebuild_queue` rows change only by `processed_at` going from
+    NULL to a value; any other change is refused with SQLSTATE 23000, including `INSERT ... ON CONFLICT DO UPDATE`.
+    Rows of `core.cutover_refresh_request` are never updated (23001, also through `ON CONFLICT DO UPDATE`). The forcing
+    of the transaction key on insert was not enough on its own: a writer could insert a row and then move its key to a
+    transaction that had not started yet, and that transaction would skip its own queuing or its own refresh.
+    `ticket_id` and `alert_id` cannot change either (23000, on `core.ticket`, on `core.alert` and on every
+    partition, existing and future, by a cloned row trigger, also for a partition-moving update).
+51. **Single-row loaders pay a small fixed cost per statement.** The comparison the rebuild triggers use is read from the
+    catalog and built when the trigger fires (the reviewers measured 0.2 to 1.3 ms for a one-row statement before the
+    early return of item 42). Loaders should write multi-row statements, as bulk loads already do.
+52. **A backfill does not count as a failure in a row.** `landing.v_feed_health.consecutive_failures` counts only the failed
+    runs that are not backfills after the last successful run that is not a backfill. A failed backfill still shows in
+    `last_failure_at` and `last_error`. Otherwise a backfill that succeeded could not reset a count that a failed backfill
+    had raised.
 
 ## 6. Assumptions and open questions
 
@@ -508,10 +610,10 @@ cut-over, who curates and load order. Those answers are in 5.1. Six are still op
 | Uniqueness | (source system, source key) on every sourced table; case-insensitive lookup index on identity keys, and an index on the lower-cased 18-character form for Salesforce IDs | Makes every load idempotent and any-ID lookup fast |
 | Deletion | No deletes of sourced data; a vanished record gets `source_deleted_at` and stops counting | Offboarding checks need to see what a source used to hold |
 | History / audit | `landing.source_record` keeps every changed version of record-type entities; `core.audit_log` and `fin.audit_log` record human-curated tables (`sku` and `assignee` only for their steward-owned columns, `identity_xref` only for manual evidence); identity links are dated | What the source said, and what a person decided, are separate histories |
-| Concurrency | `version` on `customer` for steward edits; loaders upsert by natural key; two-key advisory locks with a 5 second timeout serialize the commit-time share check per identity and the cut-over refresh at commit; the link guard reads the customer with a share lock | Only curated rows are user-edited. Without a lock, two concurrent commits could each pass the share check, and a merge mark and a new link could pass each other |
-| Derived values | Normalized codes derived at load from `code_map`; summaries rebuilt per day with a completion marker; a rebuild queue filled by triggers, naming the identity to rebuild, and claimed by the job in one statement (`summary.claim_rebuild()`), with a read-only monitor view and a daily purge; a ticket's migration chain stored on the ticket by trigger; cut-over dates stored per identity and refreshed once per transaction at commit | Reconciliation in section 11 |
-| Cut-over dates | Stored per covered identity, on every pair of the entity, in `core.cutover_identity_window`; refreshed by `core.refresh_cutover_windows()` once per transaction at commit, with a nightly call and a drift view as the safety net | Computed per query they cost about 0.6 s a call once 800 cut-over rows existed. Stored, one customer's 50 newest tickets take 3 to 11 ms with 4,000 per-family rows. Refreshing inline made a second session's link wait for another open transaction (3.0 s); at commit it does not wait |
-| Rebuild queue | One row per identity, customer or scope, forced to the writer's own transaction; every insert, update and delete of a ticket, alert and service-target result queues; processed rows purged after 30 days | A rollup that cannot go stale quietly needs every change queued. The identity is named so the job rebuilds only what changed |
+| Concurrency | `version` on `customer` for steward edits; loaders upsert by natural key; two-key, transaction-scoped advisory locks of three classes: `CEM1` serializes the commit-time share check per identity (5 second timeout), `CEM2` the cut-over refresh at commit per account family (no timeout on that path), `CEM3` a merge mark against pending links and re-parents per customer. No row is locked `FOR SHARE` | Only curated rows are user-edited. Without a lock, two concurrent commits could each pass the share check, and a merge mark and a new link could pass each other. A row lock on the customer made an ordinary rename wait for a link and deadlocked two loaders. Transaction-scoped locks are safe behind the pooler |
+| Derived values | Normalized codes derived at load from `code_map`; summaries rebuilt per day with a completion marker; a rebuild queue filled by triggers, naming the identity to rebuild, and claimed by the job in one statement (`summary.claim_rebuild()`), with a read-only monitor view and a daily purge; a ticket's migration chain stored on the ticket by trigger; cut-over dates stored per identity and refreshed once per transaction at commit, for the account families the transaction touched | Reconciliation in section 11 |
+| Cut-over dates | Stored per covered identity, on every pair of the entity, in `core.cutover_identity_window`; refreshed once per transaction at commit for the account families the transaction touched (everything for a change for everyone or one that alters the set of pairs, and for a transaction that touched more than 100 families), with a nightly full call and a drift view as the safety net | Computed per query they cost about 0.6 s a call once 800 cut-over rows existed. Stored, one customer's 50 newest tickets take 3 to 11 ms with 4,000 per-family rows. Refreshing inline made a second session's link wait for another open transaction (3.0 s); at commit it does not wait. Recomputing every window at each commit cost 108 to 147 ms at 4,000 rows for one link; the touched families only cost 1 to 12 ms |
+| Rebuild queue | One row per identity, customer or scope, forced to the writer's own transaction and immutable except for being marked processed; every insert, update and delete of a ticket, alert and service-target result queues; processed rows purged after 30 days | A rollup that cannot go stale quietly needs every change queued. The identity is named so the job rebuilds only what changed |
 | Cut-over window table | Writable by every writer, no audit trigger; the drift view is monitored | A trigger cannot tell the refresh from a direct write without a session setting, and no guard may use one |
 | Guards | State of the rows and triggers, never a session setting | Any session can set a custom setting, so a setting cannot authorize anything |
 | Function search path | `search_path = pg_catalog, pg_temp` on every plpgsql and trigger function; names qualified. Inlined SQL functions have no SET clause and need no implicit cast | A function or operator planted in a schema on a caller's path must not win over a built-in. Write roles get no CREATE on any schema |
@@ -534,7 +636,8 @@ erDiagram
   source_system ||--o{ cutover_identity_window : "legacy side of"
   source_system ||--o{ cutover_identity_window : "successor side of"
   cutover_refresh_request {
-    xid8 queued_xid PK
+    xid8 queued_xid
+    bigint customer_id
   }
   customer ||--o{ customer : "parent of"
   customer ||--o{ identity_link : "is linked by"
@@ -592,10 +695,11 @@ erDiagram
 
 The complete, runnable target-state schema is in
 [2026-11-27-cem-schema-draft.sql](2026-11-27-cem-schema-draft.sql): 4 schemas, 62 tables (5 partitioned,
-with 20 yearly partitions in a database created in 2026), 49 views, and 42 functions (the trigger functions
+with 20 yearly partitions in a database created in 2026), 49 views, and 56 functions (the trigger functions
 included) for lookup, sold quantity on a date, merge, yearly partition upkeep, statistics on partitioned tables,
-the cut-over windows and their commit-time refresh, ticket chains, the rebuild queue, its claim and its purge, row
-comparison for the rebuild triggers, and Salesforce ID conversion. Each partitioned table has one partition per year from 2025
+the cut-over windows, the account families their refresh works on and the commit-time refresh itself, ticket chains,
+the rebuild queue, its claim and its purge, the immutability guards on keys and queue rows, row comparison (and the
+test for a type with no equality operator) for the rebuild triggers, and Salesforce ID conversion. Each partitioned table has one partition per year from 2025
 through the current year plus 2, which is current year + 2 - 2025 + 1 partitions, so 4 in 2026. The counts were read
 from the catalog of a fresh PostgreSQL 17 database built from the file: tables are the ordinary and partitioned
 tables of the four schemas that are not partitions; views are the views of those schemas; functions are the entries
@@ -670,7 +774,7 @@ No new tables are needed unless the source brings a new *kind* of thing.
 | A customer's deals | `deal_identity_idx (source_identity_id, close_date)` |
 | The renewal of a deal; the add-ons attached to a deal | `deal_renews_idx`; `deal_parent_idx` |
 | The shares of one identity; the identities allocated to a customer | `identity_allocation_identity_idx`; `identity_allocation_customer_idx` |
-| One refresh request per transaction | `core.cutover_refresh_request` primary key (`queued_xid`) |
+| One refresh request per transaction and customer (a customer of NULL is the full marker) | `core.cutover_refresh_request` unique key (`queued_xid`, `customer_id`), `NULLS NOT DISTINCT` |
 | Cut-over rows of a customer or system pair | `source_cutover_customer_idx`, `source_cutover_successor_idx`; the unique key leads with the legacy system |
 | Stored cut-over dates of an identity | `cutover_identity_window_identity_idx (source_identity_id, entity)`; the primary key leads with the entity |
 | Lines of a deal | `sold_line_deal_idx` |
@@ -738,9 +842,9 @@ Three notes for whoever writes the queries:
 | Unchanged rows are not rewritten | Loader upserts use `ON CONFLICT … DO UPDATE … WHERE` the incoming row differs. The trigger only protects `updated_at`; the write itself still costs |
 | A row for a year with no partition is recorded, not lost | Loaders check the partition range (or use a savepoint per row) and write misfits to `landing.rejected_row`. One bad timestamp otherwise fails the whole batch |
 | Summary rows equal what `core` would produce | The job rebuilds a day in one transaction and marks it complete in `day_state`. `summary.v_missing_day` lists days never completed and any summary never built; a missing day is not a zero day |
-| Queued rebuilds are processed | The rollup job calls `summary.claim_rebuild()`, which in one statement marks every unprocessed row processed and returns one row per scope and target (an identity, a customer or none) with the earliest day and a row count. The job rebuilds from what it returns, in the same transaction, so a failed run rolls the claim back. It must handle all six day scopes (`ticket_day`, `ticket_noid_day`, `ticket_all_day` and the three alert ones) and must rebuild the day it is building, because an insert dated today queues too. A change made while a rebuild is running is queued as its own row. Within a transaction the same identity or scope is queued once for the same or a later start day. No trigger looks at another transaction's rows, because a skip based on one would lose a change if the job claimed that row before the writer committed. `summary.v_rebuild_pending` only shows what waits. The queue grows by about one row per identity per load statement: a 10,000-row load across 5,000 identities queues about 5,000 rows. Processed rows stay until `summary.purge_rebuild_queue()` deletes them, so it must run daily |
+| Queued rebuilds are processed | The rollup job calls `summary.claim_rebuild()`, which in one statement marks every unprocessed row processed and returns one row per scope and target (an identity, a customer or none) with the earliest day and a row count. The job rebuilds from what it returns, in the same transaction, so a failed run rolls the claim back. It must handle all six day scopes (`ticket_day`, `ticket_noid_day`, `ticket_all_day` and the three alert ones) and must rebuild the day it is building, because an insert dated today queues too. A row for every identity (`ticket_all_day`, `alert_all_day`) supersedes the `*_day` and `*_noid_day` rows of the same entity whose `from_day` is not earlier than its own, and the job may drop them (5.2, item 49). A change made while a rebuild is running is queued as its own row. Within a transaction the same identity or scope is queued once for the same or a later start day. No trigger looks at another transaction's rows, because a skip based on one would lose a change if the job claimed that row before the writer committed. `summary.v_rebuild_pending` only shows what waits. The queue grows by about one row per identity per load statement: a 10,000-row load across 5,000 identities queues about 5,000 rows. Processed rows stay until `summary.purge_rebuild_queue()` deletes them, so it must run daily |
 | Rollups find the days that changed | Every insert, update and delete of an alert, a ticket or a service-target result queues a rebuild of its identity from the earliest day it can change, so the job needs no trailing window and `core.alert` needs no index on `updated_at`. An update queues only when a column outside the housekeeping lists changed (5.2, item 42) |
-| A writer cannot plant queue or refresh requests | A trigger on `summary.rebuild_queue` and one on `core.cutover_refresh_request` set the key to the writer's own transaction, and the first also clears `processed_at`, so a writer cannot make another transaction skip |
+| A writer cannot plant queue or refresh requests | A trigger on `summary.rebuild_queue` and one on `core.cutover_refresh_request` set the key to the writer's own transaction on insert, and the first also clears `processed_at`. After that no row can change: a queue row only goes from unprocessed to processed (SQLSTATE 23000 for any other change, `ON CONFLICT DO UPDATE` included), and a refresh request is never updated (23001). So a writer cannot make another transaction skip its queuing or its refresh. A test that needs an old processed row disables `rebuild_queue_refuse_update` as the table owner |
 | The audit logs keep every row | Only TRUNCATE is refused. Rows can still be deleted or changed one at a time by a role that owns the tables, so infrastructure should withhold update and delete rights on both audit logs (open question 6) |
 | A `merge` parent override gives way to Salesforce | The hierarchy trigger drops it when `source_parent_customer_id` changes. A steward's override stays |
 | Salesforce IDs are recognised in `lookup_by_any_id` | By the source system code `salesforce`. A Salesforce system under another code would be matched case-insensitively |
@@ -753,13 +857,13 @@ Three notes for whoever writes the queries:
 | Next years' partitions exist | A daily `pg_cron` call to `core.ensure_year_partitions(table, current year, 3)`, one statement per table, as the table owner. A year that fails is named in a warning and the call returns the number of partitions made, so the call itself does not fail. Alert when `core.v_partition_horizon.below_minimum` is true (fewer than 2 contiguous years ahead; a partitioned table with no partitions shows 0) |
 | Every query on a partitioned table carries a time range | App and report convention. Without a range the planner reads every partition |
 | Cut-over rows say what really happened | A steward sets them. The database then applies them to ticket, alert and finding counts through the stored dates (next row). For measures the summary job must read `core.source_cutover` itself, because no view picks the measure in force |
-| The stored cut-over dates match the cut-over rows | Statement triggers on `core.source_cutover`, `core.identity_link` and `core.customer` record one request per transaction in `core.cutover_refresh_request`. A deferred constraint trigger, `core.cutover_refresh_at_commit`, runs `core.refresh_cutover_windows()` once at commit, under an advisory lock held only for the commit (5 second lock timeout). A transaction refreshes once, so a bulk load or `merge_customer` costs one refresh. A read inside a transaction sees the windows as of the last commit. A nightly call is the safety net, and `core.v_cutover_window_drift` must be empty: alert on any row. A commit that changes coverage recomputes the whole window set, 0.2 to 0.4 s at 4,000 to 8,000 cut-over rows. Run `ANALYZE core.cutover_identity_window` after bulk cut-over changes: with stale statistics one query took 11 s instead of 0.2 s in testing |
+| The stored cut-over dates match the cut-over rows | Statement triggers on `core.source_cutover`, `core.identity_link` and `core.customer` record in `core.cutover_refresh_request` which customers the transaction touched (or a full marker). A deferred constraint trigger, `core.cutover_refresh_at_commit`, runs the refresh once at commit for the account families of those customers (everything for a full marker or more than 100 families), taking its advisory locks first (class `CEM2`: key 0 shared for a scoped refresh and exclusive for a full one, then one key per family root, exclusive, in ascending order) and only then asking whether any cut-over row or stored window applies to those families. There is no lock timeout on this path; a deadlock between committers is detected (40P01) and the transaction can be retried. A transaction refreshes once, so a bulk load or `merge_customer` costs one refresh. A read inside a transaction sees the windows as of the last commit. Never use `SET CONSTRAINTS ALL IMMEDIATE` outside tests: it runs the refresh mid-transaction and keeps the locks until the end. Batch link changes into one transaction. A nightly call of `core.refresh_cutover_windows()` (full recompute, 5 second lock timeout) is the safety net, and `core.v_cutover_window_drift` must be empty: alert on any row. Run `ANALYZE core.cutover_identity_window` after bulk cut-over changes: with stale statistics one query took 11 s instead of 0.2 s in testing |
 | The commit-time refresh sees other sessions' committed rows | It needs READ COMMITTED, the default. Documented, not enforced. The allocation share check refuses any other level |
 | Nobody forges a cut-over window | Not enforced. `core.cutover_identity_window` is writable by every role that writes `core` and has no audit trigger. A forged row drops or keeps records until the next refresh repairs it. Alert on any row of `core.v_cutover_window_drift`; it is the only check |
-| Nobody holds a CEM advisory lock to stall writers | Not enforceable: any role that can connect can take an advisory lock. The CEM locks are two-key locks (class 1128746289, `CEM1`), and each function that takes one sets a 5 second lock timeout, so a stalled writer fails after 5 seconds. Infrastructure should grant connect only to roles it trusts |
+| Nobody holds a CEM advisory lock to stall writers | Not enforceable: any role that can connect can take an advisory lock. The CEM locks are two-key, transaction-scoped locks of three classes: `CEM1` (1128615217) the allocation share check, `CEM2` (1128615218) the cut-over refresh, `CEM3` (1128615219) the customer lock of links, re-parenting and the merge mark. The share check and the nightly refresh set a 5 second lock timeout; the commit-time refresh and the customer lock do not, so a lock someone holds on those keys can stall writers until its holder ends. Infrastructure should grant connect only to roles it trusts. All of them are released at commit or rollback, so they are safe behind PgBouncer in transaction mode |
 | Loaders take `finished_at` from the database clock | `landing.load_batch` refuses a `finished_at` earlier than `started_at`, so a loader that stamps it from its own clock can be refused when the clocks differ |
 | Identities that are hubs (more than 25 edges) are linked correctly | Discovery skips them. A steward links them by hand from `core.v_identity_hub` |
-| Allocation shares describe real usage | A steward decides them. The database checks, under READ COMMITTED only, that shares add up to at most 1 and `core.v_allocation_issue` lists shares that do not add up to 1 or that name a customer outside the linked family |
+| Allocation shares describe real usage | A steward decides them. The database checks, under READ COMMITTED only, that shares add up to at most 1 (1.00001 or less counts as 1) and `core.v_allocation_issue` lists shares that do not add up to 1 or that name a customer outside the linked family |
 | The audit actor is the real person | The app sets `cem.actor` per transaction. `db_user` records the database login as a second witness |
 | Access to money is restricted | Infrastructure, outside this scope. If table rights are restricted by role, the audit and cost triggers run as the caller and need insert rights on the audit tables |
 | A source URL is safe to show | Every URL column accepts only NULL or an address starting `http://` or `https://`. Loaders store NULL for any other scheme. The app URL-encodes `source_key` when it fills `source_system.record_url_template` |
@@ -774,14 +878,20 @@ Scheduled jobs (infrastructure sets them up; the schema supplies what they call)
 |---|---|---|
 | `core.ensure_year_partitions(table, current year, 3)` | Once a day, one statement per table (five statements), as the table owner | Each statement is its own transaction, so one table's failure does not hide another's. A year that fails is named in a warning and the call still returns the number of partitions made. The alarm is `core.v_partition_horizon.below_minimum`, which a monitor must watch |
 | `core.analyze_partitioned_parents()` | Nightly | Autovacuum analyzes partitions but never a partitioned parent, so without this the planner has no statistics for queries through the parent |
-| Summary jobs | As needed, at least hourly | Call `summary.claim_rebuild()` and rebuild from the rows it returns (one row per scope and target), in the same transaction as the claim, so a failed run rolls the claim back. Handle all six day scopes and rebuild the day being built. `summary.v_rebuild_pending` is a read-only monitor. For measures, apply `core.source_cutover` |
+| Summary jobs | As needed, at least hourly | Call `summary.claim_rebuild()` and rebuild from the rows it returns (one row per scope and target), in the same transaction as the claim, so a failed run rolls the claim back. Handle all six day scopes and rebuild the day being built; a row for every identity supersedes the single-identity and no-identity rows of its entity from the same day (5.2, item 49). `summary.v_rebuild_pending` is a read-only monitor. For measures, apply `core.source_cutover` |
 | `summary.purge_rebuild_queue()` | Once a day | Deletes processed queue rows older than 30 days (the argument `p_keep`). Unprocessed rows are never deleted. Without it the queue grows for ever |
-| `core.refresh_cutover_windows()` | Nightly | Safety net for the stored cut-over dates. The normal refresh runs at commit |
+| `core.refresh_cutover_windows()` | Nightly | Safety net for the stored cut-over dates: a full recompute under the global lock, which waits at most 5 seconds. The normal refresh runs at commit, for the families a transaction touched |
 | Drift monitor on `core.v_cutover_window_drift` | A standing alert | Alert on any row. The window table has no audit trigger, so this is the only check on it |
 | `ANALYZE core.cutover_identity_window` | After bulk cut-over changes | With stale statistics one query took 11 s instead of 0.2 s in testing |
 
 Connection settings that infrastructure must apply:
 
+- **The built-in pooler runs in transaction mode and every advisory lock is transaction-scoped.** The schema takes only
+  `pg_advisory_xact_lock` and its shared form, which release at commit or rollback, so no lock can leak into another
+  client's session behind PgBouncer. The app sets `cem.actor` per transaction, not per session.
+- **Loaders and the app write link and hierarchy changes in batches**, one transaction for many changes, and retry a
+  transaction that fails with 40P01. They never run `SET CONSTRAINTS ALL IMMEDIATE` outside tests (section 11, the cut-over
+  refresh row), and write multi-row statements to ticket and alert tables (5.2, item 51).
 - **Time zone is UTC** in the connection string or on the role. A driver that sends its own time zone has
   every write refused by the UTC guard. The DateStyle must be exactly ISO, MDY.
 - **`plan_cache_mode = force_custom_plan`** for the app and reporting roles. Custom plans let the planner prune
@@ -798,8 +908,10 @@ Connection settings that infrastructure must apply:
 | Ticket updates are not HOT | `updated_at` is indexed for the incremental rollups, so an update writes new index entries. Acceptable at this volume |
 | `core.lookup_by_any_id` grows with the number of links | The review measured 28 ms at 30,000 links. On the revision 7 data (44,000 links) one lookup took 21 to 22 ms. The cost follows the links of the customer found |
 | No fillfactor on alert partitions | Revision 6 left 15% free on alert partitions. Disposition updates were measured and are never HOT, so it bought nothing. Removed |
-| Queue triggers add cost to every write | Past-dated ticket inserts took 28 s per million (35 to 40 s before the fixes of revision 9) and alert inserts 17 s per million (14 to 16 s before). 100,000 status updates took 2.5 s in one statement (2.9 s before) and 3.5 s in 1,000 transactions (3.3 s before). The cost buys rollups that cannot go stale quietly |
-| A commit that changes cut-over coverage recomputes the whole window set | It takes 0.2 to 0.4 s at 4,000 to 8,000 cut-over rows and is paid once per transaction. A refresh of only the families touched was not built |
+| Queue triggers add cost to every write | Past-dated ticket inserts took 28 s per million (35 to 40 s before the fixes of revision 9) and alert inserts 17 s per million (14 to 16 s before). 100,000 status updates took 2.5 s in one statement (2.9 s before) and 3.5 s in 1,000 transactions (3.3 s before). A one-row statement costs about 0.2 to 1.3 ms in the reviewers' measurements: the comparison is built again when a trigger fires, because no cache of it is safe against a planted object. A statement that touches no row now returns at once (0.005 to 0.01 ms, down from 0.1 to 0.25 ms), and a statement that changes rows costs 0.03 to 0.16 ms more than before. Loaders should write multi-row statements. The cost buys rollups that cannot go stale quietly |
+| A commit recomputes all windows when a change is for everyone or alters the set of system pairs, or touches more than 100 families | The refresh is scoped to the touched families otherwise (5.2, item 46). The full recompute holds the global lock exclusively, so it waits for every scoped refresh in flight; it is paid once per transaction. A large load takes it by design, so that one advisory lock per family cannot exhaust the lock table |
+| The commit-time refresh takes its locks before asking whether anything is covered | A check made before the locks would reopen the race between the first cut-over row and a link change. The price is that every commit that touches a customer takes the family locks. Decided by the schema owner's session and accepted |
+| The commit-time refresh has no lock timeout | A timeout would roll back the business transaction at `COMMIT`. Deadlocks are detected (40P01) and the transaction can be retried |
 | A window for every identity of a covered customer, on every pair | A record can carry an identity of another system and must follow its customer's phased cut-over (5.2, item 41). Keeping windows only for the pair's own systems was tried and reverted. The price is a larger window table and drift view |
 | No audit trigger on `core.cutover_identity_window` | A trigger cannot tell the refresh from a direct write without a session setting (5.2, item 44). The drift view is monitored instead |
 | The commit-time refresh does not enforce READ COMMITTED | Documented only (5.2, item 43) |
@@ -825,10 +937,13 @@ tested with 4,000 per-family rows). The step count per alert is still a guess. `
 
 ## 12. Migration plan
 
-The schema file is the target state. The migrations in `migrations/` are owned by the API project. Migration 0001
-is the reviewed baseline, which is revision 7 of this schema. Each later revision ships as a new migration,
-numbered 0007 and up, and the migrations together converge to the file. Migration 0003 is folded into the file as
-of revision 9.
+The schema file is the target state. The database migrations are in `migrations/` in the API project, which owns them;
+this repository has no such directory. Migration 0001 is the reviewed baseline, which is revision 7 of this schema.
+Each later revision ships as a new migration numbered 0007 or higher, in the order the API project assigns, and the
+migrations together converge to the file. The numbers 0002 to 0006 are
+the API project's own and are not revisions of this schema. Migration 0003 (the `stopped` load status and the rule
+that a backfill is not a feed's last success) is folded into the file as of revision 9. Revision numbers and migration
+numbers are two separate sequences.
 
 A new database starts from the file or from the migrations. The schema creates yearly partitions from 2025 (the
 backfill reaches back 18 months before go-live) through the current UTC year plus 2, so the backfill has
@@ -836,13 +951,16 @@ somewhere to land. A daily job keeps adding years.
 
 ## 13. Verification
 
-### 13.1 Cold adversarial review: three rounds and two pre-push reviews
+### 13.1 Cold adversarial review: three rounds and three pre-push reviews
 
 Each round used two reviewers given the files and the owner's requirements but none of the design
 reasoning: one for the data model, one for scale, operability and access. Round 1 also had a builder
 read-through. The pre-push review of revision 7 had one reviewer for each of five axes (security, performance,
 consistency, bugs, edge cases), again without the design reasoning. The second pre-push review, of revision 8, used
-the same five axes.
+the same five axes. The third, of revision 9, used five axes too (security, performance, regression, bugs, edge cases) and the
+same rule: no design reasoning, only the files and the requirements. Revision 9 reached GitHub at commit `c314beb`
+(on `main`), pushed by the owner by hand on 2026-11-29, before this third review's fixes existed. Revision 10, which
+applies them, will be re-reviewed before it is pushed.
 
 | Round | Data model | Scale and access |
 |---|---|---|
@@ -851,9 +969,12 @@ the same five axes.
 | 3 (revision 4) | Blocker, 5 critical, 16 important, 4 minor. Three of the four minor findings were fixed in revision 6; the fourth (alerts following a migrated ticket) in revision 7 | Fix first, 3 critical, 7 important, 5 minor; no architecture change |
 | Pre-push (revision 7) | Consistency: concerns. Bugs: concerns. Edge cases: concerns | Security: concerns. Performance: blocker, with 1 critical |
 | Second pre-push (revision 8) | Consistency: concerns. Bugs: concerns. Edge cases: concerns | Security: concerns. Performance: concerns |
+| Third pre-push (revision 9) | Regression: 1 minor. Bugs: 2 important, 1 minor. Edge cases: 1 important, 1 minor | Security: 2 minor. Performance: 1 important |
 
 The pre-push review gave 40 findings in all: 1 critical, 18 important and 21 minor. Revision 8 applies them.
 The second pre-push review gave 24 findings in all: 0 critical, 13 important and 11 minor. Revision 9 applies them.
+The third pre-push review gave 9 findings in all: 0 critical, 4 important (F1 to F4) and 5 minor (F5 to F9).
+Revision 10 applies them.
 
 **Round 2 findings and what revision 3 did**
 
@@ -989,10 +1110,10 @@ of them. The rows below follow the decided changes, in the order they were made.
 |---|---|---|
 | S1b | Several SQL functions that the planner inlines, the deal quantity among them, compared numbers with untyped literals, so an operator planted in a schema on the caller's path could change a deal quantity. | Every inlined SQL function now uses typed literals or a schema-qualified operator. A test plants 176 cross-type operators and checks that none is picked up. `core.sf_id18` stays unpinned because it is an index expression, and its body needs no cast. |
 | S6b | A SKU inserted already marked ignored or replaced, and an assignee inserted with a team, wrote no audit row. | Both are audited on insert when a steward-owned column is set. |
-| S7 | A merge mark and a new confirmed link to the same customer could pass each other and leave a merged customer with a current link. | The link guard reads the customer with a share lock, so the two wait for each other. |
+| S7 | A merge mark and a new confirmed link to the same customer could pass each other and leave a merged customer with a current link. | The link guard reads the customer with a share lock, so the two wait for each other. (The third review found that lock stalled ordinary updates and deadlocked loaders; revision 10 replaced it with an advisory customer lock, F2 below.) |
 | S8 | Any writer can rewrite `core.cutover_identity_window` directly and nothing records it, so a forged row silently drops or keeps records. | Documented, no trigger. A trigger cannot tell the refresh from a direct write without a session setting, and no guard may rely on one. The table is listed as writable by every writer, and the drift view must be monitored (section 11). |
 | S9 | A writer could set the transaction key of a rebuild queue row to a future transaction and make that transaction skip queuing. | A trigger forces the key to the writer's own transaction and clears `processed_at`. |
-| S10 | Advisory locks were single-key and had no timeout, so any role that can connect could hold one and stall link, merge, cut-over and allocation writes. | The locks are two-key locks with a CEM class number, and the share check and the refresh give up after 5 seconds. Section 11 records that another role can still take a lock of its own. |
+| S10 | Advisory locks were single-key and had no timeout, so any role that can connect could hold one and stall link, merge, cut-over and allocation writes. | The locks are two-key locks with a CEM class number, and the share check and the refresh give up after 5 seconds. Section 11 records that another role can still take a lock of its own. (Revision 10 keeps the 5 seconds for the share check and the nightly refresh only: the commit-time refresh has none, 5.2 items 45 and 47.) |
 | N1 | A change to severity, class, offering or time worked on a migrated ticket queued from the ticket's own day, but such a ticket counts at the start of its chain, so the earlier days were never rebuilt. | A ticket's start day is the earliest of its own days and its chain start, and the identity of every hop is queued. |
 | N2 | Acknowledged time and first-response time feed the daily totals but did not queue, and service-target results had no rebuild trigger at all. | Both columns count as changes, and inserting, changing or deleting a service-target result queues the ticket from its first day. |
 | N3 | While the first cut-over row was uncommitted, a concurrent link or hierarchy change saw no cut-over rows and skipped the refresh, so the windows stayed wrong until the nightly run. | The refresh runs once at commit under a lock and looks for cut-over rows only after taking it, so both orders end with correct windows. |
@@ -1001,7 +1122,7 @@ of them. The rows below follow the decided changes, in the order they were made.
 | N6 | Deleting a ticket or an alert queued nothing. | Delete triggers on tickets, alerts (the table and every partition) and service-target results queue the rebuild. |
 | N7 | When only the date of a cut-over row for everyone moved, the rebuild started at the old or new date, but a migrated ticket switches its counted row on the start of its chain, which is earlier. | A row for everyone queues every identity from the earliest complete day, whatever changed in it. |
 | P7 | Any change to one identity's window queued a rebuild of every identity from the first day, so routine link loads would have rewritten every retained day. | The refresh queues only the identities whose window changed, only for the entity that changed, and nothing when no day is complete. |
-| P8 | One global lock held until commit made a second session's confirmed link wait for another open transaction, and each refresh recomputed everything: a merge ran it three times. | The refresh moves to commit and the lock is held only for the commit. A transaction refreshes once. A second session's link no longer waits (3.0 s before, under 1 ms now), and `merge_customer` takes 231 ms at 4,000 rows (751 ms before). A commit that changes coverage still recomputes every window. |
+| P8 | One global lock held until commit made a second session's confirmed link wait for another open transaction, and each refresh recomputed everything: a merge ran it three times. | The refresh moves to commit and the lock is held only for the commit. A transaction refreshes once. A second session's link no longer waits (3.0 s before, under 1 ms now), and `merge_customer` takes 231 ms at 4,000 rows (751 ms before). A commit that changes coverage still recomputes every window. (Revision 10 recomputes only the touched families, F1 below.) |
 | P9 | Windows existed for every identity on every pair, including systems that can never hold that entity, which inflated the refresh and the drift view. **Tried and reverted.** | A filter to the pair's own systems was tried and reverted: a ticket that carries the customer's Salesforce identity then ignored the customer's phased cut-over. Windows stay for every identity of a covered customer. It is recorded as a call made on the owner's behalf (5.2, item 41). |
 | P10 | Processed rebuild queue rows were never deleted. The finding also noted a slow one-day read of the ticket view and a slower deal view on adversarial data. | New `summary.purge_rebuild_queue()`, run daily, with an index on processed rows. The one-day ticket read and the deal view are unchanged. |
 | R8 | The test runner matched only `ERROR:` lines and ignored psql's own messages and exit status, so a script that died half way could still pass. | The runner fails on a non-zero exit, on any error, fatal or psql message, and on a missing final `END_OF_SCRIPT` line. |
@@ -1012,9 +1133,38 @@ of them. The rows below follow the decided changes, in the order they were made.
 | R13 | Text and test slips: a test script missing from the design's list and six from the README; checks that accepted any error or passed on NULL; the runner did not pin the date style; the partition count and the count of notes were wrong in the design. | Each was corrected. The runner pins UTC and ISO, MDY, and the design states the partition count and the notes correctly. |
 | E16 | `TRUNCATE` on the cut-over table left stale windows; the share check could pass under repeatable read; the allocation issue view flagged a merged-away customer; a load run could finish before it started; and a total of 0.99999 was listed although the design counts it as 1. | TRUNCATE is refused; the share check refuses any level but READ COMMITTED; the view resolves merged customers; a check requires `finished_at` not before `started_at`; and the views use one rule: within 0.00001 of 1, the bound included, counts as 1. |
 
-**Revision 9 checks.** Revision 9 has not yet been re-reviewed. Its fixes were verified by the scripts in `tests/schema` and by
+**Third pre-push review and what revision 10 did**
+
+| Finding | What was wrong | What revision 10 did |
+|---|---|---|
+| F1 (important, performance) | Every commit that confirmed or ended a link, changed a customer's parent or merge target, or touched a cut-over row recomputed every cut-over window under one global lock, even when coverage could not change. One confirmed link took 403 to 420 ms at 4,000 cut-over rows and 670 to 681 ms at 8,000; 50 links in separate transactions took 19.2 s and 33.6 s; with 12 concurrent committers at 8,000 rows 4 failed at `COMMIT` with a lock timeout and rolled back. `SET CONSTRAINTS ALL IMMEDIATE` held the lock to the end of the transaction. The design's 0.2 to 0.4 s was wrong. | `core.cutover_refresh_request` records the touched customers and the commit-time refresh recomputes only their account families, with locks per family (class `CEM2`) taken first, no lock timeout on the commit path, and a full recompute for a change for everyone, a change of the set of pairs, or more than 100 families (5.2, items 37, 46, 47). A link insert and commit on a warm connection went from 108 to 2.1 ms (covered) and 109 to 1.0 ms (uncovered) at 4,000 rows; on a fresh connection 126 to 147 ms became 7.8 to 11.9 ms. 12 concurrent committers on 12 families and on one family all succeed. The reviewers' 12-way failure on revision 9 was not reproduced by this lighter harness. Batch link changes and never use `IMMEDIATE`. |
+| F2 (important, bug) | The link guard read the customer `FOR SHARE` until commit, so a Salesforce rename waited for a link transaction (2.99 s) and two loaders deadlocked. The merge mark still used a plain `EXISTS` for children, so a mark under REPEATABLE READ or a re-parent through the foreign key could leave a merged customer with a current link or child. | An advisory customer lock replaces the row lock: `CEM3`, shared by a link and by a child naming the customer as parent, exclusive in the merge mark before its checks. The mark is refused outside READ COMMITTED (5.2, items 9, 48). |
+| F3 (important, bug) | A per-customer cut-over row queued nothing, but it changes what every uncovered identity and every record with no identity is measured against when it adds the first row of a pair, removes the last or moves a row to another pair; those records flipped from counted to not counted without a rebuild. | Such a change queues `ticket_all_day` or `alert_all_day` from the first complete day. Other per-customer changes queue the identities whose windows changed (5.2, items 28, 34). |
+| F4 (important, edge cases) | Updating a service-target result to another ticket or policy queued nothing, and neither did `UPDATE core.ticket SET ticket_id = DEFAULT` or the same on an alert. | An update of a result queues every ticket named by a row with no identical counterpart; `ticket_id` and `alert_id` cannot change (5.2, items 28, 50). |
+| F5 (minor, security) | The forced key of `summary.rebuild_queue` and `core.cutover_refresh_request` was set on insert only, so a writer could update `queued_xid` to a future transaction (or use `ON CONFLICT DO UPDATE`) and make it skip its queuing or its commit-time refresh. | A queue row can change only by being marked processed; a refresh request is never updated (5.2, item 50; section 11). |
+| F6 (minor, security) | Demoting a manual `identity_xref` row to a field reference was not audited, and its later delete was not either. | An update is audited when the row is manual before or after it (5.2, item 40). |
+| F7 (minor, bug) | The refresh queued only identities whose window changed, though a chain's counted row can move to a hop on an identity whose window did not; deleting a whole chain in one statement computed the chain start after the rows were gone; `merge_customer` moved a proposal that could never be confirmed; `row_compare_sql` failed on a column type with no equality operator, so every update of `core.ticket` then errored; `*_all_day` and per-identity rows for one change were not said to overlap. | Every identity of a chain with a ticket on a changed identity is queued; a chain delete works from the deleted rows plus the remaining ones; the merge moves no proposal when the survivor holds a confirmed open link; such types are compared as text (with the caveat for `set_updated_at`); an `*_all_day` row supersedes (5.2, items 9, 28, 42, 49). |
+| F8 (minor, edge cases) | The share check refused above 1 although the design said 0.00001 applied in the check; a successful backfill did not reset the failure count that a failed backfill raised; the lock class 1128746289 was labelled `CEM1` but spells `CGM1`; one-row statements paid 0.2 to 1.3 ms in the rebuild triggers. | The check refuses above 1.00001; a backfill is neither the last success nor a counted failure; the classes are `CEM1` 1128615217, `CEM2` 1128615218 and `CEM3` 1128615219; statements that touch no row return at once and loaders are told to write multi-row statements (5.2, items 32, 42, 45, 51, 52). |
+| F9 (minor, regression) | The test README listed no round 6 script and named only the round 5 scripts that need dblink; the runner ignored the rest of a result set after a cell with a newline; one assertion tested a privilege that a superuser always holds; one echoed an assertion it did not make; one matched refusals on SQLSTATE only; a comment was left from the reverted filter; the viewer rule on rollups omitted the housekeeping exception and the scopes; the design pointed at `migrations/` in terms that read as contradictory; the schema header stated the revision 8 rule for inlined functions. | The README lists all 18 scripts and the 8 that need dblink; the runner keeps the row-count footer on and rebuilds rows from the header's field count, so a newline in a cell can no longer hide rows; the privilege test now writes to the window table as a non-superuser role; the missing assertion is made; refusals are matched on SQLSTATE and message; the stale comment is gone; the viewer rule is complete; sections 5.1 and 12 say the migrations belong to the API project and number the later ones 0007 and up; the header states the revision 9 rule (typed literals or `OPERATOR(pg_catalog.x)`, no implicit cast). |
+
+**Revision 10 checks.** Revision 10 has not been re-reviewed; it will be before it is pushed. Its fixes were verified by the scripts in
+`tests/schema`: `round7_cutover.sql` (55 result sets with an `ok_*` column, including a randomized check of 180
+transactions that the scoped refresh gives what a full recompute gives), `round7_guards.sql` (32) and
+`round7_queue.sql` (50), and the earlier scripts, with `round5_cutover.sql` now using a helper, `pg_temp.r5_age_queue()`, that
+ages queue rows by switching `rebuild_queue_refuse_update` off for one statement, as the table owner. The runner now keeps psql's row-count footer on: it ends each result set, each row is rebuilt from the header's
+field count (so a newline inside a cell cannot close a set early and hide the rows after it), and the rows read must
+equal the count psql reports. Proof: a temporary script with a cell holding a newline ahead of a failing row passed the old runner
+and fails the new one. `tests/schema/run_all.sh` builds a fresh database from the schema file for each of
+eighteen scripts and ran them against PostgreSQL 17 on 2026-11-29 and printed ALL PASSED: 18 scripts and 684 result sets with an
+`ok_*` column. The `dblink` extension is needed by eight of them (`round5_misc`, `round5_paths`, `round5_queue`, `round6_cutover`, `round6_guards`,
+`round6_queue`, `round7_cutover`, `round7_guards`; `grep -l dblink` lists them). Measured figures are in 5.2 item 37
+and 11.2. Not verified: any timing at production volumes beyond the fixtures there; the 12-way concurrent failure of the
+reviewers, which the lighter harness did not reproduce; the rollup job, which does not exist yet; and the lint in 13.3,
+which was not re-run for this revision.
+
+**Revision 9 checks.** Revision 9 was re-reviewed afterwards (the third pre-push review, above), which found defects in it. Its fixes were verified by the scripts in `tests/schema` and by
 measuring each finding on revision 8 and again on revision 9. `tests/schema/run_all.sh` builds a fresh database from
-the schema file for each script, pinned to UTC and ISO, MDY, and runs fifteen scripts: `smoke3`, `smoke4`,
+the schema file for each script, pinned to UTC and ISO, MDY, and ran fifteen scripts at revision 9 (eighteen now, above): `smoke3`, `smoke4`,
 `feed_test`, `round3_regression`, `round4_regression`, `round5_cutover`, `round5_deals`, `round5_guards`,
 `round5_misc`, `round5_paths`, `round5_queue`, `round6_cutover`, `round6_feeds`, `round6_guards` and
 `round6_queue` (each a `.sql` file). The `dblink` extension is needed by `round5_misc`, `round5_paths`,
@@ -1036,7 +1186,8 @@ Measured on data generated for these runs, before the fixes of revision 9 and af
 | One day of `core.v_alert_effective` | 239 ms / 308 to 324 ms | 228 to 338 ms / 238 to 240 ms |
 | One identity of `core.v_ticket_effective` | | 4 to 6 ms |
 
-A commit that changes coverage still recomputes the whole window set, which takes 0.2 to 0.4 s at these sizes. With
+In revision 9 a commit that changed coverage still recomputed the whole window set; the third review measured that
+at 0.4 to 0.7 s for one link (the 0.2 to 0.4 s stated here was wrong), and revision 10 scopes it (above). With
 stale statistics on the window table one query took 11 s instead of 0.2 s, which is why 11.1 lists an `ANALYZE`
 after bulk cut-over changes.
 
@@ -1053,9 +1204,11 @@ lint in 13.3, which was not re-run for this revision.
 **Not done:** the third review ran on revision 4. Its fixes (revision 6), the feed registry (revision 5) and
 the scale fixes and owner changes of revision 7 have not themselves been reviewed cold, apart from what the pre-push
 reviews read. The pre-push fixes of revision 8 were reviewed once, by the second pre-push review, which found
-defects in them. The fixes of revision 9 have not been reviewed cold. Revisions 5, 6 and 7 were verified only by the tests below, which I wrote. The earlier rounds
-each found real defects in fixes that my own tests had passed. Revisions 8 and 9 were verified by the scripts in
-`tests/schema` (see their checks below).
+defects in them. The fixes of revision 9 were reviewed once, by the third pre-push review, which also found defects in
+them (revision 9 had already reached GitHub at `c314beb` when its fixes were made). The fixes of revision 10 have not been reviewed cold; they will be
+before they are pushed. Revisions 5, 6 and 7 were verified only by the tests below, which I wrote. The earlier rounds
+each found real defects in fixes that my own tests had passed. Revisions 8, 9 and 10 were verified by the scripts in
+`tests/schema` (see their checks above and below).
 
 **Revision 4 checks.** Applied to a fresh PostgreSQL 17 database and the revision 3 test script re-run with
 the same results. In addition: a deal with 1 on the bundle and 100 on the lines is listed for review and

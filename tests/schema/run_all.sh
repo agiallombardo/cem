@@ -9,7 +9,8 @@
 #   4. every result set with an ok_* column has at least one row, and every ok_* cell in it is t
 #      (f and NULL both fail; a header with no row fails);
 #   5. at least one such result set exists.
-# The output is parsed with the unit separator (0x1f) as field separator, so a "|" in data cannot shift columns.
+# The output is parsed with the unit separator (0x1f) as field separator, so a "|" in data cannot shift columns, and
+# with the row-count footer on, which closes each result set and lets a cell with a newline be rebuilt into its row.
 #
 # Usage:
 #   ./run_all.sh                                   psql from PATH, connection from PG* environment variables
@@ -19,9 +20,10 @@
 #   CEM_TEST_DB_PREFIX  prefix of the throw-away databases (default cem_schema_test)
 #   CEM_KEEP_DB=1       keep the databases (default: drop them at the end)
 #   CEM_SCHEMA          schema file (default: the committed draft)
-# The connecting role must be able to CREATE DATABASE and CREATE EXTENSION (round5_misc, round5_paths and
-# round5_queue also need the dblink extension from postgresql-contrib to be installable). Needs bash (3.2 is
-# enough) and psql only.
+# The connecting role must be able to CREATE DATABASE and CREATE EXTENSION (round5_misc, round5_paths, round5_queue,
+# round6_cutover, round6_guards, round6_queue, round7_cutover and round7_guards also need the dblink extension from
+# postgresql-contrib to be installable; find them with: grep -l dblink *.sql). round6_cutover also creates and drops
+# a role (it tests a direct write as a non-superuser). Needs bash (3.2 is enough) and psql only.
 set -u
 # The schema refuses writes from a session that is not UTC / ISO, MDY. The databases below are pinned to both;
 # these exports pin a local psql too (a caller's PGTZ or PGDATESTYLE would otherwise override the database
@@ -38,13 +40,20 @@ scripts=(smoke3 smoke4 feed_test round3_regression round4_regression)
 # every further round5_*.sql, round6_*.sql and round7_*.sql script runs after them
 for f in "$here"/round5_*.sql "$here"/round6_*.sql "$here"/round7_*.sql; do [ -e "$f" ] && scripts+=("$(basename "$f" .sql)"); done
 
-# Reads one psql output file (-A, field separator 0x1f, NULL shown as NULL, footer off) and prints one line per
+# Reads one psql output file (-A, field separator 0x1f, NULL shown as NULL, footer ON) and prints one line per
 # problem. The last line is "@@SETS n": the number of ok_* result sets that had at least one valid row.
+# The footer is what ends a result set: psql prints "(N rows)" after it, so a set is the lines from its header to that
+# line, whatever they contain. Rows are rebuilt from those lines by the header's field count, which makes a newline
+# inside a cell harmless (a line with too few fields is joined with the next one until the row is complete), and the
+# number of rows found must equal N, so a row that cannot be rebuilt cannot go unseen. (A cell with a newline in the
+# LAST column of the LAST row leaves a partial line behind: it is accepted because the rows already add up to N.)
 check_output() {
   awk -v FS="$fs" '
-    function close_block() {
-      if (inblock && rows == 0) print "ok_ header with no row: " names
-      inblock = 0
+    function finish(   n) {
+      n = $0; gsub(/[^0-9]/, "", n); n += 0
+      if (n == 0) print "ok_ header with no row: " names
+      else if (rows != n) print "ok_ result set has " n " rows but " rows " could be read from it: " names
+      inblock = 0; hp = 0
     }
     $0 != "" { last = $0 }
     /ERROR:  |FATAL:  / { print "unexpected error: " $0; next }
@@ -52,27 +61,32 @@ check_output() {
     /^psql:.*(error:|invalid command|unterminated|no rows returned|invalid variable|connection to server)/ { print "psql message: " $0; next }
     /^(invalid command|unterminated quoted|no rows returned|invalid variable|connection to server)/ { print "psql message: " $0; next }
     inblock {
-      if (NF == nh && !(NF == 1 && $1 == "")) {
-        valid = 1
-        for (i = 1; i <= NF; i++) if (isok[i] && $i != "t" && $i != "f" && $i != "NULL") valid = 0
-        if (valid) {
-          if (rows == 0) sets++
-          rows++
-          for (i = 1; i <= NF; i++) if (isok[i] && $i != "t") print "ok_ cell is " $i ": " name[i]
-          next
-        }
-      }
-      close_block()
+      if ($0 ~ /^\([0-9]+ rows?\)$/) { finish(); next }
+      buf = hp ? buf "\n" $0 : $0
+      hp = 1
+      tmp = buf; gsub(/\n/, "\001", tmp)           # (BSD awk splits on a newline inside a string; keep it out of split)
+      nf = split(tmp, cell, FS)
+      if (nf < nh) next                          # a cell holds a newline: the rest of the row is on the next line
+      hp = 0
+      if (nf > nh) { print "ok_ row has " nf " fields, the header has " nh ": " names; rows++; next }
+      if (rows == 0) sets++
+      rows++
+      for (i = 1; i <= nh; i++) if (isok[i] && cell[i] != "t") print "ok_ cell is " cell[i] ": " name[i]
+      next
     }
     {
       has = 0
       for (i = 1; i <= NF; i++) if ($i ~ /^ok_[A-Za-z0-9_]*$/) has = 1
       if (has) {
-        nh = NF; inblock = 1; rows = 0; names = ""
+        nh = NF; inblock = 1; rows = 0; hp = 0; names = ""
         for (i = 1; i <= NF; i++) { isok[i] = ($i ~ /^ok_/); name[i] = $i; if (isok[i]) names = names " " $i }
       }
     }
-    END { close_block(); if (last != "END_OF_SCRIPT") print "script did not reach its last line (END_OF_SCRIPT missing)"; print "@@SETS " sets + 0 }
+    END {
+      if (inblock) print "ok_ result set not closed by a row count (is psql footer off?): " names
+      if (last != "END_OF_SCRIPT") print "script did not reach its last line (END_OF_SCRIPT missing)"
+      print "@@SETS " sets + 0
+    }
   ' "$1"
 }
 
@@ -102,7 +116,7 @@ for s in "${scripts[@]}"; do
   if ! run -d "$db" -v ON_ERROR_STOP=1 -f - < "$schema" > "$tmp/schema.out" 2>&1; then
     echo "FAIL $s: schema did not apply"; tail -5 "$tmp/schema.out"; status=1; continue
   fi
-  run -d "$db" -A -F "$fs" -P null=NULL -P footer=off -f - < "$here/$s.sql" > "$tmp/$s.out" 2>&1
+  run -d "$db" -A -F "$fs" -P null=NULL -P footer=on -f - < "$here/$s.sql" > "$tmp/$s.out" 2>&1
   rc=$?
   result=$(check_output "$tmp/$s.out")
   sets=$(printf '%s\n' "$result" | sed -n 's/^@@SETS //p')

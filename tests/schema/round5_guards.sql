@@ -4,7 +4,6 @@
 -- Every "ok_*" column must be true. An expected failure is asserted through pg_temp.err(), never eyeballed.
 \set ON_ERROR_STOP 0
 \set VERBOSITY terse
-\pset footer off
 SET timezone = 'UTC';
 
 -- pg_temp.err(sql): runs sql in a subtransaction that is always rolled back and returns 'SQLSTATE message' of the

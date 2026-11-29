@@ -2,7 +2,6 @@
 -- Expected failures are asserted through pg_temp.err() as ok_* columns, which must all be t; the DO blocks
 -- print NOTICE PASS/FAIL lines and no FAIL line may appear. No ERROR line is expected in the output.
 \set ON_ERROR_STOP 0
-\pset footer off
 SET timezone = 'UTC';
 -- pg_temp.err(sql): runs sql in a subtransaction that is always rolled back and returns 'SQLSTATE message'
 -- of the error it raised, or 'none' when it did not fail. Expected failures are asserted as ok_* columns.

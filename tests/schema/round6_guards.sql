@@ -6,7 +6,6 @@
 -- Every "ok_*" column must be true. An expected failure is asserted through pg_temp.err() by SQLSTATE and message.
 \set ON_ERROR_STOP 0
 \set VERBOSITY terse
-\pset footer off
 SET timezone = 'UTC';
 CREATE EXTENSION IF NOT EXISTS dblink;
 SELECT 'dbname=' || current_database() || ' user=' || current_user AS conn \gset

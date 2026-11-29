@@ -31,7 +31,7 @@ writes from any other time zone or DateStyle):
 createdb cem_t
 psql -d cem_t -c "ALTER DATABASE cem_t SET timezone = 'UTC'" -c "ALTER DATABASE cem_t SET datestyle = 'ISO, MDY'"
 psql -d cem_t -v ON_ERROR_STOP=1 -X -q -f docs/superpowers/specs/2026-11-27-cem-schema-draft.sql
-psql -d cem_t -X -q -A -P null=NULL -P footer=off -f - < tests/schema/smoke3.sql
+psql -d cem_t -X -q -A -P null=NULL -f - < tests/schema/smoke3.sql
 ```
 
 Use a new database per script: the scripts reuse the same business keys, so a second script in the same database
@@ -50,7 +50,10 @@ collides with the first. Order is free because every script gets its own databas
    died, was killed or was cut off half way cannot pass, whatever it printed before.
 4. Every result set that has an `ok_*` column has at least one row (a header with no row fails: an assertion over
    an emptied view must not pass), and every `ok_*` cell is `t`. `f` and NULL both fail. The output is parsed
-   with the unit separator (0x1f) as field separator, so a `|` in a data column cannot shift the columns.
+   with the unit separator (0x1f) as field separator, so a `|` in a data column cannot shift the columns. The
+   row-count footer (`(N rows)`) is left on: it closes each result set, the runner rebuilds each row from the
+   header's field count (so a newline inside a cell cannot end the set early and hide the rows after it), and the
+   number of rows it read must equal N. A script must therefore not run `\pset footer off`.
 5. At least one such result set exists.
 
 Expected failures (a guard refusing a statement) are asserted too: the script runs the statement through
@@ -63,7 +66,7 @@ pass or fail. Every boolean assertion is named `ok_*`, otherwise the runner woul
 ## Scripts
 
 `run_all.sh` runs the five scripts first, then every `round5_*.sql`, then every `round6_*.sql`, then every `round7_*.sql` (a script
-named like these is picked up without a change to the runner).
+named like these is picked up without a change to the runner). There are 18 scripts in all.
 
 | script | covers | needs dblink |
 | --- | --- | --- |
@@ -77,17 +80,25 @@ named like these is picked up without a change to the runner).
 | `round5_guards.sql` | S2-S6, E1, E7, E13: cost and merge guards, link status one way, TRUNCATE refusals, URL checks, audit, merges, Salesforce id matching, chain propagation | no |
 | `round5_misc.sql` | E5 two sessions in the share check, E6 load_batch, E8-E12, E15, B8, P5 | yes |
 | `round5_paths.sql` | S1 pinned function search paths and the planted-function attack, the queue key by transaction id, alert triggers on partitions | yes |
+| `round5_queue.sql` | E2, E3, B3, P3, R5, B10, P4: the summary rebuild queue and its claim | yes |
+| `round6_cutover.sql` | N3 first cut-over row race in both orders, P8 no wait on another open transaction and one refresh per transaction, P7 day rebuild queued per changed identity, P9 windows for every identity of a covered customer, S8 a direct write to the window table as a non-superuser role (the script creates and drops the role) and the drift view | yes |
+| `round6_feeds.sql` | the two rules of migration 0003: a `stopped` run is neither a success nor a failure (and needs a finish time), a backfill is never the feed's last success; a success needs a finish time; audit of measure definitions and manual references | no |
+| `round6_guards.sql` | S1b inlined functions free of implicit casts, S6b audit on insert, S7 merge mark against a pending link, S10 lock classes and timeouts, N4 merge with an open proposal on the survivor, E16 TRUNCATE, share check isolation level, `finished_at`, merged customers in the issue view | yes |
+| `round6_queue.sql` | N1, N2, N5, N6, N7, S9, P10 purge, the status-only exception (P3), a new column covered by default, old and new identity, direct partition writes and partition-moving updates, the claim and the monitor | yes |
+| `round7_cutover.sql` | F1 what a transaction touched is recorded and only those families are refreshed at commit (lock classes, no lock timeout on the commit path, 180-transaction randomized equivalence with a full recompute, concurrent committers), F3 a per-customer row that changes the set of system pairs queues the whole entity, F5 request rows never updated, F7 a chain with a changed identity is queued whole | yes |
 | `round7_guards.sql` | F2 advisory customer lock (rename not blocked, no two-loader deadlock, mark/link and mark/re-parent in both orders, mark READ COMMITTED only), F6 xref audit on demotion, F7 merge keeps no unconfirmable proposal, F8 share tolerance and feed-health backfills | yes |
 | `round7_queue.sql` | F4 key moves queue both tickets and ticket_id / alert_id changes refused, F5 queue rows immutable except marking processed, F7 whole-chain delete and no-equality column types, F8 empty statements return at once | no |
-| `round5_queue.sql` | E2, E3, B3, P3, R5, B10, P4: the summary rebuild queue and its claim | yes |
 
-dblink: `round5_misc.sql`, `round5_paths.sql` and `round5_queue.sql` run `CREATE EXTENSION IF NOT EXISTS dblink` in
-their own test database (never in the schema file) and open a second session with `dblink_connect` to test what
-one transaction does or does not see of another's rows. This needs: the dblink extension installed on the server
-(the contrib package; the official postgres image has it), a role allowed to create it (dblink is not a trusted
-extension, so a superuser), and a second connection to the same database that needs no password from the server
-itself (the connection string is `dbname=<db> user=<role>` with no host: a local socket with `trust`, or `peer` for
-the server's own OS user). Without these the three scripts fail, and the run fails.
+dblink: `round5_misc.sql`, `round5_paths.sql`, `round5_queue.sql`, `round6_cutover.sql`, `round6_guards.sql`,
+`round6_queue.sql`, `round7_cutover.sql` and `round7_guards.sql` (the full list is `grep -l dblink *.sql`) run
+`CREATE EXTENSION IF NOT EXISTS dblink` in their own test database (never in the schema file) and open a second session
+with `dblink_connect` to test what one transaction does or does not see of another's rows. This needs: the dblink
+extension installed on the server (the contrib package; the official postgres image has it), a role allowed to create
+it (dblink is not a trusted extension, so a superuser), and a second connection to the same database that needs no
+password from the server itself (the connection string is `dbname=<db> user=<role>` with no host: a local socket with
+`trust`, or `peer` for the server's own OS user). Without these the eight scripts fail, and the run fails.
+`round6_cutover.sql` also needs a role that may `CREATE ROLE`: it creates a non-superuser role, writes to the window
+table as that role and drops it again.
 
 No script depends on the calendar year or day: years are taken from `core.utc_today()`, and the dates that
 decide a status (`smoke3.sql` T7, the `round5_paths.sql` and `round5_queue.sql` queue days) are relative to it.

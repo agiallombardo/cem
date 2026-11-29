@@ -1,4 +1,4 @@
--- CEM (Customer Enterprise Management) hub schema -- DRAFT target state, revision 9
+-- CEM (Customer Enterprise Management) hub schema -- DRAFT target state, revision 10
 -- Target: Azure Database for PostgreSQL flexible server, PostgreSQL 17+.
 -- Layers: landing (as-received changes) -> core (normalized) -> summary (rollups); fin (money).
 -- Philosophy: metadata + correlation + link back to the source. No ticket/alert/finding content,
@@ -6,16 +6,20 @@
 -- Access control (roles, grants, network) is set up by infrastructure outside this file. Money tables
 -- sit in their own schema so they can be restricted in one step. Nothing here is SECURITY DEFINER.
 -- Every plpgsql function pins its own search_path (pg_catalog, pg_temp) and names everything else with its schema,
--- so a function planted in a schema on a caller's path cannot take the place of a built-in; the set-returning SQL
--- functions that views inline carry no SET clause (it would stop the inlining) and qualify what they use.
+-- so a function planted in a schema on a caller's path cannot take the place of a built-in. The SQL functions the planner
+-- inlines (core.deal_quantity, utc_today, sf_id18, lookup_by_any_id, sold_line_offering_as_of, sold_quantity_as_of) carry
+-- no SET clause (it would stop the inlining), so their bodies use no operator or call that needs an implicit cast: typed
+-- literals (0::numeric, 'UTC'::text) or OPERATOR(pg_catalog.x), so that nothing planted on a caller's path can win.
 -- Everything is UTC: every instant is timestamptz, every "day" is a UTC day, and a guard trigger on
 -- every table and every partition refuses an insert, update or delete from a session whose time zone
 -- is not UTC or whose DateStyle is not exactly ISO, MDY (so a timestamp sent without an offset can never be read as
 -- local time). Local-time display, saved views, tokens and user accounts belong to the web app's own
 -- database, not this one.
 -- Everything is retained: no partition is ever dropped by this schema.
--- Cut-over windows are refreshed once per transaction, at commit; summary rollups are rebuilt from an identity-targeted
--- rebuild queue that every change to a ticket, alert or service-target result feeds.
+-- Cut-over windows are refreshed once per transaction, at commit, for the account families the transaction touched; summary
+-- rollups are rebuilt from an identity-targeted rebuild queue that every change to a ticket, alert or service-target result
+-- feeds. Every advisory lock in this file is transaction-scoped (pg_advisory_xact_lock[_shared]); none outlives its
+-- transaction, so all are safe behind PgBouncer in transaction mode.
 
 BEGIN;
 
