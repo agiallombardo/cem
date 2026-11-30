@@ -58,6 +58,7 @@ import asyncio
 import functools
 import itertools
 import logging
+import math
 import os
 import secrets
 import socket
@@ -80,7 +81,7 @@ from cem.ingestion.registry import UnknownLoaderError, get_loader
 from cem.ingestion.runner import RunResult, describe_error, run_job
 from cem.ingestion.scheduling import backoff_delay, decide_retry
 from cem.ingestion.session import SessionPool
-from cem.ingestion.store import JobRow, UnitOfWork, sql_unit_of_work
+from cem.ingestion.store import LEASE_RENEWED, JobRow, UnitOfWork, sql_unit_of_work
 from cem.logging import error_fields
 
 log = structlog.get_logger(__name__)
@@ -171,7 +172,9 @@ class Worker:
         """``unit_of_work`` defaults to :func:`sql_unit_of_work`. A custom one must end every unit
         through ``renew_gated_lease`` the way ``sql_unit_of_work`` does: the runner's per-unit gate
         takes the job row without renewing the lease, and the lease is renewed only as the unit
-        commits, so a unit of work that skips it lets a long unit's lease lapse."""
+        commits, so a unit of work that skips it lets a long unit's lease lapse. After a commit that
+        renewed, it should call the ``LEASE_RENEWED`` observer (see ``sql_unit_of_work``): that is
+        proof of the lease for the heartbeat's fence, one that does not call it just gives none."""
         self.engine = engine
         self.settings = settings
         self.pool = pool
@@ -295,7 +298,7 @@ class Worker:
             health.last_ok = started
             for i in alive:
                 if active.get(i) == sampled[i]:
-                    proven[i] = started
+                    proven[i] = max(proven.get(i, started), started)  # never moved back
             # Only a job still running after the await AND still the same claim: one that ended (or
             # was released, even re-claimed by a refill) meanwhile is not lost, and must not poison
             # ``_lost`` for a later run with the same id.
@@ -423,7 +426,9 @@ class Worker:
         )
 
         def spawn(j: JobRow) -> None:
-            task = asyncio.create_task(self._run_one(owner, j, active, stop, active[j.job_id]))
+            task = asyncio.create_task(
+                self._run_one(owner, j, active, stop, active[j.job_id], proven)
+            )
             tasks[j.job_id] = task
             running.add(task)
             task.add_done_callback(functools.partial(_forget, j.job_id))
@@ -549,11 +554,19 @@ class Worker:
         active: dict[int, int],
         stop: asyncio.Event | None = None,
         generation: int = 0,
+        proven: dict[int, float] | None = None,
     ) -> None:
         """One job = one boundary: per-job context bound for every event inside this task, and
-        exactly one ``job_completed`` in ``finally`` (whatever happens, including cancellation)."""
+        exactly one ``job_completed`` in ``finally`` (whatever happens, including cancellation).
+        A unit of this job that commits after renewing the lease is proof of it (``proven``)."""
         out = _JobOutcome()
         started = time.monotonic()
+
+        def lease_renewed(age: float) -> None:
+            if proven is not None and active.get(job.job_id) == generation:  # our own claim
+                proven[job.job_id] = max(proven.get(job.job_id, -math.inf), self._clock() - age)
+
+        token = LEASE_RENEWED.set(lease_renewed)
         with structlog.contextvars.bound_contextvars(
             job_id=job.job_id,
             kind=job.kind,
@@ -588,6 +601,7 @@ class Worker:
                     "job_crashed", **error_fields(exc, error_code=ERR_JOB_CRASHED), exc_info=exc
                 )
             finally:
+                LEASE_RENEWED.reset(token)
                 self._lost.discard((job.job_id, generation))
                 self._lost_at.pop((job.job_id, generation), None)
                 if out.outcome != "deferred":

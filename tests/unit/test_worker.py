@@ -18,7 +18,7 @@ from cem.ingestion import worker as worker_mod
 from cem.ingestion.errors import FeedDisabledError, FeedNotRegisteredError
 from cem.ingestion.registry import UnknownLoaderError
 from cem.ingestion.runner import RunResult
-from cem.ingestion.store import JobRow
+from cem.ingestion.store import LEASE_RENEWED, JobRow
 from cem.ingestion.worker import (
     DEFER_ALERT_S,
     Worker,
@@ -1084,9 +1084,9 @@ async def test_generations_are_unique_across_slots(monkeypatch: pytest.MonkeyPat
     real = Worker._run_one
 
     async def spy(self: Worker, owner: str, job: JobRow, active: Any, stop: Any = None,
-                  generation: int = 0) -> None:  # fmt: skip
+                  generation: int = 0, proven: Any = None) -> None:  # fmt: skip
         seen.append(generation)
-        await real(self, owner, job, active, stop, generation)
+        await real(self, owner, job, active, stop, generation, proven)
 
     monkeypatch.setattr(Worker, "_run_one", spy)
 
@@ -1739,3 +1739,86 @@ async def test_a_bundle_cancelled_from_outside_ends_even_if_a_job_swallows_the_c
             await asyncio.wait_for(bundle, 3)  # before: the gather never ends
     assert len(named(events, "shutdown_job_recancelled")) == 1
     assert (db.status(1), db.jobs[1].attempts) == ("queued", 0)
+
+
+# ---- a gated page commit that renewed the lease is proof of it --------------------------------
+
+
+async def test_units_that_keep_renewing_the_lease_are_not_fenced_while_heartbeats_fail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Heartbeats always fail; a job whose units commit renewals (the ``LEASE_RENEWED`` observer)
+    keeps its proof and runs on past a lease; once it stops renewing it is fenced a lease later."""
+    db = FakeJobDB()
+    db.add(1)
+    db.always_fail_ops["heartbeat"] = ConnectionError("db down")
+    started = asyncio.Event()
+    observer: list[Any] = []
+
+    fenced = asyncio.Event()
+
+    async def fn(job: JobRow) -> RunResult:
+        observer.append(LEASE_RENEWED.get())
+        started.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            fenced.set()
+            raise
+        return ok()
+
+    stub_execute(monkeypatch, fn)
+    now = [0.0]
+    w = make_worker(db, clock=lambda: now[0], settings=lease_settings(ingest_bundle_max=1))
+    with captured() as events:
+        stop = asyncio.Event()
+        run = asyncio.create_task(w.run(stop=stop))
+        await started.wait()
+        for t in (0.2, 0.4, 0.6, 0.8, 1.0):  # each unit renews; far more than a lease in total
+            now[0] = t
+            observer[0](0.0)
+            await asyncio.sleep(0.05)  # several failing beats
+            assert not run.done() and not named(events, "lease_expired_unrenewed")
+        now[0] = 1.2  # 0.2 s after the last proof: less than a lease
+        await asyncio.sleep(0.05)
+        assert not run.done()
+        now[0] = 1.35  # a lease after the last proof
+        await asyncio.wait_for(fenced.wait(), 3)
+        stop.set()
+        await asyncio.wait_for(run, 3)
+    assert len(named(events, "lease_expired_unrenewed")) == 1
+    assert named(events, "job_completed")[0]["result"] == "lost"
+
+
+async def test_a_lease_renewal_from_a_stale_generation_is_no_proof(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = FakeJobDB()
+    db.add(1)
+    started, release = asyncio.Event(), asyncio.Event()
+    observer: list[Any] = []
+
+    async def fn(job: JobRow) -> RunResult:
+        observer.append(LEASE_RENEWED.get())
+        started.set()
+        await release.wait()
+        return ok()
+
+    stub_execute(monkeypatch, fn)
+    now = [10.0]
+    w = make_worker(db, clock=lambda: now[0])
+    job = replace(db.jobs[1].row, lease_owner="w:0")
+    active, proven = {1: 1}, {1: 5.0}
+    task = asyncio.create_task(w._run_one("w:0", job, active, None, 1, proven))
+    await started.wait()
+    observer[0](1.0)
+    assert proven == {1: 9.0}  # now - age
+    observer[0](8.0)
+    assert proven == {1: 9.0}  # never moved back
+    active[1] = 2  # the id was claimed again: the run in flight is a previous generation
+    now[0] = 20.0
+    observer[0](0.0)
+    assert proven == {1: 9.0}
+    release.set()
+    await task
+    assert LEASE_RENEWED.get() is None  # the job's task leaves nothing behind
