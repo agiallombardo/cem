@@ -21,7 +21,7 @@ tpl="cem_mig_template_$$_$(date +%s)"
 cleanup() { "${psql_cmd[@]}" -d postgres -c "DROP DATABASE IF EXISTS \"$tpl\" WITH (FORCE)" >/dev/null 2>&1; }
 trap cleanup EXIT
 
-"${psql_cmd[@]}" -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"$tpl\"" || { echo "FAIL: cannot create $tpl (does CEM_TEST_DATABASE_URL name the same server as the psql command?)"; exit 1; }
+"${psql_cmd[@]}" -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"$tpl\"" || { echo "FAIL: cannot create $tpl with the psql command '${psql_cmd[*]}' (does that command connect as a role that may create databases?)"; exit 1; }
 # The URL goes through set_main_option, as tests/integration/conftest.py does (migrations/env.py reads it from there).
 if ! CEM_TPL_NAME="$tpl" PWD_REPO="$repo" uv run --project "$repo" python -I - <<'PY'
 import os

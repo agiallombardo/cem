@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import importlib.util
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -18,6 +20,8 @@ from alembic.util import CommandError
 from tests.integration.conftest import alembic_config, throwaway_database
 from tests.integration.rev10_catalog import compare, libpq_url, snapshot
 
+pytestmark = pytest.mark.integration
+
 SEED = Path(__file__).with_name("rev10_seed.sql")
 README = Path(__file__).resolve().parents[2] / "README.md"
 # The repair shape the README documents for duplicate open proposals (a link is never deleted): the UPDATE
@@ -31,8 +35,14 @@ README_DUPLICATE_REPAIR = (
     "UPDATE core.identity_link SET link_status = 'rejected', decided_by = '<who>', decided_at = now() "
     "WHERE identity_link_id = ANY ('{<all ids of the group but the first>}');"
 )
-README_LOOP_REPAIR = (
+# Loop repair (README): the customers on a loop with their parents, and one UPDATE per kind of parent. The walk is the
+# wrapper's own (CUSTOMER_WALK), so the README and the pre-flight cannot drift apart.
+README_LOOP_REPAIR_SOURCE = (
     "UPDATE core.customer SET source_parent_customer_id = NULL WHERE customer_id = <customer_id>;"
+)
+README_LOOP_REPAIR_OVERRIDE = (
+    "UPDATE core.customer SET parent_is_overridden = false, override_parent_customer_id = NULL "
+    "WHERE customer_id = <customer_id>;"
 )
 _SESSION = (
     "SELECT set_config('TimeZone', 'UTC', true), set_config('DateStyle', 'ISO, MDY', true), "
@@ -591,16 +601,22 @@ def test_a_writer_that_arrives_between_the_preflight_and_the_validation_is_caugh
 # ---- more pre-flight predicates, a re-run, the half state ----------------------------------------
 
 
+def _wrapper() -> Any:
+    spec = importlib.util.spec_from_file_location(
+        "mig0007_rev10",
+        Path(__file__).resolve().parents[2] / "migrations/versions/0007_schema_rev10.py",
+    )
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 README_LOOP_QUERY = (
-    "WITH RECURSIVE walk(start_id, customer_id) AS ("
-    "SELECT customer_id, COALESCE(merged_into_customer_id, parent_customer_id) FROM core.customer "
-    "WHERE COALESCE(merged_into_customer_id, parent_customer_id) IS NOT NULL "
-    "UNION ALL "
-    "SELECT w.start_id, COALESCE(c.merged_into_customer_id, c.parent_customer_id) "
-    "FROM walk w JOIN core.customer c ON c.customer_id = w.customer_id "
-    "WHERE COALESCE(c.merged_into_customer_id, c.parent_customer_id) IS NOT NULL"
-    ") CYCLE customer_id SET is_cycle USING path "
-    "SELECT DISTINCT start_id AS customer_id FROM walk WHERE customer_id = start_id ORDER BY 1;"
+    _wrapper().CUSTOMER_WALK  # noqa: S608
+    + "SELECT c.customer_id, c.merged_into_customer_id, c.parent_is_overridden, c.source_parent_customer_id, "
+    "c.override_parent_customer_id, c.parent_customer_id FROM core.customer c "
+    "WHERE c.customer_id IN (SELECT start_id FROM walk WHERE customer_id = start_id) ORDER BY c.customer_id;"
 )
 
 
@@ -675,36 +691,133 @@ def test_the_preflight_refuses_a_customer_only_day_row_and_ignores_an_ended_dupl
         assert revision_of(url) == "0007"
 
 
-def test_a_customer_loop_stops_the_preflight_and_a_corrected_parent_lets_it_pass() -> None:
-    with seeded_0006() as url, connect(url) as conn:
-        begin(conn)
-        conn.execute("ALTER TABLE core.customer DISABLE TRIGGER USER")  # the trigger refuses loops
-        conn.execute(
-            "UPDATE core.customer SET parent_customer_id = "
-            "(SELECT customer_id FROM core.customer WHERE display_name = 'Child Co') "
-            "WHERE display_name = 'Parent Co'"
+def _customer_ids(conn: psycopg.Connection[Any], *names: str) -> list[int]:
+    ids = {
+        r[0]: r[1]
+        for r in rows(
+            conn,
+            "SELECT display_name, customer_id FROM core.customer WHERE display_name LIKE 'Loop %'",
         )
-        conn.execute("ALTER TABLE core.customer ENABLE TRIGGER USER")
-        conn.commit()
+    }
+    return [ids[n] for n in names]
+
+
+def _make_loop(conn: psycopg.Connection[Any], kind: str) -> int:
+    """Create customers that sit on a loop, with the user triggers off (they refuse loops). Returns the number of
+    customers on the loop (a tail leading into it does not count)."""
+    begin(conn)
+    names = ["Loop A", "Loop B", "Loop C", "Loop T"]
+    for n in names:
+        conn.execute("INSERT INTO core.customer (display_name) VALUES (%s)", (n,))
+    a, b, c, t = _customer_ids(conn, *names)
+    conn.execute("ALTER TABLE core.customer DISABLE TRIGGER USER")
+    source = "UPDATE core.customer SET source_parent_customer_id = %s, parent_customer_id = %s WHERE customer_id = %s"
+    override = (
+        "UPDATE core.customer SET parent_is_overridden = true, override_parent_customer_id = %s, "
+        "parent_override_origin = 'steward', parent_customer_id = %s WHERE customer_id = %s"
+    )
+    if kind == "source":
+        conn.execute(source, (b, b, a))
+        conn.execute(source, (a, a, b))
+        size = 2
+    elif kind == "override":
+        conn.execute(override, (b, b, a))
+        conn.execute(override, (a, a, b))
+        size = 2
+    elif (
+        kind == "mixed"
+    ):  # a was merged into b (and has a parent t, which the merge outranks), b's parent is a
+        conn.execute(
+            "UPDATE core.customer SET merged_into_customer_id = %s WHERE customer_id = %s", (b, a)
+        )
+        conn.execute(source, (t, t, a))
+        conn.execute(source, (a, a, b))
+        size = 2
+    else:  # three customers on a loop, one more that only leads into it
+        conn.execute(source, (b, b, a))
+        conn.execute(source, (c, c, b))
+        conn.execute(source, (a, a, c))
+        conn.execute(source, (a, a, t))
+        size = 3
+    conn.execute("ALTER TABLE core.customer ENABLE TRIGGER USER")
+    conn.commit()
+    return size
+
+
+@pytest.mark.parametrize("kind", ["source", "override", "mixed", "tail"])
+def test_a_customer_loop_stops_the_preflight_and_the_readme_query_and_repair_clear_it(
+    kind: str,
+) -> None:
+    with seeded_0006() as url, connect(url) as conn:
         text_ = README.read_text(encoding="utf-8")
         assert README_LOOP_QUERY in text_
-        assert README_LOOP_REPAIR in text_
-        loop = rows(conn, README_LOOP_QUERY)  # ends: a cycle does not run forever
-        assert len(loop) == 2
+        assert README_LOOP_REPAIR_SOURCE in text_
+        assert README_LOOP_REPAIR_OVERRIDE in text_
+        size = _make_loop(conn, kind)
+        members = rows(conn, README_LOOP_QUERY)  # ends: a cycle does not run forever
+        assert len(members) == size  # the tail customer leads into the loop and is not on it
         with pytest.raises(CommandError) as caught:
             upgrade(url)
         assert (
-            "core.customer: 2 customer(s) on a loop of merged_into_customer_id / parent_customer_id"
+            f"core.customer: {size} customer(s) on a loop of merged_into_customer_id / parent_customer_id"
             in str(caught.value)
         )
         assert revision_of(url) == "0006"
         begin(conn)
-        child = one(conn, "SELECT customer_id FROM core.customer WHERE display_name = 'Child Co'")
-        conn.execute(README_LOOP_REPAIR.replace("<customer_id>", str(child)))  # type: ignore[arg-type]
+        # the README: pick a member that is not merged; overridden: clear the override, otherwise clear the source parent
+        member = next(m for m in members if m[1] is None)
+        statement = README_LOOP_REPAIR_OVERRIDE if member[2] else README_LOOP_REPAIR_SOURCE
+        conn.execute(statement.replace("<customer_id>", str(member[0])))  # type: ignore[arg-type]
         conn.commit()
         assert rows(conn, README_LOOP_QUERY) == []
         upgrade(url)
         assert revision_of(url) == "0007"
+
+
+def test_the_source_parent_repair_changes_nothing_for_an_overridden_or_a_merged_member() -> None:
+    """Why the README says which statement fits which member: the old statement ran and reported UPDATE 1."""
+    for kind, column in (("override", 0), ("mixed", 0)):
+        with seeded_0006() as url, connect(url) as conn:
+            _make_loop(conn, kind)
+            members = rows(conn, README_LOOP_QUERY)
+            begin(conn)
+            conn.execute(
+                README_LOOP_REPAIR_SOURCE.replace("<customer_id>", str(members[column][0]))  # type: ignore[arg-type]
+            )
+            conn.commit()
+            assert len(rows(conn, README_LOOP_QUERY)) == 2
+
+
+def test_the_loop_walk_is_bounded_and_ends_on_a_long_chain_and_a_loop_of_41() -> None:
+    """The walk stops after 41 steps (it holds no path): a chain of 2,000 customers ends, and a loop of 41
+    customers is found while one of 42 is beyond the bound."""
+    with seeded_0006() as url, connect(url) as conn:
+        begin(conn)
+        conn.execute("ALTER TABLE core.customer DISABLE TRIGGER USER")
+        for loop_size, expected in ((41, 41), (42, 0)):
+            conn.execute("DELETE FROM core.customer WHERE display_name LIKE 'Loop %'")
+            conn.execute(
+                "INSERT INTO core.customer (display_name) SELECT 'Loop ' || g FROM generate_series(1, %s) g",
+                (loop_size,),
+            )
+            conn.execute(
+                "WITH l AS (SELECT min(customer_id) AS lo, max(customer_id) AS hi FROM core.customer "
+                "WHERE display_name LIKE 'Loop %') "
+                "UPDATE core.customer c SET source_parent_customer_id = CASE WHEN c.customer_id = l.lo THEN l.hi "
+                "ELSE c.customer_id - 1 END, parent_customer_id = CASE WHEN c.customer_id = l.lo THEN l.hi "
+                "ELSE c.customer_id - 1 END FROM l WHERE c.display_name LIKE 'Loop %'"
+            )
+            assert one(conn, _wrapper().CUSTOMER_LOOP_SQL) == expected
+        conn.execute("DELETE FROM core.customer WHERE display_name LIKE 'Loop %'")
+        conn.execute(
+            "INSERT INTO core.customer (display_name) SELECT 'Loop ' || g FROM generate_series(1, 2000) g"
+        )
+        conn.execute(
+            "UPDATE core.customer SET merged_into_customer_id = customer_id + 1 WHERE display_name LIKE 'Loop %' "
+            "AND display_name <> 'Loop 2000'"
+        )
+        assert one(conn, _wrapper().CUSTOMER_LOOP_SQL) == 0
+        conn.rollback()
 
 
 def test_in_the_half_state_the_old_merge_fails_when_both_customers_hold_the_same_proposal() -> None:
@@ -768,3 +881,118 @@ def test_feed_health_counts_only_failures_that_are_not_backfills_and_that_follow
         )
         conn.rollback()
     assert got == [("s_after", "failing", 2), ("s_never", "never_loaded", 1)]
+
+
+# ---- a database whose default isolation is not READ COMMITTED --------------------------------------
+
+
+def _pending_writer_cutover(conn: psycopg.Connection[Any]) -> None:
+    conn.execute(
+        "INSERT INTO core.source_cutover (legacy_source_system_id, successor_source_system_id, entity, customer_id, "
+        "cutover_at, decided_by) SELECT o.source_system_id, n.source_system_id, 'health_finding', c.customer_id, "
+        "'2026-05-01', 'pending' FROM core.source_system o, core.source_system n, core.customer c "
+        "WHERE o.code = 's_old' AND n.code = 's_new' AND c.display_name = 'Other Co'"
+    )
+
+
+def _pending_writer_queue(conn: psycopg.Connection[Any]) -> None:
+    conn.execute(
+        "INSERT INTO summary.rebuild_queue (scope, from_day, reason) VALUES ('ticket_day', '2026-01-04', 'pending writer')"
+    )
+
+
+@pytest.mark.parametrize("isolation", ["repeatable read", "serializable"])
+@pytest.mark.parametrize("writer", [_pending_writer_cutover, _pending_writer_queue])
+def test_a_database_default_isolation_does_not_hide_the_rows_of_the_writers_the_file_waited_for(
+    isolation: str,
+    writer: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    clean_head_url: str,
+) -> None:
+    """The file waits for a READ COMMITTED writer that began after the unique index was built, and that commits
+    while it waits. At REPEATABLE READ or SERIALIZABLE (the database default) the file would otherwise take its
+    snapshot before the wait and miss that row: a cut-over row without its windows, a revision-7 queue row that
+    is not converted (VALIDATE fails and every re-run is refused). The file starts READ COMMITTED itself."""
+    original = alembic.util.load_python_file
+    pending: list[psycopg.Connection[Any]] = []
+    errors: list[BaseException] = []
+
+    with seeded_0006() as url:
+        with connect(url) as admin:
+            admin.autocommit = True
+            admin.execute(
+                f'ALTER DATABASE "{one(admin, "SELECT current_database()")}" '  # type: ignore[arg-type]
+                f"SET default_transaction_isolation = '{isolation}'"
+            )
+
+        def load(dir_: str, filename: str) -> Any:
+            module = original(dir_, filename)
+            if filename.startswith("0007_"):
+                real_build = module._build_index
+
+                def build(spec: Any) -> None:
+                    real_build(spec)
+                    if spec is module.UNIQUE_INDEX:
+                        # right after the unique index: a writer that holds its locks until we say so
+                        writer_conn = connect(url)
+                        writer_conn.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
+                        begin(writer_conn)
+                        writer(writer_conn)
+                        pending.append(writer_conn)
+
+                module._build_index = build
+            return module
+
+        monkeypatch.setattr(alembic.util, "load_python_file", load)
+
+        def run() -> None:
+            try:
+                upgrade(url)
+            except BaseException as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        try:
+            with connect(url) as probe:
+                probe.autocommit = True
+                end = time.monotonic() + 60
+                while time.monotonic() < end and not (
+                    pending
+                    and one(
+                        probe,
+                        "SELECT count(*) FROM pg_locks l WHERE NOT l.granted "
+                        "AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+                    )
+                ):
+                    time.sleep(0.05)
+                assert pending, "the writer was never started"
+                # the file waits for the writer's locks (5 s per lock); it commits now
+                pending[0].commit()
+        finally:
+            thread.join(120)
+            for conn in pending:
+                conn.close()
+        monkeypatch.undo()
+        assert errors == []
+        assert revision_of(url) == "0007"
+        with connect(url) as conn:
+            assert rows(conn, "SELECT * FROM core.v_cutover_window_drift") == []
+            assert (
+                rows(
+                    conn,
+                    "SELECT conrelid::regclass::text, conname FROM pg_constraint WHERE NOT convalidated",
+                )
+                == []
+            )
+            if writer is _pending_writer_queue:
+                assert rows(
+                    conn,
+                    "SELECT scope FROM summary.rebuild_queue WHERE reason = 'pending writer'",
+                ) == [("ticket_all_day",)]
+        command.stamp(alembic_config(url), "0006")
+        upgrade(url)  # a re-run is not refused
+        assert revision_of(url) == "0007"
+        with connect(url) as conn:
+            assert rows(conn, "SELECT * FROM core.v_cutover_window_drift") == []
+        _equals_a_clean_head(url, clean_head_url)

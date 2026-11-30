@@ -660,128 +660,174 @@ Deploy a migration before the worker and scheduler code that uses it. See "Deplo
     Fix the rows that query returns, then re-run `cem db upgrade`: that is safe.
   - Until then Alembic stays at 0002, and the new checks are already enforced on every new or updated row.
   - Every writer of `load_batch` must satisfy both checks once the file has committed.
-- **0007 brings the hub to schema revision 10** (cut-over windows, per-statement rebuild queue, http(s) URL checks, the
-  triggers the draft has and 0006 lacks). The file is `migrations/sql/0007_schema_rev10.sql`; its header lists every
-  change. Read the rest of this section before you run it. **Run one upgrade at a time** (never two `cem db upgrade`
-  at once: two builds of the same index wait for each other and one dies with a deadlock).
-- **0007 pre-flight.** The wrapper runs four read-only checks first (and again on every re-run) and fails with one error
-  naming every `table.column` and count (never a value) if any finds a row. Run the same queries yourself; each should
-  return no row.
-  - URLs: one query per column. `<table>.<column>` is each of `core.source_system.record_url_template` and
-    `source_url` of `core.source_identity`, `core.ticket`, `core.alert`, `core.deal`, `core.sold_line`,
-    `core.automation_rule`, `core.health_finding` and `core.journey_event`:
-    `SELECT * FROM <table> WHERE <column> IS NOT NULL AND <column> !~* '^https?://';`
-    Fix each row: correct the URL or set it to NULL.
-  - Queue rows the file cannot convert (a day row for a customer without an identity, or an `all_sold` row with a target):
-    `SELECT * FROM summary.rebuild_queue WHERE (scope IN ('ticket_day', 'alert_day') AND source_identity_id IS NULL AND customer_id IS NOT NULL) OR (scope = 'all_sold' AND (source_identity_id IS NOT NULL OR customer_id IS NOT NULL));`
-    Before 0007, correct the row. After the file has committed, queue rows are immutable: `DELETE` the bad row and insert a correct one.
-  - Duplicate open proposals (the new unique index refuses them). Each group is one identity and customer with the ids of
-    its proposals:
-    `SELECT source_identity_id, customer_id, array_agg(identity_link_id ORDER BY identity_link_id) FROM core.identity_link WHERE link_status = 'proposed' AND valid_to IS NULL GROUP BY source_identity_id, customer_id HAVING count(*) > 1;`
-    Links cannot be deleted. Reject all but one proposal of each group (the check `identity_link_check1` demands `decided_by`
-    on a rejected link, so set all three columns):
-    `UPDATE core.identity_link SET link_status = 'rejected', decided_by = '<who>', decided_at = now() WHERE identity_link_id = ANY ('{<all ids of the group but the first>}');`
-  - Customers on a loop of `COALESCE(merged_into_customer_id, parent_customer_id)` (the cut-over window views follow that
-    chain for at most 40 levels and would compute wrong windows). This returns the customers on a loop and ends (`CYCLE`):
-    `WITH RECURSIVE walk(start_id, customer_id) AS (SELECT customer_id, COALESCE(merged_into_customer_id, parent_customer_id) FROM core.customer WHERE COALESCE(merged_into_customer_id, parent_customer_id) IS NOT NULL UNION ALL SELECT w.start_id, COALESCE(c.merged_into_customer_id, c.parent_customer_id) FROM walk w JOIN core.customer c ON c.customer_id = w.customer_id WHERE COALESCE(c.merged_into_customer_id, c.parent_customer_id) IS NOT NULL) CYCLE customer_id SET is_cycle USING path SELECT DISTINCT start_id AS customer_id FROM walk WHERE customer_id = start_id ORDER BY 1;`
-    Correct the parent of one customer of each loop (a merge cannot be undone; look at the parent first):
-    `UPDATE core.customer SET source_parent_customer_id = NULL WHERE customer_id = <customer_id>;` (or the correct parent).
-  - Run every fix in a session that is UTC with `DateStyle = ISO, MDY`: the guards refuse other sessions.
-- **0007 locks and duration.** The file takes every lock it needs first, in one fixed order, with `lock_timeout = 5s`
-  (`SET LOCAL`; **5 s is per lock**, not for the whole file). A busy object fails the file before it changed anything:
-  run `cem db upgrade` again. In this order:
-  1. `ACCESS EXCLUSIVE` on each of the 25 views the file replaces, drops or creates (they are listed in the file; a
-     view that does not exist yet is skipped), readers before the views they read, also through the functions a view
-     calls (`ALTER VIEW IF EXISTS v RESET (security_barrier)`: it changes nothing, locks only that view). This is what
-     stops a reader that holds a view and waits for a table from deadlocking with the file.
-  2. `ACCESS EXCLUSIVE` on `core.source_system`, `source_identity`, `identity_link`, `deal`, `sold_line`, `ticket`,
-     `automation_rule`, `alert` (and its partitions), `health_finding`, `journey_event` (and its partitions) and
-     `summary.rebuild_queue`;
-  3. `SHARE ROW EXCLUSIVE` (readers continue, writers wait) on `core.assignee`, `customer`, `identity_xref`,
-     `measure_definition`, `shared_key_rule`, `sku`, `sla_policy`, `source_cutover`, `ticket_sla_result`,
-     `unit_conversion`, `fin.cost_entry`, `fin.fx_rate`, `fin.sold_line_price` and `landing.source_record` (and its
-     partitions);
-  4. `SHARE UPDATE EXCLUSIVE` on `landing.load_batch`.
-  They are held until the file's transaction commits, including the cut-over window fill at its end. The checks are added
-  `NOT VALID`, so the locks are not held for validating scans (those run after the commit under a lock that blocks no
-  writer). Stop the writers, and stop the readers of the tables if you can (the API included), or run in a quiet window.
-  A reader that only selects from the views waits for the file and gets its answer after the commit; a reader that
-  joins the tables directly, or calls `core.lookup_by_any_id` (it reads tables, no locked view), can still deadlock with
-  the table locks. A deadlock (`40P01`) or a lock timeout (`55P03`) rolls the file back and is safe to retry.
-- **0007 steps and a failure.** In order: pre-flight; `identity_link_open_proposal_uq` (`CREATE UNIQUE INDEX
-  CONCURRENTLY`, first, because the new `core.merge_customer` needs it); the file (one transaction); the other
-  indexes (`CONCURRENTLY`; `rebuild_queue_scope_day_idx` first, it serves the trigger probes while the others are
-  rebuilt) and one `VALIDATE CONSTRAINT` per table, in autocommit on the server's default timeouts; at last, in the
-  transaction that stamps the version, a check that every index exists, is valid and has the draft's definition, that the
-  old `rebuild_queue_ticket_day_idx` is gone and that every new check is validated (if not, the upgrade fails naming
-  what is missing and Alembic stays at 0006). A same-named index with another definition is dropped and built again. An index
-  that another session is building right now stops the upgrade (`index X is being built by another session; run one
-  upgrade at a time`). Index builds wait for every older transaction, database-wide, and with no timeout: end idle
-  transactions first. Everything is re-runnable. **The file commits before the later steps, so a failure is not
-  all-or-nothing:**
-  - Failure in the unique index step or in the file: nothing but, perhaps, `identity_link_open_proposal_uq` has changed
-    (0006 plus that index). Until the re-run, the old `core.merge_customer` fails with `23505` when both customers hold
-    an open proposal for the same identity, and a loader's duplicate open proposal is refused. **Stop merges and run the
-    upgrade again promptly.**
-  - Failure after the file (an index, a `VALIDATE`, the final check): the file's changes are committed, Alembic stays at
-    0006, the new checks already guard every new or updated row and `cem db upgrade` runs it all again (an invalid
-    leftover index is dropped and rebuilt). Revision-10 code is in place meanwhile.
-  - What the CLI prints (`CEM_ENVIRONMENT=dev`, seeded databases, each run through `uv run cem db upgrade`; a structured log
-    line comes first on stderr, then):
-    - pre-flight: `error: migration_error: 0007 pre-flight: core.ticket.source_url: 1 row(s) are not an http(s) URL; see README 'Deploying migrations'`, exit 2;
-    - lock timeout (a session holding a conflicting lock for more than 5 s): `error: database_unavailable: LockNotAvailable`, exit 3;
-    - deadlock: `error: database_unavailable: DeadlockDetected`, exit 3;
-    - a duplicate open proposal that appeared after the pre-flight, in the index step: `error: database_error: IntegrityError [23505] identity_link_open_proposal_uq`, exit 1 (nothing else has changed);
-    - `VALIDATE` finds a row that appeared after the pre-flight: `error: database_error: IntegrityError [23514] ticket_source_url_check`, exit 1 (the file is committed; fix the row, run again);
-    - the final check or a second upgrade: `error: migration_error: 0007 is not complete: ...` / `... is being built by another session; run one upgrade at a time`, exit 2.
-    The pre-flight runs again on a re-run, so a re-run also fails if a bad row came back.
-  Going back is a forward fix only.
-- **0007 behaviour changes.**
-  - Feed health: a failed backfill no longer counts in `consecutive_failures` and no longer makes a feed `failing`
-    (API `/feeds/health` and `/feeds/late`); a feed that never succeeded counts its failures that are not backfills.
-  - Every writer must run with `DateStyle` exactly `ISO, MDY` (and UTC): `cem.db.transaction.transaction()` does.
-  - Rows of `core.source_cutover` change only at `READ COMMITTED`, and so does `core.merge_customer()` (marking a customer
-    merged); other isolation levels are refused.
-  - `identity_link.link_status` moves one way (`proposed` to `confirmed` or `rejected`).
-  - A cost entry is marked superseded only by inserting its superseding row; no session setting authorises it any more.
-    The origin of a merge override (`core.customer.parent_override_origin`) is a plain column.
-  - `TRUNCATE` is refused on `core.identity_link`, `core.source_cutover` and `landing.source_record`.
-  - `core.v_deal_offering` has a new column, `ends_before_start`, before `needs_review` (a reader that reads the columns
-    by position sees them shift), and the quantity rule "1 means not stated" changed (`core.deal_quantity`, six arguments).
-  - Every change to a ticket, an alert or an SLA result now queues rebuild rows: `summary.rebuild_queue` grows from the
-    commit on, before any consumer exists to claim them. If it already holds very many processed rows, delete the old
-    ones before the upgrade (the conversion rewrites day rows under the lock).
-  - A full rebuild is queued (`reason = 'migration 0007'`) for the three rollups that had complete days: `ticket_daily`,
-    `alert_daily` and `customer_offering_daily`. `customer_risk_daily` and `alert_step_daily` have no queue scope: their
-    owner job must recompute them if their days are needed.
-  - Queue consumers must claim work with `summary.claim_rebuild()`. `max_rebuild_id` is gone from
-    `summary.v_rebuild_pending`, and a failed run can no longer clear `processed_at`.
-  - `summary.v_missing_day` has a new column, `never_built`.
-  - Dropped: `core.cutover_window`, view `core.v_cutover_identity`, `core.ticket_chain_head`,
-    `core.ticket_effective_parent` and the four-argument `core.deal_quantity`.
-- **0007 grants.** New tables exist (`core.cutover_identity_window`, `cutover_refresh_request`, `cutover_refresh_xact`),
-  and `core.v_deal_review`, `core.v_deal_offering` and `summary.v_rebuild_pending` are dropped and created again, so they
-  lose their grants (every other view keeps its grants; the new views and tables have none). The new functions and the
-  six-argument `core.deal_quantity` have the default `EXECUTE` for `PUBLIC`: re-apply any `REVOKE`. Re-run the
-  infrastructure's grants only once `alembic_version` is 0007 (a re-run of a failed upgrade creates the three views again).
-  A role that writes links or inserts children also needs `GRANT UPDATE (created_at) ON core.customer` (column level,
-  never table level; design section 12): grant it BEFORE the upgrade, it works at 0006.
-- **0007 and partitions you detach.** The file covers the partitions that are attached while it runs. A partition of
-  `core.alert`, `core.journey_event` or `landing.source_record` that is detached during the upgrade gets none of it. Before
-  you `ATTACH` it: add its `source_url` check (`ALTER TABLE <partition> ADD CONSTRAINT alert_source_url_check CHECK
-  (source_url IS NULL OR source_url ~* '^https?://')`, and `journey_event_source_url_check` for `core.journey_event`;
-  `ATTACH` refuses a partition without it: `child table is missing constraint`). After it: run the two `DO` loops near the
-  end of `migrations/sql/0007_schema_rev10.sql` (the `no_truncate` loop over the `landing.source_record` partitions and the
-  `alert_rebuild_ins` / `_upd` / `_del` loop over the `core.alert` partitions); the other triggers come with `ATTACH`.
-- **0007 operations to schedule.** Nightly: `SELECT core.refresh_cutover_windows();`. Daily:
-  `SELECT summary.purge_rebuild_queue();` (deletes processed queue rows older than 30 days; the argument changes that). Alert on any row of
-  `core.v_cutover_window_drift`: it must stay empty.
-- **0007 deploy order.** Back up, stop writers (and readers of the tables) or pick a quiet window, fix the pre-flight
-  rows, `GRANT UPDATE (created_at) ON core.customer` if a role needs it, run `cem db upgrade` once, check that it ended at
-  0007, re-run the grants, deploy the code and the rebuild job that use `summary.claim_rebuild()`, then schedule the
-  operations above.
 - **A hub whose baseline was loaded with psql** (not through Alembic) has no `alembic_version` row: mark it
   with `uv run alembic stamp 0001` once (from the repository root, `CEM_DATABASE_URL` set; a bad one prints `FAILED: invalid configuration: ...`), then `cem db upgrade` applies 0002 onwards.
+
+#### Migration 0007: schema revision 10
+
+0007 brings the hub to schema revision 10: cut-over windows, a per-statement rebuild queue, http(s) URL checks and the
+triggers the draft has and 0006 lacks. The file is `migrations/sql/0007_schema_rev10.sql`; its header lists every change,
+every lock and the re-run rules. The file commits before the last steps, so a failed upgrade is not all-or-nothing: see
+"Failure states".
+
+**Runbook.**
+
+1. Back up, or note a point-in-time-restore point. Going back is a forward fix only.
+2. For every role that writes links or inserts child customers: `GRANT UPDATE (created_at) ON core.customer TO <role>;`
+   (column level, never table level; design section 12). It works at 0006, so do it before the upgrade.
+3. Run the four pre-flight queries (see "Pre-flight") and fix every row they return. Run each fix in a session that is UTC
+   with `DateStyle = ISO, MDY`: the guards refuse other sessions.
+4. If `summary.rebuild_queue` holds very many processed rows, delete the old ones (the conversion rewrites day rows under
+   a lock): `DELETE FROM summary.rebuild_queue WHERE processed_at IS NOT NULL AND processed_at < now() - interval '30 days';`
+5. End long-running and idle transactions. The index steps wait for every older transaction in the database and have no
+   timeout. List them, oldest first:
+   `SELECT pid, usename, state, xact_start, left(query, 60) AS query FROM pg_stat_activity WHERE datname = current_database() AND xact_start IS NOT NULL AND pid <> pg_backend_pid() ORDER BY xact_start;`
+6. Stop merges, writers and readers of the hub tables (the API included), or pick a quiet window. Do not detach or attach
+   partitions during the upgrade.
+7. Run one upgrade at a time, and with one login role for all upgrades: `uv run cem db upgrade`. If it prints nothing for a
+   long time, it is waiting for older transactions (any running or idle one, there is no timeout: the query of step 5
+   lists them) or for a lock (the file's lock waits end after 5 s with an error). A session that waits for a lock shows here:
+   `SELECT pid, pg_blocking_pids(pid) AS blocked_by, wait_event_type, state, left(query, 60) AS query FROM pg_stat_activity WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0;`
+8. Check the version: `SELECT version_num FROM alembic_version;` must return `0007`. If the CLI printed an error, see
+   "What the CLI prints", fix the cause and run it again.
+9. Run the infrastructure's grants, then set the options of the replaced views again (see "Grants").
+10. Deploy the code and the rebuild job that use `summary.claim_rebuild()`.
+11. Schedule the operations (see "Operations to schedule").
+
+**Pre-flight.** The wrapper runs four read-only checks first, and again on every re-run. If any finds a row, it fails with
+one error naming every `table.column` and count (never a value). Run the same queries yourself; each should return no row.
+
+- URLs, one query per column. `<table>.<column>` is each of `core.source_system.record_url_template` and `source_url` of
+  `core.source_identity`, `core.ticket`, `core.alert`, `core.deal`, `core.sold_line`, `core.automation_rule`,
+  `core.health_finding` and `core.journey_event`:
+  `SELECT * FROM <table> WHERE <column> IS NOT NULL AND <column> !~* '^https?://';`
+  Fix each row: correct the URL or set it to NULL.
+- Queue rows the file cannot convert (a day row for a customer without an identity, or an `all_sold` row with a target):
+  `SELECT * FROM summary.rebuild_queue WHERE (scope IN ('ticket_day', 'alert_day') AND source_identity_id IS NULL AND customer_id IS NOT NULL) OR (scope = 'all_sold' AND (source_identity_id IS NOT NULL OR customer_id IS NOT NULL));`
+  Before 0007, correct the row. After the file has committed, queue rows are immutable: `DELETE` the bad row and insert a
+  correct one.
+- Duplicate open proposals (the new unique index refuses them). Each group is one identity and customer with the ids of its
+  proposals:
+  `SELECT source_identity_id, customer_id, array_agg(identity_link_id ORDER BY identity_link_id) FROM core.identity_link WHERE link_status = 'proposed' AND valid_to IS NULL GROUP BY source_identity_id, customer_id HAVING count(*) > 1;`
+  Links cannot be deleted. Reject all but one proposal of each group (the check `identity_link_check1` demands `decided_by`
+  on a rejected link, so set all three columns):
+  `UPDATE core.identity_link SET link_status = 'rejected', decided_by = '<who>', decided_at = now() WHERE identity_link_id = ANY ('{<all ids of the group but the first>}');`
+- Customers on a loop of `COALESCE(merged_into_customer_id, parent_customer_id)`. The cut-over window views follow that
+  chain for at most 40 levels and would compute wrong windows. This query lists the customers on a loop, with their
+  parents. It ends on any data and finds loops of up to 41 customers; a customer that only leads into a loop is not
+  listed:
+  `WITH RECURSIVE walk(start_id, customer_id, lvl) AS (SELECT customer_id, COALESCE(merged_into_customer_id, parent_customer_id), 1 FROM core.customer WHERE COALESCE(merged_into_customer_id, parent_customer_id) IS NOT NULL UNION ALL SELECT w.start_id, COALESCE(c.merged_into_customer_id, c.parent_customer_id), w.lvl + 1 FROM walk w JOIN core.customer c ON c.customer_id = w.customer_id WHERE w.customer_id <> w.start_id AND w.lvl < 41 AND COALESCE(c.merged_into_customer_id, c.parent_customer_id) IS NOT NULL) SELECT c.customer_id, c.merged_into_customer_id, c.parent_is_overridden, c.source_parent_customer_id, c.override_parent_customer_id, c.parent_customer_id FROM core.customer c WHERE c.customer_id IN (SELECT start_id FROM walk WHERE customer_id = start_id) ORDER BY c.customer_id;`
+  Fix ONE customer of each loop, and pick one whose `merged_into_customer_id` is NULL (a merge cannot be undone, and a
+  merged customer follows its merge, not its parent). Look at the parents first. If `parent_is_overridden` is true there,
+  clear the override (or set `override_parent_customer_id` to the right parent):
+  `UPDATE core.customer SET parent_is_overridden = false, override_parent_customer_id = NULL WHERE customer_id = <customer_id>;`
+  Otherwise clear the source parent (or set the right one):
+  `UPDATE core.customer SET source_parent_customer_id = NULL WHERE customer_id = <customer_id>;`
+  Run the query again until it returns no row. If every customer of a loop is merged, no UPDATE can repair it: restore
+  from the backup or ask the schema owner.
+
+**Locks and duration.** The file starts `READ COMMITTED` itself (a database default of `REPEATABLE READ` or `SERIALIZABLE`
+does not matter), then takes every lock it needs, in one fixed order, with `lock_timeout = 5s` (**5 s is per lock**, not for
+the whole file). A busy object fails the file before it changed anything: run `cem db upgrade` again. In this order:
+
+1. `ACCESS EXCLUSIVE` on 45 views: the 25 the file replaces, drops or creates, and every other view of `core`, `fin`,
+   `landing` and `summary` that reads one of them or one of the tables in step 2, also through the functions a view calls.
+   They are locked readers first (`ALTER VIEW IF EXISTS v ALTER COLUMN c DROP DEFAULT`: it changes nothing and locks only
+   that view; a view that does not exist yet is skipped). A transaction that reads ONE of these views waits for the file
+   and then runs: it cannot deadlock with it.
+2. `ACCESS EXCLUSIVE` on `core.source_system`, `source_identity`, `identity_link`, `deal`, `sold_line`, `ticket`,
+   `automation_rule`, `alert` (and its partitions), `health_finding`, `journey_event` (and its partitions) and
+   `summary.rebuild_queue`.
+3. `SHARE ROW EXCLUSIVE` (readers continue, writers wait) on `core.assignee`, `customer`, `identity_xref`,
+   `measure_definition`, `shared_key_rule`, `sku`, `sla_policy`, `source_cutover`, `ticket_sla_result`,
+   `unit_conversion`, `fin.cost_entry`, `fin.fx_rate`, `fin.sold_line_price` and `landing.source_record` (and its
+   partitions).
+4. `SHARE UPDATE EXCLUSIVE` on `landing.load_batch`.
+
+They are held until the file's transaction commits, which includes the cut-over window fill at its end. The checks are added
+`NOT VALID`, so no validating scan runs under these locks (the scans run after the commit under a lock that blocks no
+writer). Not covered: a query or transaction that reads several views, a join of the tables with no view, and
+`core.lookup_by_any_id` (it reads tables) can still deadlock with the file. PostgreSQL ends one of the two with `40P01`:
+the file's transaction is rolled back, or the reader's query fails. Both are safe to retry. Stop such readers.
+
+**Failure states.** In order: pre-flight; `identity_link_open_proposal_uq` (`CREATE UNIQUE INDEX CONCURRENTLY`, first,
+because the new `core.merge_customer` needs it); the file (one transaction); the other indexes (`CONCURRENTLY`;
+`rebuild_queue_scope_day_idx` first, it serves the trigger probes while the others are rebuilt) and one
+`VALIDATE CONSTRAINT` per table, in autocommit on the server's default timeouts; at last, in the transaction that stamps
+the version, a check that every index exists, is valid and has the draft's definition, that the old
+`rebuild_queue_ticket_day_idx` is gone and that every new check is validated. A same-named index with another definition is
+dropped and built again. Everything is re-runnable.
+
+- Failure in the unique index step or in the file (half state A): nothing but, perhaps, `identity_link_open_proposal_uq`
+  has changed (0006 plus that index). Until the re-run, the old `core.merge_customer` fails with `23505` when both customers
+  hold an open proposal for the same identity, and a loader's duplicate open proposal is refused. **Stop merges and run the
+  upgrade again promptly.**
+- Failure after the file, in an index, a `VALIDATE` or the final check (half state B): the file's changes are committed,
+  Alembic stays at 0006, revision-10 code is in place and the new checks guard every new or updated row. **Until the grants
+  are run again, link, customer and cut-over writes by granted roles that do not own the tables fail with `permission denied`**
+  (for example for `core.cutover_refresh_request`): the new triggers write the new tables as the caller. Run
+  `cem db upgrade` again. If it stays stuck, run the grants right away, and again after 0007.
+- Two upgrades at once: the second normally stops with "being built by another session"; in a race one of them may die with
+  a deadlock. An index build by another login role is only recognised while the index is invalid: use one login role.
+
+**What the CLI prints.** Each run is `uv run cem db upgrade` (`CEM_ENVIRONMENT=dev`). A structured log line precedes only the
+`database_*` errors.
+
+| Printed on stderr | Exit | What it means and what to do |
+| --- | --- | --- |
+| `error: migration_error: 0007 pre-flight: core.ticket.source_url: 1 row(s) are not an http(s) URL; see README 'Deploying migrations'` | 2 | A pre-flight check found rows (nothing changed). Fix the rows it names and run again. A re-run runs the checks again. |
+| `error: migration_error: 0007: index summary.rebuild_queue_done_idx is being built by another session; run one upgrade at a time` | 2 | Another upgrade (or a session building that index) is running. Wait until it ends, then run again. |
+| ``error: migration_error: 0007 is not complete: index summary.rebuild_queue_done_idx is missing; the version stays at 0006, run `cem db upgrade` again`` | 2 | The final check found something missing or not validated. The file is committed. Run again. |
+| `error: database_unavailable: LockNotAvailable` | 3 | A session held a conflicting lock for more than 5 s. Nothing has changed. Find the session (runbook step 7), run again. |
+| `error: database_unavailable: DeadlockDetected` | 3 | Deadlock with another session; rolled back. Run again. |
+| `error: database_error: IntegrityError [23505] identity_link_open_proposal_uq` | 1 | A duplicate open proposal appeared after the pre-flight. Nothing else has changed. Fix it (see "Pre-flight"), run again. |
+| `error: database_error: IntegrityError [23514] ticket_source_url_check` | 1 | `VALIDATE` found a row that appeared after the pre-flight. The file is committed. Fix the row, run again. |
+
+**Behaviour changes.**
+
+- Feed health: a failed backfill no longer counts in `consecutive_failures` and no longer makes a feed `failing` (API
+  `/feeds/health` and `/feeds/late`); a feed that never succeeded counts its failures that are not backfills.
+- Every writer must run with `DateStyle` exactly `ISO, MDY` (and UTC): `cem.db.transaction.transaction()` does.
+- Rows of `core.source_cutover` change only at `READ COMMITTED`, and so does `core.merge_customer()` (marking a customer
+  merged); other isolation levels are refused.
+- `identity_link.link_status` moves one way (`proposed` to `confirmed` or `rejected`).
+- A cost entry is marked superseded only by inserting its superseding row; no session setting authorises it any more. The
+  origin of a merge override (`core.customer.parent_override_origin`) is a plain column.
+- `TRUNCATE` is refused on `core.identity_link`, `core.source_cutover` and `landing.source_record`.
+- `core.v_deal_offering` has a new column, `ends_before_start`, before `needs_review` (a reader that reads the columns by
+  position sees them shift), and the quantity rule "1 means not stated" changed (`core.deal_quantity`, six arguments).
+- Every insert, every delete and every update of a column that counts, on a ticket, an alert or an SLA result, queues
+  rebuild rows: `summary.rebuild_queue` grows from the commit on, before any consumer exists to claim them.
+- A full rebuild is queued (`reason = 'migration 0007'`) for the three rollups that had complete days: `ticket_daily`,
+  `alert_daily` and `customer_offering_daily`. `customer_risk_daily` and `alert_step_daily` have no queue scope: their owner
+  job must recompute them if their days are needed.
+- Queue consumers must claim work with `summary.claim_rebuild()`. `max_rebuild_id` is gone from `summary.v_rebuild_pending`,
+  and a failed run can no longer clear `processed_at`.
+- `summary.v_missing_day` has a new column, `never_built`.
+- Dropped: `core.cutover_window`, view `core.v_cutover_identity`, `core.ticket_chain_head`, `core.ticket_effective_parent`
+  and the four-argument `core.deal_quantity`.
+
+**Grants.** Run the infrastructure's grants once `alembic_version` is 0007 (a re-run of a failed upgrade creates three views
+again). The new tables (`core.cutover_identity_window`, `cutover_refresh_request`, `cutover_refresh_xact`) and the new views
+have no grant. `core.v_deal_review`, `core.v_deal_offering` and `summary.v_rebuild_pending` are dropped and created again, so
+they lose theirs; every other relation keeps its grants. The new functions and the six-argument `core.deal_quantity` have
+the default `EXECUTE` for `PUBLIC`: apply any `REVOKE` again. `CREATE OR REPLACE VIEW` also clears the options of the views
+it replaces (`security_barrier`, `security_invoker`, `check_option`). Before the upgrade, list them, and set them again after
+it:
+`SELECT oid::regclass, reloptions FROM pg_class WHERE relkind = 'v' AND reloptions IS NOT NULL AND relnamespace::regnamespace::text IN ('core', 'fin', 'landing', 'summary');`
+
+**Partitions you detach.** The file covers the partitions that are attached while it runs. A partition of `core.alert`,
+`core.journey_event` or `landing.source_record` that is detached during the upgrade gets none of it. Before you `ATTACH` it,
+add its `source_url` check: `ALTER TABLE <partition> ADD CONSTRAINT alert_source_url_check CHECK (source_url IS NULL OR source_url ~* '^https?://')`
+(`journey_event_source_url_check` for `core.journey_event`). It scans the partition: fix rows that are not http(s) URLs
+first. `ATTACH` refuses a partition without it (`child table is missing constraint`). After the `ATTACH`, run the two `DO`
+blocks near the end of `migrations/sql/0007_schema_rev10.sql`: the one that opens with the comment "No-truncate trigger on
+the partitions that exist now" (the `landing.source_record` partitions) and the one that opens with "The alert rebuild
+triggers on the alert partitions that exist now" (the `core.alert` partitions). The other triggers come with `ATTACH`.
+
+**Operations to schedule.** Nightly: `SELECT core.refresh_cutover_windows();`. Daily: `SELECT summary.purge_rebuild_queue();`
+(deletes processed queue rows older than 30 days; the argument changes that). Alert on any row of
+`core.v_cutover_window_drift`: it must stay empty.
 
 Run the background processes in separate shells: `uv run cem ingest scheduler` and `uv run cem ingest worker`.
 

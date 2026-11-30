@@ -6,6 +6,12 @@ returns the differences as ``(kind, key)`` pairs; ``unexpected`` removes the all
 reports allowlist entries that no longer differ. The two deliberately changed views are not allowlisted:
 ``with_changed_views`` builds what the migrated text must be (the draft's view text with the listed
 substitutions) and the comparison demands equality with it.
+
+What is NOT compared: object owners; the CLUSTER mark of a table (pg_index.indisclustered); the comments of
+triggers; per-index-column statistics targets; and the details of the ingest service's objects (landing.ingest_job,
+parity_*, full_compare_*, shadow_record, their functions and views): the draft has none of them, so they are
+allowlisted as a whole and nothing checks their definitions here. Two databases that differ only in those
+compare equal.
 """
 
 from __future__ import annotations

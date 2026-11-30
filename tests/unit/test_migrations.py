@@ -246,7 +246,7 @@ def test_0007_the_final_check_raises_for_every_missing_piece(
     assert statements[-1] == "-- savepoint rolled back"
 
 
-def test_0007_indexes_are_built_in_the_documented_order_and_match_the_draft_text() -> None:
+def test_0007_indexes_are_built_in_the_documented_order_and_the_draft_names_each_one() -> None:
     mod = _load_0007()
     assert [s.name for s in mod._INDEXES] == [
         "rebuild_queue_scope_day_idx",
@@ -276,11 +276,15 @@ def _sql_code() -> str:
 def test_0007_sql_file_is_transaction_scoped_and_has_no_session_state() -> None:
     code = _sql_code()
     # statement-level SET / RESET end in ';' (a function's own SET clause does not)
-    assert re.findall(r"(?im)^\s*(?:RESET\b[^;\n]*;|SET\s+(?!LOCAL\b)[^;\n]*;)", code) == []
+    assert (
+        re.findall(r"(?im)^\s*(?:RESET\b[^;\n]*;|SET\s+(?!LOCAL\b|TRANSACTION\b)[^;\n]*;)", code)
+        == []
+    )
     assert re.findall(r"(?im)^\s*(?:BEGIN|COMMIT|ROLLBACK)\s*;", code) == []
     assert "CONCURRENTLY" not in code.upper()  # the builds belong to the wrapper
+    # READ COMMITTED first (a SET TRANSACTION is refused once a query ran), then the SET LOCALs, then the locks
     assert code.lstrip().startswith(
-        "SET LOCAL lock_timeout = '5s';\nSET LOCAL timezone = 'UTC';\nSET LOCAL datestyle = 'ISO, MDY';\n"
+        "SET TRANSACTION ISOLATION LEVEL READ COMMITTED;\nSET LOCAL lock_timeout = '5s';\nSET LOCAL timezone = 'UTC';\nSET LOCAL datestyle = 'ISO, MDY';\n"
         "SET LOCAL search_path = pg_catalog, pg_temp;"
     )
 
@@ -335,19 +339,36 @@ def _file_views(code: str) -> set[str]:
 
 
 def _view_locks(code: str) -> list[str]:
-    return re.findall(r"(?m)^ALTER VIEW IF EXISTS ([\w.]+) RESET \(security_barrier\);$", code)
+    return re.findall(r"(?m)^ALTER VIEW IF EXISTS ([\w.]+) ALTER COLUMN \w+ DROP DEFAULT;$", code)
 
 
 def test_0007_every_view_the_file_creates_replaces_or_drops_is_locked_first_and_once() -> None:
     code = _sql_code()
     locks = _view_locks(code)
     assert len(locks) == len(set(locks))
-    assert set(locks) == _file_views(code)
+    # every view the file touches is locked; so is every other hub view that reaches one (the integration test
+    # computes that set from the catalog)
+    assert _file_views(code) <= set(locks)
+    assert (
+        "RESET (security_barrier)" not in code
+    )  # it would clear an operator's option on an unchanged view
     # all view locks come before the first table lock
     assert code.index("ALTER VIEW IF EXISTS") < code.index("LOCK TABLE")
     last_view_lock = code.rindex("ALTER VIEW IF EXISTS")
     assert last_view_lock < code.index("LOCK TABLE")
     assert not re.search(r"(?i)LOCK TABLE\s+\w+\.v_", code)  # LOCK TABLE on a view recurses
+
+
+def test_0007_readme_names_the_number_of_views_the_file_locks_and_changes() -> None:
+    code = _sql_code()
+    readme = (REPO / "README.md").read_text(encoding="utf-8")
+    assert (
+        f"`ACCESS EXCLUSIVE` on {len(_view_locks(code))} views: the {len(_file_views(code))} the file replaces"
+        in readme
+    )
+    header = (REPO / "migrations" / "sql" / "0007_schema_rev10.sql").read_text(encoding="utf-8")
+    assert f"the views the file changes ({len(_file_views(code))})" in header
+    assert f"({len(_view_locks(code))} views in all" in header
 
 
 def test_0007_the_nine_url_columns_are_the_ones_the_file_checks() -> None:

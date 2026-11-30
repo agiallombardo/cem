@@ -40,8 +40,9 @@
 --      * core.v_deal_offering gains ends_before_start, placed before needs_review (a reader that reads columns by
 --        position sees them shift), and the quantity rule "1 means not stated" changes (core.deal_quantity, six
 --        arguments).
---      * Every change to a ticket, an alert or an SLA result queues a rebuild row (summary.rebuild_queue grows from
---        the commit on, before any consumer exists to claim the rows).
+--      * Every insert and delete, and every update of a column that counts, on a ticket, an alert or an SLA result
+--        queues a rebuild row (summary.rebuild_queue grows from the commit on, before any consumer exists to claim
+--        the rows).
 --
 -- Differs from the draft:
 --   * landing.load_batch: 0003 already added the status and finished_at CHECKs and three indexes: not added
@@ -71,16 +72,21 @@
 --
 -- Locks (live tables and views): the first statements take every lock the file needs, in one fixed order, so a
 -- busy object fails the file (lock_timeout 5s PER LOCK, SET LOCAL) before this file changed anything. Order:
---   1. ACCESS EXCLUSIVE on every VIEW the file replaces, drops or creates (25 of them; the ones that do not exist
---      yet are skipped with IF EXISTS, a re-run finds them), dependents before the views they read (top-down, the
---      order a reader takes its locks), each with ALTER VIEW IF EXISTS v RESET (security_barrier): it changes
---      nothing, locks only that view and does not recurse (LOCK TABLE on a view locks everything it reads). A
---      reader that holds a view and waits for a table the next step locks would otherwise deadlock with the
---      DROP VIEW / CREATE OR REPLACE VIEW further down (the file holds the table locks first, the reader holds the
---      view); with the views locked first, a reader and the file queue on the same lock in the same order. The
---      order counts the views a view reaches through the functions it calls too (at 0006 core.cutover_window(text)
---      reads v_cutover_identity and core.ticket_chain_head(bigint) reads v_ticket_live, at run time, after the
---      reader holds its own view): the views that call them are locked before the views those read.
+--   1. ACCESS EXCLUSIVE on every hub VIEW (schemas core, fin, landing, summary) that reaches a view this file
+--      replaces, drops or creates, or a table locked ACCESS EXCLUSIVE in step 2: the views the file changes (25) and
+--      every view that reads them or those tables, through other views and through the functions a view calls
+--      (45 views in all; the ones that do not exist yet, or any more, are skipped with IF EXISTS, a re-run finds
+--      them), dependents before the views they read (top-down, the order a reader takes its locks). Each is
+--      ALTER VIEW IF EXISTS v ALTER COLUMN <its first column> DROP DEFAULT: it changes nothing (a view column has no
+--      default; RESET (security_barrier) would clear an operator's option on a view this file does not replace),
+--      locks only that view and does not recurse (LOCK TABLE on a view locks everything it reads). A reader that
+--      holds a view and waits for a table the next step locks would otherwise deadlock with the DROP VIEW / CREATE
+--      OR REPLACE VIEW further down (the file holds the table locks first, the reader holds the view); with the
+--      views locked first, a reader and the file queue on the same lock in the same order. The order counts the
+--      views a view reaches through functions too (at 0006 core.cutover_window(text) reads v_cutover_identity and
+--      core.ticket_chain_head(bigint) reads v_ticket_live, at run time, after the reader holds its own view): the
+--      views that call them are locked before the views those read. The first column is one that exists at 0006 and
+--      at head.
 --   2. ACCESS EXCLUSIVE on the tables: core.source_system, source_identity, identity_link, deal, sold_line, ticket,
 --      automation_rule, alert (and its partitions), health_finding, journey_event (and its partitions),
 --      summary.rebuild_queue: ADD CONSTRAINT / ADD COLUMN / DROP TRIGGER need it.
@@ -92,9 +98,13 @@
 -- All of them are held until this file's transaction commits (one transaction per migration,
 -- migrations/env.py), i.e. through the whole file, including the cut-over window fill at its end. The
 -- NOT VALID checks skip the table scans, so the time is the DDL plus that fill: run it in a quiet window.
--- A deadlock (40P01) or lock timeout (55P03) rolls the file back and is safe to retry. Residual: a reader that joins
--- the tables directly (no view), or lookup_by_any_id (reads tables with no locked view), can still deadlock with the
--- table locks; stop such readers (the API included) for the upgrade.
+-- A deadlock (40P01) or lock timeout (55P03) rolls the file back and is safe to retry. What this guarantees: a
+-- transaction that reads ONE hub view waits for the file and then runs, it cannot deadlock with it. Not covered:
+-- several views in one query or transaction (their locks are taken in the order the query names them, which can
+-- cross the file's order), a join of the tables with no view, and core.lookup_by_any_id (it reads tables). Such a
+-- session can still deadlock with the file; PostgreSQL ends one of the two with 40P01, the file's transaction is
+-- rolled back or the reader's query fails, and a retry is safe. Stop such readers (the API included) for the
+-- upgrade.
 -- The wrapper builds identity_link_open_proposal_uq BEFORE this file (core.merge_customer infers it with
 -- ON CONFLICT), and the other indexes and the VALIDATE statements AFTER it, all in autocommit under
 -- SHARE UPDATE EXCLUSIVE (no writer blocked; the index builds wait for older transactions, database-wide), and
@@ -109,8 +119,22 @@
 -- file failed): 0006 plus identity_link_open_proposal_uq. Until the re-run, the old core.merge_customer fails with
 -- 23505 when both customers hold an open proposal for the same identity, and a loader's duplicate open proposal is
 -- refused: stop merges and run the upgrade again promptly. Half state B (the file committed, an index or VALIDATE
--- failed): revision 10 code is in place, the NOT VALID checks guard every new or updated row; run the upgrade
--- again. The wrapper runs one upgrade at a time: do not start two.
+-- failed): revision 10 code is in place, the NOT VALID checks guard every new or updated row, and from the file's
+-- commit until the grants are run again, link, customer and cut-over writes by a granted role that does not own the
+-- tables fail with "permission denied" (the triggers now write core.cutover_refresh_request and the other new tables
+-- as the caller, and those have no grants). Run the upgrade again; if it stays stuck after the file, run the grants
+-- right away AND again after 0007. Run one upgrade at a time: do not start two (the second normally stops with
+-- "being built by another session"; in a race one of them may die with a deadlock), and use one login role for all
+-- upgrades (an index build by another role is only recognised while the index is invalid).
+--
+-- Grants: the new tables (core.cutover_identity_window, cutover_refresh_request, cutover_refresh_xact) and the new
+-- views have no grant; core.v_deal_review, core.v_deal_offering and summary.v_rebuild_pending are dropped and
+-- created again and lose theirs; every other relation keeps its grants. The new functions, and the six-argument
+-- core.deal_quantity, carry PostgreSQL's default EXECUTE for PUBLIC: apply any REVOKE again. CREATE OR REPLACE VIEW
+-- also clears the reloptions (security_barrier, security_invoker, check_option) of the views it replaces: read them
+-- before the upgrade (SELECT oid::regclass, reloptions FROM pg_class WHERE relkind = 'v' AND reloptions IS NOT NULL
+-- AND relnamespace::regnamespace::text IN ('core', 'fin', 'landing', 'summary')) and set them again afterwards.
+-- Run the infrastructure's grants once alembic_version is 0007.
 --
 -- Re-runnable: every statement here is a no-op or a replacement the second time (CREATE OR
 -- REPLACE, IF NOT EXISTS, DROP ... IF EXISTS; the constraint trigger, which has no OR REPLACE, is dropped
@@ -121,40 +145,67 @@
 -- The guards need a UTC session with ISO, MDY dates: set for this transaction first.
 
 
+-- Every statement of this file reads the rows that exist when it runs: a database or role whose default isolation
+-- is REPEATABLE READ or SERIALIZABLE would otherwise take its snapshot at the first lock below, before the file has
+-- waited for the writers it blocks, and miss their rows (cut-over rows, queue rows) for the whole file. Must be the
+-- first statement of the transaction.
+SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
 SET LOCAL lock_timeout = '5s';
 SET LOCAL timezone = 'UTC';
 SET LOCAL datestyle = 'ISO, MDY';
 SET LOCAL search_path = pg_catalog, pg_temp;
 
--- All locks first, in one fixed order, so a busy object fails this file before it changed anything (the unique index built before it stays). Views first,
--- readers before the views they read, also through the functions a view calls (see the header). RESET of an
--- option that is not set changes nothing.
-ALTER VIEW IF EXISTS core.v_after_cutover_record RESET (security_barrier);
-ALTER VIEW IF EXISTS core.v_alert_effective RESET (security_barrier);
-ALTER VIEW IF EXISTS core.v_allocation_issue RESET (security_barrier);
-ALTER VIEW IF EXISTS core.v_contract RESET (security_barrier);
-ALTER VIEW IF EXISTS core.v_cutover_window RESET (security_barrier);
-ALTER VIEW IF EXISTS core.v_cutover_window_drift RESET (security_barrier);
-ALTER VIEW IF EXISTS core.v_cutover_window_expected RESET (security_barrier);
-ALTER VIEW IF EXISTS core.v_deal_review RESET (security_barrier);
-ALTER VIEW IF EXISTS core.v_deal_offering RESET (security_barrier);
-ALTER VIEW IF EXISTS core.v_deal_unattached RESET (security_barrier);
-ALTER VIEW IF EXISTS core.v_health_finding_effective RESET (security_barrier);
-ALTER VIEW IF EXISTS core.v_identity_edge RESET (security_barrier);
-ALTER VIEW IF EXISTS core.v_partition_horizon RESET (security_barrier);
-ALTER VIEW IF EXISTS core.v_ticket_audit_mode RESET (security_barrier);
-ALTER VIEW IF EXISTS core.v_ticket_chain_head RESET (security_barrier);
-ALTER VIEW IF EXISTS core.v_ticket_effective RESET (security_barrier);
-ALTER VIEW IF EXISTS core.v_ticket_live RESET (security_barrier);
-ALTER VIEW IF EXISTS core.v_cutover_default RESET (security_barrier);
-ALTER VIEW IF EXISTS core.v_cutover_identity RESET (security_barrier);
-ALTER VIEW IF EXISTS core.v_cutover_pair RESET (security_barrier);
-ALTER VIEW IF EXISTS landing.v_feed_health RESET (security_barrier);
-ALTER VIEW IF EXISTS summary.v_alert_daily_allocated RESET (security_barrier);
-ALTER VIEW IF EXISTS summary.v_missing_day RESET (security_barrier);
-ALTER VIEW IF EXISTS summary.v_rebuild_pending RESET (security_barrier);
-ALTER VIEW IF EXISTS summary.v_ticket_daily_allocated RESET (security_barrier);
-
+-- All locks first, in one fixed order, so a busy object fails this file before it changed anything (the unique
+-- index built before it stays). Views first: every hub view that reaches a view this file replaces, drops or
+-- creates, or a table it locks ACCESS EXCLUSIVE below (through views and through the functions they call, at
+-- 0006 and at head; see the header), readers before the views they read. ALTER COLUMN ... DROP DEFAULT changes
+-- nothing (a view column has no default) and sets no option (RESET would clear an operator's option on a view
+-- this file does not replace); the first column of each view is one that exists at 0006 and at head.
+ALTER VIEW IF EXISTS core.v_after_cutover_record ALTER COLUMN entity DROP DEFAULT;
+ALTER VIEW IF EXISTS core.v_alert_effective ALTER COLUMN alert_id DROP DEFAULT;
+ALTER VIEW IF EXISTS core.v_alert_missing_ticket ALTER COLUMN alert_id DROP DEFAULT;
+ALTER VIEW IF EXISTS core.v_allocation_issue ALTER COLUMN source_identity_id DROP DEFAULT;
+ALTER VIEW IF EXISTS core.v_cutover_window ALTER COLUMN entity DROP DEFAULT;
+ALTER VIEW IF EXISTS core.v_cutover_window_drift ALTER COLUMN entity DROP DEFAULT;
+ALTER VIEW IF EXISTS core.v_deal_review ALTER COLUMN deal_id DROP DEFAULT;
+ALTER VIEW IF EXISTS core.v_deal_unattached ALTER COLUMN deal_id DROP DEFAULT;
+ALTER VIEW IF EXISTS core.v_health_finding_effective ALTER COLUMN health_finding_id DROP DEFAULT;
+ALTER VIEW IF EXISTS core.v_identity_hub ALTER COLUMN source_identity_id DROP DEFAULT;
+ALTER VIEW IF EXISTS core.v_link_suggestion ALTER COLUMN component_id DROP DEFAULT;
+ALTER VIEW IF EXISTS core.v_offboarding_due ALTER COLUMN root_customer_id DROP DEFAULT;
+ALTER VIEW IF EXISTS core.v_offboarding_gap ALTER COLUMN customer_id DROP DEFAULT;
+ALTER VIEW IF EXISTS core.v_offboarding_suspect ALTER COLUMN customer_id DROP DEFAULT;
+ALTER VIEW IF EXISTS core.v_partition_horizon ALTER COLUMN partitioned_table DROP DEFAULT;
+ALTER VIEW IF EXISTS core.v_ticket_audit_mode ALTER COLUMN ticket_id DROP DEFAULT;
+ALTER VIEW IF EXISTS core.v_ticket_chain_head ALTER COLUMN chain_root_ticket_id DROP DEFAULT;
+ALTER VIEW IF EXISTS core.v_ticket_quality_issue ALTER COLUMN ticket_id DROP DEFAULT;
+ALTER VIEW IF EXISTS core.v_ticket_sla_effective ALTER COLUMN ticket_id DROP DEFAULT;
+ALTER VIEW IF EXISTS core.v_unmapped_product ALTER COLUMN source_system DROP DEFAULT;
+ALTER VIEW IF EXISTS core.v_unmapped_sku ALTER COLUMN sku_id DROP DEFAULT;
+ALTER VIEW IF EXISTS core.v_unmatched_identity ALTER COLUMN source_identity_id DROP DEFAULT;
+ALTER VIEW IF EXISTS landing.v_feed_run_daily ALTER COLUMN feed_id DROP DEFAULT;
+ALTER VIEW IF EXISTS landing.v_late_feed ALTER COLUMN feed_id DROP DEFAULT;
+ALTER VIEW IF EXISTS summary.v_alert_daily_allocated ALTER COLUMN alert_daily_id DROP DEFAULT;
+ALTER VIEW IF EXISTS summary.v_alert_daily_customer ALTER COLUMN alert_daily_id DROP DEFAULT;
+ALTER VIEW IF EXISTS summary.v_missing_day ALTER COLUMN summary_table DROP DEFAULT;
+ALTER VIEW IF EXISTS summary.v_rebuild_pending ALTER COLUMN scope DROP DEFAULT;
+ALTER VIEW IF EXISTS summary.v_ticket_daily_allocated ALTER COLUMN ticket_daily_id DROP DEFAULT;
+ALTER VIEW IF EXISTS summary.v_ticket_daily_customer ALTER COLUMN ticket_daily_id DROP DEFAULT;
+ALTER VIEW IF EXISTS core.v_cutover_window_expected ALTER COLUMN entity DROP DEFAULT;
+ALTER VIEW IF EXISTS core.v_deal_offering ALTER COLUMN deal_id DROP DEFAULT;
+ALTER VIEW IF EXISTS core.v_family_contract_status ALTER COLUMN root_customer_id DROP DEFAULT;
+ALTER VIEW IF EXISTS core.v_identity_component ALTER COLUMN source_identity_id DROP DEFAULT;
+ALTER VIEW IF EXISTS core.v_identity_current ALTER COLUMN source_identity_id DROP DEFAULT;
+ALTER VIEW IF EXISTS core.v_ticket_effective ALTER COLUMN ticket_id DROP DEFAULT;
+ALTER VIEW IF EXISTS landing.v_feed_health ALTER COLUMN feed_id DROP DEFAULT;
+ALTER VIEW IF EXISTS core.v_contract ALTER COLUMN deal_id DROP DEFAULT;
+ALTER VIEW IF EXISTS core.v_identity_edge ALTER COLUMN a DROP DEFAULT;
+ALTER VIEW IF EXISTS core.v_ticket_live ALTER COLUMN ticket_id DROP DEFAULT;
+ALTER VIEW IF EXISTS core.v_cutover_default ALTER COLUMN entity DROP DEFAULT;
+ALTER VIEW IF EXISTS core.v_cutover_identity ALTER COLUMN source_cutover_id DROP DEFAULT;
+ALTER VIEW IF EXISTS core.v_identity_last_customer ALTER COLUMN source_identity_id DROP DEFAULT;
+ALTER VIEW IF EXISTS core.v_sold_line_offering ALTER COLUMN sold_line_id DROP DEFAULT;
+ALTER VIEW IF EXISTS core.v_cutover_pair ALTER COLUMN entity DROP DEFAULT;
 -- Then the tables.
 LOCK TABLE core.alert, core.automation_rule, core.deal, core.health_finding, core.identity_link,
            core.journey_event, core.sold_line, core.source_identity, core.source_system, core.ticket,

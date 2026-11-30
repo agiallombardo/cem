@@ -18,6 +18,8 @@ from tests.integration.rev10_catalog import (
     with_changed_views,
 )
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.fixture(scope="module")
 def draft_expected() -> Iterator[dict[tuple[str, str], str]]:

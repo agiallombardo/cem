@@ -64,17 +64,23 @@ DUPLICATE_PROPOSAL_SQL = (
     "GROUP BY source_identity_id, customer_id HAVING count(*) > 1) d"
 )
 # Customers on a loop of COALESCE(merged_into_customer_id, parent_customer_id): the cut-over window views walk
-# that chain for at most 40 levels and would compute wrong windows. CYCLE ends the walk at the first repeat.
-CUSTOMER_LOOP_SQL = (
-    "WITH RECURSIVE walk(start_id, customer_id) AS ("
-    "SELECT customer_id, COALESCE(merged_into_customer_id, parent_customer_id) FROM core.customer "
+# that chain for at most 40 levels and would compute wrong windows. Each customer is walked on its own, one step at
+# a time, and the walk stops when it is back at its start or after 41 steps (no path array: a customer that only
+# leads INTO a loop ends at the bound and is not counted). A loop is found when it holds up to 41 customers; a
+# longer one is beyond what the views read anyway. The README query is this walk listing the members.
+CUSTOMER_WALK = (
+    "WITH RECURSIVE walk(start_id, customer_id, lvl) AS ("
+    "SELECT customer_id, COALESCE(merged_into_customer_id, parent_customer_id), 1 FROM core.customer "
     "WHERE COALESCE(merged_into_customer_id, parent_customer_id) IS NOT NULL "
     "UNION ALL "
-    "SELECT w.start_id, COALESCE(c.merged_into_customer_id, c.parent_customer_id) "
+    "SELECT w.start_id, COALESCE(c.merged_into_customer_id, c.parent_customer_id), w.lvl + 1 "
     "FROM walk w JOIN core.customer c ON c.customer_id = w.customer_id "
-    "WHERE COALESCE(c.merged_into_customer_id, c.parent_customer_id) IS NOT NULL"
-    ") CYCLE customer_id SET is_cycle USING path "
-    "SELECT count(DISTINCT start_id) FROM walk WHERE customer_id = start_id"
+    "WHERE w.customer_id <> w.start_id AND w.lvl < 41 "
+    "AND COALESCE(c.merged_into_customer_id, c.parent_customer_id) IS NOT NULL"
+    ") "
+)
+CUSTOMER_LOOP_SQL = (
+    CUSTOMER_WALK + "SELECT count(DISTINCT start_id) FROM walk WHERE customer_id = start_id"  # noqa: S608
 )
 # The pre-flight and the checks below must not depend on the caller's search_path (transaction-local).
 PIN_SEARCH_PATH = "SET LOCAL search_path = pg_catalog, pg_temp"
@@ -156,11 +162,17 @@ _INDEXES: tuple[IndexSpec, ...] = (
     ),
 )
 _OLD_INDEXES = (("summary", "rebuild_queue_ticket_day_idx"),)
-# (valid, definition, being built by a session right now) of the index of that name
+# (valid, definition, being built by a session right now) of the index of that name. A build by another login role
+# shows in pg_stat_progress_create_index with index_relid NULL (the view hides it from a role that is not a member of
+# that role), so an INVALID index of that name plus such a row in this database counts as being built.
+_BUILDING = (
+    "FROM pg_stat_progress_create_index p "
+    "WHERE p.datid = (SELECT d.oid FROM pg_database d WHERE d.datname = current_database())"
+)
 _INDEX_STATE_SQL = (
-    "SELECT i.indisvalid, pg_get_indexdef(i.indexrelid), "
-    "EXISTS (SELECT 1 FROM pg_stat_progress_create_index p WHERE p.index_relid = i.indexrelid "
-    "AND p.datid = (SELECT d.oid FROM pg_database d WHERE d.datname = current_database())) "
+    "SELECT i.indisvalid, pg_get_indexdef(i.indexrelid), "  # noqa: S608
+    f"(EXISTS (SELECT 1 {_BUILDING} AND p.index_relid = i.indexrelid) "
+    f"OR (NOT i.indisvalid AND EXISTS (SELECT 1 {_BUILDING} AND p.index_relid IS NULL))) "
     "FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
     "WHERE c.relname = :name AND c.relnamespace = CAST(:schema AS regnamespace)"
 )
@@ -226,6 +238,13 @@ def _index_state(spec: IndexSpec) -> tuple[bool, str, bool] | None:
     return None if row is None else (bool(row[0]), str(row[1]), bool(row[2]))
 
 
+def _unqualified(indexdef: str) -> str:
+    """pg_get_indexdef spells a function the caller's search_path can see without its schema: compare sf_id18 with
+    and without `core.` as the same (the table is always qualified, the rest is pg_catalog). The final check
+    (_verify) pins search_path and compares exactly."""
+    return indexdef.replace("core.sf_id18(", "sf_id18(")
+
+
 def _build_index(spec: IndexSpec) -> None:
     """CREATE INDEX CONCURRENTLY IF NOT EXISTS. First drop what is in the way: an invalid leftover of an
     interrupted build, and an index of that name with another definition (an earlier revision's). An index
@@ -238,7 +257,7 @@ def _build_index(spec: IndexSpec) -> None:
             raise CommandError(
                 f"0007: index {name} is being built by another session; run one upgrade at a time"
             )
-        if not valid or indexdef != spec.indexdef:
+        if not valid or _unqualified(indexdef) != _unqualified(spec.indexdef):
             op.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {name}")
     try:
         op.execute(
