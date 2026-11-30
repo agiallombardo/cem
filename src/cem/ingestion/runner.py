@@ -309,8 +309,18 @@ def _reject_payload(record: SourceRecord) -> str | None:
         return None
 
 
+def _clip_key(key: str | None) -> str | None:
+    """A key as stored in ``rejected_row``: at most ``MAX_SOURCE_KEY_LENGTH`` characters, the last
+    one an ellipsis when something was cut. An overlong key is itself a reason to reject, and the
+    row must not carry it whole."""
+    if isinstance(key, str) and len(key) > MAX_SOURCE_KEY_LENGTH:
+        return key[: MAX_SOURCE_KEY_LENGTH - 1] + "…"
+    return key
+
+
 def _key_of(record: SourceRecord) -> str | None:
-    return record.source_key if isinstance(record.source_key, str) and record.source_key else None
+    key = record.source_key
+    return _clip_key(key) if isinstance(key, str) and key else None
 
 
 # ---- writing a chunk: bisection ----------------------------------------------------------------
@@ -431,7 +441,7 @@ async def _write_page(
         rejected += r
     if page.rejects:
         await store.reject(
-            feed, batch_id, [Reject(r.source_key, r.reason, None) for r in page.rejects]
+            feed, batch_id, [Reject(_clip_key(r.source_key), r.reason, None) for r in page.rejects]
         )
         rejected += len(page.rejects)
     return changed, rejected

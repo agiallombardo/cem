@@ -1620,3 +1620,72 @@ async def test_overflowing_payload_values_reject_that_row_only() -> None:
     assert [r.source_key for r, _ in rejected] == ["huge", "late"]
     for r, _ in rejected:  # best-effort payload for the reject row must not raise either
         runner_mod._reject_payload(r)
+
+
+async def test_a_non_str_payload_key_is_rejected_with_a_json_payload() -> None:
+    with pytest.raises(TypeError, match="dict key int"):
+        prepare_row(SourceRecord("k", {"a": [{1: "x"}]}))  # type: ignore[dict-item]
+    world = World()
+    bad = [SourceRecord("intkey", {"a": {1: "x"}}), SourceRecord("boolkey", {True: 1})]
+    result = await run(world, PagedLoader([[rec("ok"), *bad]]))  # type: ignore[list-item]
+    assert (result.rows_changed, result.rows_rejected) == (1, 2)
+    assert all("unsupported type" in r.reason for r in world.rejects)
+    import json
+
+    payloads = {r.source_key: json.loads(r.payload_json or "null") for r in world.rejects}
+    assert payloads == {"intkey": {"a": {"1": "x"}}, "boolkey": {"true": 1}}
+
+
+# ---- an overlong key is clipped before it is stored in a rejected row ---------------------------
+
+
+async def test_an_overlong_rejected_key_is_clipped_to_the_limit_with_an_ellipsis() -> None:
+    limit = runner_mod.MAX_SOURCE_KEY_LENGTH
+    long_key = "k" * (limit + 50)
+    world = World()
+    result = await run(world, PagedLoader([[rec("ok"), rec(long_key)]]))
+    assert (result.rows_changed, result.rows_rejected) == (1, 1)
+    (stored,) = [r.source_key for r in world.rejects]
+    assert stored is not None and len(stored) == limit
+    assert stored == "k" * (limit - 1) + "…"
+
+
+async def test_an_overlong_key_in_a_loader_reject_is_clipped_too() -> None:
+    limit = runner_mod.MAX_SOURCE_KEY_LENGTH
+    world = World()
+
+    class Rejecting(PagedLoader):
+        async def fetch_page(self, ctx: Any) -> Any:
+            return Page(
+                [rec("a")],
+                rejects=[SourceReject("x" * (limit + 1), "bad"), SourceReject(None, "no key")],
+            )
+
+    result = await run(world, Rejecting([]))
+    assert (result.rows_changed, result.rows_rejected) == (1, 2)
+    assert [(r.source_key, r.reason) for r in world.rejects] == [
+        ("x" * (limit - 1) + "…", "bad"),
+        (None, "no key"),
+    ]
+
+
+async def test_a_key_of_exactly_the_limit_is_stored_unchanged() -> None:
+    limit = runner_mod.MAX_SOURCE_KEY_LENGTH
+    exact = "e" * limit
+    world = World()
+
+    class Rejecting(PagedLoader):
+        async def fetch_page(self, ctx: Any) -> Any:
+            return Page(
+                [SourceRecord(exact, {"a": {1: "bad key type"}})],  # type: ignore[dict-item]
+                rejects=[SourceReject(exact, "bad")],
+            )
+
+    await run(world, Rejecting([]))
+    assert sorted(r.source_key or "" for r in world.rejects) == [exact, exact]
+
+
+def test_seen_keys_still_use_the_unclipped_key() -> None:
+    limit = runner_mod.MAX_SOURCE_KEY_LENGTH
+    page = Page([rec("k" * limit), rec("k" * (limit + 1))])
+    assert runner_mod._seen_keys(page) == ["k" * limit]  # too long for the seen table: skipped

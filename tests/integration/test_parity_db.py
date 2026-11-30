@@ -489,6 +489,23 @@ async def test_named_not_one_to_one_fails_clearly_and_value_free(
     assert await pair_count(world, row["parity_id"]) == 0
 
 
+async def test_named_collision_on_a_right_key_absent_from_the_right_is_refused_like_diff_sides(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(parity._KEY_MAPS, "t_collide_absent", lambda k: "ABSENT")
+    with pytest.raises(ValueError, match="not one-to-one"):  # the in-memory oracle agrees
+        diff_sides({"K-0": h("0"), "K-1": h("1")}, {"R000": h("0")}, lambda k: "ABSENT")
+    legacy = await world.feed("tix_legacy")
+    new = await world.feed("tix_new")
+    await world.current(legacy, cur({f"K-{i:03}": h(str(i)) for i in range(6)}))
+    await world.current(new, cur({"R000": h("0")}))
+    job = await world.parity_job(legacy, new, key_map="t_collide_absent")
+    result = await run_parity(job, world.uow, key_batch=4)
+    assert result.status == "failed" and not result.retryable
+    row = await world.run_row(job)
+    assert row["error"] == "ParityFailure: key map is not one-to-one"
+
+
 async def test_a_failed_parity_run_ends_the_job_through_jobstore_fail_and_costs_an_attempt(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:

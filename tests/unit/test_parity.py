@@ -67,6 +67,19 @@ def test_a_map_that_is_not_one_to_one_is_refused() -> None:
         diff_sides({"a": h(1), "b": h(1)}, {"x": h(1)}, lambda k: "x")
 
 
+def test_two_left_keys_on_one_right_key_are_refused_even_when_it_is_absent_on_the_right() -> None:
+    # the SQL path stores the mapped key in a unique index, present on the right or not
+    with pytest.raises(ValueError, match="not one-to-one"):
+        diff_sides({"a": h(1), "b": h(1)}, {"x": h(1)}, lambda k: "gone")
+    with pytest.raises(ValueError, match="not one-to-one"):
+        diff_sides({"a": h(1), "b": h(1), "c": h(2)}, {}, lambda k: "gone" if k != "c" else None)
+
+
+def test_unmapped_left_keys_never_collide() -> None:
+    r = diff_sides({"a": h(1), "b": h(1)}, {"x": h(1)}, lambda k: None)
+    assert (r.missing_right, r.missing_left) == (2, 1)
+
+
 def test_projection_hashes_ignore_fields_outside_the_projection() -> None:
     """Parity on normalized projections: raw payloads differ, projections agree."""
     legacy = {"status": "Open", "legacy_only": 1, "id": "L1"}

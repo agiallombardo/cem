@@ -6,7 +6,9 @@ otherwise be stringified into something unstable, such as an object address, and
 on every run):
 
 * ``str``, ``int``, ``bool``, ``None``, finite ``float``, ``list``/``tuple``, ``dict`` with ``str`` keys
-  (the json module's native types; NaN and infinity are refused);
+  (the json module's native types; NaN and infinity are refused). A dict key that is not a ``str``
+  is refused at any depth (json would write ``1``, ``True`` or ``None`` as ``"1"``, ``"true"``,
+  ``"null"``, so ``{1: x}`` and ``{"1": x}`` would hash the same);
 * ``datetime``: aware only, written as UTC ISO 8601 (the same instant in two zones hashes the same).
   A naive datetime is refused: the database cannot tell a wrong instant from a right one, so
   loaders must convert first;
@@ -77,7 +79,41 @@ def _default(value: object) -> str:
     raise TypeError(f"unsupported type in payload: {type(value).__name__}")
 
 
+_CONTAINERS = (dict, list, tuple)
+_EXACT_CONTAINERS = frozenset(_CONTAINERS)
+
+
+def _refuse_non_str_keys(payload: object) -> None:
+    """``TypeError`` for a dict key that is not a ``str``, anywhere in ``payload``.
+
+    Iterative (a payload nested 200k deep must reach json's own "too deep" error, not blow the
+    stack here) and cycle-safe (each container is visited once; json then reports the cycle).
+    Only dict/list/tuple children are pushed, and the all-``str`` test of a dict's keys runs in C
+    (``set(map(type, node))``), so the walk costs little next to the serialisation itself.
+    """
+    stack: list[Any] = [payload]
+    seen = {id(payload)}
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            if not set(map(type, node)) <= {str}:  # a str subclass falls through to the loop
+                for key in node:
+                    if not isinstance(key, str):
+                        raise TypeError(
+                            f"unsupported type in payload: dict key {type(key).__name__}"
+                        )
+            children: Any = node.values()
+        else:
+            children = node
+        for child in children:
+            is_container = type(child) in _EXACT_CONTAINERS or isinstance(child, _CONTAINERS)
+            if is_container and id(child) not in seen:
+                seen.add(id(child))
+                stack.append(child)
+
+
 def canonical_json(payload: dict[str, Any]) -> str:
+    _refuse_non_str_keys(payload)
     try:
         return json.dumps(
             payload,

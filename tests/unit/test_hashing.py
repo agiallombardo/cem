@@ -174,3 +174,62 @@ def test_a_datetime_that_overflows_in_utc_is_a_value_error() -> None:
     sentinel = datetime(9999, 12, 31, 23, 59, 59, tzinfo=timezone(timedelta(hours=-5)))
     with pytest.raises(ValueError, match="out of range"):
         canonical_json({"t": sentinel})
+
+
+# ---- non-str dict keys --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("key", "name"),
+    [(1, "int"), (True, "bool"), (None, "NoneType"), (1.5, "float"), (b"k", "bytes")],
+)
+def test_a_non_str_dict_key_is_refused_at_any_depth(key: object, name: str) -> None:
+    # json would write 1 / True / None / 1.5 as "1" / "true" / "null" / "1.5", so {1: x} and
+    # {"1": x} would hash the same although they are different payloads.
+    message = f"unsupported type in payload: dict key {name}"
+    for payload in (
+        {key: "v"},
+        {"a": {"b": {key: 1}}},
+        {"a": [{"ok": 1}, {key: 1}]},
+        {"a": ({"x": [({key: 1},)]},)},
+    ):
+        with pytest.raises(TypeError) as err:
+            canonical_json(payload)  # type: ignore[arg-type]
+        assert str(err.value) == message
+
+
+def test_the_key_refusal_is_value_free() -> None:
+    with pytest.raises(TypeError) as err:
+        canonical_json({"outer": {12345678: "v"}})
+    assert "12345678" not in str(err.value) and "outer" not in str(err.value)
+
+
+def test_str_keys_and_shared_substructure_are_still_fine() -> None:
+    shared = {"k": [1, 2]}
+    assert canonical_json({"a": shared, "b": shared, "c": [shared]}) == (
+        '{"a":{"k":[1,2]},"b":{"k":[1,2]},"c":[{"k":[1,2]}]}'
+    )
+
+    class Name(str):
+        pass
+
+    assert canonical_json({Name("n"): 1}) == '{"n":1}'
+
+
+def test_the_key_walk_survives_deep_nesting_and_cycles() -> None:
+    nested: dict[str, object] = {}
+    node = nested
+    for _ in range(200_000):
+        child: dict[str, object] = {}
+        node["a"] = child
+        node = child
+    with pytest.raises(ValueError, match="nested too deeply"):
+        canonical_json(nested)
+    cyclic: dict[str, object] = {"a": []}
+    cyclic["a"].append(cyclic)  # type: ignore[attr-defined]
+    with pytest.raises(ValueError, match=r"[Cc]ircular"):
+        canonical_json(cyclic)
+    loop: list[object] = []
+    loop.append(loop)
+    with pytest.raises(ValueError, match=r"[Cc]ircular"):
+        canonical_json({"a": loop})

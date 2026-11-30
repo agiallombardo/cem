@@ -65,21 +65,24 @@ def diff_sides(
     """Compare ``left`` and ``right`` (key -> hash). ``key_map`` translates left keys to right keys.
 
     A left key the map sends to None, or to a key absent on the right, is ``missing_right``.
-    Two left keys mapping to one right key is a broken map and raises ``ValueError``.
+    Two left keys mapping to one right key is a broken map and raises ``ValueError`` whether or not
+    that right key exists on the right: the SQL path stores every mapped key under a unique index,
+    so it refuses the collision either way and this oracle must agree.
     """
     result = ParityResult()
     seen_right: dict[str, str] = {}
     for lkey in sorted(left):
         rkey = key_map(lkey) if key_map is not None else lkey
+        if rkey is not None:
+            if rkey in seen_right:
+                raise ValueError(
+                    f"key map is not one-to-one: {seen_right[rkey]!r} and {lkey!r} -> {rkey!r}"
+                )
+            seen_right[rkey] = lkey
         if rkey is None or rkey not in right:
             result.missing_right += 1
             result.diffs.append(Diff("missing_right", lkey, None, left[lkey], None))
             continue
-        if rkey in seen_right:
-            raise ValueError(
-                f"key map is not one-to-one: {seen_right[rkey]!r} and {lkey!r} -> {rkey!r}"
-            )
-        seen_right[rkey] = lkey
         if left[lkey] == right[rkey]:
             result.matched += 1
         else:
