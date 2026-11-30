@@ -1,0 +1,109 @@
+"""Application factory: ``uvicorn cem.main:create_app --factory``."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+import structlog
+from fastapi import FastAPI
+from fastapi.routing import APIRoute
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from cem import __version__
+from cem.api.errors import register_exception_handlers
+from cem.api.middleware import RequestContextMiddleware
+from cem.api.router import api_router
+from cem.config import Settings, get_settings_or_exit
+from cem.db.engine import create_engine
+from cem.ingestion.registry import load_sources
+from cem.logging import configure_logging, error_fields
+
+API_PREFIX = "/api/v1"
+
+
+def operation_id(route: APIRoute) -> str:
+    """Stable operationId: ``<tag>_<function name>`` (e.g. ``ingest_start_job``). Clients generated
+    from the schema keep their method names unless a route function is renamed."""
+    tag = str(route.tags[0]) if route.tags else "default"
+    return f"{tag}_{route.name}"
+
+
+class CemApp(FastAPI):
+    """FastAPI with the request-context middleware as the OUTERMOST ASGI layer.
+
+    ``add_middleware`` would put it inside Starlette's ``ServerErrorMiddleware``, which re-raises an
+    unhandled exception after replying; uvicorn then logs it again. Wrapping the whole app lets the
+    middleware log the failure once and swallow the re-raise.
+    """
+
+    request_context: ASGIApp | None = None
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if self.request_context is None:
+            await self.dispatch(scope, receive, send)
+        else:
+            await self.request_context(scope, receive, send)
+
+    async def dispatch(self, scope: Scope, receive: Receive, send: Send) -> None:
+        await super().__call__(scope, receive, send)
+
+
+def create_app(settings: Settings | None = None, *, configure_logs: bool = True) -> FastAPI:
+    settings = settings or get_settings_or_exit()
+    if configure_logs:
+        configure_logging(
+            settings.log_level,
+            settings.log_json,
+            service="cem-api",
+            version=__version__,
+            environment=settings.environment,
+        )
+    log = structlog.get_logger(__name__)
+    if not settings.api_key_entries:
+        log.warning(
+            "no_api_keys_configured",
+            hint="CEM_API_KEYS is empty: every authenticated call is refused (401); set "
+            "name:scope:secret entries",
+        )
+    for key in settings.api_key_entries.values():
+        if key.legacy:
+            log.warning(
+                "api_key_without_scope_is_read_only",
+                app=key.name,
+                hint="write CEM_API_KEYS entries as name:scope:secret (read | operate)",
+            )
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        load_sources()  # registers loaders so job requests can be validated
+        try:
+            engine = create_engine(settings)  # lazy: connects on first use
+        except Exception as exc:
+            # Value-free: the driver's message can quote part of the database URL (a password).
+            log.critical("startup_failed", **error_fields(exc, error_code="engine_unavailable"))
+            raise RuntimeError("could not create the database engine") from None
+        app.state.engine = engine
+        log.info("startup")
+        try:
+            yield
+        finally:
+            await engine.dispose()
+            log.info("shutdown")
+
+    app = CemApp(
+        title="CEM API",
+        version=__version__,
+        description="API over the CEM hub. Consumed by separate apps; no UI is served here.",
+        lifespan=lifespan,
+        generate_unique_id_function=operation_id,
+        # Interactive docs and the schema are for development only.
+        docs_url="/docs" if settings.is_dev else None,
+        redoc_url="/redoc" if settings.is_dev else None,
+        openapi_url="/openapi.json" if settings.is_dev else None,
+    )
+    app.state.settings = settings
+    app.request_context = RequestContextMiddleware(app.dispatch)
+    register_exception_handlers(app)
+    app.include_router(api_router, prefix=API_PREFIX)
+    return app
