@@ -111,7 +111,7 @@ first part of 16 or more characters is accepted as part of the secret). A refusa
   `.env.example` sets `CEM_ENVIRONMENT=dev`. It is the `environment` field of every log event and
   decides whether the docs are served.
 - Outside `CEM_ENVIRONMENT=dev`, secrets containing `change-me` (the `.env.example` placeholders) are
-  refused at startup. A bad configuration prints the setting names and rules, never the values.
+  refused at startup (the message names the entry by position, never by name). A bad configuration prints the setting names and rules, never the values.
 
 Entra ID (or managed-identity) token validation is not built yet. The seam is marked
 `TODO(entra)` in `src/cem/api/auth.py`: replace `authenticate_app`, keep the `Caller` shape and keep
@@ -149,7 +149,7 @@ at most 3650 days ahead (a little under 10 calendar years; the CLI `feed-pause -
 (a source system, entity, lookup `key`, `cursor`, `start_watermark`, `key_map`) must not contain control characters
 (NUL, C0/C1 controls, lone surrogates): 422, never echoed back. The CLI applies the same rules to its arguments
 (exit 2, an invalid UTF-8 argument included). `start_watermark` is also at most 500 characters and not empty (an empty
-one would silently reload the whole source; omit it to start where the feed left off). The 422 `message` names each failing field with the rule it broke
+one would silently reload the whole source; omit it to start where the feed left off). For a 422 `validation_error` the `message` names each failing field with the rule it broke
 (`control_characters`, `until_in_past`, `until_too_far`, or the usual length and type rules), and `fields` lists only the paths; neither holds a value.
 `requested_by` (who started a job, `<app>/<person>`) is shown to `operate` keys only: in `GET /ingest/jobs` and
 `GET /ingest/jobs/{job_id}` it is `null` for a `read` key (the people who acted are not shown to read-only
@@ -162,8 +162,8 @@ by `(created_at DESC, job_id DESC)`, diffs by `(diff_kind, parity_diff_id)`, con
 (like any other bad value); any other bad cursor is 422 `invalid_cursor`. The controls route returns the
 FIRST page (default limit) with `next_cursor`: a client that wants the whole history must follow `next_cursor`.
 
-**Errors.** Every failure is `{"error": {"code", "message", "request_id"}}`. A 422 adds `fields` (the
-paths of the failing request fields, never their values; `message` names each one with its rule). 409 `conflicting_active_job` adds `active_job_id`. Other
+**Errors.** Every failure is `{"error": {"code", "message", "request_id"}}`. A 422 `validation_error` adds `fields` (the
+paths of the failing request fields, never their values; `message` names each one with its rule); `invalid_cursor` has `fields` (the cursor parameter) but its `message` names no rule; `invalid_job_request` has a `message` only, no `fields`. 409 `conflicting_active_job` adds `active_job_id`. Other
 409 codes: `invalid_job_state`, `job_busy`, `feed_disabled`, `shadow_purged`, `shadow_not_ready`.
 `POST /ingest/jobs` answers 409 `feed_disabled` for a feed that is switched off or retired (no worker would
 ever claim the job); a feed paused until a time (`paused_until`) accepts it, and the job waits queued until
@@ -361,7 +361,7 @@ the `changed_fields` of a `merge` row.
 | 2 | bad input or configuration (including `invalid_cursor`, a bad `--actor`, a missing `CEM_ENVIRONMENT` and domain refusals such as `conflicting_active_job`); `cem db upgrade` also exits 2 as `error: migration_error: ...` on an Alembic refusal; `cem ingest worker` exits 2 when `CEM_DB_POOL_SIZE + CEM_DB_MAX_OVERFLOW` is below `concurrency * (CEM_INGEST_BUNDLE_MAX + 1) + 1` (defaults 10 + 10 allow `--concurrency` up to 3) |
 | 3 | the database is unavailable: cannot connect, timed out (`error: database_unavailable: <class>`; the API's 503 rule); this covers a TLS verification failure at connect time too |
 | 4 | transient, try again (`job_busy`: a worker holds the job's row; `pause`, `resume` and `cancel` are retried for about 6 seconds first) |
-| 141 | a closed output pipe (`cem ... \| head`) ends every interactive command quietly, including `ingest list` and the job line of `start` and `parity`; the worker and scheduler log their crash event instead |
+| 141 | a closed stdout (`cem ... \| head`) ends an interactive command quietly, including `ingest list` and the job line of `start` and `parity` (not `--help`, which click prints before any command runs); the worker and scheduler log their crash event instead. A closed stderr never changes the exit code of an error |
 
 ## Retention
 

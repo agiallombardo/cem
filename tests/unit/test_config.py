@@ -93,7 +93,8 @@ def test_placeholder_secrets_are_refused_outside_dev() -> None:
         with pytest.raises(ValidationError) as info:
             Settings(_env_file=None, api_keys=raw, environment=env, database_url=TLS_URL)  # type: ignore[call-arg]
         assert "change-me-dashboards-key" not in str(info.value)
-        assert "dashboards" in str(info.value)  # the app name is fine to name
+        assert "dashboards" not in str(info.value)  # entries are named by position, not name
+        assert "entry 1" in str(info.value)
 
 
 def test_env_example_placeholders_never_pass_in_prod() -> None:
@@ -410,6 +411,49 @@ def test_a_repeated_sslmode_is_refused() -> None:
         Settings(_env_file=None, environment="prod", database_url=url)  # type: ignore[call-arg]
 
 
+# ---- database URL: whitespace, control characters, unread tails --------------------------------
+
+_SSL = "sslmode=verify-full&sslrootcert=/ca.pem"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "postgresql+psycopg://u:SECRETPW@h/db?sslmode=verify-full\n&sslrootcert=/ca.pem",
+        "postgresql+psycopg://u:SECRETPW@h/db?sslmode=verify-ca system\nx",
+        "postgresql+psycopg://u:SECRETPW@h/db?sslmode=verify-full&sslrootcert=/ca.pem\r\nx",
+        "postgresql+psycopg://u:SECRETPW@h/db ?a=1",
+        "postgresql+psycopg://u:SECRETPW@h/db\t",
+        "postgresql+psycopg://u:SECRETPW@h/d\x00b",
+        "postgresql+psycopg://u:a@[SECRETPW]c@h/db",
+        "postgresql+psycopg://u:a@[SECRETPW]c@h/db?" + _SSL,
+    ],
+)
+@pytest.mark.parametrize("env", ["dev", "prod"])
+def test_a_truncated_or_unread_url_is_refused_in_every_environment(url: str, env: str) -> None:
+    with pytest.raises(ValidationError) as info:
+        Settings(_env_file=None, environment=env, database_url=url)  # type: ignore[call-arg]
+    text = str(info.value) + repr(info.value)
+    assert "must be a URL like" in text
+    for fragment in ("SECRETPW", "u:a", "c@h"):
+        assert fragment not in text
+
+
+def test_a_trailing_newline_is_dropped_and_the_stored_url_is_the_stripped_one() -> None:
+    url = f"postgresql+psycopg://u:pw@h/db?{_SSL}"
+    for tail in ("\n", "\r\n"):
+        s = Settings(_env_file=None, environment="prod", database_url=url + tail)  # type: ignore[call-arg]
+        assert s.database_url.get_secret_value() == url
+
+
+@pytest.mark.parametrize(
+    "host", ["[::1]:5432", "[::1]", "[fe80::1%25eth0]:5432", "[2001:db8::2]:6432", "db.example.com"]
+)
+def test_ipv6_hosts_with_a_port_or_zone_are_still_accepted(host: str) -> None:
+    url = f"postgresql+psycopg://u:pw@{host}/db?{_SSL}"
+    assert Settings(_env_file=None, environment="prod", database_url=url)  # type: ignore[call-arg]
+
+
 # ---- API keys: duplicates, non-ASCII, scope typos ----------------------------------------------
 
 
@@ -420,6 +464,24 @@ def test_two_apps_with_the_same_secret_are_refused_without_the_secret() -> None:
         parse_api_key_entries("a:read:SHAREDSECRET-0123456,b:operate:SHAREDSECRET-0123456")
     assert "SHAREDSECRET" not in str(info.value)
     assert "entries 1 and 2" in str(info.value)  # by position, never by the name
+
+
+def test_a_duplicate_app_name_is_reported_by_entry_positions() -> None:
+    from cem.config import parse_api_key_entries
+
+    with pytest.raises(ValueError, match="entries 1 and 2 name the same app") as info:
+        parse_api_key_entries("dupapp:read:AAAAAAAAAAAAAAAA1,dupapp:read:BBBBBBBBBBBBBBBB2")
+    assert "dupapp" not in str(info.value)
+
+
+@pytest.mark.parametrize(
+    "raw", ["ok:read:AAAAAAAAAAAAAAAA1,nocolon", "ok:read:AAAAAAAAAAAAAAAA1,bad name:x"]
+)
+def test_every_parse_message_states_its_entry_number(raw: str) -> None:
+    from cem.config import parse_api_key_entries
+
+    with pytest.raises(ValueError, match="entry 2"):
+        parse_api_key_entries(raw)
 
 
 @pytest.mark.parametrize(

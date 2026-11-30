@@ -160,6 +160,71 @@ def test_a_really_closed_pipe_ends_the_process_with_141() -> None:
     assert err == b""
 
 
+def _run_cem(
+    argv: list[str], *, env: dict[str, str], close_stdout: bool, close_stderr: bool
+) -> tuple[int, bytes]:
+    """Run ``cem`` for real with the reader of stdout and/or stderr already gone.
+
+    Returns (exit code, the stderr bytes read when stderr stayed open)."""
+    import os
+    import subprocess
+    import sys
+
+    full_env = {**os.environ, **env}
+    out_r, out_w = os.pipe()
+    err_r, err_w = os.pipe()
+    if close_stdout:
+        os.close(out_r)
+    if close_stderr:
+        os.close(err_r)
+    p = subprocess.Popen(  # noqa: S603  (fixed interpreter, test-owned argv)
+        [sys.executable, "-c", "from cem.cli import app; app()", *argv],
+        stdout=out_w, stderr=err_w, env=full_env,
+    )  # fmt: skip
+    os.close(out_w)
+    os.close(err_w)
+    try:
+        err = b"" if close_stderr else os.read(err_r, 65536)
+        return p.wait(timeout=60), err
+    finally:
+        if not close_stdout:
+            os.close(out_r)
+        if not close_stderr:
+            os.close(err_r)
+
+
+_REFUSED = {"CEM_ENVIRONMENT": "dev", "CEM_DATABASE_URL": "postgresql+psycopg://u:p@127.0.0.1:1/db"}
+
+
+@pytest.mark.parametrize("argv", [["ingest", "jobs"], ["ingest", "worker", "--once"]])
+def test_a_closed_stderr_does_not_replace_the_database_unavailable_exit_3(argv: list[str]) -> None:
+    code, _ = _run_cem(argv, env=_REFUSED, close_stdout=False, close_stderr=True)
+    assert code == 3
+
+
+def test_a_closed_stderr_does_not_replace_the_configuration_exit_2() -> None:
+    code, _ = _run_cem(
+        ["ingest", "jobs"], env={"CEM_ENVIRONMENT": ""}, close_stdout=False, close_stderr=True
+    )
+    assert code == 2
+
+
+def test_an_open_stderr_still_carries_the_error_line() -> None:
+    code, err = _run_cem(["ingest", "jobs"], env=_REFUSED, close_stdout=False, close_stderr=False)
+    assert code == 3 and b"database_unavailable" in err
+
+
+@pytest.mark.parametrize("close_stderr", [False, True])
+def test_a_closed_stdout_is_141_whether_or_not_stderr_is_closed(close_stderr: bool) -> None:
+    code, err = _run_cem(
+        ["ingest", "list", "--json"],
+        env={"CEM_ENVIRONMENT": "dev"},
+        close_stdout=True,
+        close_stderr=close_stderr,
+    )
+    assert code == 141 and err == b""
+
+
 def test_db_upgrade_broken_pipe_and_other_oserror(monkeypatch: pytest.MonkeyPatch) -> None:
     for exc, code in ((BrokenPipeError(), 141), (OSError(errno.ENOSPC, "full"), 1),
                       (ConnectionRefusedError(), 3)):  # fmt: skip
