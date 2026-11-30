@@ -976,9 +976,10 @@ CREATE TRIGGER source_cutover_audit AFTER INSERT OR UPDATE OR DELETE ON core.sou
   FOR EACH ROW EXECUTE FUNCTION core.audit_row('source_cutover_id');
 -- The id is GENERATED ALWAYS, which still allows UPDATE ... SET source_cutover_id = DEFAULT (a new id from the sequence). The
 -- cut-over statement triggers match the rows of the old and the new transition table on the id, so a row whose id moved
--- matched nothing there: no isolation refusal, no pair lock and no refresh request (and an id-only change can change which
+-- matched nothing there: no isolation refusal and no refresh request (and an id-only change can change which
 -- row of a pair wins, the lowest id). Like core.ticket and core.alert, the id never changes; the trigger fires before
--- core.source_cutover_updated (names sort), and, being a row trigger with no dependence on a setting, applies to every session.
+-- core.source_cutover_updated (names sort). It is an ordinary row trigger (not ENABLE ALWAYS), so, like every trigger of this
+-- file, it does not fire in a session with session_replication_role = replica (a privileged setting).
 CREATE FUNCTION core.refuse_cutover_id_change() RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
@@ -2400,20 +2401,13 @@ BEGIN
         -- row does not cover and for every record with no identity, and neither has a window row, so the whole
         -- entity is queued from the first completed day. An insert counts as the first row of its pair when no row
         -- of the pair has a lower id (the rows of one statement are all visible here, the lowest id queues).
-        -- The pair tests below run under the pair's exclusive lock (core.cutover_pair_lock, class CEM4) and as a statement
-        -- of their own, so they see what the previous writer of the pair committed: without it two transactions that
-        -- delete the last two rows of a pair each see the other's row and neither queues anything. Not READ COMMITTED:
-        -- the snapshot cannot move, so core.cutover_pair_lock refuses the change. An INSERT locks the pair of the new
-        -- row and a DELETE the pair of the old row: both then read the table ("first row of the pair", "last row of the pair
-        -- gone"). An UPDATE locks nothing here: its test compares the new row with the old one and reads no table, and the
-        -- statement trigger core.cutover_refresh_after_cutover_upd locks the old and the new pair of every row that moved to
-        -- another pair or entity, all keys of the statement in ascending order. A lock taken row by row here, before those
-        -- ordered locks, would let two statements that move rows of the same two pairs in opposite orders deadlock.
-        PERFORM core.cutover_pair_lock(ARRAY[
-          CASE WHEN TG_OP = 'INSERT' AND NEW.entity = v_e
-               THEN core.cutover_pair_key(NEW.entity, NEW.legacy_source_system_id, NEW.successor_source_system_id) END,
-          CASE WHEN TG_OP = 'DELETE' AND OLD.entity = v_e
-               THEN core.cutover_pair_key(OLD.entity, OLD.legacy_source_system_id, OLD.successor_source_system_id) END]);
+        -- Everything below decides something (the pair tests, the day_state read) and runs after the BEFORE statement trigger
+        -- core.source_cutover_edit_lock took the one lock of every cut-over edit (class CEM4, key 0; a BEFORE STATEMENT
+        -- trigger fires before the first row is touched, so before any row trigger), and each query of this function gets a
+        -- fresh snapshot (READ COMMITTED), so it sees what the previous editor committed: two transactions that delete the
+        -- last two rows of a pair cannot each see the other's row and queue nothing, and the day_state read cannot be
+        -- older than the wait. Outside READ COMMITTED the lock is not taken and the AFTER statement triggers refuse the
+        -- change (see core.cutover_refresh_after_cutover_ins).
         v_every := COALESCE(TG_OP <> 'DELETE' AND NEW.entity = v_e AND NEW.customer_id IS NULL, false)
                    OR COALESCE(TG_OP <> 'INSERT' AND OLD.entity = v_e AND OLD.customer_id IS NULL, false)
                    OR CASE TG_OP
@@ -3271,7 +3265,7 @@ LEFT JOIN win w ON w.root = e.root AND w.entity = p.entity
 
 -- Account families. The advisory locks of the cut-over refresh are class 1128615218 ('CEM2'; the four letters are the
 -- class; the allocation share check is 'CEM1' = 1128615217 and the pair-set decisions of the cut-over triggers
--- 'CEM4' = 1128615220, see core.cutover_pair_lock; 'CEM3' = 1128615219 was the customer merge/link lock of an earlier
+-- 'CEM4' = 1128615220, key 0, see core.cutover_edit_lock; 'CEM3' = 1128615219 was the customer merge/link lock of an earlier
 -- draft and is no longer used: the customer row itself is locked with FOR KEY SHARE / FOR UPDATE, which takes no slot in
 -- the shared lock table):
 -- key 0 is the global lock (a scoped refresh holds it shared, a full recompute exclusive), any other key is the hash
@@ -3546,46 +3540,45 @@ FULL JOIN core.cutover_identity_window c
 WHERE e.cutover_at IS DISTINCT FROM c.cutover_at;
 
 -- Whether a system pair has any cut-over row left is decided by the triggers below and by core.queue_rebuild with a test
--- over the rows of the pair ("first row of the pair", "last row of the pair gone"). Two transactions that each change
--- a different row of one pair cannot see each other's uncommitted change, so each can conclude that the other's row
--- keeps the pair alive and neither records the change (proof: two sessions delete the last two rows of a pair; no full
--- marker and no rebuild is queued although the pair is gone). So the test runs under a transaction-scoped EXCLUSIVE
--- advisory lock per pair (class 1128615220, 'CEM4' = 0x43454D34, key the hash of entity and both systems), taken in
--- ascending key order BEFORE the test, and the test is a statement of its own that starts after the lock is held: under
--- READ COMMITTED it gets a new snapshot that contains whatever the previous holder committed. The lock is held to the
--- end of the transaction, so writers of the SAME pair take turns (a cut-over row is an administrator's change, not a
--- bulk load) and writers of different pairs never wait for each other. core.cutover_pair_lock RAISES when it has a pair
--- to lock and the transaction is not READ COMMITTED: the snapshot cannot move there, so the test (and the full recompute
--- at commit, which runs on the same old snapshot) could not see what the previous holder committed. A "full marker"
--- fallback was tried and is wrong: the recompute at commit on a stale snapshot misses a concurrent writer's committed
--- change and leaves drift. A statement that changes no row has no pair to lock and passes at any level. An UPDATE that
--- keeps the pair of every row (only the date, the customer or a note moved) takes no lock; EVERY UPDATE that matches a row
--- is refused outside READ COMMITTED by core.cutover_refresh_after_cutover_upd (a change at a stale snapshot would drift
--- just the same, and a refusal that compared only some columns would let the others through); an UPDATE that
--- moves a row to another pair or entity locks the old and the new pair. A statement that changes rows
--- of several pairs locks them in key order in the statement triggers; the row triggers of core.queue_rebuild take the
--- lock of one row's pair at a time for an INSERT or a DELETE only, so two statements that insert or delete rows of the
--- same two pairs in opposite orders can deadlock (detected; one is rolled back and can be retried). An UPDATE takes its
--- locks only in the statement trigger, in key order, so it cannot be one of them.
-CREATE FUNCTION core.cutover_pair_key(p_entity text, p_legacy smallint, p_successor smallint) RETURNS integer
-LANGUAGE sql IMMUTABLE
-SET search_path = pg_catalog, pg_temp
-AS $$ SELECT pg_catalog.hashtext(p_entity || ':' || p_legacy::text || ':' || p_successor::text) $$;
-CREATE FUNCTION core.cutover_pair_lock(p_keys integer[]) RETURNS void
+-- over the rows of the pair ("first row of the pair", "last row of the pair gone"), and what to queue for a changed row
+-- reads summary.day_state. Two transactions that each change a different row of one pair cannot see each other's
+-- uncommitted change, so each can conclude that the other's row keeps the pair alive and neither records the change
+-- (proof: two sessions delete the last two rows of a pair; no full marker and no rebuild is queued although the pair is
+-- gone). So EVERY statement that changes core.source_cutover takes ONE transaction-scoped exclusive advisory lock
+-- (class 1128615220, 'CEM4' = 0x43454D34, key 0) in a BEFORE STATEMENT trigger, before the first row is touched and so
+-- before any row trigger reads anything: everything that decides something (the row trigger core.queue_rebuild with its
+-- day_state read, the AFTER statement triggers below) runs after it, each query with a fresh snapshot (READ COMMITTED), so
+-- it sees whatever the previous editor committed. The lock is held to the end of the transaction, so edits of cut-over
+-- rows take turns, a date-only move included (owner decision of revision 10: one lock instead of one per pair; an
+-- administrator's cut-over edit is not a bulk load, and per-pair keys needed an ordering that no row trigger could keep).
+-- There is nothing to order, so no two cut-over edits can deadlock on this lock. Outside READ COMMITTED the snapshot
+-- cannot move, so the tests (and the full recompute at commit, which runs on the same old snapshot) could not see what
+-- the previous editor committed: the lock is not taken there and every statement that inserts, updates or deletes at
+-- least one row is REFUSED by its AFTER statement trigger (P0001); a statement that changes no row passes at every level
+-- and records nothing. A "full marker" fallback was tried and is wrong: the recompute at commit on a stale snapshot misses
+-- a concurrent writer's committed change and leaves drift. The row that waited behind a committed change of the same row
+-- is re-read by the executor (EvalPlanQual) and its trigger sees the new version as OLD. Limits (documented, not fixed):
+-- an explicit row lock on a cut-over row (SELECT ... FOR UPDATE) followed by an edit can deadlock with another edit (the
+-- other edit holds the advisory lock and waits for the row; detected, one is rolled back and can be retried); a transaction
+-- left open after a cut-over edit holds the lock and blocks every other edit; any role that can connect can take the
+-- lock with pg_advisory_xact_lock(1128615220, 0) and hold it (the lock class is a convention, not a permission); a day that
+-- completes after a statement queued its rebuild and before its transaction commits is not covered (the queue row is
+-- already written; the window existed before this lock).
+CREATE FUNCTION core.cutover_edit_lock() RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
 AS $$
-DECLARE v_k integer;
 BEGIN
-  FOR v_k IN SELECT DISTINCT k FROM unnest(p_keys) AS k WHERE k IS NOT NULL ORDER BY k LOOP
-    IF current_setting('transaction_isolation') <> 'read committed' THEN
-      RAISE EXCEPTION 'core.source_cutover must be changed in a READ COMMITTED transaction (this one is %)',
-        current_setting('transaction_isolation')
-        USING HINT = 'Run the statement in a READ COMMITTED transaction, the default.';
-    END IF;
-    PERFORM pg_catalog.pg_advisory_xact_lock(1128615220, v_k);
-  END LOOP;
+  -- Not taken outside READ COMMITTED: the AFTER statement triggers refuse a statement that changes a row there, and a
+  -- statement that changes none needs no lock. The function sets no wait limit of its own: the caller's own lock wait
+  -- setting applies.
+  IF current_setting('transaction_isolation') = 'read committed' THEN
+    PERFORM pg_catalog.pg_advisory_xact_lock(1128615220, 0);
+  END IF;
+  RETURN NULL;
 END $$;
+CREATE TRIGGER source_cutover_edit_lock BEFORE INSERT OR UPDATE OR DELETE ON core.source_cutover
+  FOR EACH STATEMENT EXECUTE FUNCTION core.cutover_edit_lock();
 
 -- Statement-level triggers. None refreshes inline: each records what the statement touched in
 -- core.cutover_refresh_request (ON CONFLICT DO NOTHING) and the refresh runs at commit. A link or hierarchy change
@@ -3613,9 +3606,14 @@ END $$;
 CREATE FUNCTION core.cutover_refresh_after_cutover_ins() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
-  -- the pair locks first (see core.cutover_pair_lock), then the tests as a statement of their own
-  PERFORM core.cutover_pair_lock((SELECT array_agg(core.cutover_pair_key(n.entity, n.legacy_source_system_id,
-                                                                            n.successor_source_system_id)) FROM new_rows n));
+  -- Outside READ COMMITTED no lock was taken (core.cutover_edit_lock) and the tests below would run on a snapshot that
+  -- cannot see a concurrent editor's committed change: refuse any statement that inserted a row. A statement that
+  -- inserted none passes.
+  IF current_setting('transaction_isolation') <> 'read committed' AND EXISTS (SELECT 1 FROM new_rows) THEN
+    RAISE EXCEPTION 'core.source_cutover must be changed in a READ COMMITTED transaction (this one is %)',
+      current_setting('transaction_isolation')
+      USING HINT = 'Run the statement in a READ COMMITTED transaction, the default.';
+  END IF;
   PERFORM core.cutover_refresh_request_add(
     (SELECT array_agg(n.customer_id) FROM new_rows n),
     EXISTS (SELECT 1 FROM new_rows n
@@ -3629,8 +3627,11 @@ END $$;
 CREATE FUNCTION core.cutover_refresh_after_cutover_del() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
-  PERFORM core.cutover_pair_lock((SELECT array_agg(core.cutover_pair_key(o.entity, o.legacy_source_system_id,
-                                                                            o.successor_source_system_id)) FROM old_rows o));
+  IF current_setting('transaction_isolation') <> 'read committed' AND EXISTS (SELECT 1 FROM old_rows) THEN
+    RAISE EXCEPTION 'core.source_cutover must be changed in a READ COMMITTED transaction (this one is %)',
+      current_setting('transaction_isolation')
+      USING HINT = 'Run the statement in a READ COMMITTED transaction, the default.';
+  END IF;
   PERFORM core.cutover_refresh_request_add(
     (SELECT array_agg(o.customer_id) FROM old_rows o),
     EXISTS (SELECT 1 FROM old_rows o
@@ -3642,36 +3643,32 @@ BEGIN
 END $$;
 CREATE FUNCTION core.cutover_refresh_after_cutover_upd() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
-DECLARE v_keys integer[]; v_customers bigint[]; v_full boolean;
+DECLARE v_customers bigint[]; v_full boolean;
 BEGIN
-  -- Every UPDATE that matches a row is refused outside READ COMMITTED, with no lock, whatever column it changes (the
-  -- owner's rule: a refusal that compared some columns would let a note or decided_by change through at a snapshot that
-  -- cannot see a concurrent writer). A statement that matches no row passes at any level.
+  -- Every UPDATE that matches a row is refused outside READ COMMITTED, whatever column it changes (the owner's rule: a
+  -- refusal that compared some columns would let a note or decided_by change through at a snapshot that cannot see a
+  -- concurrent writer). A statement that matches no row passes at any level.
   IF current_setting('transaction_isolation') <> 'read committed' AND EXISTS (SELECT 1 FROM new_rows) THEN
     RAISE EXCEPTION 'core.source_cutover must be changed in a READ COMMITTED transaction (this one is %)',
       current_setting('transaction_isolation')
       USING HINT = 'Run the statement in a READ COMMITTED transaction, the default.';
   END IF;
-  -- One pass over the two transition tables (they have no index, so every further join of them is a scan of one against
-  -- the other): per row whether anything changed and whether it moved to another pair or entity, then the keys of the
-  -- old and the new pair of a moved row, the customers of a changed row (old and new) and the full marker.
+  -- One pass over the two transition tables (they have no index and no statistics, so a nested-loop join of them is a
+  -- scan of one against the other: FULL JOIN is never planned as a nested loop, only as a hash or merge join, whatever
+  -- the planner believes about the size of the tables): per row whether anything changed and whether it moved to another
+  -- pair or entity, then the customers of a changed row (old and new) and the full marker.
   -- The id cannot move (core.source_cutover_id_immutable), so the join on it pairs every old row with its new row.
-  SELECT array_agg(v.k) FILTER (WHERE m.moved),
-         array_agg(v.c) FILTER (WHERE m.changed),
+  SELECT array_agg(v.c) FILTER (WHERE m.changed),
          COALESCE(bool_or(m.changed AND (n.customer_id IS NULL OR o.customer_id IS NULL OR m.moved)), false)
-    INTO v_keys, v_customers, v_full
-  FROM new_rows n JOIN old_rows o USING (source_cutover_id)
+    INTO v_customers, v_full
+  FROM new_rows n FULL JOIN old_rows o USING (source_cutover_id)
   CROSS JOIN LATERAL (SELECT (n.legacy_source_system_id, n.successor_source_system_id, n.entity, n.customer_id, n.cutover_at)
                              IS DISTINCT FROM
                              (o.legacy_source_system_id, o.successor_source_system_id, o.entity, o.customer_id, o.cutover_at) AS changed,
                              (n.entity, n.legacy_source_system_id, n.successor_source_system_id)
                              IS DISTINCT FROM
                              (o.entity, o.legacy_source_system_id, o.successor_source_system_id) AS moved) m
-  CROSS JOIN LATERAL (VALUES (core.cutover_pair_key(n.entity, n.legacy_source_system_id, n.successor_source_system_id), n.customer_id),
-                             (core.cutover_pair_key(o.entity, o.legacy_source_system_id, o.successor_source_system_id), o.customer_id)) v(k, c);
-  -- Only a row that moves to another pair or entity takes the pair locks (both its old and its new pair, in key order),
-  -- so date-only and customer-only moves stay lock-free.
-  PERFORM core.cutover_pair_lock(v_keys);
+  CROSS JOIN LATERAL (VALUES (n.customer_id), (o.customer_id)) v(c);
   PERFORM core.cutover_refresh_request_add(v_customers, v_full);
   RETURN NULL;
 END $$;
