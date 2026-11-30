@@ -12,8 +12,9 @@ import contextlib
 import os
 import socket
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from datetime import UTC, datetime
+from typing import Any
 
 import structlog
 from sqlalchemy import text
@@ -336,6 +337,27 @@ async def run_maintenance(engine: AsyncEngine, settings: Settings) -> Exception 
     return first
 
 
+async def _run_until_stop[T](
+    coro: Coroutine[Any, Any, T], stop: asyncio.Event, grace_s: float
+) -> asyncio.Task[T]:
+    """Run ``coro`` as a task and return it finished. When ``stop`` is set first it is given
+    ``grace_s`` seconds to finish, then cancelled (and awaited): the returned task is then
+    ``cancelled()``. A task that finished is returned as it is, whatever ``stop`` says. If the caller
+    is cancelled, the task is cancelled and awaited too."""
+    task = asyncio.ensure_future(coro)
+    stopper = asyncio.ensure_future(stop.wait())
+    try:
+        await asyncio.wait({task, stopper}, return_when=asyncio.FIRST_COMPLETED)
+        if not task.done() and grace_s > 0:
+            await asyncio.wait({task}, timeout=grace_s)
+    finally:
+        stopper.cancel()
+        if not task.done():
+            task.cancel()
+            await asyncio.wait({task})
+    return task
+
+
 async def _scheduler_loop(
     engine: AsyncEngine,
     settings: Settings,
@@ -345,7 +367,10 @@ async def _scheduler_loop(
 ) -> None:
     """Ticks never wait for maintenance: the purges (tens of millions of rows in batches) run as
     their own task, one at a time, and are cancelled cleanly when the scheduler stops. With ``once``
-    the maintenance, when due, runs inline so its error can be raised."""
+    the maintenance, when due, runs inline so its error can be raised, and is not started once
+    ``stop`` is set. A tick (or inline maintenance) that is still running when ``stop`` is set gets
+    ``ingest_shutdown_grace_s`` (maintenance none) and is then cancelled: stopping is never
+    held by a hung database call."""
     last_maintenance: datetime | None = None
     maintenance_started = clock()  # when the run in flight began (recorded only if it succeeds)
     held: set[tuple[str, str]] = set()  # feeds in the retry hold-off as of the last tick
@@ -353,9 +378,16 @@ async def _scheduler_loop(
     try:
         while not stop.is_set():
             error: Exception | None = None
-            try:
-                await tick(engine, settings, clock(), held)
-            except Exception as exc:  # keep ticking through a database blip
+            tick_task = await _run_until_stop(
+                tick(engine, settings, clock(), held), stop, settings.ingest_shutdown_grace_s
+            )
+            if tick_task.cancelled():
+                return  # stopped mid-tick: not an error, and no maintenance after it
+            exc = tick_task.exception()
+            if exc is not None:
+                if not isinstance(exc, Exception):
+                    raise exc
+                # keep ticking through a database blip
                 log.error(
                     "scheduler_tick_failed",
                     **error_fields(exc, error_code=ERR_TICK_FAILED),
@@ -370,14 +402,19 @@ async def _scheduler_loop(
                     # next one back by that long. A failed run is not recorded: retried next pass.
                     last_maintenance = maintenance_started
             if maintenance is None and maintenance_due(last_maintenance, clock()):
-                maintenance_started = clock()
                 if once:
-                    failed = await run_maintenance(engine, settings)
-                    if failed is None:
-                        last_maintenance = maintenance_started
-                    error = error or failed
+                    if not stop.is_set():
+                        maintenance_started = clock()
+                        run = await _run_until_stop(run_maintenance(engine, settings), stop, 0.0)
+                        if not run.cancelled():
+                            failed = run.result()
+                            if failed is None:
+                                last_maintenance = maintenance_started
+                            error = error or failed
                 else:
+                    maintenance_started = clock()
                     maintenance = asyncio.create_task(run_maintenance(engine, settings))
+                    await asyncio.sleep(0)  # it starts in this pass, even if stop was just set
             if once:
                 if error is not None:
                     raise error

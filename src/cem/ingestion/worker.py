@@ -319,12 +319,36 @@ class Worker:
             task.cancel()
 
     async def _stop_after_grace(
-        self, stop: asyncio.Event, tasks: dict[int, asyncio.Task[None]]
+        self,
+        stop: asyncio.Event,
+        tasks: dict[int, asyncio.Task[None]],
+        active: dict[int, int] | None = None,
+        owner: str = "",
     ) -> None:
+        """After the grace cancel every job; then, until this task is cancelled (the bundle ended),
+        cancel again each job still not done a lease later (its close hung), except one fenced as
+        lost: the heartbeat re-cancels those on its own clock. A close shorter than a lease is
+        never interrupted."""
         await stop.wait()
         await asyncio.sleep(self.settings.ingest_shutdown_grace_s)
         for job_id in list(tasks):
             self._cancel(tasks, job_id)
+        active = active if active is not None else {}
+        while True:
+            await asyncio.sleep(self.settings.ingest_lease_s)
+            for job_id, task in list(tasks.items()):
+                if task.done() or (job_id, active.get(job_id)) in self._lost:
+                    continue
+                self._warn_recancelled(owner, job_id)
+                task.cancel()
+
+    def _warn_recancelled(self, owner: str, job_id: int) -> None:
+        log.warning(
+            "shutdown_job_recancelled",
+            worker=self.worker_id,
+            lease_owner=owner,
+            job_id=job_id,
+        )
 
     async def _refill(
         self, owner: str, free: int, live_ids: Sequence[int], state: _RefillState | None = None
@@ -385,7 +409,11 @@ class Worker:
         proven = {j.job_id: health.last_ok for j in jobs}  # when each lease was last proven
         refill_state = _RefillState()
         beat = asyncio.create_task(self._heartbeat(owner, active, tasks, health, proven))
-        guard = asyncio.create_task(self._stop_after_grace(stop, tasks)) if stop else None
+        guard = (
+            asyncio.create_task(self._stop_after_grace(stop, tasks, active, owner))
+            if stop
+            else None
+        )
         log.info(
             "bundle_claimed",
             worker=self.worker_id,
@@ -463,15 +491,31 @@ class Worker:
                     for j in more:
                         spawn(j)
         finally:
-            for task in running:  # the bundle itself was cancelled: cancel its jobs too
-                task.cancel()
-            if running:
-                await asyncio.gather(*running, return_exceptions=True)
-            for t in (beat, guard):
-                if t is not None:
-                    t.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await t
+            try:
+                # The bundle itself was cancelled: cancel its jobs too, and again each lease while
+                # one is still running (its close hung), so the bundle cannot outlive them for ever.
+                pending = set(running)
+                for task in pending:
+                    task.cancel()
+                while pending:
+                    done, pending = await asyncio.wait(
+                        pending, timeout=self.settings.ingest_lease_s
+                    )
+                    for task in done:
+                        if not task.cancelled():
+                            task.exception()  # retrieved: _run_one already logged it
+                    names = {t: i for i, t in tasks.items()}
+                    for task in pending:
+                        self._warn_recancelled(owner, names.get(task, 0))
+                        task.cancel()
+            finally:
+                for t in (beat, guard):
+                    if t is not None:
+                        t.cancel()
+                for t in (beat, guard):
+                    if t is not None:
+                        with suppress(asyncio.CancelledError):
+                            await t
 
     async def _release_duplicate(self, owner: str, job: JobRow) -> None:
         """A claim returned a job id this bundle is still running (the claim excludes live ids, so

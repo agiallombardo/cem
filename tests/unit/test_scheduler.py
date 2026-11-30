@@ -555,6 +555,128 @@ async def test_maintenance_is_cancelled_cleanly_when_the_scheduler_stops(
     assert cancelled and h.ticks == 2
 
 
+# ---- stop is honoured by a hung tick or inline maintenance ----------------------------------
+
+
+async def _stop_soon(stop: asyncio.Event, after: float) -> None:
+    await asyncio.sleep(after)
+    stop.set()
+
+
+async def test_a_hung_tick_does_not_hold_the_stop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SIGTERM only sets ``stop``: a tick stuck in the database is cancelled after the grace; that
+    is not a tick failure and starts no maintenance."""
+    h = Harness(monkeypatch, ticks=99)
+    cancelled = False
+
+    async def hung_tick(*a: Any, **kw: Any) -> int:
+        nonlocal cancelled
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        return 0
+
+    monkeypatch.setattr(scheduler, "tick", hung_tick)
+    with capture_logs() as events:
+        stopper = asyncio.create_task(_stop_soon(h.stop, 0.05))
+        await asyncio.wait_for(
+            scheduler.run_scheduler(
+                None,
+                cfg(ingest_shutdown_grace_s=0.05),
+                stop=h.stop,
+                clock=h.clock,  # type: ignore[arg-type]
+            ),
+            2,
+        )
+        await stopper
+    assert cancelled and h.purges == 0 and h.purge_calls == 0
+    assert not [e for e in events if e["event"] == "scheduler_tick_failed"]
+    assert [e["reason"] for e in events if e["event"] == "scheduler_stopped"] == ["stop"]
+
+
+async def test_once_with_a_hung_inline_maintenance_does_not_hold_the_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = Harness(monkeypatch, ticks=99)
+    cancelled = False
+
+    async def hung_purge(engine: Any, days: int) -> int:
+        nonlocal cancelled
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        return 0
+
+    monkeypatch.setattr(scheduler, "purge_shadow", hung_purge)
+    stopper = asyncio.create_task(_stop_soon(h.stop, 0.05))
+    await h.run(once=True)  # returns, no error raised
+    await stopper
+    assert cancelled and h.ticks == 1 and h.purges == 0
+
+
+async def test_once_does_not_start_the_inline_maintenance_once_stop_is_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = Harness(monkeypatch, ticks=1)  # the tick sets stop as it ends
+    await h.run(once=True)
+    assert (h.ticks, h.purge_calls) == (1, 0)
+
+
+async def test_a_tick_that_finishes_inside_the_grace_is_not_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = Harness(monkeypatch, ticks=99)
+    finished = False
+
+    async def slow_tick(*a: Any, **kw: Any) -> int:
+        nonlocal finished
+        await asyncio.sleep(0.1)
+        finished = True
+        return 0
+
+    monkeypatch.setattr(scheduler, "tick", slow_tick)
+    stopper = asyncio.create_task(_stop_soon(h.stop, 0.02))
+    await asyncio.wait_for(
+        scheduler.run_scheduler(
+            None,
+            cfg(ingest_shutdown_grace_s=5),
+            stop=h.stop,
+            clock=h.clock,  # type: ignore[arg-type]
+        ),
+        2,
+    )
+    await stopper
+    assert finished
+
+
+async def test_cancelling_the_scheduler_cancels_a_tick_in_flight(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = Harness(monkeypatch, ticks=99)
+    cancelled = False
+
+    async def hung_tick(*a: Any, **kw: Any) -> int:
+        nonlocal cancelled
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        return 0
+
+    monkeypatch.setattr(scheduler, "tick", hung_tick)
+    run = asyncio.create_task(scheduler.run_scheduler(None, cfg(), stop=h.stop, clock=h.clock))  # type: ignore[arg-type]
+    await asyncio.sleep(0.02)
+    run.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run
+    assert cancelled
+
+
 # ---- logging --------------------------------------------------------------------------------
 
 

@@ -1616,3 +1616,126 @@ async def test_a_claim_failure_is_logged_with_error_fields(monkeypatch: pytest.M
     assert failed["error_code"] == "claim_failed" and failed["error_type"] == "ConnectionError"
     assert isinstance(failed["exc_info"], ConnectionError)
     assert named(events, "worker_stopped")[0]["reason"] == "error"
+
+
+# ---- shutdown: a job whose close hangs cannot hold the process --------------------------------
+
+
+def lease_settings(**kw: Any) -> Settings:
+    """A lease of 0.3 s (below the validated minimum) so "one lease later" is a real sleep."""
+    return settings(**kw).model_copy(update={"ingest_lease_s": 0.3})
+
+
+def swallowing(db: FakeJobDB, monkeypatch: pytest.MonkeyPatch, cancels_to_swallow: int = 1) -> Any:
+    """Jobs whose close hangs: the first ``cancels_to_swallow`` cancels are swallowed (the job goes
+    back to sleep), the next one ends it. Returns ``(started, cancelled)``: ``cancelled[n]`` is set
+    by the n-th cancel (from 0)."""
+    started = asyncio.Event()
+    cancelled = [asyncio.Event() for _ in range(cancels_to_swallow + 1)]
+    cancels = [0]
+
+    async def fn(job: JobRow) -> RunResult:
+        started.set()
+        while True:
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                cancelled[cancels[0]].set()
+                cancels[0] += 1
+                if cancels[0] > cancels_to_swallow:
+                    raise
+
+    stub_execute(monkeypatch, fn)
+    return started, cancelled
+
+
+@pytest.mark.parametrize("once", [False, True])
+async def test_a_shutdown_whose_job_close_hangs_is_cancelled_again_after_one_lease(
+    monkeypatch: pytest.MonkeyPatch, once: bool
+) -> None:
+    db = FakeJobDB()
+    db.add(1)
+    started, _ = swallowing(db, monkeypatch)
+    w = make_worker(db, settings=lease_settings(ingest_bundle_max=1))
+    stop = asyncio.Event()
+    with captured() as events:
+        run = asyncio.create_task(w.run(once=once, stop=stop))
+        await started.wait()
+        stop.set()
+        await asyncio.wait_for(run, 3)  # before: never ends
+    (again,) = named(events, "shutdown_job_recancelled")
+    assert (again["job_id"], again["lease_owner"], again["worker"]) == (1, "w:0", "w")
+    assert again["log_level"] == "warning"
+    assert (db.status(1), db.jobs[1].attempts) == ("queued", 0)  # released, no attempt
+
+
+async def test_a_close_shorter_than_a_lease_is_not_interrupted_by_the_shutdown_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = FakeJobDB()
+    db.add(1)
+    started, closed = asyncio.Event(), asyncio.Event()
+
+    async def fn(job: JobRow) -> RunResult:
+        started.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.1)  # less than the 0.3 s lease
+            closed.set()
+            raise
+        return ok()
+
+    stub_execute(monkeypatch, fn)
+    w = make_worker(db, settings=lease_settings(ingest_bundle_max=1))
+    stop = asyncio.Event()
+    with captured() as events:
+        run = asyncio.create_task(w.run(stop=stop))
+        await started.wait()
+        stop.set()
+        await asyncio.wait_for(run, 3)
+    assert closed.is_set() and not named(events, "shutdown_job_recancelled")
+    assert (db.status(1), db.jobs[1].attempts) == ("queued", 0)
+
+
+async def test_the_shutdown_guard_leaves_a_lost_job_to_the_heartbeat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A job fenced as lost is re-cancelled by the heartbeat on its own clock, not by the guard."""
+    db = FakeJobDB()
+    db.add(1)
+    started, cancelled = swallowing(db, monkeypatch, cancels_to_swallow=2)
+    now = [0.0]
+    w = make_worker(db, clock=lambda: now[0], settings=lease_settings(ingest_bundle_max=1))
+    stop = asyncio.Event()
+    with captured() as events:
+        run = asyncio.create_task(w.run(stop=stop))
+        await started.wait()
+        await asyncio.sleep(0.005)
+        db.steal(1)
+        await asyncio.wait_for(cancelled[0].wait(), 2)  # the heartbeat fenced it (swallowed)
+        stop.set()
+        await asyncio.wait_for(cancelled[1].wait(), 2)  # the grace cancelled everything (swallowed)
+        await asyncio.sleep(0.5)  # the guard's lease has passed: it looked and left the lost job
+        assert not run.done() and not named(events, "shutdown_job_recancelled")
+        now[0] = 6.0  # one lease after the fence: the heartbeat cancels it again
+        await asyncio.wait_for(run, 3)
+    assert len(named(events, "lost_job_recancelled")) == 1
+    assert not named(events, "shutdown_job_recancelled")
+
+
+async def test_a_bundle_cancelled_from_outside_ends_even_if_a_job_swallows_the_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = FakeJobDB()
+    db.add(1)
+    started, _ = swallowing(db, monkeypatch)
+    w = make_worker(db, settings=lease_settings(ingest_bundle_max=1))
+    with captured() as events:
+        bundle = asyncio.create_task(w.run_bundle("w:0", await w.claim_bundle("w:0")))
+        await started.wait()
+        bundle.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(bundle, 3)  # before: the gather never ends
+    assert len(named(events, "shutdown_job_recancelled")) == 1
+    assert (db.status(1), db.jobs[1].attempts) == ("queued", 0)
