@@ -260,8 +260,8 @@ def _strip_token_userinfo(token: str) -> str:
     shape: the password can hold ``#``, ``?``, ``/`` or ``@`` itself, so the authority cannot be
     delimited any earlier than the token's LAST ``@``, and everything up to it goes. ``@`` first
     means a user-only userinfo, which ends at that ``@`` (an ``@`` in a plain path, after ``/``,
-    ``?`` or ``#``, is left alone). A ``host:port/a@b`` URL is over-redacted (fails closed). The
-    a scheme (``[A-Za-z][A-Za-z0-9+.-]*``, at least one letter, not reaching back into text already
+    ``?`` or ``#``, is left alone). A ``host:port/a@b`` URL is over-redacted (fails closed). A
+    scheme (``[A-Za-z][A-Za-z0-9+.-]*``, at least one letter, not reaching back into text already
     consumed) must precede the ``://``, exactly as the regex it replaced required: a bare ``://``
     must not eat a ``name:operate:`` prefix the API-key pattern still needs. The walk back over
     scheme characters stops at ``:`` or ``/``, so the stretches of two ``://`` are disjoint.

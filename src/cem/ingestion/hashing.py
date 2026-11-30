@@ -12,7 +12,8 @@ on every run):
   walks the payload once AFTER it serialised (a Python walk next to json's C encoder, so it is not
   free: measured on top of ``json.dumps``, about +17% for 60 flat str fields, +85% for 80 custom
   fields as ``{id, value}`` dicts, +170% for 200 nested objects, +30% for a list of 10k ints and
-  +300% for 10k empty lists); a dict mixing key types is refused earlier by json's own sort, as a
+  +320% for 10k empty lists or 10k empty dicts and +290% for 3000 ``{"a": [i]}``
+  dicts, the dict-dense worst case); a dict mixing key types is refused earlier by json's own sort, as a
   ``TypeError`` that names the types;
 * ``datetime``: aware only, written as UTC ISO 8601 (the same instant in two zones hashes the same).
   A naive datetime is refused: the database cannot tell a wrong instant from a right one, so
@@ -85,7 +86,6 @@ def _default(value: object) -> str:
 
 
 _CONTAINERS = (dict, list, tuple)
-_EXACT_CONTAINERS = frozenset(_CONTAINERS)
 _STR_ONLY = frozenset({str})
 #: Exact types that can hold no dict: a container whose children are all of these is not descended.
 _LEAVES = frozenset({str, int, float, bool, type(None), datetime, date, Decimal, UUID})
@@ -117,6 +117,8 @@ def _refuse_non_str_keys(payload: object) -> None:
             if kind in _LEAVES:
                 continue
             if kind is dict:  # the common case in a list of records: keys here, values later
+                if not child:
+                    continue
                 if not _STR_ONLY.issuperset(map(type, child)):
                     _check_keys(child)
                 if not _LEAVES.issuperset(map(type, child.values())):

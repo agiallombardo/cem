@@ -245,9 +245,13 @@ def test_top_level_scalars_and_containers_behave_as_before() -> None:
 
 def test_mixed_and_unserialisable_keys_are_a_value_free_type_error() -> None:
     # json itself refuses these (sorting int against str, bytes keys): type names only
-    for payload in ({1: "a", "b": 2}, {b"k": 1}, {"a": {(1, 2): "x"}}):
+    payloads = (
+        {1: "SECRET", "SECRET": 2},
+        {b"SECRET": "SECRET"},
+        {"SECRET": {(1, "SECRET"): "x"}},
+        {"SECRET": 1, 2: "SECRET"},
+    )
+    for payload in payloads:
         with pytest.raises(TypeError) as err:
             canonical_json(payload)  # type: ignore[arg-type]
-        assert "SECRET" not in str(err.value)
-    with pytest.raises(TypeError):
-        canonical_json({"SECRET": 1, 2: "a"})  # type: ignore[dict-item]
+        assert "SECRET" not in str(err.value), payload

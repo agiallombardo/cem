@@ -541,8 +541,8 @@ class ParityStore:
         self, run: ParityRunRow, last: str, lo: str | None, hi: str | None
     ) -> bool:
         """True when [lo, hi) holds exactly the same KEYS as pairs and as left keys up to ``last``
-        (keys only; the hashes are not compared, a resumed run reads them from the sides). One
-        statement over two materialised ranges, so one snapshot, bounded like a slice."""
+        (keys only; the hashes are not compared). One statement over two materialised ranges, so one
+        snapshot, bounded like a slice."""
         lsql, lparams = self.loaded_left_source(run, last)
         psql, pparams = self.pair_left_source(run)
         where = _range_sql(lo, hi)
@@ -823,7 +823,9 @@ async def _verify_pairs(
     A crash empties the UNLOGGED pair table whole, which any count notices; what a count cannot
     tell is a pair lost some other way together with a key that vanished (or one inserted and one
     deleted) while the run was paused. So each range compares the KEYS of both sides in one
-    statement; what is proved is the same keys, not the same hashes. Each
+    statement; what is proved is the same keys and nothing about the hashes: a resumed run compares
+    the LEFT hashes as they were when the pairs were loaded (``parity_pair.left_hash``), so a left
+    payload that changed since is compared with its old hash. Each
     range [lo, hi) is bounded like a slice (``slice_keys`` keys of the smaller source) and is its
     own gated transaction, so a cancel or a lost lease is honoured between ranges and no transaction
     counts a whole side. Returns 'intact' | 'stale' | the gate's 'cancelled' / 'lost'."""

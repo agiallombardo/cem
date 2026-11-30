@@ -691,13 +691,7 @@ async def test_a_cancel_during_the_resume_verification_is_honoured_before_any_lo
 ) -> None:
     job, _, parity_id = await _crash_after_three_load_batches(world, monkeypatch)
     loads = hook(monkeypatch, "load_pair_batch")
-    entries: list[str] = []
-
-    @asynccontextmanager
-    async def counting(actor: str) -> AsyncIterator[LandingStore]:
-        entries.append(actor)
-        async with world.uow(actor) as store:
-            yield store
+    verified = hook(monkeypatch, "pairs_cover_left")
 
     async def cancel() -> None:
         async with transaction(world.engine, "api") as conn:
@@ -709,10 +703,11 @@ async def test_a_cancel_during_the_resume_verification_is_honoured_before_any_lo
                 {"j": job.job_id},
             )
 
-    # after the run's opening transaction, the last-key probe and the first verified range
-    uow = after_tx(counting, cancel, lambda: len(entries) == 3)
+    # right after the FIRST verified range commits: the next range's gate must honour the cancel
+    uow = after_tx(world.uow, cancel, lambda: verified.n == 1)
     result = await run_parity(job, uow, slice_keys=7, key_batch=10)
     assert result.status == "cancelled"
+    assert verified.n == 1  # no second range was verified
     assert loads.n == 0  # nothing was loaded after the request
     row = await world.run_row(job)
     assert row["error"] == "cancelled by operator"
@@ -764,7 +759,8 @@ async def test_named_resume_finds_pairs_lost_in_the_middle_even_when_the_counts_
                 {"p": parity_id},
             )
         ).scalar_one()
-    # the premise: a count of the whole run (and of any one range) cannot tell
+    # the premise: the whole run's count agrees (and in same_range / insert_and_delete so does the
+    # count of the one range holding both keys; different_ranges is only caught by the key sets)
     assert pair_total == len([k for k in now_keys if k <= keys[19]])
     loads = hook(monkeypatch, "load_pair_batch")
     result = await run_parity(job, world.uow, slice_keys=7, key_batch=10)
