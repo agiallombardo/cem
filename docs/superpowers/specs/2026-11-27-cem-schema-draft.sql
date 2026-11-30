@@ -3552,27 +3552,23 @@ WHERE e.cutover_at IS DISTINCT FROM c.cutover_at;
 -- it sees whatever the previous editor committed. The lock is held to the end of the transaction, so edits of cut-over
 -- rows take turns, a date-only move included (owner decision of revision 10: one lock instead of one per pair; an
 -- administrator's cut-over edit is not a bulk load, and per-pair keys needed an ordering that no row trigger could keep).
--- There is nothing to order, so two transactions that only edit cut-over rows, at READ COMMITTED, with no earlier lock of
--- the kinds named under Limits below, cannot deadlock on this lock. Outside READ COMMITTED the snapshot
+-- There is nothing to order, so two transactions that each do nothing but edit cut-over rows, at READ COMMITTED, cannot
+-- deadlock with each other on this lock (either can still be rolled back by a deadlock that a third transaction causes).
+-- Outside READ COMMITTED the snapshot
 -- cannot move, so the tests (and the full recompute at commit, which runs on the same old snapshot) could not see what
 -- the previous editor committed: the lock is not taken there and every statement that inserts, updates or deletes at
 -- least one row is REFUSED by its AFTER statement trigger (P0001); a statement that changes no row passes at every level
 -- and records nothing. A "full marker" fallback was tried and is wrong: the recompute at commit on a stale snapshot misses
 -- a concurrent writer's committed change and leaves drift. The row that waited behind a committed change of the same row
 -- is re-read by the executor (EvalPlanQual) and its trigger sees the new version as OLD. Limits (documented, not fixed;
--- the full statement is design item 55, "Limits that remain"): any lock taken earlier in a transaction that another
--- cut-over edit needs, followed by a cut-over edit in the same transaction, can deadlock with that other editor (the other
--- editor holds the advisory lock and waits for the earlier lock, this one waits for the advisory lock). The earlier lock can
--- be a row lock on a cut-over row (SELECT ... FOR UPDATE); a lock on a referenced customer row, which core.merge_customer,
--- a merge mark, a customer DELETE, a re-parent to that customer or a confirmed link write takes (the foreign key of a
--- cut-over insert or re-point needs a share lock on the same row); or the CEM2 lock, through core.refresh_cutover_windows()
--- or SET CONSTRAINTS ... IMMEDIATE. The deadlock is detected (40P01); one or more transactions are rolled back (the merge
--- can be the victim, and an unrelated edit queued on the lock can be too); each can be retried; no wrong data. Run in the
--- test suite: the row lock and CEM2 cases; run by the review only: the merge and re-parent cases; by reading only: link,
--- mark and DELETE. An edit blocked behind an open merge holds the advisory lock while it waits, so unrelated edits stall,
--- and a transaction holding customer row locks or CEM2 that waits for the advisory lock passes the wait on to link,
--- hierarchy and merge writers. Safe order: make the cut-over edit first in such a transaction, or use two transactions;
--- set lock_timeout on sessions that edit. A refused statement (outside READ COMMITTED) takes no advisory lock but can
+-- the full statement is design item 55, "Limits that remain"): every transaction that edits cut-over rows must be ready to
+-- retry 40P01 (deadlock) and 55P03 (lock timeout), which can roll it back at a statement or at COMMIT; if a transaction
+-- holds any lock before its cut-over edit and another transaction that already holds this advisory lock comes to wait for
+-- that lock, in its cut-over edit, in a later statement or at commit, the two deadlock and PostgreSQL detects it (which one
+-- is rolled back depends on timing; it can be a merge). Make cut-over edits in a transaction of their own. The schema sets
+-- no lock_timeout on this lock or on the commit path; a value a session sets applies inside COMMIT too and rolls the whole
+-- transaction back with 55P03 (design item 55, limit 7). An edit that waits holds this lock while it waits, so other edits
+-- queue behind it. A refused statement (outside READ COMMITTED) takes no advisory lock but can
 -- still wait for a row or a unique key and fail 40001, 23505 or 40P01 instead of P0001. Cost: edits take turns; a
 -- multi-row DELETE of cut-over rows tests "last row of the pair gone" once per row (a scan each: about 190 ms for 2,000
 -- rows, 1.8 to 3.3 s for 10,000, a reviewer's measurement), so a bulk edit should be one statement and is not fast. Other
