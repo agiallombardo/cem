@@ -5,6 +5,8 @@ Range: `aaad20f..9519755` (38 files). Six independent Opus reviewers, one per ax
 
 **Verdict: fix-first.** No Critical findings, 6 Important, 23 Minor (duplicates merged). Nothing in this document has been fixed: the owner asked for the findings to be documented only. No Ship is recorded for 9519755.
 
+**Status (2026-11-30):** R5-1 to R5-6 and the 23 minors are fixed in uncommitted work on branch `fix/round-5-findings`. The text of this document below is kept as the record of what was found, and was not edited. Also fixed there from the deferred lists: a hung heartbeat, the heartbeat of a lost job, a failure after the response started, duplicate, non-ASCII and typo API keys, a broken pipe, an empty `start_watermark`, and the integration-database text. For R5-4 the scheduler event, the `held_off` count and the documentation were added, but no `next_retry_at` field. This work has not been cold reviewed yet.
+
 | Axis | Verdict |
 |---|---|
 | Security | clean (minors only) |

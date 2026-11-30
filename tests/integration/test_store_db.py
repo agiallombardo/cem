@@ -625,3 +625,30 @@ async def test_describe_error_stores_no_value_from_a_real_database_error(
         == 'UniqueViolation [23505]: duplicate key value violates unique constraint "r5_probe_pkey"'
     )
     assert "ACME" not in unique  # DETAIL ("Key (k)=(ACME secret)") is never stored
+
+
+async def test_finish_batch_never_stamps_finished_at_before_started_at(engine: AsyncEngine) -> None:
+    """Finding 18: a started_at ahead of the database clock (clock step back, replica promotion)
+    must not make load_batch_check1 refuse the close; finished_at is GREATEST(clock, started_at)."""
+    feed = await register_feed(engine)
+    info = await _feed_info(engine, feed)
+    async with sql_unit_of_work(engine)("test") as store:
+        batch_id = await store.start_batch(info, "delta")
+        await store.conn.execute(
+            text(
+                "UPDATE landing.load_batch SET started_at = clock_timestamp() + interval '1 hour' "
+                "WHERE load_batch_id = :b"
+            ),
+            {"b": batch_id},
+        )
+        assert await store.finish_batch(
+            batch_id,
+            status="succeeded",
+            received=0,
+            changed=0,
+            rejected=0,
+            watermark_to=None,
+            error=None,
+        )
+    ok = "SELECT finished_at >= started_at FROM landing.load_batch WHERE load_batch_id = :b"
+    assert await _scalar(engine, ok, b=batch_id) is True

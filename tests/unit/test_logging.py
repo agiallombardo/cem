@@ -396,6 +396,26 @@ def test_exception_after_the_response_started_is_not_reraised(log_capture: Captu
     assert "mid-stream secret" not in cap.text
 
 
+def test_exception_after_the_response_started_is_a_failure_at_error(log_capture: Capture) -> None:
+    cap = log_capture("INFO")
+
+    async def inner(scope: Any, receive: Any, send: Any) -> None:
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        raise RuntimeError("mid-stream")
+
+    async def send(message: dict[str, Any]) -> None:
+        return None
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request"}
+
+    scope = {"type": "http", "method": "GET", "path": "/x", "headers": [], "query_string": b""}
+    asyncio.run(RequestContextMiddleware(inner)(scope, receive, send))
+    e = _completed(cap)
+    assert e["outcome"] == "failure" and e["level"] == "error"
+    assert e["status_code"] == 200  # the status that was actually sent
+
+
 @pytest.mark.parametrize(
     ("status", "outcome"),
     [(200, "success"), (302, "success"), (401, "denied"), (403, "denied"), (402, "declined"),

@@ -125,6 +125,7 @@ class RequestContextMiddleware:
         response_started = False
         disconnected = False
         cancelled = False
+        failed = False
 
         async def receive_wrapper() -> Message:
             nonlocal disconnected
@@ -148,6 +149,7 @@ class RequestContextMiddleware:
             cancelled = True  # the client went away (or the server is shutting down)
             raise
         except Exception as exc:
+            failed = True
             # Whatever ServerErrorMiddleware already did, this is the single place it is logged.
             for key, value in error_fields(exc).items():
                 fields.setdefault(key, value)
@@ -160,7 +162,9 @@ class RequestContextMiddleware:
         finally:
             # Logging must never mask the request outcome.
             with contextlib.suppress(Exception):
-                self._emit(scope, fields, request_id, status, started, cancelled or disconnected)
+                self._emit(
+                    scope, fields, request_id, status, started, cancelled or disconnected, failed
+                )
             structlog.contextvars.clear_contextvars()
 
     def _emit(
@@ -171,11 +175,14 @@ class RequestContextMiddleware:
         status: int,
         started: float,
         gone: bool,
+        failed: bool = False,
     ) -> None:
         if status == 0 and gone:
             outcome = "cancelled"
         elif status == 0:
             status, outcome = 500, "failure"  # nothing was sent and nothing cancelled us
+        elif failed:
+            outcome = "failure"  # the response had started (status kept), then the app raised
         else:
             outcome = classify_status(status)
         route = self.route_template(scope)
@@ -195,7 +202,7 @@ class RequestContextMiddleware:
         if outcome == "failure" and "error_code" not in event:
             event["error_code"] = f"http_{status}"
         # Level follows impact on the operation: a returned 4xx is not an error.
-        if _is_probe(scope) and status != 500:
+        if _is_probe(scope) and status != 500 and not failed:
             level = logging.DEBUG
         elif outcome == "failure":
             level = logging.ERROR

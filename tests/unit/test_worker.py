@@ -1425,6 +1425,89 @@ async def test_a_job_cancelled_for_a_lost_lease_is_lost(monkeypatch: pytest.Monk
     assert named(events, "lease_not_renewed")[0]["error_code"] == "lease_not_renewed"
 
 
+async def test_a_hung_heartbeat_is_a_failed_one_and_the_suspended_refill_is_logged_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A renewal that never returns is bounded (one heartbeat interval) and handled as a failure;
+    the refill skipped for lack of lease proof is logged once for the episode."""
+    from tests.unit.fakes_orchestration import FakeJobStore
+
+    async def hang(self: Any, owner: str, job_ids: Any, lease_s: float) -> set[int]:
+        await asyncio.sleep(30)
+        return set()
+
+    monkeypatch.setattr(FakeJobStore, "heartbeat", hang)
+    db = FakeJobDB()
+    for i in (1, 2):
+        db.add(i, priority=400 - i)
+
+    async def fn(job: JobRow) -> RunResult:
+        if job.job_id == 1:
+            await asyncio.sleep(0.4)  # outlives several heartbeat intervals
+        else:
+            await asyncio.sleep(0.1)
+        db.jobs[job.job_id].status = "succeeded"
+        return ok()
+
+    stub_execute(monkeypatch, fn)
+    w = make_worker(db, settings=settings(ingest_bundle_max=2))
+    with captured() as events:
+        await asyncio.wait_for(w.run(once=True), 5)
+    assert named(events, "heartbeat_failed")  # the hung renewal was cut off and logged
+    assert len(named(events, "refill_suspended")) == 1  # once per episode, not per poll tick
+    assert not named(events, "bundle_refilled")
+
+
+async def test_a_lost_job_is_not_heartbeated_again_while_it_unwinds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = FakeJobDB()
+    db.add(1)
+    started = asyncio.Event()
+    unwound = False
+
+    async def fn(job: JobRow) -> RunResult:
+        nonlocal unwound
+        started.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.15)  # closing its batch: a second cancel would cut this short
+            unwound = True
+            raise
+        return ok()
+
+    stub_execute(monkeypatch, fn)
+    with captured() as events:
+        run = asyncio.create_task(make_worker(db).run(once=True))
+        await started.wait()
+        await asyncio.sleep(0.005)
+        db.steal(1)
+        await asyncio.wait_for(run, 3)
+    assert unwound
+    assert len(named(events, "lease_not_renewed")) == 1  # fenced once, not re-cancelled each beat
+    assert len([h for h in db.heartbeats if 1 in h[1]]) <= 2  # the beat that found it lost, at most
+
+
+@pytest.mark.parametrize(("active", "healthy"), [({1: 7}, False), ({}, True)])
+async def test_a_beat_with_only_lost_jobs_is_not_proof_of_health(
+    active: dict[int, int], healthy: bool
+) -> None:
+    """Every job fenced: the beat reached no database, so it must not re-open the refill."""
+    from cem.ingestion.worker import _BeatHealth
+
+    db = FakeJobDB()
+    w = make_worker(db)
+    w._lost.add((1, 7))
+    health = _BeatHealth(-1.0)
+    beat = asyncio.create_task(w._heartbeat("o", active, {}, health))
+    await asyncio.sleep(0.2)
+    beat.cancel()
+    await asyncio.gather(beat, return_exceptions=True)
+    assert (health.last_ok != -1.0) is healthy
+    assert db.heartbeats == []
+
+
 async def test_job_context_is_isolated_between_concurrent_jobs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

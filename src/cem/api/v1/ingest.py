@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Path, Query, Request, Response
+from pydantic import AfterValidator, StringConstraints
 
 from cem.api.auth import OperateReadCaller, ReadCaller, WriteCaller, read_caller
 from cem.api.deps import EngineDep, ReadConn
@@ -24,18 +25,23 @@ from cem.schemas.ingest import (
     ParityRunOut,
 )
 from cem.schemas.pagination import MAX_CURSOR_LENGTH, InvalidCursorError
-from cem.schemas.types import MAX_NAME_LENGTH, DiffKind, JobKind, JobStatus, SafeText
+from cem.schemas.types import (
+    DiffKind,
+    JobKind,
+    JobStatus,
+    SafeName,
+    no_control_chars,
+)
 
 router = APIRouter()
 reads = [Depends(read_caller)]
 
 CursorQuery = Annotated[
-    SafeText | None,
-    Query(
-        min_length=1,
-        max_length=MAX_CURSOR_LENGTH,
-        description="Opaque `next_cursor` of the previous page.",
-    ),
+    Annotated[
+        str, StringConstraints(max_length=MAX_CURSOR_LENGTH), AfterValidator(no_control_chars)
+    ]
+    | None,
+    Query(min_length=1, description="Opaque `next_cursor` of the previous page."),
 ]
 
 _JOB_404 = "No job with this id (job_not_found)"
@@ -127,6 +133,7 @@ async def start_job(
         window_to=body.window_to,
         priority=body.priority,
         parity=parity,
+        wide_event=request_log(request),
     )
     request_log(request).update(
         job_id=result.job_id, job_created=result.created, job_coalesced=result.coalesced
@@ -139,6 +146,7 @@ async def start_job(
         job=await _job(engine, caller.actor, result.job_id),
         created=result.created,
         coalesced=result.coalesced,
+        merged_fields=list(result.merged_fields) or None,
     )
 
 
@@ -152,10 +160,8 @@ async def list_jobs(
     caller: ReadCaller,
     status: JobStatus | None = None,
     kind: JobKind | None = None,
-    source_system: Annotated[
-        SafeText | None, Query(min_length=1, max_length=MAX_NAME_LENGTH)
-    ] = None,
-    entity: Annotated[SafeText | None, Query(min_length=1, max_length=MAX_NAME_LENGTH)] = None,
+    source_system: Annotated[SafeName | None, Query(min_length=1)] = None,
+    entity: Annotated[SafeName | None, Query(min_length=1)] = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 50,
     cursor: CursorQuery = None,
 ) -> JobPage:

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import socket
+import ssl
 from collections.abc import Iterator
 from typing import Any, get_args
 
@@ -69,11 +72,56 @@ def test_database_unavailable_is_one_line_exit_3(monkeypatch: pytest.MonkeyPatch
     assert "SECRET" not in r.output
 
 
-def test_oserror_is_also_exit_3(monkeypatch: pytest.MonkeyPatch) -> None:
-    _use_engine(monkeypatch, _Engine(error=OSError("refused to 10.0.0.1")))
+@pytest.mark.parametrize(
+    "exc",
+    [
+        ConnectionRefusedError("refused to 10.0.0.1"),
+        TimeoutError("timed out 10.0.0.1"),
+        socket.gaierror(-2, "Name or service not known 10.0.0.1"),
+        ssl.SSLError("certificate verify failed 10.0.0.1"),
+        OSError(errno.ENETUNREACH, "Network is unreachable 10.0.0.1"),
+    ],
+)
+def test_a_connection_oserror_is_also_exit_3(monkeypatch: pytest.MonkeyPatch, exc: OSError) -> None:
+    _use_engine(monkeypatch, _Engine(error=exc))
     r = runner.invoke(cli.app, ["ingest", "jobs"])
     assert r.exit_code == 3 and "10.0.0.1" not in r.output
-    assert "database_unavailable: OSError" in r.stderr
+    assert f"database_unavailable: {type(exc).__name__}" in r.stderr
+
+
+def test_another_oserror_is_not_a_database_outage(monkeypatch: pytest.MonkeyPatch) -> None:
+    """R5 minor: a full disk or a permission error on our own side is not 'retry later'."""
+    for exc in (OSError(errno.ENOSPC, "No space left on device"), PermissionError("secret-path")):
+        _use_engine(monkeypatch, _Engine(error=exc))
+        with capture_logs() as events:
+            r = runner.invoke(cli.app, ["ingest", "jobs"])
+        assert r.exit_code == 1
+        assert r.stderr.strip() == f"error: unexpected_error: {type(exc).__name__}"
+        assert "secret-path" not in r.output
+        assert not [e for e in events if e["event"] == "database_unavailable"]
+
+
+def test_a_broken_pipe_is_quiet_and_not_a_database_outage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _use_engine(monkeypatch, _Engine(error=BrokenPipeError(errno.EPIPE, "Broken pipe")))
+    with capture_logs() as events:
+        r = runner.invoke(cli.app, ["ingest", "jobs"])
+    assert r.exit_code == cli.EXIT_BROKEN_PIPE == 141
+    assert r.stderr == "" and "database" not in r.output
+    assert events == []
+
+
+def test_db_upgrade_broken_pipe_and_other_oserror(monkeypatch: pytest.MonkeyPatch) -> None:
+    for exc, code in ((BrokenPipeError(), 141), (OSError(errno.ENOSPC, "full"), 1),
+                      (ConnectionRefusedError(), 3)):  # fmt: skip
+
+        def boom(cfg: Any, rev: str, exc: OSError = exc) -> None:
+            raise exc
+
+        monkeypatch.setattr("alembic.command.upgrade", boom)
+        r = runner.invoke(cli.app, ["db", "upgrade"])
+        assert r.exit_code == code, r.output
 
 
 def test_bad_configuration_is_exit_2_without_values(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -466,7 +514,7 @@ def test_database_unavailable_keeps_exit_3_and_logs_it(
     (crash,) = [e for e in events if e["event"] == "worker_crashed"]
     assert (crash["log_level"], crash["error_code"]) == ("critical", "database_unavailable")
 
-    _use_engine(monkeypatch, _Engine(error=OSError("refused to 10.0.0.1")))
+    _use_engine(monkeypatch, _Engine(error=ConnectionRefusedError("refused to 10.0.0.1")))
     with capture_logs() as events:
         assert runner.invoke(cli.app, ["ingest", "status"]).exit_code == 3
     (err,) = [e for e in events if e["event"] == "database_unavailable"]
@@ -735,14 +783,14 @@ def test_db_upgrade_unexpected_error_prints_the_class_only(monkeypatch: pytest.M
     assert _CANARY not in r.output
 
 
-def test_feed_pause_refuses_an_until_beyond_ten_years(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_feed_pause_refuses_an_until_beyond_3650_days(monkeypatch: pytest.MonkeyPatch) -> None:
     _use_engine(monkeypatch, _Engine())
     r = runner.invoke(
         cli.app,
         ["ingest", "feed-pause", "sf", "a", "--until", "9999-12-31T23:59:59-05:00", "--actor", "x"],
     )
     assert r.exit_code == 2  # EXIT_BAD_INPUT
-    assert "within 10 years" in r.output
+    assert "at most 3650 days" in r.output
 
 
 @pytest.mark.parametrize("argv", [["db", "upgrade"], ["ingest", "status"]])
@@ -757,3 +805,178 @@ def test_non_dev_without_database_tls_exits_2_before_touching_anything(
     r = runner.invoke(cli.app, argv)
     assert r.exit_code == 2 and "sslmode=verify-full" in r.output
     assert "db.example.com" not in r.output and called == []
+
+
+# ---- R5-5: a database error names the SQLSTATE and the constraint, never the message -----------
+
+
+class _Diag:
+    def __init__(self, constraint_name: object) -> None:
+        self.constraint_name = constraint_name
+        self.message_primary = "new row for relation violates check SECRET-ROW-VALUE"
+        self.message_detail = "Failing row contains (SECRET-ROW-VALUE)"
+
+
+class _DriverError(Exception):
+    def __init__(self, sqlstate: object, constraint: object) -> None:
+        super().__init__("failing row SECRET-ROW-VALUE")
+        self.sqlstate = sqlstate
+        self.diag = _Diag(constraint)
+
+
+def test_a_database_error_prints_sqlstate_and_constraint_name(
+    monkeypatch: pytest.MonkeyPatch, configured: _Configured
+) -> None:
+    orig = _DriverError("23514", "load_batch_check")
+    _use_engine(monkeypatch, _Engine(error=IntegrityError("INSERT secret", {"p": "S"}, orig)))
+    with capture_logs() as events:
+        r = runner.invoke(cli.app, ["ingest", "status"])
+    assert r.exit_code == 1
+    assert r.stderr.strip() == "error: database_error: IntegrityError [23514] load_batch_check"
+    assert "SECRET-ROW-VALUE" not in r.output
+    (err,) = [e for e in events if e["event"] == "database_error"]
+    assert (err["sqlstate"], err["constraint"]) == ("23514", "load_batch_check")
+    assert "SECRET-ROW-VALUE" not in str({k: v for k, v in err.items() if k != "exc_info"})
+
+
+@pytest.mark.parametrize(
+    ("orig", "line"),
+    [
+        (_DriverError("23514", None), "IntegrityError [23514]"),
+        (_DriverError(None, "load_batch_check1"), "IntegrityError load_batch_check1"),
+        (_DriverError(None, None), "IntegrityError"),
+        (_DriverError("not a state", "bad name; DROP"), "IntegrityError"),  # wrong shape: omitted
+        (Exception("plain"), "IntegrityError"),
+    ],
+)
+def test_the_sqlstate_and_constraint_suffix_is_omitted_when_absent(
+    monkeypatch: pytest.MonkeyPatch, orig: Exception, line: str
+) -> None:
+    _use_engine(monkeypatch, _Engine(error=IntegrityError("INSERT", {}, orig)))
+    r = runner.invoke(cli.app, ["ingest", "status"])
+    assert r.stderr.strip() == f"error: database_error: {line}"
+
+
+def test_db_upgrade_prints_the_failed_constraint_of_a_raw_psycopg_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import psycopg
+
+    class _Check(psycopg.errors.CheckViolation):
+        sqlstate = "23514"  # type: ignore[assignment]
+
+        @property
+        def diag(self) -> Any:  # type: ignore[override]
+            return _Diag("load_batch_check")
+
+    def boom(cfg: Any, rev: str) -> None:
+        raise _Check("violates check constraint SECRET-ROW-VALUE")
+
+    monkeypatch.setattr("alembic.command.upgrade", boom)
+    r = runner.invoke(cli.app, ["db", "upgrade"])
+    assert r.exit_code == 1
+    assert "database_error: _Check [23514] load_batch_check" in r.stderr
+    assert "SECRET-ROW-VALUE" not in r.output
+
+
+# ---- R5-6: a database URL the application cannot use exits 2 naming the setting ----------------
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "postgres://cem:pw@db.example.com/cem",
+        "mysql://cem:pw@db.example.com/cem",
+        "postgresql+asyncpg://cem:pw@db.example.com/cem",
+        "postgresql+psycopg:///cem",  # no host
+    ],
+)
+@pytest.mark.parametrize("argv", [["db", "upgrade"], ["ingest", "status"]])
+def test_an_unusable_database_driver_or_host_exits_2_naming_the_setting(
+    monkeypatch: pytest.MonkeyPatch, argv: list[str], url: str
+) -> None:
+    monkeypatch.setenv("CEM_DATABASE_URL", url)
+    get_settings.cache_clear()
+    r = runner.invoke(cli.app, argv)
+    assert r.exit_code == 2
+    assert "CEM_DATABASE_URL" in r.output
+    assert "pw" not in r.output.replace("CEM_DATABASE_URL", "")
+
+
+# ---- minors 9, 10, 12, 14: merged fields, argument rules --------------------------------------
+
+
+def test_start_echoes_the_fields_a_merge_changed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cem.ingestion import service
+
+    async def fake_start(engine: Any, actor: str, **kw: Any) -> service.StartResult:
+        return service.StartResult(7, "queued", False, True, ("priority", "not_before"))
+
+    monkeypatch.setattr("cem.ingestion.service.start_job", fake_start)
+    _use_engine(monkeypatch, _Engine())
+    r = runner.invoke(cli.app, ["ingest", "start", "sf", "account", "--actor", "x"])
+    assert r.exit_code == 0, r.output
+    assert r.stdout.strip() == (
+        "job=7 status=queued created=False coalesced=True merged=priority,not_before"
+    )
+
+    async def plain(engine: Any, actor: str, **kw: Any) -> service.StartResult:
+        return service.StartResult(7, "queued", True, False)
+
+    monkeypatch.setattr("cem.ingestion.service.start_job", plain)
+    r = runner.invoke(cli.app, ["ingest", "start", "sf", "account", "--actor", "x"])
+    assert r.stdout.strip() == "job=7 status=queued created=True coalesced=False"
+
+
+_BAD_ARGS = [
+    pytest.param("a\x00b", id="nul"),
+    pytest.param("a\nb", id="newline"),
+    pytest.param("bad\udcffbyte", id="invalid-utf8-surrogate"),
+]
+_CASES = [
+    ["ingest", "start", "{}", "account", "--actor", "x"],
+    ["ingest", "start", "sf", "{}", "--actor", "x"],
+    ["ingest", "start", "sf", "account", "--from-watermark", "{}", "--actor", "x"],
+    ["ingest", "parity", "{}", "account", "--right-system", "sf", "--right-entity", "a"],
+    ["ingest", "parity", "sf", "account", "--right-system", "{}", "--right-entity", "a"],
+    ["ingest", "parity", "sf", "account", "--right-system", "sf", "--right-entity", "{}"],
+    ["ingest", "parity", "sf", "account", "--right-system", "sf", "--right-entity", "a",
+     "--key-map", "{}"],
+    ["ingest", "feed-pause", "{}", "account", "--actor", "x", "--yes"],
+    ["ingest", "feed-pause", "sf", "{}", "--actor", "x", "--yes"],
+    ["ingest", "feed-resume", "{}", "account", "--actor", "x"],
+    ["ingest", "feed-resume", "sf", "{}", "--actor", "x"],
+    ["ingest", "jobs", "--source-system", "{}"],
+    ["ingest", "jobs", "--entity", "{}"],
+    ["ingest", "run", "{}", "account"],
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("bad", _BAD_ARGS)
+@pytest.mark.parametrize("template", _CASES)
+def test_control_characters_and_invalid_utf8_in_arguments_exit_2(
+    monkeypatch: pytest.MonkeyPatch, template: list[str], bad: str
+) -> None:
+    _use_engine(monkeypatch, _Engine())
+    argv = [bad if a == "{}" else a for a in template]
+    r = runner.invoke(cli.app, argv)
+    assert r.exit_code == 2, (argv, r.output, r.exception)
+    assert "control characters" in r.stderr
+    assert "bad" not in r.stderr and "\udcff" not in r.stderr
+
+
+def test_an_overlong_argument_is_refused_before_it_is_scanned_or_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _use_engine(monkeypatch, _Engine())
+    r = runner.invoke(cli.app, ["ingest", "jobs", "--source-system", "x" * 101])
+    assert r.exit_code == 2 and "longer than 100" in r.stderr
+
+
+def test_an_empty_start_watermark_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An empty start point reads as 'from the beginning': a silent full reload."""
+    _use_engine(monkeypatch, _Engine())
+    r = runner.invoke(
+        cli.app, ["ingest", "start", "sf", "account", "--from-watermark", "", "--actor", "x"]
+    )
+    assert r.exit_code == 2 and "start_watermark must not be empty" in r.stderr

@@ -3,19 +3,24 @@
 Exit codes: 0 ok; 1 a run failed (or a confirmation was declined); 2 bad input or configuration;
 3 the database is unavailable (cannot connect, timed out; ``database_unavailable``: retry later);
 a database error that is not an availability problem (a failing migration, a missing table, a
-refused statement) exits 1 as ``database_error``; 4 transient, try again (``job_busy``: a worker holds the job's row,
-see ``cem ingest pause``).
+refused statement) exits 1 as ``database_error`` (with the SQLSTATE and constraint name when the
+driver gives them); any other unexpected failure exits 1 as ``unexpected_error`` (the class name
+only); 4 transient, try again (``job_busy``: a worker holds the job's row, see
+``cem ingest pause``). A closed output pipe (``| head``) ends quietly with 141.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import enum
+import errno
 import getpass
 import json
 import os
 import signal
 import socket
+import ssl
 import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -33,13 +38,14 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from cem import __version__
 from cem.audit_actor import person_problem
 from cem.config import Settings, get_settings_or_exit
-from cem.db.errors import is_db_unavailable
-from cem.ingestion.errors import IngestError, JobBusyError
+from cem.db.errors import db_error_details, is_db_unavailable
+from cem.ingestion.errors import IngestError, InvalidJobRequestError, JobBusyError
 from cem.ingestion.jobs import ControlAction
 from cem.logging import configure_logging, error_fields
 from cem.schemas.pagination import InvalidCursorError
 
 EXIT_OK, EXIT_FAILED, EXIT_BAD_INPUT, EXIT_DB_UNAVAILABLE, EXIT_TRANSIENT = 0, 1, 2, 3, 4
+EXIT_BROKEN_PIPE = 141  # 128 + SIGPIPE: what a shell reports for a process killed by a closed pipe
 
 log = structlog.get_logger(__name__)
 
@@ -158,6 +164,27 @@ def _actor(person: str | None) -> str:
     return f"cli/{name}"
 
 
+def _check_args(**named: str | None) -> None:
+    """The API's rules for a caller-supplied string (at most 100 characters, no control characters,
+    so an invalid UTF-8 argument is refused too), before anything is echoed or sent to the
+    database. Exits 2; the message never quotes the value."""
+    from cem.ingestion import service
+
+    try:
+        for label, value in named.items():
+            service.check_text(label, value)
+    except InvalidJobRequestError as exc:
+        typer.echo(f"error: {exc.code}: {exc}", err=True)
+        raise typer.Exit(EXIT_BAD_INPUT) from exc
+
+
+def _echo_started(r: Any) -> None:
+    merged = f" merged={','.join(r.merged_fields)}" if r.merged_fields else ""
+    typer.echo(
+        f"job={r.job_id} status={r.status} created={r.created} coalesced={r.coalesced}{merged}"
+    )
+
+
 def _echo_json(value: Any) -> None:
     typer.echo(json.dumps(value, indent=2, default=str))
 
@@ -220,19 +247,80 @@ def _db_unavailable(exc: BaseException, daemon: str | None = None) -> typer.Exit
 
 
 def _db_error(exc: BaseException, daemon: str | None = None) -> typer.Exit:
-    """Exit 1 for a database error that is not an availability problem (retrying will not help)."""
-    typer.echo(f"error: database_error: {type(exc).__name__}", err=True)
+    """Exit 1 for a database error that is not an availability problem (retrying will not help).
+
+    The line names the class and, when the driver gives them, the SQLSTATE and the constraint
+    (``IntegrityError [23514] load_batch_check``): which rule failed, never the server's message
+    or detail, which can quote row values."""
+    sqlstate, constraint = db_error_details(exc)
+    suffix = "".join(
+        part
+        for part in (f" [{sqlstate}]" if sqlstate else "", f" {constraint}" if constraint else "")
+    )
+    typer.echo(f"error: database_error: {type(exc).__name__}{suffix}", err=True)
+    extra = {k: v for k, v in (("sqlstate", sqlstate), ("constraint", constraint)) if v}
     fields = error_fields(exc, error_code="database_error")
     if daemon:
-        log.critical(f"{daemon}_crashed", **fields, exc_info=exc)
+        log.critical(f"{daemon}_crashed", **fields, **extra, exc_info=exc)
     else:
-        log.error("database_error", **fields, exc_info=exc)
+        log.error("database_error", **fields, **extra, exc_info=exc)
     return typer.Exit(EXIT_FAILED)
 
 
-def _db_failure(exc: BaseException, daemon: str | None = None) -> typer.Exit:
-    """The same classification as the API: unreachable or timed out -> exit 3, else exit 1."""
-    if isinstance(exc, OSError) or is_db_unavailable(exc):
+def _broken_pipe() -> typer.Exit:
+    """The reader of our output went away (``cem ... | head``): not a failure, and never a database
+    outage. Quiet, with the conventional status. stdout is pointed at /dev/null so the interpreter's
+    final flush does not fail a second time."""
+    with contextlib.suppress(OSError, ValueError):  # no usable stdout (captured, closed)
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        finally:
+            os.close(devnull)
+    return typer.Exit(EXIT_BROKEN_PIPE)
+
+
+#: errno values of a network that cannot be reached (not a ConnectionError subclass).
+_UNREACHABLE = frozenset({errno.ENETUNREACH, errno.ENETDOWN, errno.EHOSTUNREACH, errno.EHOSTDOWN})
+
+
+def _is_connect_error(exc: OSError) -> bool:
+    """An OSError that is the database connection failing (refused, reset, timed out, name not
+    found, TLS), as opposed to a local one (the output stream, a file)."""
+    return (
+        isinstance(
+            exc, ConnectionError | TimeoutError | socket.gaierror | socket.herror | ssl.SSLError
+        )
+        or exc.errno in _UNREACHABLE
+    )
+
+
+def _unexpected(exc: BaseException, daemon: str | None, event: str) -> typer.Exit:
+    """Exit 1 for any failure that is not classified: the class name only (the message can carry
+    part of the database URL or a source value)."""
+    if daemon is None:
+        typer.echo(f"error: unexpected_error: {type(exc).__name__}", err=True)
+        log.error(event, **error_fields(exc, error_code="unexpected_error"), exc_info=exc)
+    else:
+        log.critical(
+            f"{daemon}_crashed", **error_fields(exc, error_code=f"{daemon}_crashed"), exc_info=exc
+        )
+    return typer.Exit(EXIT_FAILED)
+
+
+def _db_failure(
+    exc: BaseException, daemon: str | None = None, event: str = "cli_failed"
+) -> typer.Exit:
+    """The same classification as the API: unreachable or timed out -> exit 3, else exit 1. A closed
+    output pipe is neither, and an OSError that is not the connection failing (a full disk, a
+    permission error) is an unexpected error, not a database outage."""
+    if isinstance(exc, BrokenPipeError):
+        return _broken_pipe()
+    if isinstance(exc, OSError):
+        if _is_connect_error(exc):
+            return _db_unavailable(exc, daemon)
+        return _unexpected(exc, daemon, event)
+    if is_db_unavailable(exc):
         return _db_unavailable(exc, daemon)
     return _db_error(exc, daemon)
 
@@ -273,18 +361,9 @@ def _with_engine[T](
         # Class name only: the message can carry the connection URL or SQL parameters.
         raise _db_failure(exc, daemon) from exc
     except Exception as exc:
-        if daemon is None:
-            # Value-free: a bare re-raise prints the exception message, which can quote part of
-            # the database URL (a password) or a source value.
-            typer.echo(f"error: unexpected_error: {type(exc).__name__}", err=True)
-            log.error(
-                "cli_failed", **error_fields(exc, error_code="unexpected_error"), exc_info=exc
-            )
-            raise typer.Exit(EXIT_FAILED) from exc
-        log.critical(
-            f"{daemon}_crashed", **error_fields(exc, error_code=f"{daemon}_crashed"), exc_info=exc
-        )
-        raise typer.Exit(EXIT_FAILED) from exc
+        # Value-free: a bare re-raise prints the exception message, which can quote part of the
+        # database URL (a password) or a source value.
+        raise _unexpected(exc, daemon, "cli_failed") from exc
 
 
 def _stop_event() -> asyncio.Event:
@@ -346,6 +425,7 @@ def ingest_run(source_system: str, entity: str) -> None:
     from cem.ingestion.runner import run_loader
     from cem.ingestion.session import SessionPool
 
+    _check_args(source_system=source_system, entity=entity)
     settings = _setup()
     try:
         loader_cls = get_loader(source_system, entity)
@@ -442,7 +522,7 @@ def ingest_start(
         )  # fmt: skip
 
     r = _with_engine(settings, _go)
-    typer.echo(f"job={r.job_id} status={r.status} created={r.created} coalesced={r.coalesced}")
+    _echo_started(r)
 
 
 @ingest_app.command("parity")
@@ -475,7 +555,7 @@ def ingest_parity(
         )  # fmt: skip
 
     r = _with_engine(settings, _go)
-    typer.echo(f"job={r.job_id} status={r.status} created={r.created} coalesced={r.coalesced}")
+    _echo_started(r)
 
 
 @ingest_app.command("jobs")
@@ -492,6 +572,7 @@ def ingest_jobs(
     from cem.db.transaction import transaction
     from cem.repositories import ingest as repo
 
+    _check_args(source_system=source_system, entity=entity)
     settings = _setup()
 
     async def _go(engine: AsyncEngine) -> None:
@@ -744,6 +825,7 @@ def ingest_feed_pause(
     which asks first unless --yes."""
     from cem.ingestion import service
 
+    _check_args(source_system=source_system, entity=entity)  # before the prompt echoes them
     if until is None:
         _confirm(
             f"Switch off {source_system}/{entity} until it is resumed (no --until given)?", yes
@@ -801,11 +883,7 @@ def db_upgrade(revision: str = typer.Argument("head", help="Target revision.")) 
         # psycopg.Error: the migrations run their SQL on the raw driver cursor, so a failing guard
         # (RaiseException) or a lock_timeout (LockNotAvailable) is not wrapped by SQLAlchemy. Only
         # the class is printed: the server message can hold DETAIL / CONTEXT.
-        raise _db_failure(exc) from exc
+        raise _db_failure(exc, event="db_upgrade_failed") from exc
     except Exception as exc:
         # Anything else (for example a URL parse error raised inside alembic's env): class only.
-        typer.echo(f"error: unexpected_error: {type(exc).__name__}", err=True)
-        log.error(
-            "db_upgrade_failed", **error_fields(exc, error_code="unexpected_error"), exc_info=exc
-        )
-        raise typer.Exit(EXIT_FAILED) from exc
+        raise _unexpected(exc, None, "db_upgrade_failed") from exc

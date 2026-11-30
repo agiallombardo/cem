@@ -4,8 +4,10 @@ from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
+from pydantic_core import PydanticCustomError
 
 from cem.schemas.types import (
+    MAX_PAUSE_DAYS,
     MAX_PAUSE_SPAN,
     CompareMode,
     ControlAction,
@@ -16,7 +18,9 @@ from cem.schemas.types import (
     JobStatus,
     ParityStatus,
     RequestableJobKind,
+    SafeName,
     SafeText,
+    SafeWatermark,
 )
 
 
@@ -128,12 +132,10 @@ class SideIn(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    source_system: SafeText | None = Field(
-        None, max_length=100, description="Current-state side: the feed's source system."
+    source_system: SafeName | None = Field(
+        None, description="Current-state side: the feed's source system."
     )
-    entity: SafeText | None = Field(
-        None, max_length=100, description="Current-state side: the feed's entity."
-    )
+    entity: SafeName | None = Field(None, description="Current-state side: the feed's entity.")
     shadow_job_id: int | None = Field(
         None, description="Shadow side: a succeeded, unpurged shadow job (instead of a feed)."
     )
@@ -148,8 +150,8 @@ class ParityIn(BaseModel):
         "payload_hash",
         description="projection_hash compares two shadow runs through each loader's projection.",
     )
-    key_map: SafeText | None = Field(
-        None, max_length=100, description="Name of a registered key map translating left to right."
+    key_map: SafeName | None = Field(
+        None, description="Name of a registered key map translating left to right."
     )
 
 
@@ -169,8 +171,12 @@ class JobCreate(BaseModel):
         description="For a parity job, the LEFT feed's entity.",
         examples=["account"],
     )
-    start_watermark: SafeText | None = Field(
-        None, max_length=500, description="Override the start point. manual and shadow only."
+    start_watermark: SafeWatermark | None = Field(
+        None,
+        min_length=1,
+        description="Override the start point. manual and shadow only. Not empty: an empty start "
+        "point would silently reload the whole source (omit the field to start where the feed "
+        "left off).",
     )
     window_from: AwareDatetime | None = Field(
         None,
@@ -195,6 +201,12 @@ class JobStarted(BaseModel):
         description="True when the request was merged into (or answered by) the feed's already "
         "active, equivalent job."
     )
+    merged_fields: list[str] | None = Field(
+        None,
+        description="Set when the request was merged into a queued job and changed it: the NAMES "
+        "of the job fields that changed (kind, priority, start_watermark, not_before), never "
+        "their values. Absent otherwise.",
+    )
 
 
 class IngestStatus(BaseModel):
@@ -211,9 +223,8 @@ class FeedPause(BaseModel):
 
     until: AwareDatetime | None = Field(
         None,
-        description="Pause until this time (with a UTC offset, in the future, at most 10 years ahead). "
-        "Omit to switch the "
-        "feed off until it is resumed.",
+        description="Pause until this time (with a UTC offset, in the future, at most "
+        f"{MAX_PAUSE_DAYS} days ahead). Omit to switch the feed off until it is resumed.",
         examples=["2026-12-01T00:00:00Z"],
     )
 
@@ -223,9 +234,11 @@ class FeedPause(BaseModel):
         if value is not None:
             now = datetime.now(UTC)
             if value <= now:
-                raise ValueError("until must be in the future")
+                raise PydanticCustomError("until_in_past", "until must be in the future")
             if value > now + MAX_PAUSE_SPAN:
-                raise ValueError("until must be within 10 years")
+                raise PydanticCustomError(
+                    "until_too_far", f"until must be at most {MAX_PAUSE_DAYS} days ahead"
+                )
         return value
 
 

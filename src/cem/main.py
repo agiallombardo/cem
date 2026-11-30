@@ -81,7 +81,11 @@ def create_app(settings: Settings | None = None, *, configure_logs: bool = True)
             engine = create_engine(settings)  # lazy: connects on first use
         except Exception as exc:
             # Value-free: the driver's message can quote part of the database URL (a password).
-            log.critical("startup_failed", **error_fields(exc, error_code="engine_unavailable"))
+            log.critical(
+                "startup_failed",
+                setting="CEM_DATABASE_URL",
+                **error_fields(exc, error_code="engine_unavailable"),
+            )
             raise RuntimeError("could not create the database engine") from None
         app.state.engine = engine
         log.info("startup")

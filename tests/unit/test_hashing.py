@@ -88,6 +88,13 @@ def test_non_finite_decimal_is_refused(value: Decimal) -> None:
         canonical_json({"d": value})
 
 
+def test_decimal_with_over_1000_fractional_digits_is_refused_and_the_text_stays_short() -> None:
+    longest = Decimal("1" * 1001 + "." + "1" * 1000)  # the largest accepted: 1001 + 1000 digits
+    assert len(canonical_json({"d": longest})) < 2100
+    with pytest.raises(ValueError, match="out of range"):
+        canonical_json({"d": Decimal("0." + "0" * 1000 + "1")})  # 1001 fractional digits
+
+
 def test_uuid_is_its_hyphenated_string() -> None:
     u = UUID("12345678-1234-5678-1234-567812345678")
     assert canonical_json({"u": u}) == '{"u":"12345678-1234-5678-1234-567812345678"}'

@@ -117,6 +117,51 @@ async def test_a_racing_enqueue_is_coalesced_not_counted(db: FakeJobDB) -> None:
     assert len(db.jobs) == 1
 
 
+async def test_held_feeds_are_counted_and_logged_once_per_entry(db: FakeJobDB) -> None:
+    """Finding R5-4: a feed inside the retry hold-off shows as ``held_off`` on every tick, and one
+    ``feed_held_off`` event marks its entry (again after it left and re-entered)."""
+    settings = cfg(ingest_retry_base_s=60.0, ingest_retry_max_s=600.0)
+    held_feed = feed("account", recent_job_statuses=("failed",), last_job_age_s=10.0)
+    db.feeds = [
+        held_feed,
+        feed("deal"),  # due, not held
+        feed("fresh", last_success_at=NOW - timedelta(minutes=5), recent_job_statuses=("failed",),
+             last_job_age_s=1.0),  # not due anyway: not counted
+        feed("noloader", recent_job_statuses=("failed",), last_job_age_s=1.0),  # no loader
+    ]  # fmt: skip
+    state: set[tuple[str, str]] = set()
+    with capture_logs() as events:
+        await scheduler.tick(None, settings, NOW, state)  # type: ignore[arg-type]
+        await scheduler.tick(None, settings, NOW, state)  # type: ignore[arg-type]
+    ticks = [e for e in events if e["event"] == "scheduler_tick"]
+    assert [e["held_off"] for e in ticks] == [1, 1]
+    entered = [e for e in events if e["event"] == "feed_held_off"]
+    assert len(entered) == 1
+    assert entered[0]["source_system"] == "sf" and entered[0]["entity"] == "account"
+    assert entered[0]["hold_s"] == 60.0 and entered[0]["last_status"] == "failed"
+    assert state == {("sf", "account")}
+
+    # The hold ends (the feed is enqueued), then a new failure puts it back: logged again.
+    db.feeds = [feed("account", recent_job_statuses=("failed",), last_job_age_s=120.0)]
+    with capture_logs() as events:
+        await scheduler.tick(None, settings, NOW, state)  # type: ignore[arg-type]
+    assert [e["held_off"] for e in events if e["event"] == "scheduler_tick"] == [0]
+    assert not [e for e in events if e["event"] == "feed_held_off"]
+    assert state == set()
+    db.jobs.clear()  # the enqueued job ended
+    db.feeds = [held_feed]
+    with capture_logs() as events:
+        await scheduler.tick(None, settings, NOW, state)  # type: ignore[arg-type]
+    assert len([e for e in events if e["event"] == "feed_held_off"]) == 1
+
+
+async def test_tick_without_a_held_set_still_counts_held_feeds(db: FakeJobDB) -> None:
+    db.feeds = [feed("account", recent_job_statuses=("failed",), last_job_age_s=1.0)]
+    with capture_logs() as events:
+        assert await scheduler.tick(None, cfg(), NOW) == 0  # type: ignore[arg-type]
+    assert [e["held_off"] for e in events if e["event"] == "scheduler_tick"] == [1]
+
+
 # ---- run_scheduler --------------------------------------------------------------------------
 
 
@@ -143,7 +188,13 @@ class Harness:
     def clock(self) -> datetime:
         return NOW + timedelta(days=self.day)
 
-    async def _tick(self, engine: Any, settings: Settings, now: datetime | None = None) -> int:
+    async def _tick(
+        self,
+        engine: Any,
+        settings: Settings,
+        now: datetime | None = None,
+        held: set[tuple[str, str]] | None = None,
+    ) -> int:
         self.ticks += 1
         if self.ticks >= self.limit:
             # One loop step later, so the maintenance task this pass starts runs before the
@@ -181,8 +232,13 @@ async def test_maintenance_runs_once_per_utc_day(monkeypatch: pytest.MonkeyPatch
     h = Harness(monkeypatch, ticks=6)
     orig = h._tick
 
-    async def tick(engine: Any, settings: Settings, now: datetime | None = None) -> int:
-        n = await orig(engine, settings, now)
+    async def tick(
+        engine: Any,
+        settings: Settings,
+        now: datetime | None = None,
+        held: set[tuple[str, str]] | None = None,
+    ) -> int:
+        n = await orig(engine, settings, now, held)
         if h.ticks == 3:
             h.day = 1  # the UTC date moves on after the third tick
         return n
@@ -461,8 +517,13 @@ async def test_ticks_keep_running_while_maintenance_works_and_it_runs_one_at_a_t
     monkeypatch.setattr(scheduler, "purge_shadow", slow_purge)
     orig = h._tick
 
-    async def tick(engine: Any, settings: Settings, now: datetime | None = None) -> int:
-        n = await orig(engine, settings, now)
+    async def tick(
+        engine: Any,
+        settings: Settings,
+        now: datetime | None = None,
+        held: set[tuple[str, str]] | None = None,
+    ) -> int:
+        n = await orig(engine, settings, now, held)
         if h.ticks == 4:
             release.set()  # the purge finishes only after several ticks went by
         return n

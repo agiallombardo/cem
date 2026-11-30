@@ -34,11 +34,13 @@ FORWARD_FIX_ONLY = (
 # only, so its scan of load_batch never runs under the ACCESS EXCLUSIVE lock that DROP / ADD
 # CONSTRAINT took (loaders keep writing). Widening the allowed set cannot fail; the two finished_at
 # CHECKs (names as Postgres generates them for main's draft) FAIL here if an old row breaks them.
-# Until it runs, a NOT VALID check already guards every new or updated row.
+# One ALTER with three clauses: one lock acquisition and one scan of load_batch, not three. Until
+# it runs, a NOT VALID check already guards every new or updated row.
 _VALIDATE_SQL = (
-    "ALTER TABLE landing.load_batch VALIDATE CONSTRAINT load_batch_status_check",
-    "ALTER TABLE landing.load_batch VALIDATE CONSTRAINT load_batch_check",
-    "ALTER TABLE landing.load_batch VALIDATE CONSTRAINT load_batch_check1",
+    "ALTER TABLE landing.load_batch "
+    "VALIDATE CONSTRAINT load_batch_status_check, "
+    "VALIDATE CONSTRAINT load_batch_check, "
+    "VALIDATE CONSTRAINT load_batch_check1",
 )
 
 # The partial indexes behind v_feed_health, all on landing.load_batch. Built CONCURRENTLY (no SHARE

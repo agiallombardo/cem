@@ -358,18 +358,36 @@ async def test_the_v_feed_health_indexes_exist_valid_and_partial(engine: AsyncEn
     assert "'failed'" in got["load_batch_failed_idx"][1]
 
 
+class _Rollback(Exception):
+    pass
+
+
 async def test_v_feed_health_laterals_use_an_index_on_load_batch(engine: AsyncEngine) -> None:
-    """Finding G3: all five load_batch laterals of v_feed_health are index probes (seq scans are
-    switched off so the tiny test table cannot excuse a missing index)."""
+    """Findings G3 and R5-3: all five load_batch laterals of v_feed_health are index probes (seq
+    scans are switched off so the tiny test table cannot excuse a missing index), and the failure
+    count is bounded by an Index Cond on started_at, not a Filter that reads every failed load."""
     await register_feed(engine)
-    async with transaction(engine, "test") as conn:
-        await conn.execute(text("SET LOCAL enable_seqscan = off"))
-        plan = "\n".join(
-            r[0] for r in await conn.execute(text("EXPLAIN SELECT * FROM landing.v_feed_health"))
-        )
-    assert "Seq Scan on load_batch" not in plan, plan
-    for index in ("load_batch_running_idx", "load_batch_failed_idx", "load_batch_last_success_idx"):
-        assert index in plan, (index, plan)
+    with pytest.raises(_Rollback):
+        async with transaction(engine, "test") as conn:
+            await conn.execute(text("SET LOCAL enable_seqscan = off"))
+            plan = "\n".join(
+                r[0]
+                for r in await conn.execute(text("EXPLAIN SELECT * FROM landing.v_feed_health"))
+            )
+            assert "Seq Scan on load_batch" not in plan, plan
+            for index in (
+                "load_batch_running_idx",
+                "load_batch_failed_idx",
+                "load_batch_last_success_idx",
+            ):
+                assert index in plan, (index, plan)
+            conds = [ln for ln in plan.splitlines() if "Index Cond" in ln and "started_at >" in ln]
+            assert any("COALESCE" in ln for ln in conds), plan
+            # (the 24 h window of the d lateral filters on started_at >=, not >)
+            assert not [
+                ln for ln in plan.splitlines() if "Filter" in ln and "started_at > " in ln
+            ], plan
+            raise _Rollback
 
 
 async def test_load_batch_checks_have_the_names_postgres_gives_the_draft_and_are_validated(

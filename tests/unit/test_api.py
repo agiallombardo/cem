@@ -466,7 +466,9 @@ def test_docs_are_disabled_outside_dev() -> None:
         _env_file=None,
         environment="prod",
         api_keys=f"a:operate:{'z' * 20}",
-        database_url="postgresql+psycopg://cem:pw@db.example.com/cem?sslmode=verify-full",
+        database_url=(
+            "postgresql+psycopg://cem:pw@db.example.com/cem?sslmode=verify-full&sslrootcert=system"
+        ),
     )
     with TestClient(create_app(s, configure_logs=False)) as c:
         for path in ("/docs", "/redoc", "/openapi.json"):
@@ -614,4 +616,5 @@ def test_a_startup_failure_is_logged_without_the_exception_message(
     assert info.value.__suppress_context__
     (failed,) = [e for e in events if e["event"] == "startup_failed"]
     assert failed["log_level"] == "critical" and failed["error_type"] == "ValueError"
+    assert failed["setting"] == "CEM_DATABASE_URL"
     assert canary not in str(failed)

@@ -66,10 +66,41 @@ def test_0003_wrapper_issues_no_session_level_set_or_reset(monkeypatch: pytest.M
         "load_batch_running_idx",
     ]
     validated = [s for s in statements if "VALIDATE CONSTRAINT" in s]
-    assert [s.rsplit(" ", 1)[1] for s in validated] == [
+    assert len(validated) == 1  # one ALTER, one scan of load_batch
+    assert re.findall(r"VALIDATE CONSTRAINT (\w+)", validated[0]) == [
         "load_batch_status_check",
         "load_batch_check",
         "load_batch_check1",
     ]
     offending = [s for s in statements if _SESSION_STATE.search(s)]
     assert offending == []
+
+
+@pytest.mark.parametrize(
+    "bad_url", ["mysql://u:PWCANARY@h/d", "postgresql+psycopg://u:PWCANARY@h:notaport/d"]
+)
+def test_env_py_reports_a_bad_database_url_as_a_command_error(
+    monkeypatch: pytest.MonkeyPatch, bad_url: str
+) -> None:
+    """R5-6: a wrong or malformed CEM_DATABASE_URL reaches the operator as an Alembic CommandError
+    that names the setting and never holds the value, not as a traceback. No database is needed:
+    env.py fails before it connects."""
+    from alembic import command
+    from alembic.config import Config
+    from alembic.util import CommandError
+
+    from cem.config import get_settings
+
+    monkeypatch.setenv("CEM_ENVIRONMENT", "dev")
+    monkeypatch.setenv("CEM_DATABASE_URL", bad_url)
+    get_settings.cache_clear()
+    cfg = Config(str(REPO / "alembic.ini"))
+    cfg.set_main_option("script_location", str(REPO / "migrations"))
+    try:
+        with pytest.raises(CommandError) as caught:
+            command.upgrade(cfg, "head")
+    finally:
+        get_settings.cache_clear()
+    assert "CEM_DATABASE_URL" in str(caught.value)
+    assert "PWCANARY" not in str(caught.value)
+    assert "PWCANARY" not in repr(caught.value.__cause__)

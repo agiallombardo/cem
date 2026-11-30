@@ -23,7 +23,14 @@ from cem.config import Settings
 from cem.db.transaction import transaction
 from cem.ingestion.jobs import JobStore
 from cem.ingestion.registry import all_loaders
-from cem.ingestion.scheduling import due_feeds, maintenance_due
+from cem.ingestion.scheduling import (
+    FeedState,
+    held_off_s,
+    is_due,
+    is_due_ignoring_hold,
+    maintenance_due,
+    retry_hold_s,
+)
 from cem.ingestion.service import PRIORITY
 from cem.logging import error_fields
 
@@ -197,19 +204,34 @@ async def purge_parity_pairs(engine: AsyncEngine, batch: int, actor: str = "sche
     return total
 
 
-async def tick(engine: AsyncEngine, settings: Settings, now: datetime | None = None) -> int:
-    """One scheduling pass. Returns the number of jobs enqueued."""
+async def tick(
+    engine: AsyncEngine,
+    settings: Settings,
+    now: datetime | None = None,
+    held: set[tuple[str, str]] | None = None,
+) -> int:
+    """One scheduling pass. Returns the number of jobs enqueued.
+
+    ``held`` is the loop's set of feeds that were inside the retry hold-off on the previous tick:
+    one ``feed_held_off`` event is logged for each feed that enters the hold (not on every tick),
+    and the set is replaced with this tick's held feeds. The ``scheduler_tick`` event counts them
+    as ``held_off`` (feeds with a loader that would be due but for the hold-off)."""
     now = now or datetime.now(UTC)
     started = time.monotonic()
     with_loader = {(c.source_system, c.entity) for c in all_loaders()}
+    base, cap = settings.ingest_retry_base_s, settings.ingest_retry_max_s
     created = 0
+    now_held: dict[tuple[str, str], FeedState] = {}
     async with transaction(engine, "scheduler") as conn:
         store = JobStore(conn)
         states = await store.feed_states()
-        for feed in due_feeds(
-            states, now, settings.ingest_retry_base_s, settings.ingest_retry_max_s
-        ):
-            if (feed.source_system, feed.entity) not in with_loader:
+        for feed in states:
+            key = (feed.source_system, feed.entity)
+            if key not in with_loader:
+                continue
+            if not is_due(feed, now, base, cap):
+                if is_due_ignoring_hold(feed, now) and held_off_s(feed, base, cap) > 0.0:
+                    now_held[key] = feed
                 continue
             result = await store.enqueue(
                 kind="scheduled",
@@ -220,10 +242,24 @@ async def tick(engine: AsyncEngine, settings: Settings, now: datetime | None = N
                 max_attempts=settings.ingest_max_attempts,
             )
             created += int(result.created)
+    previous = held if held is not None else set()
+    for key, feed in now_held.items():
+        if key not in previous:
+            log.info(
+                "feed_held_off",
+                source_system=feed.source_system,
+                entity=feed.entity,
+                hold_s=retry_hold_s(feed, base, cap),
+                last_status=feed.recent_job_statuses[0] if feed.recent_job_statuses else None,
+            )
+    if held is not None:
+        held.clear()
+        held.update(now_held)
     log.info(
         "scheduler_tick",
         feeds=len(states),
         enqueued=created,
+        held_off=len(now_held),
         duration_ms=round((time.monotonic() - started) * 1000),
     )
     return created
@@ -310,12 +346,13 @@ async def _scheduler_loop(
     the maintenance, when due, runs inline so its error can be raised."""
     last_maintenance: datetime | None = None
     maintenance_started = clock()  # when the run in flight began (recorded only if it succeeds)
+    held: set[tuple[str, str]] = set()  # feeds in the retry hold-off as of the last tick
     maintenance: asyncio.Task[Exception | None] | None = None
     try:
         while not stop.is_set():
             error: Exception | None = None
             try:
-                await tick(engine, settings, clock())
+                await tick(engine, settings, clock(), held)
             except Exception as exc:  # keep ticking through a database blip
                 log.error(
                     "scheduler_tick_failed",

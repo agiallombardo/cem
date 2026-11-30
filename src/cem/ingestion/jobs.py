@@ -104,7 +104,8 @@ _MERGE = text(
     "OR CAST(:start_watermark AS text) IS NOT NULL) THEN 'manual' ELSE kind END, "
     "priority = GREATEST(priority, :priority), "
     "start_watermark = COALESCE(start_watermark, CAST(:start_watermark AS text)), "
-    "not_before = LEAST(not_before, now()) WHERE job_id = :job_id AND status = 'queued' "
+    "not_before = CASE WHEN not_before > clock_timestamp() THEN now() ELSE not_before END "
+    "WHERE job_id = :job_id AND status = 'queued' "
     "RETURNING job_id, kind, priority, start_watermark, not_before) "
     "SELECT array_remove(ARRAY[CASE WHEN o.kind IS DISTINCT FROM u.kind THEN 'kind' END, "
     "CASE WHEN o.priority IS DISTINCT FROM u.priority THEN 'priority' END, "
@@ -189,7 +190,7 @@ _RECLAIM = text(
 _CLOSE_DEAD_BATCHES = text(
     # clock_timestamp(), never now(): this transaction can be older than a batch another one started,
     # and load_batch_check1 (migration 0003) requires finished_at >= started_at.
-    "UPDATE landing.load_batch SET status = 'failed', finished_at = clock_timestamp(), "
+    "UPDATE landing.load_batch SET status = 'failed', finished_at = GREATEST(clock_timestamp(), started_at), "
     "error = 'worker lease expired' WHERE status = 'running' AND load_batch_id IN "
     "(SELECT jb.load_batch_id FROM landing.ingest_job_batch jb "
     "WHERE jb.job_id = ANY(CAST(:ids AS bigint[])))"
@@ -253,7 +254,7 @@ _RELEASE_RETURNING = text(
 _CLOSE_CANCELLED_BATCHES = text(
     # clock_timestamp(): see _CLOSE_DEAD_BATCHES. 'stopped', not 'failed': a shutdown is not a
     # failure of the feed and must not count in v_feed_health.consecutive_failures.
-    "UPDATE landing.load_batch SET status = 'stopped', finished_at = clock_timestamp(), "
+    "UPDATE landing.load_batch SET status = 'stopped', finished_at = GREATEST(clock_timestamp(), started_at), "
     "error = 'worker shutdown' WHERE status = 'running' AND load_batch_id IN "
     "(SELECT jb.load_batch_id FROM landing.ingest_job_batch jb WHERE jb.job_id = :job_id)"
 )
@@ -262,7 +263,7 @@ _CLOSE_CANCELLED_BATCHES = text(
 # backfill chunk roll or a full_compare restart closes one batch and opens the next in one commit)
 # it can hold the OLD batch id and never close the new one.
 _CLOSE_FAILED_RUN_BATCHES = text(
-    "UPDATE landing.load_batch SET status = 'failed', finished_at = clock_timestamp(), "
+    "UPDATE landing.load_batch SET status = 'failed', finished_at = GREATEST(clock_timestamp(), started_at), "
     "error = 'run failed before the batch was closed' WHERE status = 'running' AND "
     "load_batch_id IN (SELECT jb.load_batch_id FROM landing.ingest_job_batch jb "
     "WHERE jb.job_id = :job_id)"

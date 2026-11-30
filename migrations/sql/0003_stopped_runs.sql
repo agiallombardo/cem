@@ -103,7 +103,8 @@ WITH f AS (
                      ORDER BY b.started_at DESC LIMIT 1) lf ON true
   LEFT JOIN LATERAL (SELECT count(*) AS n FROM landing.load_batch b
                      WHERE b.source_system_id = fd.source_system_id AND b.entity = fd.entity AND b.status = 'failed'
-                       AND (ls.started_at IS NULL OR b.started_at > ls.started_at)) cf ON true
+                       -- an index condition (b.started_at > ...), unlike an OR with IS NULL: the failed-load index serves the whole range
+                       AND b.started_at > COALESCE(ls.started_at, '-infinity'::timestamptz)) cf ON true
   LEFT JOIN LATERAL (SELECT min(b.started_at) AS running_since FROM landing.load_batch b
                      WHERE b.source_system_id = fd.source_system_id AND b.entity = fd.entity AND b.status = 'running') rn ON true
   LEFT JOIN LATERAL (SELECT sum(b.rows_received)::bigint AS rows_received_24h, sum(b.rows_rejected)::bigint AS rows_rejected_24h

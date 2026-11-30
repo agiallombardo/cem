@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hmac
+import os
 import re
 import sys
 from dataclasses import dataclass, field
@@ -34,6 +36,15 @@ _PLACEHOLDER_MARKERS = ("change-me", "changeme")
 DEFAULT_DATABASE_URL = "postgresql+psycopg://cem:cem@localhost:5432/cem"
 #: libpq sslmodes that verify the server certificate (``require`` and below do not).
 _VERIFYING_SSLMODES = ("verify-ca", "verify-full")
+_DB_DRIVER = "postgresql+psycopg"
+#: Fixed texts: none quotes (any part of) the URL, which holds the password.
+_DB_URL_SHAPE = (
+    "must be a URL like postgresql+psycopg://user:password@host:5432/dbname; percent-encode "
+    "special characters in the user or password (for example @ as %40, : as %3A, / as %2F)"
+)
+_DB_URL_DRIVER = f"must use the {_DB_DRIVER} driver (postgresql+psycopg://...)"
+_DB_URL_HOST = "must name a database host (or a host= query parameter for a Unix socket)"
+_DB_URL_REPEAT = "must not repeat a query parameter"
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,12 +87,25 @@ def parse_api_key_entries(raw: str) -> dict[str, ApiKey]:
             scope, secret, legacy = "read", rest, True
         if not secret:
             raise ValueError("CEM_API_KEYS entries must look like 'app-name:scope:secret'")
+        if legacy and ":" in secret and len(secret.partition(":")[0]) < MIN_SECRET_LENGTH:
+            # 'app:operat:secret' (a scope typo) would otherwise become a useless read-only key.
+            raise ValueError(
+                f"CEM_API_KEYS entry for '{name}' has an unknown scope (use read or operate); "
+                f"a secret with ':' in it needs a scope before it"
+            )
+        if not secret.isascii():
+            raise ValueError(f"CEM_API_KEYS secret for '{name}' must be ASCII")
         if len(secret) < MIN_SECRET_LENGTH:
             raise ValueError(
                 f"CEM_API_KEYS secret for '{name}' is shorter than {MIN_SECRET_LENGTH}"
             )
         if name in keys:
             raise ValueError(f"CEM_API_KEYS names app '{name}' twice")
+        for other in keys.values():
+            if hmac.compare_digest(other.secret.encode(), secret.encode()):
+                raise ValueError(
+                    f"CEM_API_KEYS gives apps '{other.name}' and '{name}' the same secret"
+                )
         keys[name] = ApiKey(name, secret, scope, legacy)
     return keys
 
@@ -197,9 +221,18 @@ class Settings(BaseSettings):
         # make_url quotes a fragment of the URL (it can hold the password) in its error: replace
         # the message and drop the cause so neither reaches a traceback, a log or stderr.
         try:
-            make_url(value.get_secret_value())
+            url = make_url(value.get_secret_value())
         except Exception:
-            raise ValueError("CEM_DATABASE_URL is not a valid database URL") from None
+            raise ValueError(_DB_URL_SHAPE) from None
+        if url.drivername != _DB_DRIVER:
+            raise ValueError(_DB_URL_DRIVER)
+        if any(isinstance(v, tuple) for v in url.query.values()):
+            raise ValueError(_DB_URL_REPEAT)
+        # An unescaped '@' in the password leaves part of it in the host or database name.
+        if "@" in (url.host or "") or "@" in (url.database or ""):
+            raise ValueError(_DB_URL_SHAPE)
+        if not (url.host or url.query.get("host")):
+            raise ValueError(_DB_URL_HOST)
         return value
 
     @model_validator(mode="after")
@@ -213,13 +246,28 @@ class Settings(BaseSettings):
                 "CEM_DATABASE_URL is the built-in development default; set a real URL outside "
                 "CEM_ENVIRONMENT=dev"
             )
-        mode = make_url(raw).query.get("sslmode")
-        if isinstance(mode, tuple):  # repeated parameter: libpq uses the last
-            mode = mode[-1]
+        query = make_url(raw).query
+        mode = query.get("sslmode")
         if mode not in _VERIFYING_SSLMODES:
             raise ValueError(
                 "CEM_DATABASE_URL must set sslmode=verify-full (or verify-ca) outside "
-                "CEM_ENVIRONMENT=dev; add sslrootcert=<CA bundle path> for a private CA"
+                "CEM_ENVIRONMENT=dev, with sslrootcert=system (verify-full, libpq 16+) for a "
+                "public CA or sslrootcert=<CA bundle path>; libpq does not use the system store "
+                "by default"
+            )
+        root = query.get("sslrootcert")
+        if not isinstance(root, str) or not root.strip():
+            root = os.environ.get("PGSSLROOTCERT", "")
+        if not root.strip():
+            raise ValueError(
+                "CEM_DATABASE_URL must set sslrootcert (system, or a CA bundle path) outside "
+                "CEM_ENVIRONMENT=dev, next to sslmode=verify-full; libpq does not use the system "
+                "store by default (PGSSLROOTCERT is also read)"
+            )
+        if mode == "verify-ca" and root.strip() == "system":
+            raise ValueError(
+                "CEM_DATABASE_URL: sslrootcert=system needs sslmode=verify-full; use a CA bundle "
+                "path with verify-ca"
             )
         return self
 

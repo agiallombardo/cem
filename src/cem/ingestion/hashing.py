@@ -16,8 +16,11 @@ on every run):
   is exact and context-free: every digit is kept (no rounding to the ambient decimal context, so
   two values that differ at the 30th digit hash differently whatever ``decimal.getcontext()``
   says). NaN, infinity and a non-zero value whose adjusted exponent is beyond
-  ``+/-MAX_DECIMAL_EXPONENT`` (1000, so the text stays under ~1100 characters) are refused. A Decimal never equals the same number sent as an int or float (``"1"`` is
-  not ``1``): pick one representation per field in the loader;
+  ``+/-MAX_DECIMAL_EXPONENT`` (1000), or one written with more than 1000 fractional digits
+  (trailing zeros count: the check is on the exponent as given), are refused, so the text stays
+  under about 2000 characters (up to 1001 integer and 1000 fractional digits). A Decimal never
+  equals the same number sent as an int or float (``"1"`` is not ``1``): pick one representation
+  per field in the loader;
 * ``UUID``: the lowercase hyphenated string.
 
 Refusals raise ``TypeError`` (unknown type) or ``ValueError`` (bad value, including an arithmetic
@@ -34,8 +37,9 @@ from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
-#: Largest ``abs(Decimal.adjusted())`` accepted: bounds the plain-notation text (``1E+1000000``
-#: would otherwise render a million digits).
+#: Largest ``abs(Decimal.adjusted())`` accepted, and the most fractional digits (the exponent may
+#: not be below its negative): bounds the plain-notation text to about 2000 characters
+#: (``1E+1000000`` would otherwise render a million digits).
 MAX_DECIMAL_EXPONENT = 1000
 
 

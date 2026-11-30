@@ -107,9 +107,11 @@ class _BeatHealth:
 @dataclass(slots=True)
 class _RefillState:
     """Per bundle: whether the last refill claim failed (repeats are logged at WARNING, no traceback,
-    until one succeeds)."""
+    until one succeeds), and whether the refill is suspended because the heartbeat is failing (one
+    ``refill_suspended`` event per episode)."""
 
     failing: bool = False
+    suspended: bool = False  # the refill is being skipped for lack of lease proof (logged once)
 
 
 @dataclass(slots=True)
@@ -223,14 +225,22 @@ class Worker:
         born = self._clock()
         while True:
             await asyncio.sleep(s.ingest_heartbeat_s)
-            sampled = dict(active)
+            # A job already fenced as lost is left out: it is unwinding, and renewing its dead lease
+            # (or cancelling it again) would interrupt the close of its batch. ``active`` itself
+            # keeps it, so the refill still excludes its id.
+            sampled = {i: g for i, g in active.items() if (i, g) not in self._lost}
             ids = sorted(sampled)
             started = self._clock()  # the lease is renewed after this: a safe lower bound
             if not ids:
-                health.last_ok = started
+                # Nothing to renew. Only an empty bundle counts as healthy: when every job is lost
+                # and unwinding, no renewal reached the database, so the refill must stay suspended.
+                if not active:
+                    health.last_ok = started
                 continue
             try:
-                async with self._jobs(owner) as store:
+                # Bounded to one interval: a hung renewal is a failed one (the except below), never
+                # proof, and must not stall this loop (it would suspend the refill and the fence).
+                async with asyncio.timeout(s.ingest_heartbeat_s), self._jobs(owner) as store:
                     alive = await store.heartbeat(owner, ids, s.ingest_lease_s)
             except Exception as exc:
                 log.warning(
@@ -390,7 +400,16 @@ class Worker:
                 if free <= 0 or (stop is not None and stop.is_set()):
                     continue
                 if self._clock() - health.last_ok > 2 * self.settings.ingest_heartbeat_s:
+                    if not refill_state.suspended:
+                        refill_state.suspended = True
+                        log.warning(
+                            "refill_suspended",
+                            worker=self.worker_id,
+                            lease_owner=owner,
+                            since_last_renewal_s=round(self._clock() - health.last_ok, 1),
+                        )
                     continue  # heartbeats are failing: a claim now could not be kept alive
+                refill_state.suspended = False
                 claimed_at = self._clock()  # the new leases start after this
                 live_ids = sorted(set(active) | {i for i, t in tasks.items() if not t.done()})
                 more = []
