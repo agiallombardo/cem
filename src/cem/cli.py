@@ -8,8 +8,8 @@ driver gives them); any other unexpected failure exits 1 as ``unexpected_error``
 only); 4 transient, try again (``job_busy``: a worker holds the job's row, see
 ``cem ingest pause``). A closed stdout (``| head``) ends an interactive command quietly
 with 141 (``--help`` is not covered: click prints it before any command runs). A stderr that is
-closed (``2>&-``), whose reader went away, that is closed or that fails on write (EPIPE, EIO, EBADF,
-a full disk) does not change the exit code, also for an exception that escapes a command: its
+closed (``2>&-``), whose reader went away or that fails on write (EPIPE, EIO, EBADF, a full
+disk) does not change the exit code, also for an exception that escapes a command: its
 messages are lost and nothing is printed to stdout instead. Under ``2>&-`` fd 2 is pointed at
 /dev/null for the process, so prompts can be answered and ``serve`` starts.
 """
