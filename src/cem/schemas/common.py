@@ -40,10 +40,11 @@ _DESCRIPTIONS: dict[int, str] = {
     404: "Not found",
     409: "Conflict with the current state",
     422: (
-        "Validation error (validation_error, or invalid_cursor for a bad cursor): `message` names "
-        "each failing field with the rule it broke (for example control_characters: a text value "
-        "must not contain control characters), `fields` lists only the failing paths; neither "
-        "contains a value"
+        "Validation error. validation_error: `message` names each failing field with the rule it "
+        "broke (for example control_characters: a text value must not contain control "
+        "characters) and `fields` lists the failing paths. invalid_cursor: `fields` names the "
+        "cursor parameter, `message` no rule. invalid_job_request: `message` only, no `fields`. "
+        "None contains a value"
     ),
     500: "Unexpected server error (internal_error, database_error)",
     503: "The database is unavailable (database_unavailable)",

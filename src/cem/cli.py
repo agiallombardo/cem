@@ -6,7 +6,9 @@ a database error that is not an availability problem (a failing migration, a mis
 refused statement) exits 1 as ``database_error`` (with the SQLSTATE and constraint name when the
 driver gives them); any other unexpected failure exits 1 as ``unexpected_error`` (the class name
 only); 4 transient, try again (``job_busy``: a worker holds the job's row, see
-``cem ingest pause``). A closed output pipe (``| head``) ends quietly with 141.
+``cem ingest pause``). A closed stdout (``| head``) ends an interactive command quietly
+with 141 (``--help`` is not covered: click prints it before any command runs); a closed stderr
+never replaces the intended code.
 """
 
 from __future__ import annotations
@@ -57,7 +59,7 @@ SERVICE_CLI, SERVICE_WORKER, SERVICE_SCHEDULER = "cem-cli", "cem-worker", "cem-s
 class _CemGroup(TyperGroup):
     """The one place a closed output pipe (``cem ... | head``) ends every interactive command quietly
     with 141, whichever echo hit it (ingest list, the start and parity job line, ...). The daemons
-    never get here: ``_with_engine`` turns their BrokenPipeError into the logged crash first."""
+    rarely get here: ``_with_engine`` turns their BrokenPipeError into the logged crash first."""
 
     def invoke(self, ctx: Any) -> Any:
         try:
@@ -164,6 +166,28 @@ YesOpt = Annotated[bool, typer.Option("--yes", "-y", help="Do not ask for confir
 _READ_ACTOR = "cli"
 
 
+def _null_fd(stream: Any) -> None:
+    """Point a standard stream's descriptor at /dev/null so the interpreter's final flush cannot
+    fail on it again (that would turn the exit code into 120). Best effort: no stream, no fd."""
+    with contextlib.suppress(OSError, ValueError, AttributeError, TypeError):
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, stream.fileno())
+        finally:
+            os.close(devnull)
+
+
+def _echo_err(text: str) -> None:
+    """Print an error line to stderr, best effort: a closed stderr (``2>&-``, a reader that went
+    away) must never replace the exit code the caller is about to raise."""
+    try:
+        typer.echo(text, err=True)
+    except OSError as exc:
+        if exc.errno != errno.EPIPE:  # BrokenPipeError is EPIPE; a full disk is not ours to hide
+            raise
+        _null_fd(sys.stderr)
+
+
 def _actor(person: str | None) -> str:
     """The audit actor for a CLI command: ``cli/<person>`` (the OS user unless --actor is given).
 
@@ -173,7 +197,7 @@ def _actor(person: str | None) -> str:
     name = who.removeprefix("cli/").strip()  # "cli/ x" is "x", not " x"
     problem = person_problem(name, "cli")
     if problem:
-        typer.echo(f"error: invalid_actor: --actor {problem}", err=True)
+        _echo_err(f"error: invalid_actor: --actor {problem}")
         raise typer.Exit(EXIT_BAD_INPUT)
     return f"cli/{name}"
 
@@ -188,7 +212,7 @@ def _check_args(**named: str | None) -> None:
         for label, value in named.items():
             service.check_text(label, value)
     except InvalidJobRequestError as exc:
-        typer.echo(f"error: {exc.code}: {exc}", err=True)
+        _echo_err(f"error: {exc.code}: {exc}")
         raise typer.Exit(EXIT_BAD_INPUT) from exc
 
 
@@ -251,12 +275,12 @@ def _setup(service: str = SERVICE_CLI, instance: str | None = None) -> Settings:
 
 def _db_unavailable(exc: BaseException, daemon: str | None = None) -> typer.Exit:
     """Exit 3. The daemons report it as their crash (FATAL); other commands as an ERROR event."""
-    typer.echo(f"error: database_unavailable: {type(exc).__name__}", err=True)
     fields = error_fields(exc, error_code="database_unavailable")
-    if daemon:
+    if daemon:  # log first: the crash event must exist even if the echo cannot be written
         log.critical(f"{daemon}_crashed", **fields, exc_info=exc)
     else:
         log.error("database_unavailable", **fields, exc_info=exc)
+    _echo_err(f"error: database_unavailable: {type(exc).__name__}")
     return typer.Exit(EXIT_DB_UNAVAILABLE)
 
 
@@ -271,26 +295,23 @@ def _db_error(exc: BaseException, daemon: str | None = None) -> typer.Exit:
         part
         for part in (f" [{sqlstate}]" if sqlstate else "", f" {constraint}" if constraint else "")
     )
-    typer.echo(f"error: database_error: {type(exc).__name__}{suffix}", err=True)
     extra = {k: v for k, v in (("sqlstate", sqlstate), ("constraint", constraint)) if v}
     fields = error_fields(exc, error_code="database_error")
-    if daemon:
+    if daemon:  # log first: the crash event must exist even if the echo cannot be written
         log.critical(f"{daemon}_crashed", **fields, **extra, exc_info=exc)
     else:
         log.error("database_error", **fields, **extra, exc_info=exc)
+    _echo_err(f"error: database_error: {type(exc).__name__}{suffix}")
     return typer.Exit(EXIT_FAILED)
 
 
 def _broken_pipe() -> typer.Exit:
     """The reader of our output went away (``cem ... | head``): not a failure, and never a database
-    outage. Quiet, with the conventional status. stdout is pointed at /dev/null so the interpreter's
-    final flush does not fail a second time."""
-    with contextlib.suppress(OSError, ValueError):  # no usable stdout (captured, closed)
-        devnull = os.open(os.devnull, os.O_WRONLY)
-        try:
-            os.dup2(devnull, sys.stdout.fileno())
-        finally:
-            os.close(devnull)
+    outage. Quiet, with the conventional status. stdout and stderr are each pointed at /dev/null
+    (independently, whichever is missing is skipped) so the interpreter's final flush does not fail
+    a second time."""
+    _null_fd(sys.stdout)
+    _null_fd(sys.stderr)
     return typer.Exit(EXIT_BROKEN_PIPE)
 
 
@@ -313,8 +334,8 @@ def _unexpected(exc: BaseException, daemon: str | None, event: str) -> typer.Exi
     """Exit 1 for any failure that is not classified: the class name only (the message can carry
     part of the database URL or a source value)."""
     if daemon is None:
-        typer.echo(f"error: unexpected_error: {type(exc).__name__}", err=True)
         log.error(event, **error_fields(exc, error_code="unexpected_error"), exc_info=exc)
+        _echo_err(f"error: unexpected_error: {type(exc).__name__}")
     else:
         log.critical(
             f"{daemon}_crashed", **error_fields(exc, error_code=f"{daemon}_crashed"), exc_info=exc
@@ -358,18 +379,18 @@ def _with_engine[T](
     try:
         return asyncio.run(_go())
     except JobBusyError as exc:  # transient: the same call may work in a moment
-        typer.echo(f"error: {exc.code}: {exc}", err=True)
+        _echo_err(f"error: {exc.code}: {exc}")
         raise typer.Exit(EXIT_TRANSIENT) from exc
     except IngestError as exc:
-        typer.echo(f"error: {exc.code}: {exc}", err=True)
+        _echo_err(f"error: {exc.code}: {exc}")
         raise typer.Exit(EXIT_BAD_INPUT) from exc
     except InvalidCursorError as exc:
-        typer.echo("error: invalid_cursor: use a next_cursor printed by this command", err=True)
+        _echo_err("error: invalid_cursor: use a next_cursor printed by this command")
         raise typer.Exit(EXIT_BAD_INPUT) from exc
     except ValidationError as exc:
         # Field names only: never the values that failed.
         names = sorted({".".join(str(p) for p in e["loc"]) for e in exc.errors()})
-        typer.echo(f"error: invalid_input: {', '.join(names)}", err=True)
+        _echo_err(f"error: invalid_input: {', '.join(names)}")
         raise typer.Exit(EXIT_BAD_INPUT) from exc
     except typer.Exit:
         raise
@@ -446,7 +467,7 @@ def ingest_run(source_system: str, entity: str) -> None:
     try:
         loader_cls = get_loader(source_system, entity)
     except UnknownLoaderError as exc:
-        typer.echo(f"error: {exc.args[0]}", err=True)
+        _echo_err(f"error: {exc.args[0]}")
         raise typer.Exit(EXIT_BAD_INPUT) from exc
 
     async def _run(engine: AsyncEngine) -> int:
@@ -502,7 +523,7 @@ def ingest_worker(
         try:
             worker.check_pool_size(concurrency)
         except ValueError as exc:
-            typer.echo(f"error: pool_too_small: {exc}", err=True)
+            _echo_err(f"error: pool_too_small: {exc}")
             raise typer.Exit(EXIT_BAD_INPUT) from exc
         await worker.run(concurrency, once=once, stop=_stop_event())
 
@@ -655,7 +676,7 @@ def ingest_parity_show(
                 else await repo.get_parity(conn, parity_id or 0)
             )
         if run is None:
-            typer.echo("error: parity_not_found: no such parity run", err=True)
+            _echo_err("error: parity_not_found: no such parity run")
             raise typer.Exit(EXIT_BAD_INPUT)
         if as_json:
             _echo_json(run.model_dump(mode="json"))
@@ -684,7 +705,7 @@ def ingest_parity_diffs(
         async with transaction(engine, _READ_ACTOR) as conn:
             run = await repo.get_parity(conn, parity_id)
             if run is None:
-                typer.echo("error: parity_not_found: no such parity run", err=True)
+                _echo_err("error: parity_not_found: no such parity run")
                 raise typer.Exit(EXIT_BAD_INPUT)
             rows, next_cursor = await repo.list_diffs(
                 conn, parity_id, kind.value if kind else None, limit, cursor
@@ -767,7 +788,7 @@ def ingest_controls(
     async def _go(engine: AsyncEngine) -> None:
         async with transaction(engine, _READ_ACTOR) as conn:
             if await repo.get_job(conn, job_id) is None:
-                typer.echo("error: job_not_found: no such job", err=True)
+                _echo_err("error: job_not_found: no such job")
                 raise typer.Exit(EXIT_BAD_INPUT)
             rows, next_cursor = await repo.list_job_controls(
                 conn, job_id, limit=limit, cursor=cursor
@@ -893,7 +914,7 @@ def db_upgrade(revision: str = typer.Argument("head", help="Target revision.")) 
     except CommandError as exc:
         # Alembic's own refusal (unknown revision, multiple heads, ...): its message names
         # revisions, never the connection URL or a value.
-        typer.echo(f"error: migration_error: {exc}", err=True)
+        _echo_err(f"error: migration_error: {exc}")
         raise typer.Exit(EXIT_BAD_INPUT) from exc
     except (SQLAlchemyError, psycopg.Error, OSError) as exc:
         # psycopg.Error: the migrations run their SQL on the raw driver cursor, so a failing guard
