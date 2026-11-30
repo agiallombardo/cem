@@ -33,7 +33,7 @@ watermark never moves for an item dated later than the clock taken BEFORE the re
 ``MAX_CLOCK_SKEW``: that item is still loaded, but it is ignored for the cursor (never clamped: a
 clamped value would match every later ``updated_since`` and push the cursor past real changes on
 every run). Residual: an item dated 0 to 5 minutes ahead of the fetch can still move the cursor
-ahead of changes stamped in that gap, so those can be skipped, up to 5 minutes once.
+ahead of changes stamped in that gap, so those can be skipped, up to 5 minutes per such item.
 
 PII / content rule (spec section 11): strip content and personal data BEFORE returning records.
 Do it with an allow-list (``ALLOWED_FIELDS``), never a deny-list: a new field upstream must not
@@ -178,8 +178,8 @@ class ExampleHttpLoader(Loader):
             params["updated_until"] = ctx.window_to.isoformat()
         elif ctx.watermark:
             params["updated_since"] = ctx.watermark
-        # The clock is read BEFORE the request: an item stamped after it cannot have been seen
-        # as a real change at fetch time.
+        # The clock is read BEFORE the request, and so before any rate-limit wait the session makes
+        # for it: an item stamped after it cannot have been seen as a real change at fetch time.
         watermark_cap = datetime.now(UTC) + MAX_CLOCK_SKEW
         body = await _get_json(ctx.session, url, params, headers)
 

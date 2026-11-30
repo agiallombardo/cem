@@ -630,7 +630,7 @@ def test_start_passes_the_requests_wide_event_so_the_merge_audit_links(
     assert r.status_code == 200
     wide = seen["wide_event"]
     assert isinstance(wide, dict) and wide["job_id"] == 7  # the very dict the request logs from
-    assert "merged_fields" not in r.json() or r.json()["merged_fields"] is None
+    assert "merged_fields" in r.json() and r.json()["merged_fields"] is None  # null, not absent
 
 
 def test_started_answer_names_the_fields_a_merge_changed(

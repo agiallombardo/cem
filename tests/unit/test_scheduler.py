@@ -139,6 +139,7 @@ async def test_held_feeds_are_counted_and_logged_once_per_entry(db: FakeJobDB) -
     assert len(entered) == 1
     assert entered[0]["source_system"] == "sf" and entered[0]["entity"] == "account"
     assert entered[0]["hold_s"] == 60.0 and entered[0]["last_status"] == "failed"
+    assert entered[0]["remaining_s"] == 50.0  # 60 s hold, the last job ended 10 s ago
     assert state == {("sf", "account")}
 
     # The hold ends (the feed is enqueued), then a new failure puts it back: logged again.

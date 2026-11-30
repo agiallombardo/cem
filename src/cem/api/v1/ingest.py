@@ -26,6 +26,7 @@ from cem.schemas.ingest import (
 )
 from cem.schemas.pagination import MAX_CURSOR_LENGTH, InvalidCursorError
 from cem.schemas.types import (
+    CONTROL_CHARS_RULE,
     DiffKind,
     JobKind,
     JobStatus,
@@ -41,7 +42,12 @@ CursorQuery = Annotated[
         str, StringConstraints(max_length=MAX_CURSOR_LENGTH), AfterValidator(no_control_chars)
     ]
     | None,
-    Query(min_length=1, description="Opaque `next_cursor` of the previous page."),
+    Query(
+        min_length=1,
+        description="Opaque `next_cursor` of the previous page. Empty, over "
+        f"{MAX_CURSOR_LENGTH} characters, or with a control character: 422 validation_error; any "
+        "other bad value: 422 invalid_cursor.",
+    ),
 ]
 
 _JOB_404 = "No job with this id (job_not_found)"
@@ -160,8 +166,13 @@ async def list_jobs(
     caller: ReadCaller,
     status: JobStatus | None = None,
     kind: JobKind | None = None,
-    source_system: Annotated[SafeName | None, Query(min_length=1)] = None,
-    entity: Annotated[SafeName | None, Query(min_length=1)] = None,
+    source_system: Annotated[
+        SafeName | None,
+        Query(min_length=1, description=f"Source system code. {CONTROL_CHARS_RULE}"),
+    ] = None,
+    entity: Annotated[
+        SafeName | None, Query(min_length=1, description=f"Entity. {CONTROL_CHARS_RULE}")
+    ] = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 50,
     cursor: CursorQuery = None,
 ) -> JobPage:

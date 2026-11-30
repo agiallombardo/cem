@@ -112,6 +112,54 @@ def test_a_broken_pipe_is_quiet_and_not_a_database_outage(
     assert events == []
 
 
+@pytest.mark.parametrize("daemon", ["worker", "scheduler"])
+def test_a_daemon_broken_pipe_is_its_crash_event_not_the_quiet_exit(daemon: str) -> None:
+    with capture_logs() as events:
+        exit_ = cli._db_failure(BrokenPipeError(errno.EPIPE, "Broken pipe"), daemon)
+    assert exit_.exit_code == 1
+    assert [e["event"] for e in events] == [f"{daemon}_crashed"]
+
+
+def test_a_closed_pipe_exits_141_for_the_commands_that_echo_outside_the_engine(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ingest list, and the job line of start / parity, are printed outside ``_with_engine``."""
+    from types import SimpleNamespace
+
+    def pipe(*a: Any, **k: Any) -> None:
+        raise BrokenPipeError(errno.EPIPE, "Broken pipe")
+
+    monkeypatch.setattr(cli.typer, "echo", pipe)
+    r = runner.invoke(cli.app, ["ingest", "list", "--json"])
+    assert r.exit_code == 141 and r.stderr == ""
+    started = SimpleNamespace(job_id=1, status="queued", created=True, coalesced=False,
+                              merged_fields=[])  # fmt: skip
+    monkeypatch.setattr(cli, "_setup", lambda: None)
+    monkeypatch.setattr(cli, "_with_engine", lambda settings, fn, **kw: started)
+    monkeypatch.setattr(cli, "_actor", lambda person: "cli/x")
+    for argv in (["ingest", "start", "s", "e"], ["ingest", "parity", "s", "e"]):
+        r = runner.invoke(cli.app, argv)
+        assert r.exit_code == 141, (argv, r.output)
+
+
+def test_a_really_closed_pipe_ends_the_process_with_141() -> None:
+    """The real thing: the reader closes before the process writes (no CliRunner)."""
+    import os
+    import subprocess
+    import sys
+
+    env = {**os.environ, "CEM_ENVIRONMENT": "dev"}
+    p = subprocess.Popen(
+        [sys.executable, "-c", "from cem.cli import app; app()", "ingest", "list", "--json"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+    )  # fmt: skip
+    assert p.stdout is not None
+    p.stdout.close()  # the reader went away before the first byte
+    err = p.stderr.read() if p.stderr else b""
+    assert p.wait(timeout=60) == 141, err
+    assert err == b""
+
+
 def test_db_upgrade_broken_pipe_and_other_oserror(monkeypatch: pytest.MonkeyPatch) -> None:
     for exc, code in ((BrokenPipeError(), 141), (OSError(errno.ENOSPC, "full"), 1),
                       (ConnectionRefusedError(), 3)):  # fmt: skip

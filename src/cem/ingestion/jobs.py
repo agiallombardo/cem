@@ -40,7 +40,7 @@ _RETURNING = (
     "window_to, attempts, max_attempts, lease_owner, control_request"
 )
 
-#: How many of a feed's newest delta jobs the hold-off probe reads (``ingest_job_feed_idx``): enough
+#: How many of a feed's newest delta jobs the hold-off probe reads (``ingest_job_feed_delta_idx``, the partial index of the delta lane): enough
 #: for the backoff to reach ``ingest_retry_max_s`` with the default settings (30 s base, 3600 s cap).
 RECENT_JOBS = 16
 _FEED_STATES = text(
@@ -61,7 +61,7 @@ _FEED_STATES = text(
     "AND b.status = 'succeeded' AND b.load_kind <> 'backfill' "
     "ORDER BY b.finished_at DESC NULLS LAST LIMIT 1) ls ON true "
     # The feed's newest delta jobs (scheduled and manual; never backfill, shadow or parity), newest
-    # first: the retry hold-off. ingest_job_feed_idx (source_system_id, entity, created_at DESC,
+    # first: the retry hold-off. ingest_job_feed_delta_idx (source_system_id, entity, created_at DESC,
     # job_id DESC) serves the inner LIMIT, so the probe reads at most RECENT_JOBS rows per feed.
     "LEFT JOIN LATERAL (SELECT array_agg(r.status ORDER BY r.created_at DESC, r.job_id DESC) AS statuses, "
     "(array_agg(r.finished_at ORDER BY r.created_at DESC, r.job_id DESC))[1] AS last_finished_at "
@@ -168,7 +168,7 @@ _RECLAIM = text(
     # A refill passes its slot's owner and the bundle's LIVE job ids: those rows belong to jobs its own
     # tasks are still running (fenced by the heartbeat / gate), never reclaimed and claimed straight
     # back as a second run. The slot's other lapsed rows (crashed, lost, a failed release) are not
-    # excluded: they are reclaimed at once.
+    # excluded: they are reclaimed once their lease expires.
     "AND (CAST(:live_owner AS text) IS NULL OR lease_owner IS DISTINCT FROM "
     "CAST(:live_owner AS text) OR job_id <> ALL(CAST(:live_ids AS bigint[]))) "
     "FOR UPDATE SKIP LOCKED), "

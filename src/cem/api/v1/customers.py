@@ -9,7 +9,7 @@ from cem.api.deps import ReadConn
 from cem.repositories import customers as repo
 from cem.schemas.common import AUTHED, errors
 from cem.schemas.customers import CustomerLookupRow
-from cem.schemas.types import SafeText
+from cem.schemas.types import CONTROL_CHARS_RULE, SafeText
 
 router = APIRouter(dependencies=[Depends(read_caller)])
 
@@ -27,7 +27,7 @@ async def lookup(
             min_length=1,
             max_length=200,
             pattern=r"\S",  # at least one non-whitespace character
-            description="Any source key",
+            description=f"Any source key. {CONTROL_CHARS_RULE}",
         ),
     ],
 ) -> list[CustomerLookupRow]:

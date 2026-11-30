@@ -1,6 +1,6 @@
 """Scheduler: each tick enqueues a 'scheduled' job for every feed that is due.
 
-Selection is the pure :func:`cem.ingestion.scheduling.due_feeds`. The database enforces one active
+Selection is the pure :func:`cem.ingestion.scheduling.is_due`. The database enforces one active
 live job per feed (unique partial index), so two schedulers (or a manual start racing a tick)
 cannot double-enqueue. Only feeds with a registered loader are scheduled.
 """
@@ -213,7 +213,8 @@ async def tick(
     """One scheduling pass. Returns the number of jobs enqueued.
 
     ``held`` is the loop's set of feeds that were inside the retry hold-off on the previous tick:
-    one ``feed_held_off`` event is logged for each feed that enters the hold (not on every tick),
+    one ``feed_held_off`` event (``hold_s``: the whole hold, ``remaining_s``: what is left of it on
+    the database clock) is logged for each feed that enters the hold (not on every tick),
     and the set is replaced with this tick's held feeds. The ``scheduler_tick`` event counts them
     as ``held_off`` (feeds with a loader that would be due but for the hold-off)."""
     now = now or datetime.now(UTC)
@@ -250,6 +251,7 @@ async def tick(
                 source_system=feed.source_system,
                 entity=feed.entity,
                 hold_s=retry_hold_s(feed, base, cap),
+                remaining_s=round(held_off_s(feed, base, cap), 1),
                 last_status=feed.recent_job_statuses[0] if feed.recent_job_statuses else None,
             )
     if held is not None:

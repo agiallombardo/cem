@@ -9,7 +9,7 @@ import re
 from datetime import timedelta
 from typing import Annotated, Literal
 
-from pydantic import AfterValidator, StringConstraints
+from pydantic import AfterValidator, Field, StringConstraints
 from pydantic_core import PydanticCustomError
 
 JobKind = Literal["scheduled", "manual", "backfill", "shadow", "parity"]
@@ -45,6 +45,14 @@ MAX_PAUSE_DAYS = MAX_PAUSE_SPAN.days
 CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
 
 
+#: The rule as OpenAPI says it (the description of ``SafeText`` / ``SafeName`` / ``SafeWatermark``; a
+#: field that sets its own description appends it).
+CONTROL_CHARS_RULE = (
+    "Must not contain control characters (NUL, C0/C1 controls, lone surrogates): "
+    "422 control_characters."
+)
+
+
 def has_control_chars(value: str) -> bool:
     return CONTROL_CHARS.search(value) is not None
 
@@ -60,15 +68,21 @@ def no_control_chars(value: str) -> str:
 #: refuses control characters (NUL included). The 422 names the field and rule, never the value.
 #: It has no length limit of its own: on an optional field (``SafeText | None``) a limit given with
 #: ``Field`` runs AFTER the scan, so use ``SafeName`` / ``SafeWatermark`` there.
-SafeText = Annotated[str, AfterValidator(no_control_chars)]
+SafeText = Annotated[str, Field(description=CONTROL_CHARS_RULE), AfterValidator(no_control_chars)]
 
 
 #: ``SafeText`` with the length limit inside the type: it runs before the scan, so a huge value is
 #: refused by its length without being scanned (required or optional, unlike ``Field(max_length)``).
 SafeName = Annotated[
-    str, StringConstraints(max_length=MAX_NAME_LENGTH), AfterValidator(no_control_chars)
+    str,
+    StringConstraints(max_length=MAX_NAME_LENGTH),
+    Field(description=CONTROL_CHARS_RULE),
+    AfterValidator(no_control_chars),
 ]
 #: The same for a start watermark (at most ``MAX_WATERMARK_LENGTH`` characters).
 SafeWatermark = Annotated[
-    str, StringConstraints(max_length=MAX_WATERMARK_LENGTH), AfterValidator(no_control_chars)
+    str,
+    StringConstraints(max_length=MAX_WATERMARK_LENGTH),
+    Field(description=CONTROL_CHARS_RULE),
+    AfterValidator(no_control_chars),
 ]

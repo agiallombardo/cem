@@ -1029,6 +1029,55 @@ async def test_closing_a_batch_that_started_in_the_future_keeps_finished_at_afte
     assert ok is True
 
 
+@pytest.mark.parametrize(
+    ("close", "status"),
+    [
+        ("release_after_cancel", "stopped"),  # _CLOSE_CANCELLED_BATCHES
+        ("requeue", "failed"),  # _CLOSE_FAILED_RUN_BATCHES
+        ("defer", "failed"),
+        ("fail", "failed"),
+    ],
+)
+async def test_the_cancelled_and_failed_run_closes_keep_finished_at_after_a_future_start(
+    engine: AsyncEngine, quiet_queue: None, close: str, status: str
+) -> None:
+    """Finding 18, the other closes: the cancelled-run and failed-run closes use the same
+    GREATEST(clock_timestamp(), started_at), so a future started_at cannot trip load_batch_check1."""
+    feed = await register_feed(engine)
+    job = (await _enqueue(engine, feed)).job_id
+    await _claim(engine, "w1")
+    batch_id = await _open_batch(engine, feed, job)
+    async with transaction(engine, "t") as conn:
+        await conn.execute(
+            text(
+                "UPDATE landing.load_batch SET started_at = clock_timestamp() + interval '1 hour' "
+                "WHERE load_batch_id = :b"
+            ),
+            {"b": batch_id},
+        )
+        store = JobStore(conn)
+        if close == "release_after_cancel":
+            assert await store.release_after_cancel(job, "w1")
+        elif close == "requeue":
+            await store.requeue(job, "w1", 5.0, "boom")
+        elif close == "defer":
+            await store.defer(job, "w1", 5.0, "held")
+        else:
+            await store.fail(job, "w1", "boom")
+    got, _, finished = await _batch(engine, batch_id)
+    assert got == status and finished is not None
+    async with transaction(engine, "t") as conn:
+        ok = (
+            await conn.execute(
+                text(
+                    "SELECT finished_at >= started_at FROM landing.load_batch WHERE load_batch_id = :b"
+                ),
+                {"b": batch_id},
+            )
+        ).scalar_one()
+    assert ok is True
+
+
 # ---- round 5: NULLS LAST, hold-off probe, merge log (findings G7, G1, G4) -------------------------
 
 

@@ -34,6 +34,7 @@ import typer
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine
+from typer.core import TyperGroup
 
 from cem import __version__
 from cem.audit_actor import person_problem
@@ -52,7 +53,20 @@ log = structlog.get_logger(__name__)
 #: ``service`` of the log lines: the daemon subcommands are services of their own.
 SERVICE_CLI, SERVICE_WORKER, SERVICE_SCHEDULER = "cem-cli", "cem-worker", "cem-scheduler"
 
-app = typer.Typer(no_args_is_help=True, help="CEM hub: API, loaders and migrations.")
+
+class _CemGroup(TyperGroup):
+    """The one place a closed output pipe (``cem ... | head``) ends every interactive command quietly
+    with 141, whichever echo hit it (ingest list, the start and parity job line, ...). The daemons
+    never get here: ``_with_engine`` turns their BrokenPipeError into the logged crash first."""
+
+    def invoke(self, ctx: Any) -> Any:
+        try:
+            return super().invoke(ctx)
+        except BrokenPipeError:
+            raise _broken_pipe() from None
+
+
+app = typer.Typer(no_args_is_help=True, help="CEM hub: API, loaders and migrations.", cls=_CemGroup)
 
 
 @dataclass(slots=True)
@@ -315,7 +329,9 @@ def _db_failure(
     output pipe is neither, and an OSError that is not the connection failing (a full disk, a
     permission error) is an unexpected error, not a database outage."""
     if isinstance(exc, BrokenPipeError):
-        return _broken_pipe()
+        # Quiet only for an interactive command; a daemon logs its crash event (never a database
+        # outage: a BrokenPipeError is a ConnectionError, so it must not reach the check below).
+        return _broken_pipe() if daemon is None else _unexpected(exc, daemon, event)
     if isinstance(exc, OSError):
         if _is_connect_error(exc):
             return _db_unavailable(exc, daemon)

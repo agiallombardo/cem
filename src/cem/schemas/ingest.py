@@ -7,6 +7,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validato
 from pydantic_core import PydanticCustomError
 
 from cem.schemas.types import (
+    CONTROL_CHARS_RULE,
     MAX_PAUSE_DAYS,
     MAX_PAUSE_SPAN,
     CompareMode,
@@ -133,9 +134,11 @@ class SideIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     source_system: SafeName | None = Field(
-        None, description="Current-state side: the feed's source system."
+        None, description=f"Current-state side: the feed's source system. {CONTROL_CHARS_RULE}"
     )
-    entity: SafeName | None = Field(None, description="Current-state side: the feed's entity.")
+    entity: SafeName | None = Field(
+        None, description=f"Current-state side: the feed's entity. {CONTROL_CHARS_RULE}"
+    )
     shadow_job_id: int | None = Field(
         None, description="Shadow side: a succeeded, unpurged shadow job (instead of a feed)."
     )
@@ -151,7 +154,8 @@ class ParityIn(BaseModel):
         description="projection_hash compares two shadow runs through each loader's projection.",
     )
     key_map: SafeName | None = Field(
-        None, description="Name of a registered key map translating left to right."
+        None,
+        description=f"Name of a registered key map translating left to right. {CONTROL_CHARS_RULE}",
     )
 
 
@@ -162,13 +166,13 @@ class JobCreate(BaseModel):
     source_system: SafeText = Field(
         min_length=1,
         max_length=100,
-        description="For a parity job, the LEFT feed's source system.",
+        description=f"For a parity job, the LEFT feed's source system. {CONTROL_CHARS_RULE}",
         examples=["salesforce"],
     )
     entity: SafeText = Field(
         min_length=1,
         max_length=100,
-        description="For a parity job, the LEFT feed's entity.",
+        description=f"For a parity job, the LEFT feed's entity. {CONTROL_CHARS_RULE}",
         examples=["account"],
     )
     start_watermark: SafeWatermark | None = Field(
@@ -176,7 +180,7 @@ class JobCreate(BaseModel):
         min_length=1,
         description="Override the start point. manual and shadow only. Not empty: an empty start "
         "point would silently reload the whole source (omit the field to start where the feed "
-        "left off).",
+        f"left off). {CONTROL_CHARS_RULE}",
     )
     window_from: AwareDatetime | None = Field(
         None,
@@ -205,7 +209,7 @@ class JobStarted(BaseModel):
         None,
         description="Set when the request was merged into a queued job and changed it: the NAMES "
         "of the job fields that changed (kind, priority, start_watermark, not_before), never "
-        "their values. Absent otherwise.",
+        "their values. null otherwise (nothing merged, or the job is new).",
     )
 
 

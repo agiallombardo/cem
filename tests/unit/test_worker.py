@@ -1489,23 +1489,79 @@ async def test_a_lost_job_is_not_heartbeated_again_while_it_unwinds(
     assert len([h for h in db.heartbeats if 1 in h[1]]) <= 2  # the beat that found it lost, at most
 
 
-@pytest.mark.parametrize(("active", "healthy"), [({1: 7}, False), ({}, True)])
+@pytest.mark.parametrize(
+    ("active", "db_down", "healthy", "round_trips"),
+    [({1: 7}, True, False, 0), ({1: 7}, False, True, 1), ({}, False, True, 0)],
+)
 async def test_a_beat_with_only_lost_jobs_is_not_proof_of_health(
-    active: dict[int, int], healthy: bool
+    active: dict[int, int], db_down: bool, healthy: bool, round_trips: int
 ) -> None:
-    """Every job fenced: the beat reached no database, so it must not re-open the refill."""
+    """Every job fenced: the beat is a real (empty) round trip, so ``last_ok`` moves only when the
+    database answered; a failing one is logged as ``heartbeat_failed``. An empty bundle is healthy."""
     from cem.ingestion.worker import _BeatHealth
 
     db = FakeJobDB()
+    if db_down:
+        db.always_fail_ops["heartbeat"] = ConnectionError("db down")
     w = make_worker(db)
     w._lost.add((1, 7))
     health = _BeatHealth(-1.0)
-    beat = asyncio.create_task(w._heartbeat("o", active, {}, health))
-    await asyncio.sleep(0.2)
-    beat.cancel()
-    await asyncio.gather(beat, return_exceptions=True)
+    with captured() as events:
+        beat = asyncio.create_task(w._heartbeat("o", active, {}, health))
+        await asyncio.sleep(0.2)
+        beat.cancel()
+        await asyncio.gather(beat, return_exceptions=True)
     assert (health.last_ok != -1.0) is healthy
-    assert db.heartbeats == []
+    assert bool(named(events, "heartbeat_failed")) is db_down
+    assert (len(db.heartbeats) > 0) is bool(round_trips)
+    assert all(h[1] == [] for h in db.heartbeats)  # nothing renewed: the lost job is left out
+
+
+async def test_a_lost_job_whose_close_hangs_is_cancelled_again_after_one_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first cancel is swallowed by a hung close; a lease later the heartbeat cancels it again,
+    the bundle ends and the next due job runs. A close shorter than a lease is never interrupted
+    (``test_a_lost_job_is_not_heartbeated_again_while_it_unwinds``)."""
+    db = FakeJobDB()
+    db.add(1, priority=500)
+    db.add(2, priority=100)
+    started = asyncio.Event()
+    first_cancel = asyncio.Event()
+    ran: list[int] = []
+    now = [0.0]
+
+    async def fn(job: JobRow) -> RunResult:
+        ran.append(job.job_id)
+        if job.job_id == 2:
+            db.jobs[2].status = "succeeded"
+            return ok()
+        started.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            first_cancel.set()
+            await asyncio.sleep(30)  # the close hangs: only a second cancel ends it
+            raise
+        return ok()
+
+    stub_execute(monkeypatch, fn)
+    w = make_worker(
+        db, clock=lambda: now[0], settings=settings(ingest_bundle_max=1, ingest_lease_s=5)
+    )
+    with captured() as events:
+        run = asyncio.create_task(w.run(once=True))
+        await started.wait()
+        await asyncio.sleep(0.005)
+        db.steal(1)
+        await asyncio.wait_for(first_cancel.wait(), 2)
+        await asyncio.sleep(0.1)  # many beats, less than a lease: not cancelled again
+        assert not run.done() and not named(events, "lost_job_recancelled")
+        now[0] = 6.0  # one lease after it was fenced
+        await asyncio.wait_for(run, 3)
+    (again,) = named(events, "lost_job_recancelled")
+    assert again["job_id"] == 1
+    assert ran == [1, 2]  # the second due job ran once the bundle's place was free
 
 
 async def test_job_context_is_isolated_between_concurrent_jobs(

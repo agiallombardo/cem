@@ -9,6 +9,7 @@ import sys
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Annotated, Literal
+from urllib.parse import parse_qsl
 
 from pydantic import (
     BaseModel,
@@ -45,6 +46,19 @@ _DB_URL_SHAPE = (
 _DB_URL_DRIVER = f"must use the {_DB_DRIVER} driver (postgresql+psycopg://...)"
 _DB_URL_HOST = "must name a database host (or a host= query parameter for a Unix socket)"
 _DB_URL_REPEAT = "must not repeat a query parameter"
+#: SQLAlchemy's own URL grammar (``make_url``), kept here to read the raw query string: the parsed
+#: ``url.query`` has percent-escapes decoded and drops blank values, so it cannot tell an escaped
+#: ``%40`` from a password fragment that spilled into the query.
+_URL_QUERY = re.compile(
+    r"^[\w+]+://(?:[^:/]*(?::[^@]*)?@)?(?:(?:\[[^/?]+\]|[^/:?]+)?(?::[^/?]*)?)?"
+    r"(?:/[^?]*)?(?:\?(?P<query>.*))?$",
+    re.DOTALL,
+)
+
+
+def _raw_query(url: str) -> str:
+    m = _URL_QUERY.match(url)
+    return (m.group("query") or "") if m else ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,13 +77,18 @@ def parse_api_key_entries(raw: str) -> dict[str, ApiKey]:
     ``scope`` is ``read`` or ``operate`` (write routes need ``operate``). The deprecated form
     ``name:secret`` is still accepted and means read-only. The name identifies the calling app (the
     ``app`` half of the audit actor); the secret is the bearer token. Raises ``ValueError`` (never
-    quoting the input) on anything malformed so a bad deploy fails at startup.
+    quoting the input) on anything malformed so a bad deploy fails at startup. A message names an
+    entry by its position ("entry 2"), never by the name taken from the input: that name may be a
+    secret written in the wrong place.
     """
     keys: dict[str, ApiKey] = {}
+    positions: dict[str, int] = {}  # name -> 1-based position of its entry (names are not echoed)
+    position = 0
     for item in raw.split(","):
         entry = item.strip()
         if not entry:
             continue
+        position += 1
         name, sep, rest = entry.partition(":")
         name, rest = name.strip(), rest.strip()
         if not sep or not name or not rest:
@@ -89,24 +108,27 @@ def parse_api_key_entries(raw: str) -> dict[str, ApiKey]:
             raise ValueError("CEM_API_KEYS entries must look like 'app-name:scope:secret'")
         if legacy and ":" in secret and len(secret.partition(":")[0]) < MIN_SECRET_LENGTH:
             # 'app:operat:secret' (a scope typo) would otherwise become a useless read-only key.
+            # A legacy secret whose first part is 16+ characters with ':' in it is accepted.
             raise ValueError(
-                f"CEM_API_KEYS entry for '{name}' has an unknown scope (use read or operate); "
+                f"CEM_API_KEYS entry {position} has an unknown scope (use read or operate); "
                 f"a secret with ':' in it needs a scope before it"
             )
         if not secret.isascii():
-            raise ValueError(f"CEM_API_KEYS secret for '{name}' must be ASCII")
+            raise ValueError(f"CEM_API_KEYS entry {position}: the secret must be ASCII")
         if len(secret) < MIN_SECRET_LENGTH:
             raise ValueError(
-                f"CEM_API_KEYS secret for '{name}' is shorter than {MIN_SECRET_LENGTH}"
+                f"CEM_API_KEYS entry {position}: the secret is shorter than {MIN_SECRET_LENGTH}"
             )
         if name in keys:
-            raise ValueError(f"CEM_API_KEYS names app '{name}' twice")
+            raise ValueError(f"CEM_API_KEYS names the same app in entry {position} twice")
         for other in keys.values():
             if hmac.compare_digest(other.secret.encode(), secret.encode()):
                 raise ValueError(
-                    f"CEM_API_KEYS gives apps '{other.name}' and '{name}' the same secret"
+                    f"CEM_API_KEYS entries {positions[other.name]} and {position} have the same "
+                    f"secret"
                 )
         keys[name] = ApiKey(name, secret, scope, legacy)
+        positions[name] = position
     return keys
 
 
@@ -140,7 +162,8 @@ class Settings(BaseSettings):
     log_json: bool = True
 
     # Async psycopg URL. Behind the Azure transaction-mode pooler (see cem.db.engine). Outside
-    # CEM_ENVIRONMENT=dev it must carry sslmode=verify-ca or verify-full (see ``_check_database_tls``).
+    # CEM_ENVIRONMENT=dev it must carry sslmode=verify-full (or verify-ca) and sslrootcert=<CA file
+    # path> (see ``_check_database_tls``).
     database_url: SecretStr = SecretStr(DEFAULT_DATABASE_URL)
     # A worker needs db_pool_size + db_max_overflow >= concurrency * (ingest_bundle_max + 1) + 1.
     db_pool_size: int = Field(10, ge=1)
@@ -231,6 +254,14 @@ class Settings(BaseSettings):
         # An unescaped '@' in the password leaves part of it in the host or database name.
         if "@" in (url.host or "") or "@" in (url.database or ""):
             raise ValueError(_DB_URL_SHAPE)
+        # An unescaped '@' in the password can also land in the query string (``u:p@SEC?w@h/db``):
+        # no key or value may hold a raw '@' or '?' (a percent-escaped one is fine).
+        raw_query = _raw_query(value.get_secret_value())
+        if "@" in raw_query or "?" in raw_query:
+            raise ValueError(_DB_URL_SHAPE)
+        pairs = parse_qsl(raw_query, keep_blank_values=True)
+        if len({k for k, _ in pairs}) != len(pairs):
+            raise ValueError(_DB_URL_REPEAT)
         if not (url.host or url.query.get("host")):
             raise ValueError(_DB_URL_HOST)
         return value
@@ -251,23 +282,33 @@ class Settings(BaseSettings):
         if mode not in _VERIFYING_SSLMODES:
             raise ValueError(
                 "CEM_DATABASE_URL must set sslmode=verify-full (or verify-ca) outside "
-                "CEM_ENVIRONMENT=dev, with sslrootcert=system (verify-full, libpq 16+) for a "
-                "public CA or sslrootcert=<CA bundle path>; libpq does not use the system store "
-                "by default"
+                "CEM_ENVIRONMENT=dev, with sslrootcert=<CA file path>; libpq does not use the "
+                "system store by default (sslrootcert=system is for verify-full only and may "
+                "need SSL_CERT_FILE)"
             )
-        root = query.get("sslrootcert")
-        if not isinstance(root, str) or not root.strip():
+        # A blank sslrootcert in the URL is an error, never a fall-back: PGSSLROOTCERT is read only
+        # when the parameter is absent (make_url drops blank values, so look at the raw query).
+        given = dict(parse_qsl(_raw_query(raw), keep_blank_values=True)).get("sslrootcert")
+        if given is not None:
+            root = given
+            if not root.strip():
+                raise ValueError(
+                    "CEM_DATABASE_URL: sslrootcert must not be empty; give sslrootcert=<CA file "
+                    "path> (PGSSLROOTCERT is read only when the parameter is absent)"
+                )
+        else:
             root = os.environ.get("PGSSLROOTCERT", "")
         if not root.strip():
             raise ValueError(
-                "CEM_DATABASE_URL must set sslrootcert (system, or a CA bundle path) outside "
-                "CEM_ENVIRONMENT=dev, next to sslmode=verify-full; libpq does not use the system "
-                "store by default (PGSSLROOTCERT is also read)"
+                "CEM_DATABASE_URL must set sslrootcert=<CA file path> outside CEM_ENVIRONMENT=dev, "
+                "next to sslmode=verify-full (or verify-ca); libpq does not use the system store "
+                "by default (PGSSLROOTCERT is also read when the parameter is absent; "
+                "sslrootcert=system is for verify-full only and may need SSL_CERT_FILE)"
             )
         if mode == "verify-ca" and root.strip() == "system":
             raise ValueError(
-                "CEM_DATABASE_URL: sslrootcert=system needs sslmode=verify-full; use a CA bundle "
-                "path with verify-ca"
+                "CEM_DATABASE_URL: sslrootcert=system needs sslmode=verify-full; use "
+                "sslrootcert=<CA file path> with verify-ca"
             )
         return self
 

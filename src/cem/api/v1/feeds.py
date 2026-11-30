@@ -13,16 +13,22 @@ from cem.repositories import feeds as repo
 from cem.schemas.common import AUTHED, errors
 from cem.schemas.feeds import FeedHealthRow, FeedState, LateFeedRow
 from cem.schemas.ingest import FeedPause
-from cem.schemas.types import MAX_NAME_LENGTH, SafeText
+from cem.schemas.types import CONTROL_CHARS_RULE, MAX_NAME_LENGTH, SafeText
 
 router = APIRouter()
 reads = [Depends(read_caller)]
 
 SourceSystemPath = Annotated[
-    SafeText, Path(min_length=1, max_length=MAX_NAME_LENGTH, description="Source system code")
+    SafeText,
+    Path(
+        min_length=1,
+        max_length=MAX_NAME_LENGTH,
+        description=f"Source system code. {CONTROL_CHARS_RULE}",
+    ),
 ]
 EntityPath = Annotated[
-    SafeText, Path(min_length=1, max_length=MAX_NAME_LENGTH, description="Entity")
+    SafeText,
+    Path(min_length=1, max_length=MAX_NAME_LENGTH, description=f"Entity. {CONTROL_CHARS_RULE}"),
 ]
 
 _FEED_WRITE_ERRORS = errors(

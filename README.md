@@ -56,19 +56,23 @@ So:
   URL (`cem:cem@localhost`). libpq's default `prefer` never verifies the server and may fall back to plaintext.
   Example:
   `CEM_DATABASE_URL=postgresql+psycopg://cem:<password>@<host>:6432/cem?sslmode=verify-full&sslrootcert=/etc/ssl/<ca>.pem`.
-  - `sslrootcert` (or the `PGSSLROOTCERT` environment variable) is always required outside dev. libpq does not
-    use the operating system's trust store by default. The normal route is the path of a CA file (a bundle
-    holding the CA that signed the server certificate). `verify-ca` is for a private CA with such a file.
-  - `sslrootcert=system` works only with `verify-full` and libpq 16 or newer. With the `psycopg[binary]` wheel
-    it looks in the wheel's own OpenSSL directory (`/usr/lib/psycopg-openssl` on the macOS wheel; the Linux wheel
-    and a live connection were not checked), so it may need `SSL_CERT_FILE` or `SSL_CERT_DIR` to find the CA file.
-  - A TLS verification failure at connect time exits 3 (`database_unavailable`, minor 23 of the round-5 review),
-    like any connection failure: if every connection fails right after a deploy, check the CA file first.
+  - `sslrootcert=<CA file path>` (or the `PGSSLROOTCERT` environment variable, read only when the URL has no
+    `sslrootcert` parameter) is always required outside dev; a blank `sslrootcert` in the URL is refused. libpq
+    does not use the operating system's trust store by default, so the normal route is the path of a CA file (a
+    bundle holding the CA that signed the server certificate). With `verify-ca` use a CA file path.
+  - `sslrootcert=system` is for `verify-full` only (libpq 16 or newer; `verify-ca` with it is refused). With the
+    `psycopg[binary]` wheel it looks in the wheel's own OpenSSL directory (`/usr/lib/psycopg-openssl` on the macOS
+    wheel; the Linux wheel and a live connection were not checked), so it may need `SSL_CERT_FILE` or
+    `SSL_CERT_DIR` to find the CA file.
+  - A TLS verification failure at connect time exits 3 (`database_unavailable`), like any connection failure: if
+    every connection fails right after a deploy, check the CA file first.
   - `dev` keeps the old behaviour (any URL, the default included).
 - **Database URL rules** (every environment). The URL must use the exact driver `postgresql+psycopg` and name a
-  host (or a Unix socket directory with `?host=/socket/dir`), must not repeat a query parameter, and must have
-  special characters in the user or password percent-encoded (`@` as `%40`, `:` as `%3A`, `/` as `%2F`); an `@`
-  left in the host or database name is refused. A wrong URL exits 2 with a fixed message that names
+  host (or a Unix socket directory with `?host=/socket/dir`), must not repeat a query parameter (several hosts
+  go in one parameter: `?host=h1,h2&port=1,2`), and must have special characters in the user or password
+  percent-encoded (`@` as `%40`, `:` as `%3A`, `/` as `%2F`); an `@` left in the host or database name, or a raw
+  `@` or `?` in the query string, is refused (a percent-encoded `%40` in a query value, such as a certificate path,
+  is fine). A wrong URL exits 2 with a fixed message that names
   `CEM_DATABASE_URL` and the rule, never the URL. `alembic` run directly prints
   `FAILED: invalid configuration: ...` with the setting names and rules, no value.
 - **`cem serve` is plain HTTP** and sends Bearer API keys in the clear. Run it only behind a TLS-terminating
@@ -88,7 +92,9 @@ Each calling app has a Bearer API key, configured in `CEM_API_KEYS` as comma-sep
 A write with a `read` key is refused: 403 `forbidden_scope`. So is `GET /ingest/jobs/{job_id}/controls`,
 the one read that needs `operate`: it names the people who paused, resumed or cancelled a job. The old `name:secret` form is still
 accepted, means `read`, and logs a deprecation warning at startup. In that form a secret that contains `:` after a
-first part shorter than 16 characters is refused as a likely scope typo (`app:operat:secret`): write the scope. Example:
+first part shorter than 16 characters is refused as a likely scope typo (`app:operat:secret`): write the scope (a
+first part of 16 or more characters is accepted as part of the secret). A refusal names the entry by its position
+(`entry 2`), never by its name. Example:
 `CEM_API_KEYS=dashboards:read:<secret>,steward-ui:operate:<secret>`.
 
 - `Authorization: Bearer <secret>` on every call except `/api/v1/health/*`.
@@ -143,8 +149,8 @@ at most 3650 days ahead (a little under 10 calendar years; the CLI `feed-pause -
 (a source system, entity, lookup `key`, `cursor`, `start_watermark`, `key_map`) must not contain control characters
 (NUL, C0/C1 controls, lone surrogates): 422, never echoed back. The CLI applies the same rules to its arguments
 (exit 2, an invalid UTF-8 argument included). `start_watermark` is also at most 500 characters and not empty (an empty
-one would silently reload the whole source; omit it to start where the feed left off). The 422 `fields` entry names the
-rule that failed (`control_characters`, `until_in_past`, `until_too_far`, or the usual length and type rules), never the value.
+one would silently reload the whole source; omit it to start where the feed left off). The 422 `message` names each failing field with the rule it broke
+(`control_characters`, `until_in_past`, `until_too_far`, or the usual length and type rules), and `fields` lists only the paths; neither holds a value.
 `requested_by` (who started a job, `<app>/<person>`) is shown to `operate` keys only: in `GET /ingest/jobs` and
 `GET /ingest/jobs/{job_id}` it is `null` for a `read` key (the people who acted are not shown to read-only
 callers, as with the controls route). A backfill window must lie between 1970-01-01 and 366 days ahead.
@@ -152,12 +158,12 @@ callers, as with the controls route). A backfill window must lie between 1970-01
 **Pagination.** `GET /ingest/jobs`, the parity diffs and a job's controls are keyset-paged: `limit` (at most
 500) and an opaque `cursor`. Pass the response's `next_cursor` back as `cursor` until it is null. Jobs order
 by `(created_at DESC, job_id DESC)`, diffs by `(diff_kind, parity_diff_id)`, controls by `control_id`
-(oldest first). There are no offsets; a bad cursor is 422 `invalid_cursor`, except a cursor with a control character, which is 422 `validation_error`
-(like any other value with one). The controls route returns the
+(oldest first). There are no offsets; a cursor that is empty, over 512 characters or has a control character is 422 `validation_error`
+(like any other bad value); any other bad cursor is 422 `invalid_cursor`. The controls route returns the
 FIRST page (default limit) with `next_cursor`: a client that wants the whole history must follow `next_cursor`.
 
 **Errors.** Every failure is `{"error": {"code", "message", "request_id"}}`. A 422 adds `fields` (the
-failing request fields, never their values). 409 `conflicting_active_job` adds `active_job_id`. Other
+paths of the failing request fields, never their values; `message` names each one with its rule). 409 `conflicting_active_job` adds `active_job_id`. Other
 409 codes: `invalid_job_state`, `job_busy`, `feed_disabled`, `shadow_purged`, `shadow_not_ready`.
 `POST /ingest/jobs` answers 409 `feed_disabled` for a feed that is switched off or retired (no worker would
 ever claim the job); a feed paused until a time (`paused_until`) accepts it, and the job waits queued until
@@ -189,13 +195,17 @@ CEM_INGEST_RETRY_MAX_S)`, counted from that job's `finished_at` on the database 
 job `min(expected_interval, CEM_INGEST_RETRY_BASE_S)`. A success resets it, a manual start ignores it, and
 backfill, shadow and parity jobs never count. A feed in the hold-off looks late with no queued job, which can look like a dead
 scheduler: the `scheduler_tick` event counts such feeds as `held_off`, and one `feed_held_off` event (`source_system`,
-`entity`, `hold_s`, `last_status`) is logged when a feed enters the hold, not on every tick. `cem ingest start` (and the
+`entity`, `hold_s`: the whole hold, `remaining_s`: what is left of it, `last_status`) is logged when a feed enters the hold, not on every tick. `cem ingest start` (and the
 API) bypasses the hold. There is no `next_retry_at` field.
 Once per UTC day the scheduler also runs the shadow purge and the scratch sweeps (see Retention).
 
 **Workers, leases and retries.** `cem ingest worker` claims due jobs with `FOR UPDATE SKIP LOCKED` and
 a lease (`CEM_INGEST_LEASE_S`) that a heartbeat renews every `CEM_INGEST_HEARTBEAT_S`. One renewal is bounded to one
-heartbeat interval: a hung one counts as a failed one. A job whose lease expires (crashed worker) is reclaimed. A failed run is requeued with exponential backoff and jitter
+heartbeat interval plus up to about 10 s of psycopg cancel/drain on a dead connection: a hung one counts as a failed one.
+A job whose lease could not be renewed is cancelled as lost and left out of later renewals; if it is still not done a lease after
+that (its close hangs) it is cancelled again, and again every further lease (a `lost_job_recancelled` warning with its `job_id`).
+When every running job is lost the beat is still an empty round trip to the database, and it counts as proof the
+database is reachable only if it succeeds. A job whose lease expires (crashed worker) is reclaimed. A failed run is requeued with exponential backoff and jitter
 (`CEM_INGEST_RETRY_BASE_S`, capped at `CEM_INGEST_RETRY_MAX_S`) until `CEM_INGEST_MAX_ATTEMPTS` (the default
 for every job, however it was started), then it is `failed`. Terminal states (succeeded, failed, cancelled) are final.
 
@@ -205,10 +215,10 @@ or paused one is returned as is, and the API answers 200 with `coalesced: true` 
 different request (another backfill window, other parity sides or mode, another start watermark) is
 refused with 409 `conflicting_active_job`, naming the `active_job_id`. When a request is merged into a queued job
 and changes it (kind, priority, start watermark or `not_before`), the call says which: the API response has
-`merged_fields` (the names, never the values) and `cem ingest start` prints `merged=<names>` after the job line. A merge
+`merged_fields` (the names, never the values; `null` when nothing changed) and `cem ingest start` and `cem ingest parity` print `merged=<names>` at the end of the same line. A merge
 that changes nothing writes no control row. A changing merge writes a `merge` row to the control log (with
-`changed_fields`, and the actor of the merging caller) and the `job_control` audit event, which carries the request's
-`audit_event_id`.
+`changed_fields`, and the actor of the merging caller) and the `job_control` audit event. The audit event has its own
+`audit_event_id`, which is copied onto the request's `request_completed` event; the audit event carries the `request_id`.
 
 **Bundling and per-source limits.** A worker claims up to `CEM_INGEST_BUNDLE_MAX` due jobs of one source
 system (the highest-priority due job's) together and runs them concurrently under one shared gate: at most
@@ -293,10 +303,11 @@ queued, running **and paused**: a paused job is cancelled immediately. `attempts
 Every control call is logged in the append-only `landing.ingest_job_control` (kept forever): who asked
 (`<app>/<person>` or `cli/<person>`), the action and its outcome: `applied` (took effect at once), `requested`
 (recorded on a running job), `honoured` (a worker applied an earlier request; the actor is who asked), `noop`,
-`refused` (with its error code) or `dropped` (an earlier request that never took effect because the job finished (succeeded at its last page),
+`refused` (with its error code), `merge` (a start request that coalesced into a queued job and changed it; outcome `applied`, the actor is the merging caller, and `changed_fields` names the job fields that changed, never their values) or `dropped` (an earlier request that never took effect because the job finished (succeeded at its last page),
 failed, or ran out of attempts, or a cancel replaced a pending pause; the actor is who asked). Read it with `GET /ingest/jobs/{job_id}/controls` or
-`cem ingest controls JOB_ID`. The `job_control` audit event in the logs never names the actor; it carries the
-`request_id` that links to the log row.
+`cem ingest controls JOB_ID`, whose last column is `changed_fields` (`-` when empty). The `job_control` audit event in
+the logs never names the actor; it carries the `request_id` that links to the log row, and the API's `request_completed`
+event carries the audit event's `audit_event_id`.
 
 **Stopped runs and feed health.** A run segment ended by pause or cancel closes its `load_batch` as
 `stopped` (migration 0003): neither a success nor a failure. It can be a feed's last run
@@ -337,15 +348,20 @@ Write commands take `--actor` (the person); the audit actor is `cli/<person>`, d
 `list`, `status`, `jobs`, `parity-show`, `parity-diffs` and `controls` take `--json`. `jobs` filters by `--status`,
 `--kind`, `--source-system`, `--entity` and pages with `--cursor` (the next cursor is the last line printed on stdout).
 `controls JOB_ID` shows a job's control history (oldest first, `--limit` / `--cursor`; `--json` prints the API's
-`{job_id, items, next_cursor}`).
+`{job_id, items, next_cursor}`); its text columns are time, action, outcome, actor, error code, request id and, last,
+the `changed_fields` of a `merge` row.
 `cancel` and `feed-pause` without `--until` ask for confirmation; pass `--yes` to skip it.
 
-**Exit codes.** 0 ok; 1 a run failed (or a confirmation was declined); 2 bad input or configuration
-(including `invalid_cursor`, a bad `--actor`, a missing `CEM_ENVIRONMENT` and domain refusals such as
-`conflicting_active_job`); 3 the database is unavailable: cannot connect, timed out (`error: database_unavailable: <class>`; the API's 503 rule); this covers a TLS verification failure at connect time too; any other database error (a failing migration, a missing table, a refused statement) exits 1 as `error: database_error: <class>` followed by the SQLSTATE and the constraint name when the driver gives them (`IntegrityError [23514] load_batch_check`; never the server's message); any other unexpected failure exits 1 as `error: unexpected_error: <class>`, and an `OSError` that is not a connection failure (a full disk, a permission error) is one of these, not exit 3; a closed output pipe (`cem ... | head`) ends quietly with 141; `cem db upgrade` also exits 2 as `error: migration_error: ...` on an Alembic refusal such as an unknown revision; 4 transient,
-try again (`job_busy`: a worker holds the job's row; `pause`, `resume` and `cancel` retried for about 6 seconds first). `cem ingest worker` also exits 2 when
-`CEM_DB_POOL_SIZE + CEM_DB_MAX_OVERFLOW` is below `concurrency * (CEM_INGEST_BUNDLE_MAX + 1) + 1`
-(defaults 10 + 10 allow `--concurrency` up to 3).
+**Exit codes.**
+
+| Code | Meaning |
+|---|---|
+| 0 | ok |
+| 1 | a run failed, or a confirmation was declined; also any other database error (a failing migration, a missing table, a refused statement) as `error: database_error: <class>` followed by the SQLSTATE and the constraint name when the driver gives them (`IntegrityError [23514] load_batch_check`; never the server's message); also any other unexpected failure as `error: unexpected_error: <class>`, which includes an `OSError` that is not a connection failure (a full disk, a permission error) |
+| 2 | bad input or configuration (including `invalid_cursor`, a bad `--actor`, a missing `CEM_ENVIRONMENT` and domain refusals such as `conflicting_active_job`); `cem db upgrade` also exits 2 as `error: migration_error: ...` on an Alembic refusal; `cem ingest worker` exits 2 when `CEM_DB_POOL_SIZE + CEM_DB_MAX_OVERFLOW` is below `concurrency * (CEM_INGEST_BUNDLE_MAX + 1) + 1` (defaults 10 + 10 allow `--concurrency` up to 3) |
+| 3 | the database is unavailable: cannot connect, timed out (`error: database_unavailable: <class>`; the API's 503 rule); this covers a TLS verification failure at connect time too |
+| 4 | transient, try again (`job_busy`: a worker holds the job's row; `pause`, `resume` and `cancel` are retried for about 6 seconds first) |
+| 141 | a closed output pipe (`cem ... \| head`) ends every interactive command quietly, including `ingest list` and the job line of `start` and `parity`; the worker and scheduler log their crash event instead |
 
 ## Retention
 
@@ -410,7 +426,7 @@ Writing the loader: copy `src/cem/ingestion/sources/example_http.py` and subclas
   example), convert dates inside the per-item `try`, do not let an item dated later than the clock taken before the request
   plus `MAX_CLOCK_SKEW` move the watermark (the example loads it and ignores it for the cursor; it never clamps the value,
   because a clamped value matches every later `updated_since` and loses changes on every run; an item 0 to 5 minutes
-  ahead can still move the cursor past changes stamped in that gap, up to 5 minutes once), and merge the configured URL's query string instead of replacing it (the example does:
+  ahead can still move the cursor past changes stamped in that gap, up to 5 minutes per such item), and merge the configured URL's query string instead of replacing it (the example does:
   `?tenant=1` is kept, the loader's own `page` / `updated_*` parameters win on a clash).
 - Add unit tests with a fake session (see `tests/unit/test_example_http.py`).
 
