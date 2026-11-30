@@ -1822,3 +1822,83 @@ async def test_a_lease_renewal_from_a_stale_generation_is_no_proof(
     release.set()
     await task
     assert LEASE_RENEWED.get() is None  # the job's task leaves nothing behind
+
+
+# ---- a failed deferral is tried once more -----------------------------------------------------
+
+
+def _deferring(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fn(job: JobRow) -> RunResult:
+        return ok("failed", error="busy", deferred=True)
+
+    stub_execute(monkeypatch, fn)
+
+
+async def test_a_deferral_whose_acknowledgement_is_lost_is_not_a_crash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first defer commits but raises (a lost acknowledgement): the retry matches nothing (the
+    row is no longer ours / running), the job is deferred once, costs no attempt and is not crashed."""
+    from tests.unit.fakes_orchestration import FakeJobStore
+
+    db = FakeJobDB()
+    db.add(1)
+    _deferring(monkeypatch)
+    real = FakeJobStore.defer
+    calls = [0]
+
+    async def defer_then_lose_the_ack(
+        self: Any, job_id: int, owner: str, delay_s: float, error: str | None
+    ) -> None:
+        calls[0] += 1
+        await real(self, job_id, owner, delay_s, error)
+        if calls[0] == 1:
+            raise ConnectionError("lost acknowledgement")
+
+    monkeypatch.setattr(FakeJobStore, "defer", defer_then_lose_the_ack)
+    w = make_worker(db)
+    with captured() as events:
+        await w.run_bundle("w:0", await w.claim_bundle("w:0"))
+    assert calls[0] == 2
+    r = db.jobs[1]
+    assert (r.status, r.attempts, r.last_error) == ("queued", 0, "busy")
+    assert db.refused == [("defer", 1)]  # the retry matched nothing
+    (retried,) = named(events, "job_defer_retried")
+    assert retried["log_level"] == "warning" and retried["error_code"] == "job_defer_retried"
+    assert "exc_info" not in retried
+    assert not named(events, "job_crashed")
+    assert completed(events)["result"] == "deferred"
+    assert w._deferrals[1][0] == 1  # counted once
+
+
+async def test_a_deferral_that_failed_before_applying_succeeds_on_the_second_try(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = FakeJobDB()
+    db.add(1)
+    _deferring(monkeypatch)
+    db.fail_ops["defer"] = ConnectionError("db blip")  # raised once, before anything is applied
+    w = make_worker(db)
+    with captured() as events:
+        await w.run_bundle("w:0", await w.claim_bundle("w:0"))
+    r = db.jobs[1]
+    assert (r.status, r.attempts, r.last_error) == ("queued", 0, "busy")
+    assert len(named(events, "job_defer_retried")) == 1 and not named(events, "job_crashed")
+    assert completed(events)["result"] == "deferred"
+
+
+async def test_a_deferral_that_fails_twice_is_a_crash_as_before(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = FakeJobDB()
+    db.add(1)
+    _deferring(monkeypatch)
+    db.always_fail_ops["defer"] = ConnectionError("db down")
+    w = make_worker(db)
+    with captured() as events:
+        await w.run_bundle("w:0", await w.claim_bundle("w:0"))
+    assert len(named(events, "job_defer_retried")) == 1
+    (crash,) = named(events, "job_crashed")
+    assert crash["error_code"] == "job_crashed"
+    assert completed(events)["result"] == "failed"
+    assert db.jobs[1].status == "running"  # left to the lease expiry, as for any crash

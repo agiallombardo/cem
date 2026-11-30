@@ -723,8 +723,20 @@ class Worker:
         delay = backoff_delay(
             min(count, MAX_DEFER_STEP), s.ingest_retry_base_s, s.ingest_retry_max_s
         ).total_seconds()
-        async with self._jobs(owner) as store:
-            await store.defer(job.job_id, owner, delay, error)
+        try:
+            async with self._jobs(owner) as store:
+                await store.defer(job.job_id, owner, delay, error)
+        except Exception as exc:
+            # One more try with the same delay. Safe: defer is owner-fenced and needs status
+            # 'running', so after a commit whose acknowledgement was lost the retry matches nothing,
+            # and the row cannot be ours again meanwhile (the bundle's claims exclude this live id,
+            # other slots have another owner). A second failure is the caller's (job_crashed).
+            log.warning(
+                "job_defer_retried",
+                **error_fields(exc, error_code="job_defer_retried"),
+            )
+            async with self._jobs(owner) as store:
+                await store.defer(job.job_id, owner, delay, error)
         self._deferrals[job.job_id] = (count, first, self._clock())
         out.outcome, out.error_code = "deferred", ERR_RUN_DEFERRED
         deferred_for_s = self._clock() - first
