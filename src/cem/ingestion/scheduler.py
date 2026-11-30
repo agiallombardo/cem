@@ -33,6 +33,7 @@ from cem.ingestion.scheduling import (
     retry_hold_s,
 )
 from cem.ingestion.service import PRIORITY
+from cem.ingestion.store import sqlstate_of
 from cem.logging import error_fields
 
 log = structlog.get_logger(__name__)
@@ -119,6 +120,7 @@ async def purge_shadow(engine: AsyncEngine, days: int, actor: str = "scheduler")
                     partition_state=str(again[1]) if again is not None else "none",
                     previous_state=state,
                     error_type=type(exc).__name__,  # value-free: the message can echo SQL
+                    sqlstate=sqlstate_of(exc),  # None when the error carries none
                 )
                 if again is not None:
                     previous_state, state = state, str(again[1])

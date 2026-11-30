@@ -17,17 +17,24 @@
   every row of the slot's lease owner: a job whose lease lapsed mid-fetch is still running in this
   process and is left to the heartbeat fence (its next beat renews or cancels it), never reclaimed
   or claimed straight back as a second concurrent run, while a row the slot abandoned (a crashed
-  job, a lost job, a failed release) is reclaimed by the next refill; and ``run_bundle`` still never
+  job, a lost job, a failed release) is reclaimed by the next refill once its lease has expired; and ``run_bundle`` still never
   spawns a job id that already has a live task (such a claim, which the exclusion makes
   unexpected, is released, no attempt). The places never exceed
   ``ingest_bundle_max``, which is what ``check_pool_size`` sized the connections for, and each
   source's rate and concurrency limits stay in the shared ``SessionPool``. The bundle ends when
-  nothing is claimable and nothing runs.
+  nothing is claimable and nothing runs. A claim (new bundle, refill) and the hand-back of a
+  duplicate claim are bounded to half a lease: a hung one is a failed one (a heartbeat is at most a
+  third of a lease, so what the claim took still gets a renewal); if it had committed, its rows
+  wait for their lease and cost an attempt, like any lost acknowledgement. A refill that keeps
+  failing is ERROR (traceback) at first, WARNING for repeats, ERROR again every ``REFILL_ALERT_S``.
 * A failed run is retried with exponential backoff + jitter (``not_before``) until ``max_attempts``
   failed attempts. An attempt is counted when a run ends in error or a lease is reclaimed (a crash);
   claiming, pause/resume, shutdown release, a switched-off feed and a deferral (a shadow run whose
   partition lock timed out behind a purge: requeued with a delay that grows with the job's
-  consecutive deferrals, counted in this worker) cost nothing. All lease and
+  consecutive deferrals, counted in this worker; a failed write of the deferral is tried once more,
+  safe because it is owner-fenced) cost nothing. Deferrals are logged at ERROR once the delays
+  the worker imposed add up to more than ``DEFER_ALERT_S`` (a pause or a wait for a place between
+  deferrals does not count). All lease and
   backoff times use the database clock (seconds are passed, never worker timestamps).
 * Lease ownership: every worker write to a running job (heartbeat, requeue, fail; the runner's
   ``end_job``) is ``WHERE lease_owner = :me``. The runner's per-unit gate re-reads ownership and
@@ -35,7 +42,9 @@
   that is busy holds its own lease. The heartbeat renews idle jobs; a row it skips because our own
   unit has it locked counts as still ours (the gate fences that unit), and only a job whose owner
   changed or that left 'running' is reported lost and cancelled. Each job carries the time its lease
-  was last PROVEN (set when it was claimed, moved on every successful renewal): when heartbeats fail,
+  was last PROVEN (set when it was claimed, moved on every successful renewal and when one of its
+  units COMMITTED after renewing the lease, reported through ``store.LEASE_RENEWED``; a unit that
+  commits without renewing proves nothing; dropped when the job ends): when heartbeats fail,
   only a job not proven for a full lease is fenced (its lease is gone anyway), so a job claimed
   seconds ago with a fresh lease is never cancelled for older failures and costs no attempt. A
   lost job stays out of the renewed set, but one still not done a lease (``ingest_lease_s``) after
@@ -44,7 +53,10 @@
   database answered. A hung renewal is cut off after one heartbeat interval plus up to about 10 s of
   psycopg cancel/drain on a dead connection.
 * Shutdown: when ``stop`` is set, no new bundle is claimed, claimed-but-unstarted jobs are
-  requeued, and running jobs get ``ingest_shutdown_grace_s`` to finish before being cancelled. A
+  requeued, and running jobs get ``ingest_shutdown_grace_s`` to finish before being cancelled; one
+  still not done a lease later (its close hung) is cancelled again, and again every lease
+  (``shutdown_job_recancelled``; a job fenced as lost is left to the heartbeat), also when the
+  bundle itself is cancelled, so no job holds the process for ever. A
   cancelled job's open page rolls back (the checkpoint is the last committed page) and the runner
   closes its load batch while unwinding; the worker then releases the job (owner-fenced, no attempt)
   and, in the same transaction, closes any load batch of the job still 'running' ('stopped', 'worker

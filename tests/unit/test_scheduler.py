@@ -454,7 +454,11 @@ async def test_a_detach_that_lost_a_race_with_another_purger_is_not_a_failure(
     now 'detached') or finished the job altogether (no row any more). Neither fails the purge, and
     the other due jobs are still purged."""
     db = _ShadowDb(monkeypatch, [(7, "attached"), (9, "attached"), (11, "attached")])
-    db.detach_errors = [RuntimeError("is not a partition"), RuntimeError("no such partition")]
+
+    class DriverError(RuntimeError):  # carries the driver's error as a SQLAlchemy DBAPIError does
+        orig = SimpleNamespace(sqlstate="42P01")
+
+    db.detach_errors = [DriverError("is not a partition"), RuntimeError("no such partition")]
     db.reread = [(7, "detached"), None]
     from structlog.testing import capture_logs
 
@@ -464,6 +468,17 @@ async def test_a_detach_that_lost_a_race_with_another_purger_is_not_a_failure(
     assert [(e["partition_state"], e["previous_state"]) for e in handled] == [
         ("detached", "attached"),  # the re-read state, then the state before the detach
         ("none", "attached"),  # no row any more
+    ]
+    assert [(e["job_id"], e["error_type"], e["sqlstate"]) for e in handled] == [
+        (7, "DriverError", "42P01"),
+        (9, "RuntimeError", None),  # an error without a SQLSTATE
+    ]
+    purged = [e for e in events if e["event"] == "shadow_job_purged"]
+    assert [
+        (e["job_id"], e["partition_state"], e.get("previous_state", "absent")) for e in purged
+    ] == [
+        (7, "detached", "attached"),  # a concurrent purger moved it: both states
+        (11, "attached", "absent"),  # nobody did: no previous_state
     ]
     assert db.steps() == [
         "begin", "autocommit", "reread", "finish",  # detached meanwhile: finish it
