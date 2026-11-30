@@ -425,18 +425,24 @@ class Worker:
         return jobs
 
     async def run_bundle(
-        self, owner: str, jobs: list[JobRow], stop: asyncio.Event | None = None
+        self,
+        owner: str,
+        jobs: list[JobRow],
+        stop: asyncio.Event | None = None,
+        claimed_at: float | None = None,
     ) -> None:
         """Run the claimed jobs concurrently; as one ends, refill its place with more due jobs (see
         the module docstring). One job's failure never touches its siblings. Returns when no job is
-        left running and none is claimable."""
+        left running and none is claimable. ``claimed_at`` is the clock() taken before the claim
+        (the leases start after it): the first proof time of the jobs (default: now)."""
         active = {
             j.job_id: next(self._generations) for j in jobs
         }  # job id -> generation of its claim
         tasks: dict[int, asyncio.Task[None]] = {}
         running: set[asyncio.Task[None]] = set()
         health = _BeatHealth(self._clock())
-        proven = {j.job_id: health.last_ok for j in jobs}  # when each lease was last proven
+        # when each live job's lease was last proven; dropped when the job ends
+        proven = {j.job_id: health.last_ok if claimed_at is None else claimed_at for j in jobs}
         refill_state = _RefillState()
         beat = asyncio.create_task(self._heartbeat(owner, active, tasks, health, proven))
         guard = (
@@ -463,6 +469,7 @@ class Worker:
         def _forget(job_id: int, task: asyncio.Task[None]) -> None:
             if tasks.get(job_id) is task:  # a refill may already have re-used the id
                 del tasks[job_id]
+                proven.pop(job_id, None)
 
         try:
             for j in jobs:
@@ -811,6 +818,7 @@ class Worker:
     async def _slot(self, slot: int, once: bool, stop: asyncio.Event) -> None:
         owner = self.owner_for(slot)
         while not stop.is_set():
+            claimed_at = self._clock()  # the leases start after this
             try:
                 jobs = await self.claim_bundle(owner)
             except Exception as exc:  # a database blip must not take the slot down
@@ -830,7 +838,7 @@ class Worker:
                 with suppress(TimeoutError):
                     await asyncio.wait_for(stop.wait(), timeout=self.settings.ingest_poll_s)
                 continue
-            await self.run_bundle(owner, jobs, stop)
+            await self.run_bundle(owner, jobs, stop, claimed_at)
 
     def check_pool_size(self, concurrency: int) -> None:
         """Every concurrent bundle holds a connection per job (a page transaction) plus one for its

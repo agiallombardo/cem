@@ -1962,3 +1962,70 @@ async def test_a_deferral_that_fails_twice_is_a_crash_as_before(
     assert crash["error_code"] == "job_crashed"
     assert completed(events)["result"] == "failed"
     assert db.jobs[1].status == "running"  # left to the lease expiry, as for any crash
+
+
+# ---- the proof map ----------------------------------------------------------------------------
+
+
+def _capture_proven(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """Wrap ``Worker._heartbeat``: ``seen['proven']`` is the bundle's proof map, ``seen['initial']``
+    a copy of it when the heartbeat started."""
+    seen: dict[str, Any] = {}
+    real = Worker._heartbeat
+
+    async def hb(self: Worker, owner: str, active: Any, tasks: Any, health: Any = None,
+                 proven: Any = None) -> None:  # fmt: skip
+        seen["proven"], seen["initial"] = proven, dict(proven)
+        await real(self, owner, active, tasks, health, proven)
+
+    monkeypatch.setattr(Worker, "_heartbeat", hb)
+    return seen
+
+
+async def test_a_long_bundle_keeps_proof_times_only_for_live_jobs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = FakeJobDB()
+    for i in range(1, 9):
+        db.add(i)
+    seen = _capture_proven(monkeypatch)
+    sizes: list[int] = []
+
+    async def fn(job: JobRow) -> RunResult:
+        sizes.append(len(seen["proven"]))  # includes this job
+        await asyncio.sleep(0.01)
+        db.jobs[job.job_id].status = "succeeded"
+        return ok()
+
+    ran = stub_execute(monkeypatch, fn)
+    await asyncio.wait_for(
+        make_worker(db, settings=settings(ingest_bundle_max=2)).run(once=True), 5
+    )
+    assert sorted(ran) == list(range(1, 9))  # many refills
+    assert max(sizes) <= 2  # never a finished job's entry
+    assert seen["proven"] == {}
+
+
+async def test_a_slow_claim_does_not_postpone_the_first_proof_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The leases start at the claim: the proof time is the clock before it, not after."""
+    db = FakeJobDB()
+    db.add(1)
+    seen = _capture_proven(monkeypatch)
+    now = [100.0]
+    real_claim = Worker.claim_bundle
+
+    async def slow_claim(self: Worker, owner: str) -> list[JobRow]:
+        got = await real_claim(self, owner)
+        now[0] += 50.0  # the claim took 50 s
+        return got
+
+    monkeypatch.setattr(Worker, "claim_bundle", slow_claim)
+
+    async def fn(job: JobRow) -> RunResult:
+        return ok()
+
+    stub_execute(monkeypatch, fn)
+    await make_worker(db, clock=lambda: now[0]).run(once=True)
+    assert seen["initial"] == {1: 100.0}
