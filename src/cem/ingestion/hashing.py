@@ -7,8 +7,13 @@ on every run):
 
 * ``str``, ``int``, ``bool``, ``None``, finite ``float``, ``list``/``tuple``, ``dict`` with ``str`` keys
   (the json module's native types; NaN and infinity are refused). A dict key that is not a ``str``
-  is refused at any depth (json would write ``1``, ``True`` or ``None`` as ``"1"``, ``"true"``,
-  ``"null"``, so ``{1: x}`` and ``{"1": x}`` would hash the same);
+  is refused at any depth with ``TypeError`` (json would write ``1``, ``True`` or ``None`` as
+  ``"1"``, ``"true"``, ``"null"``, so ``{1: x}`` and ``{"1": x}`` would hash the same). The check
+  walks the payload once AFTER it serialised (a Python walk next to json's C encoder, so it is not
+  free: measured on top of ``json.dumps``, about +17% for 60 flat str fields, +85% for 80 custom
+  fields as ``{id, value}`` dicts, +170% for 200 nested objects, +30% for a list of 10k ints and
+  +300% for 10k empty lists); a dict mixing key types is refused earlier by json's own sort, as a
+  ``TypeError`` that names the types;
 * ``datetime``: aware only, written as UTC ISO 8601 (the same instant in two zones hashes the same).
   A naive datetime is refused: the database cannot tell a wrong instant from a right one, so
   loaders must convert first;
@@ -81,41 +86,58 @@ def _default(value: object) -> str:
 
 _CONTAINERS = (dict, list, tuple)
 _EXACT_CONTAINERS = frozenset(_CONTAINERS)
+_STR_ONLY = frozenset({str})
+#: Exact types that can hold no dict: a container whose children are all of these is not descended.
+_LEAVES = frozenset({str, int, float, bool, type(None), datetime, date, Decimal, UUID})
 
 
 def _refuse_non_str_keys(payload: object) -> None:
     """``TypeError`` for a dict key that is not a ``str``, anywhere in ``payload``.
 
-    Iterative (a payload nested 200k deep must reach json's own "too deep" error, not blow the
-    stack here) and cycle-safe (each container is visited once; json then reports the cycle).
-    Only dict/list/tuple children are pushed, and the all-``str`` test of a dict's keys runs in C
-    (``set(map(type, node))``), so the walk costs little next to the serialisation itself.
+    Called only AFTER ``json.dumps`` succeeded, so the payload is known to be acyclic, not too
+    deep and made of supported types: no visited set is needed and an iterative walk is safe. The
+    C-level ``issuperset(map(type, ...))`` tests settle all-``str`` keys and all-leaf children
+    without a Python loop (a ``str`` subclass key falls through to the ``isinstance`` loop).
     """
+    if not isinstance(payload, _CONTAINERS):
+        return
     stack: list[Any] = [payload]
-    seen = {id(payload)}
     while stack:
         node = stack.pop()
         if isinstance(node, dict):
-            if not set(map(type, node)) <= {str}:  # a str subclass falls through to the loop
-                for key in node:
-                    if not isinstance(key, str):
-                        raise TypeError(
-                            f"unsupported type in payload: dict key {type(key).__name__}"
-                        )
+            if not _STR_ONLY.issuperset(map(type, node)):
+                _check_keys(node)
             children: Any = node.values()
         else:
             children = node
+        if _LEAVES.issuperset(map(type, children)):
+            continue
         for child in children:
-            is_container = type(child) in _EXACT_CONTAINERS or isinstance(child, _CONTAINERS)
-            if is_container and id(child) not in seen:
-                seen.add(id(child))
+            kind = type(child)
+            if kind in _LEAVES:
+                continue
+            if kind is dict:  # the common case in a list of records: keys here, values later
+                if not _STR_ONLY.issuperset(map(type, child)):
+                    _check_keys(child)
+                if not _LEAVES.issuperset(map(type, child.values())):
+                    stack.append(child)
+            elif kind is list or kind is tuple:
+                if child:
+                    stack.append(child)
+            elif isinstance(child, _CONTAINERS):
                 stack.append(child)
 
 
+def _check_keys(node: dict[Any, Any]) -> None:
+    """The slow path of the key test: a ``str`` subclass is fine, anything else is refused."""
+    for key in node:
+        if not isinstance(key, str):
+            raise TypeError(f"unsupported type in payload: dict key {type(key).__name__}")
+
+
 def canonical_json(payload: dict[str, Any]) -> str:
-    _refuse_non_str_keys(payload)
     try:
-        return json.dumps(
+        text = json.dumps(
             payload,
             sort_keys=True,
             separators=(",", ":"),
@@ -126,6 +148,11 @@ def canonical_json(payload: dict[str, Any]) -> str:
         raise ValueError("payload is nested too deeply") from None
     except ArithmeticError:  # decimal.Overflow, OverflowError (datetime beyond year 9999 in UTC)
         raise ValueError("value out of range in payload") from None
+    # json has accepted the payload; json writes a non-str key (1, True, None, 1.5) as a string, so
+    # it must be refused here. (Mixed key types in one dict are refused by json itself, in its
+    # sort, as a TypeError naming the types.)
+    _refuse_non_str_keys(payload)
+    return text
 
 
 def hash_json(payload_json: str) -> bytes:

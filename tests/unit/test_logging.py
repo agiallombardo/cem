@@ -267,6 +267,52 @@ def test_a_datetime_that_cannot_be_moved_to_utc_keeps_its_own_offset() -> None:
     assert out["t"] == late.isoformat()
 
 
+def test_a_tzinfo_that_cannot_give_its_offset_does_not_fail_the_whole_event() -> None:
+    from datetime import tzinfo
+
+    class Broken(tzinfo):
+        def utcoffset(self, dt: datetime | None) -> timedelta:
+            raise RuntimeError("no offset")
+
+        def dst(self, dt: datetime | None) -> timedelta | None:
+            return None
+
+        def tzname(self, dt: datetime | None) -> str | None:
+            return None
+
+    class NoOffset(tzinfo):  # a tzinfo that says "naive": utcoffset() is None
+        def utcoffset(self, dt: datetime | None) -> timedelta | None:
+            return None
+
+        def dst(self, dt: datetime | None) -> timedelta | None:
+            return None
+
+    out = redact_processor(
+        None,
+        "info",
+        {
+            "event": "x",
+            "bad": datetime(2026, 1, 1, tzinfo=Broken()),
+            "n": datetime(2026, 1, 2, tzinfo=NoOffset()),
+        },
+    )
+    assert "redaction_failed" not in out
+    assert out["bad"] == "[TRUNCATED]"
+    assert out["n"] == "2026-01-02T00:00:00"  # aware means utcoffset() is not None
+
+
+def test_a_jwt_shaped_id_is_not_kept_on_the_redaction_failure_line() -> None:
+    class Evil(dict):  # type: ignore[type-arg]
+        def items(self) -> Any:
+            raise RuntimeError("boom")
+
+    for bad in ("eyJhbGciOiJIUzI1NiJ9", "req-eyJabc", "xeyJ"):
+        out = redact_processor(None, "info", {"event": "x", "request_id": bad, "v": Evil(a=1)})
+        assert out["redaction_failed"] is True and "request_id" not in out, bad
+    out = redact_processor(None, "info", {"event": "x", "request_id": "ey-J", "v": Evil(a=1)})
+    assert out["request_id"] == "ey-J"
+
+
 def _boom() -> BaseException:
     try:
         try:

@@ -240,6 +240,19 @@ def sensitive_key(path: tuple[str, ...]) -> bool:
     return False
 
 
+_SCHEME_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+.-")
+
+
+def _has_scheme(token: str, floor: int, at: int) -> bool:
+    """Scheme characters end at ``at`` (a ``://``), not before ``floor``, and include a letter."""
+    letter = False
+    i = at
+    while i > floor and token[i - 1] in _SCHEME_CHARS:
+        i -= 1
+        letter = letter or token[i].isalpha()
+    return letter
+
+
 def _strip_token_userinfo(token: str) -> str:
     """URL userinfo in one whitespace-free token, in a single left-to-right pass.
 
@@ -248,7 +261,10 @@ def _strip_token_userinfo(token: str) -> str:
     delimited any earlier than the token's LAST ``@``, and everything up to it goes. ``@`` first
     means a user-only userinfo, which ends at that ``@`` (an ``@`` in a plain path, after ``/``,
     ``?`` or ``#``, is left alone). A ``host:port/a@b`` URL is over-redacted (fails closed). The
-    letters of the scheme are not required, a superset of what a scheme-anchored pattern removes.
+    a scheme (``[A-Za-z][A-Za-z0-9+.-]*``, at least one letter, not reaching back into text already
+    consumed) must precede the ``://``, exactly as the regex it replaced required: a bare ``://``
+    must not eat a ``name:operate:`` prefix the API-key pattern still needs. The walk back over
+    scheme characters stops at ``:`` or ``/``, so the stretches of two ``://`` are disjoint.
     The pointer only moves forward, so the cost is linear (the regex it replaced was quadratic).
     """
     last_at = token.rfind("@")
@@ -257,6 +273,9 @@ def _strip_token_userinfo(token: str) -> str:
     scan = token.find("://")
     while scan != -1:
         start = scan + 3
+        if not _has_scheme(token, pos, scan):
+            scan = token.find("://", start)
+            continue
         end = _AUTHORITY_END.search(token, start)
         if end is None:
             break
@@ -329,14 +348,20 @@ def _scrub_text(value: str) -> str:
 
 
 def _iso(value: date) -> str:
-    """ISO 8601: an aware datetime in UTC with a trailing ``Z``, a naive one or a date as is."""
-    if isinstance(value, datetime) and value.tzinfo is not None:
-        try:
-            utc = value.astimezone(UTC)
-        except (OverflowError, ValueError):  # e.g. 9999-12-31T23:00-05:00 has no UTC form
-            return value.isoformat()
-        return utc.replace(tzinfo=None).isoformat() + "Z"
-    return value.isoformat()
+    """ISO 8601: an aware datetime in UTC with a trailing ``Z``, a naive one or a date as is.
+
+    Aware means ``utcoffset()`` is not None. A tzinfo that raises (a third-party zone object) must
+    not turn the whole event into ``redaction_failed``: that value alone becomes ``TRUNCATED``."""
+    try:
+        if isinstance(value, datetime) and value.utcoffset() is not None:
+            try:
+                utc = value.astimezone(UTC)
+            except (OverflowError, ValueError):  # e.g. 9999-12-31T23:00-05:00 has no UTC form
+                return value.isoformat()
+            return utc.replace(tzinfo=None).isoformat() + "Z"
+        return value.isoformat()
+    except Exception:
+        return TRUNCATED
 
 
 def _redact(path: tuple[str, ...], value: Any, depth: int, seen: frozenset[int]) -> Any:
@@ -382,7 +407,8 @@ def redact_processor(_logger: object, _method: str, event_dict: EventDict) -> Ev
         # path must not run the redaction code, so only a value of a strictly safe shape passes.
         for key, safe in _FAILURE_SAFE.items():
             value = event_dict.get(key)
-            if isinstance(value, str) and safe.fullmatch(value):
+            # "eyJ" is a JWT header: a client-chosen request id may be one
+            if isinstance(value, str) and safe.fullmatch(value) and "eyJ" not in value:
                 line[key] = value
         return line
 

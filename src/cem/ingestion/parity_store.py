@@ -540,14 +540,17 @@ class ParityStore:
     async def pairs_cover_left(
         self, run: ParityRunRow, last: str, lo: str | None, hi: str | None
     ) -> bool:
-        """True when [lo, hi) holds as many pairs as left keys up to ``last``: both counts in one
-        statement, so one snapshot."""
+        """True when [lo, hi) holds exactly the same KEYS as pairs and as left keys up to ``last``
+        (keys only; the hashes are not compared, a resumed run reads them from the sides). One
+        statement over two materialised ranges, so one snapshot, bounded like a slice."""
         lsql, lparams = self.loaded_left_source(run, last)
         psql, pparams = self.pair_left_source(run)
         where = _range_sql(lo, hi)
         stmt = text(
-            f"SELECT (SELECT count(*) FROM ({lsql}) l{where}) = "
-            f"(SELECT count(*) FROM ({psql}) p{where})"
+            f"WITH l AS MATERIALIZED (SELECT k FROM ({lsql}) s{where}), "
+            f"p AS MATERIALIZED (SELECT k FROM ({psql}) s{where}) "
+            "SELECT NOT EXISTS (SELECT 1 FROM l FULL OUTER JOIN p ON l.k = p.k "
+            "WHERE l.k IS NULL OR p.k IS NULL)"
         )
         return bool(
             (await self.conn.execute(stmt, {**lparams, **pparams, "lo": lo, "hi": hi})).scalar_one()
@@ -817,8 +820,10 @@ async def _verify_pairs(
 ) -> str:
     """Check, range by range, that the pairs a resume found are the left keys up to ``last``.
 
-    The UNLOGGED pair table can lose rows in a crash (it comes back empty or partly so), and a loss
-    in the middle is invisible to a count of the whole run once the left side also changed. Each
+    A crash empties the UNLOGGED pair table whole, which any count notices; what a count cannot
+    tell is a pair lost some other way together with a key that vanished (or one inserted and one
+    deleted) while the run was paused. So each range compares the KEYS of both sides in one
+    statement; what is proved is the same keys, not the same hashes. Each
     range [lo, hi) is bounded like a slice (``slice_keys`` keys of the smaller source) and is its
     own gated transaction, so a cancel or a lost lease is honoured between ranges and no transaction
     counts a whole side. Returns 'intact' | 'stale' | the gate's 'cancelled' / 'lost'."""
@@ -856,6 +861,10 @@ async def _load_pairs(
     async with unit_of_work(actor) as store:  # an index probe
         after = await ParityStore(store.conn).last_pair_key(run.parity_id)
     if after is not None:
+        # Statistics first: with none, the verification's bound probes plan a bitmap scan and an
+        # external sort of every remaining pair (measured quadratic over a big run).
+        async with unit_of_work(actor) as store:
+            await ParityStore(store.conn).analyze_pairs()
         state = await _verify_pairs(unit_of_work, actor, job, owner, run, after, slice_keys)
         if state not in ("intact", "stale"):
             return state

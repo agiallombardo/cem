@@ -720,24 +720,42 @@ async def test_a_cancel_during_the_resume_verification_is_honoured_before_any_lo
     assert await pair_count(world, parity_id) == 0
 
 
+@pytest.mark.parametrize("variant", ["different_ranges", "same_range", "insert_and_delete"])
 async def test_named_resume_finds_pairs_lost_in_the_middle_even_when_the_counts_agree(
-    world: World, monkeypatch: pytest.MonkeyPatch
+    world: World, monkeypatch: pytest.MonkeyPatch, variant: str
 ) -> None:
     job, _, parity_id = await _crash_after_three_load_batches(world, monkeypatch)
     keys = await _left_keys(world, job)
-    lost, vanished = keys[3], keys[10]  # in different verified ranges; both ahead of the last key
+    # ranges of the verification are 6 keys wide here: keys[3] and keys[4] share one, keys[10] not
+    lost_pair, vanished, inserted = {
+        "different_ranges": (keys[3], keys[10], None),
+        "same_range": (keys[3], keys[4], None),
+        "insert_and_delete": (None, keys[3], keys[3] + "x"),  # a live insert and delete
+    }[variant]
     async with transaction(world.engine, "crash") as conn:
-        await conn.execute(  # the pair of one key is gone ...
-            text("DELETE FROM landing.parity_pair WHERE parity_id = :p AND left_key = :k"),
-            {"p": parity_id, "k": lost},
-        )
-        await conn.execute(  # ... and another key left the source: the totals still agree (19 = 19)
+        if lost_pair is not None:  # the pair of one key is gone ...
+            await conn.execute(
+                text("DELETE FROM landing.parity_pair WHERE parity_id = :p AND left_key = :k"),
+                {"p": parity_id, "k": lost_pair},
+            )
+        await conn.execute(  # ... and another key left the source: the counts still agree
             text(
                 "UPDATE landing.source_record_current SET is_deleted = true "
                 "WHERE source_system_id = :s AND entity = :e AND source_key = :k"
             ),
             {"s": job.source_system_id, "e": job.entity, "k": vanished},
         )
+        if inserted is not None:  # a new key appeared right next to it, with no pair
+            await conn.execute(
+                text(
+                    "INSERT INTO landing.source_record_current (source_system_id, entity, "
+                    "source_key, payload_hash, is_deleted, last_received_at) "
+                    "SELECT source_system_id, entity, :n, payload_hash, false, now() "
+                    "FROM landing.source_record_current WHERE source_system_id = :s "
+                    "AND entity = :e AND source_key = :k"
+                ),
+                {"s": job.source_system_id, "e": job.entity, "k": vanished, "n": inserted},
+            )
     now_keys = await _left_keys(world, job)
     async with transaction(world.engine, "test") as conn:
         pair_total = (
@@ -746,7 +764,8 @@ async def test_named_resume_finds_pairs_lost_in_the_middle_even_when_the_counts_
                 {"p": parity_id},
             )
         ).scalar_one()
-    assert pair_total == 19 and len([k for k in now_keys if k <= keys[19]]) == 19
+    # the premise: a count of the whole run (and of any one range) cannot tell
+    assert pair_total == len([k for k in now_keys if k <= keys[19]])
     loads = hook(monkeypatch, "load_pair_batch")
     result = await run_parity(job, world.uow, slice_keys=7, key_batch=10)
     assert result.status == "succeeded", result.error
@@ -775,9 +794,39 @@ async def test_named_resume_finds_pairs_lost_in_the_middle_even_when_the_counts_
         ).one()
     now_left = await side(Side(job.source_system_id, job.entity))
     now_right = await side(Side(int(run[0]), str(run[1])))
-    assert vanished not in now_left and len(now_left) == len(keys) - 1
+    assert vanished not in now_left and len(now_left) == len(keys) - (inserted is None)
     await assert_run_equals(world, job, diff_sides(now_left, now_right, to_new))
     assert loads.n == -(-len(now_left) // 10)  # every key was loaded again, from the start
+
+
+async def test_the_pairs_are_analysed_before_a_resume_verifies_them_not_on_a_fresh_start(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # without statistics the verification's bound probes plan a bitmap scan and an external sort
+    # of every remaining pair (quadratic over a big run)
+    job, _, _ = await _crash_after_three_load_batches(world, monkeypatch)
+    events: list[str] = []
+    for name, tag in (
+        ("analyze_pairs", "analyze"),
+        ("pairs_cover_left", "verify"),
+        ("load_pair_batch", "load"),
+    ):
+        orig = getattr(ParityStore, name)
+
+        async def spy(self: ParityStore, *a: Any, _o: Any = orig, _t: str = tag, **k: Any) -> Any:
+            events.append(_t)
+            return await _o(self, *a, **k)
+
+        monkeypatch.setattr(ParityStore, name, spy)
+    result = await run_parity(job, world.uow, slice_keys=7, key_batch=10)
+    assert result.status == "succeeded", result.error
+    assert events[0] == "analyze" and events.index("analyze") < events.index("verify")
+    # a fresh start loads first and analyses afterwards (once, as before)
+    events.clear()
+    job2, _ = await named_world(world, monkeypatch)
+    result = await run_parity(job2, world.uow, slice_keys=7, key_batch=10)
+    assert result.status == "succeeded", result.error
+    assert "verify" not in events and events.index("load") < events.index("analyze")
 
 
 async def test_an_intact_named_resume_keeps_the_pairs_and_loads_only_the_rest(

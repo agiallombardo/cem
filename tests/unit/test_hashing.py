@@ -181,7 +181,7 @@ def test_a_datetime_that_overflows_in_utc_is_a_value_error() -> None:
 
 @pytest.mark.parametrize(
     ("key", "name"),
-    [(1, "int"), (True, "bool"), (None, "NoneType"), (1.5, "float"), (b"k", "bytes")],
+    [(1, "int"), (True, "bool"), (None, "NoneType"), (1.5, "float")],
 )
 def test_a_non_str_dict_key_is_refused_at_any_depth(key: object, name: str) -> None:
     # json would write 1 / True / None / 1.5 as "1" / "true" / "null" / "1.5", so {1: x} and
@@ -233,3 +233,21 @@ def test_the_key_walk_survives_deep_nesting_and_cycles() -> None:
     loop.append(loop)
     with pytest.raises(ValueError, match=r"[Cc]ircular"):
         canonical_json({"a": loop})
+
+
+def test_top_level_scalars_and_containers_behave_as_before() -> None:
+    assert canonical_json(5) == "5"  # type: ignore[arg-type]
+    assert canonical_json("s") == '"s"'  # type: ignore[arg-type]
+    assert canonical_json(None) == "null"  # type: ignore[arg-type]
+    assert canonical_json([1, {"a": [2]}]) == '[1,{"a":[2]}]'  # type: ignore[arg-type]
+    assert canonical_json({"a": [[], {}, (1, 2)]}) == '{"a":[[],{},[1,2]]}'
+
+
+def test_mixed_and_unserialisable_keys_are_a_value_free_type_error() -> None:
+    # json itself refuses these (sorting int against str, bytes keys): type names only
+    for payload in ({1: "a", "b": 2}, {b"k": 1}, {"a": {(1, 2): "x"}}):
+        with pytest.raises(TypeError) as err:
+            canonical_json(payload)  # type: ignore[arg-type]
+        assert "SECRET" not in str(err.value)
+    with pytest.raises(TypeError):
+        canonical_json({"SECRET": 1, 2: "a"})  # type: ignore[dict-item]

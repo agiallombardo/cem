@@ -114,6 +114,10 @@ def package(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Path]:
     yield tmp_path
     for name in set(sys.modules) - before:
         del sys.modules[name]
+        if name.startswith(f"{sources.__name__}."):  # the import also set the leaf on the package
+            leaf = name.rsplit(".", 1)[1]
+            if hasattr(sources, leaf):
+                delattr(sources, leaf)
     importlib.invalidate_caches()
 
 
@@ -189,3 +193,36 @@ def test_a_base_exception_is_not_passed_to_on_error_but_still_cleans_up(package:
     with pytest.raises(KeyboardInterrupt):
         registry.load_sources(on_error=lambda name, exc: seen.append(name))
     assert seen == [] and ("t", "broken") not in registry._REGISTRY
+
+
+def test_a_module_imported_and_swallowed_by_a_sibling_leaves_no_registration(
+    package: Path,
+) -> None:
+    # aa imports bb inside try/except: bb registered, then raised; aa itself succeeds, so the
+    # failure-time clean-up (which only runs for the module being imported) never sees bb
+    _write(
+        package,
+        "aa_swallower",
+        "swallow",
+        tail=(
+            "\ntry:\n    from cem.ingestion.sources import bb_broken  # noqa: F401\n"
+            "except RuntimeError:\n    pass\n"
+        ),
+    )
+    _write(package, "bb_broken", "broken", tail="\nraise RuntimeError('the real error')\n")
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="the real error"):  # not 'already registered'
+            registry.load_sources()
+    assert ("t", "swallow") in registry._REGISTRY and ("t", "broken") not in registry._REGISTRY
+
+
+def test_a_stale_entry_of_a_gone_sources_module_is_dropped_before_the_first_import(
+    package: Path,
+) -> None:
+    stale = _make("t", "stale")
+    stale.__module__ = "cem.ingestion.sources.vanished"
+    registry.register(stale)
+    other = registry.register(_make("t", "elsewhere"))  # not a sources module: untouched
+    registry.load_sources()
+    assert ("t", "stale") not in registry._REGISTRY
+    assert registry.get_loader("t", "elsewhere") is other

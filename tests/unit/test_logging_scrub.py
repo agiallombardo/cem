@@ -18,6 +18,10 @@ _OLD_USERINFO = re.compile(r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*://)(?:[^\s/?#@:]
 _OLD_JWT = re.compile(r"eyJ[\w-]+\.[\w-]+\.[\w-]+")
 _OLD_KEY = re.compile(r"[A-Za-z0-9._-]{1,64}:(?:read|operate):[^\s,]{8,}")
 _OLD_BEARER = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}")
+_CHAIN_FRAGMENTS = [
+    "a", "x:read:", ":operate:", "Bearer ", "12345678", "eyJab.cd.ef", "://", ":", "@", "/", " ",
+    "svc", ".", "-", "eyJ",
+]  # fmt: skip
 _JWT_FRAGMENTS = ["eyJ", "eyJ", ".", ".", "a", "-", "b", "_", "x", " "]
 _FRAGMENTS = ["a", "b", "1", "eyJ", ".", "://", ":", "@", "/", "?", "#", " ", "-", "_"]
 
@@ -39,36 +43,27 @@ def _fuzz_strings(
     return ["".join(rng.choices(fragments, k=rng.randint(0, 14))) for _ in range(count)]
 
 
-def _every_scheme_has_letters(value: str) -> bool:
-    """Each ``://`` is preceded by a scheme (the old pattern's precondition)."""
-    return all(
-        re.search(r"[A-Za-z][A-Za-z0-9+.-]*$", value[:i])
-        for i in (m.start() for m in re.finditer(re.escape("://"), value))
-    )
+def test_userinfo_equals_the_old_pattern_on_every_input() -> None:
+    changed = 0
+    for value in _fuzz_strings() + _fuzz_strings(6000, seed=5, fragments=_CHAIN_FRAGMENTS):
+        old = _old_userinfo(value)
+        assert _strip_userinfo(value) == old, value
+        changed += old != value
+    assert changed > 100  # the fuzz really strips userinfo
 
-
-def _is_subsequence(small: str, big: str) -> bool:
-    it = iter(big)
-    return all(ch in it for ch in small)
-
-
-def test_userinfo_matches_the_old_pattern_wherever_the_scheme_is_present() -> None:
-    compared = 0
-    for value in _fuzz_strings():
-        if not _every_scheme_has_letters(value):
-            continue
-        compared += 1
+    for value in (
+        "://u:pw@h",  # no scheme: the old pattern leaves it, so must the new one
+        "://svc:operate:aaaa@longsecrettail",
+        "a://x@://y:z@",  # the second '://' has no scheme chars of its own left to use
+        "9://u@h",  # a scheme needs a letter
+        "a1+.-://u:p@h",
+    ):
         assert _strip_userinfo(value) == _old_userinfo(value), value
-    assert compared > 500  # the fuzz really exercises the equal branch
 
 
-def test_userinfo_without_a_scheme_only_removes_more_never_less() -> None:
-    extra = 0
-    for value in _fuzz_strings():
-        old, new = _old_userinfo(value), _strip_userinfo(value)
-        assert _is_subsequence(new, old), (value, old, new)  # nothing the old one removed survives
-        extra += new != old
-    assert extra > 0  # a bare '://' is now handled too (fails closed)
+def test_a_scheme_less_separator_does_not_eat_the_api_key_prefix() -> None:
+    # the userinfo scrub must not remove "svc:operate:" before the key pattern can see it
+    assert _scrub_text("://svc:operate:aaaa@longsecrettail") == f"://{REDACTED}"
 
 
 def test_jwt_redaction_is_the_same_language_as_the_old_pattern() -> None:
@@ -79,11 +74,15 @@ def test_jwt_redaction_is_the_same_language_as_the_old_pattern() -> None:
     assert hits > 50
 
 
-def test_scrub_text_equals_the_old_chain_on_the_fuzz() -> None:
-    for value in _fuzz_strings():
-        if "://" in value and not _every_scheme_has_letters(value):
-            continue
+def test_scrub_text_equals_the_old_chain_on_every_input_and_every_pattern_fires() -> None:
+    fires = {"key": 0, "bearer": 0, "jwt": 0}
+    for value in _fuzz_strings(8000, seed=99, fragments=_CHAIN_FRAGMENTS):
         assert _scrub_text(value) == _old_values(_pre_url(value)), value
+        before = _pre_url(value)
+        fires["key"] += _OLD_KEY.sub(REDACTED, before) != before
+        fires["bearer"] += _OLD_BEARER.sub(REDACTED, before) != before
+        fires["jwt"] += _OLD_JWT.sub(REDACTED, before) != before
+    assert all(n > 100 for n in fires.values()), fires  # not vacuous for any value pattern
 
 
 def _pre_url(value: str) -> str:
