@@ -22,13 +22,13 @@ Principle: **decide the contract explicitly, make unsafe retries impossible, nev
 | GraphQL | [graphql.md](references/graphql.md) |
 | Document an API | §6 below |
 
-Modes combine (a bug fix on a live endpoint is server + evolution). Read the matching reference before writing code.
+Modes combine (a bug fix on a live endpoint is server + evolution). Read the reference before writing code.
 
 ## 2. Before writing (all modes)
 
 - Read at least two existing endpoints or connectors in the repo, newest pattern first. Copy layout, error body, pagination, auth, test style and registration. A file not wired in (registry, config schema, docs, tests) is not done.
 - House convention beats this skill on style (casing, envelope, error body, path prefix). This skill beats house convention on safety (authz, idempotency, data loss, secrets). On a safety conflict, flag it; do not silently diverge.
-- Ask about scale, callers and retry behaviour; if unanswered, write the assumption down.
+- Ask about scale, callers and retry behaviour; write down any assumption.
 
 ## 3. Contract table (required before implementation)
 
@@ -36,32 +36,30 @@ One row per endpoint. Columns, each forcing an answer: who may call (role plus t
 
 | Method + path | Who may call | Retry rule | Concurrency rule | Page / size bound | Success | Errors | Side effects |
 |---|---|---|---|---|---|---|---|
-| POST /payments | `payments:write`, tenant from key, order must be the caller's | `Idempotency-Key` required (400 if missing), same key replays | order row locked to reserve balance, committed before the charge | body 64 KB | 201, `Payment`, `Location` | 400, 401, 403, 404, 409 (order not payable), 422 (key reused), 429 | card charge after commit, `payment.created` event |
+| POST /payments | `payments:write`, tenant from key, order must be the caller's | `Idempotency-Key` required (400 if missing), same key replays | order row locked to reserve balance, committed before the charge | body 64 KB | 201, `Payment`, `Location` | 400, 401, 403, 404, 409 (order not payable), 413, 422 (key reused), 429, 500 | card charge after commit, `payment.created` event |
 
 Connector equivalent (for clients): call | idempotent? | retry on | give up after | what "unknown" does | size/time bounds | fields kept.
 
 ## 4. Rules
 
-Size the code to the task. Rules apply by predicate:
+Rules apply by predicate:
 
 | If | Then |
 |---|---|
 | Single tenant | Tenant rules n/a; the per-resource permission check still applies |
-| Route guarded by state (pause, cancel, void: `UPDATE ... WHERE status=...`, a repeat is a 200 no-op) | No `If-Match`, no `Idempotency-Key`; record `x-idempotent: <reason>` on the operation (§7) |
+| Route guarded by state (pause, cancel, void: `UPDATE ... WHERE status=...`, a repeat is a 200 no-op) | No `If-Match`, no `Idempotency-Key`; record `x-idempotent: <reason>` on the POST, or `x-concurrency: <reason>` on a PUT/PATCH (§7) |
 | Read-only API | No idempotency |
 | Internal tool, under ~5 known callers | Rate limit may sit at the gateway |
 
-Every skipped rule is an "n/a - why" in the contract table.
-
-**Live endpoints:** every rule below that would reject or alter a currently accepted request or response (required headers, 428, unknown-field rejection, strictness, caps, error shape) goes through [evolution.md](references/evolution.md), which wins. Exceptions: vulnerability and money-safety fixes.
+**Live endpoints:** every rule below that would reject or alter a currently accepted request or response (required headers, 428, unknown-field rejection, strictness, caps, error shape) goes through [evolution.md](references/evolution.md), which wins. The one exception: rejecting a request that would cause a wrong money or data effect or is exploitable (over-refund, missing ownership check). Requiring keys, rejecting JSON numbers or unknown fields, `If-Match` and format strictness are never exceptions.
 
 Rules tagged ★ are the ones most often missed.
 
 **Retries ★.**
-- A POST whose duplicate costs something *requires* `Idempotency-Key`; missing means 400. Optional means the one client that forgets double-charges. NEW endpoints only; on a live one accept the key now, require it in the next version. The key is non-blank, at most 128 characters.
-- Claim the key by a unique constraint in the same transaction as the effect. Scope: principal when ownership is per user, else tenant; + logical operation (version-independent, so `/v1` and `/v2` share a slot) + resource ids + key.
-- Same key, different request: 422. Same key and request: replay the stored result, rendered in the caller's version (status, body, `Location`). Authorize before replaying. Failures before any effect are not stored. If the effect fails on live DB state (409), roll the claim back with it.
-- Hash the raw or canonical *request*, not the defaulted model. A deploy that adds a default must not turn retries into mismatches.
+- A POST whose duplicate costs something *requires* `Idempotency-Key`; missing means 400. Optional means the one client that forgets double-charges. NEW endpoints only; on a live one accept the key now, require it in the next version. Non-blank, at most 128 characters.
+- Claim the key by a unique constraint in the same transaction as the effect. Scope: always the tenant (a constant if single-tenant), plus the principal when ownership is per user; + logical operation (version-independent, so `/v1` and `/v2` share a slot) + resource ids + key.
+- Same key, different request: 422. Same key and request: replay the stored result, rendered in the caller's version (status, body, `Location`). Authorize before replaying. Failures before any effect are not stored; a 409 from live DB state rolls the claim back with it.
+- Hash the canonical *request* after the version transform, not the defaulted model: a new default, or a retry resent in the new version's shape, must not mismatch.
 - Retention longer than the longest retry path, with a purge job that never deletes unresolved rows.
 - Every outbound effect has three outcomes: success, failure, **unknown**. A timeout, 5xx or unreadable 2xx on a write is unknown. Record intent first, resolve by lookup or the provider's idempotency key, never retry blindly. Never hold a DB transaction or lock across the network call.
 
@@ -84,22 +82,22 @@ Rules tagged ★ are the ones most often missed.
 - PATCH distinguishes null from absent.
 
 **Errors ★.**
-- One shape on *every* path, including framework 404/405/413/422/500: same required members everywhere; optional extension members (e.g. `errors[]`) allowed.
+- One shape on *every* path, including framework 404/405/413/422/500: same members, declared `required`, everywhere; optional extension members (e.g. `errors[]`) allowed.
 - Invalid input gets the repo's existing code. Greenfield: 400 for anything wrong with the request (malformed, invalid, bad cursor); 422 only for idempotency key reuse. If the house uses 422 for validation (FastAPI default, cursor included), then everything invalid is 422.
 - Keep headers framework errors carry: `Allow` on 405, `WWW-Authenticate` on 401.
 - Stable machine `code` and a `request_id`. Never echo input or exception text.
-- Never map a whole exception class to "503, safe to retry" (sqlite `OperationalError` is a missing column or full disk as often as a lock): match the specific transient condition; log the rest, return 500.
+- Never map a whole exception class to "503, safe to retry" (sqlite `OperationalError` is a missing column as often as a lock): match the specific transient condition; log the rest, return 500.
 
 **OpenAPI is contract ★.** The generated spec declares security, response models and every error. A spec with empty response schemas and no security scheme fails review. Run the lint (§7).
 
-**Live API ★.** Additive or opt-in only. Never truncate, default-cap, re-map or null a field existing callers read. A timing-out bare-array list is fixed by making it work or adding an opt-in, not by silently capping at N rows: a caller that mirrors the list reads the missing rows as deleted.
+**Live API ★.** Additive or opt-in only. Never truncate, default-cap, re-map or null a field existing callers read. A timing-out bare-array list is fixed by making it work or adding an opt-in, not by silently capping: a caller that mirrors the list reads the missing rows as deleted.
 
 **Upstream data is untrusted ★.**
 - Validate shape. A *missing* `next_cursor` is not an *explicit null*; treating it as end-of-data is a silent partial sync.
 - Bound size. Never put response bodies or tokens in exception text.
 - Encode path segments and reject `.` and `..`: `quote()` leaves dots, and URL normalisation climbs the path.
 
-Assumed known (do them): plural nouns, status code basics, keyset pagination, integer minor units, retry only idempotent GETs, no retry on 401.
+Assumed known (do them): plural nouns, status codes, keyset pagination, integer minor units, retry only idempotent GETs, no retry on 401.
 
 ## 5. Common mistakes
 
@@ -109,16 +107,13 @@ Assumed known (do them): plural nouns, status code basics, keyset pagination, in
 | "The key is optional, document it" | The client that skips it double-charges. Require it. |
 | "404 vs 403 doesn't matter" | 403 confirms the resource exists in another tenant. |
 | "One writer / SQLite, so no lost update" | Two requests interleave at the application layer regardless. |
-| "Null is safer than omitting the field" | Callers branch on null differently from absent; both are changes. |
-| "Dedupe identical requests within 60 s" | Two legitimate equal refunds collapse into one. Use a key or business identifier. Coalescing into an existing *active* job by business identity is fine (state-based); a retry after it finishes needs the key. |
+| "Dedupe identical requests within 60 s" | Two legitimate equal refunds collapse into one. Use a key or business identifier. Coalescing into an existing *active* job by business identity is fine; a retry after it finishes needs the key. |
 | "A Sunset header means we can remove it" | The date is a notice, not permission. Remove at zero traffic or a contracted date. |
 | "The vendor will never send that" | Missing keys, nulls, new enum values and 200-with-error-body happen. |
-| "I'll add the OpenAPI details later" | The spec is what SDKs and docs are generated from. It ships with the route. |
-| "It returns 503, so clients retry" | Only if the failure is transient and the write is idempotent. |
 
 ## 6. Documentation
 
-For client developers, not maintainers. Include: auth (get and rotate a key, header name); one runnable `curl` per endpoint with its response; every error code and whether to retry it; the pagination loop; the retry and idempotency recipe; limits (rate, size, page); and a **compatibility promise**: clients must ignore unknown fields and tolerate new enum values; what counts as breaking; the notice period.
+For client developers. Include: auth (get and rotate a key, header name); one runnable `curl` per endpoint with its response; every error code and whether to retry it; the pagination loop; the retry and idempotency recipe; limits (rate, size, page); and a **compatibility promise**: clients must ignore unknown fields and tolerate new enum values; what counts as breaking; the notice period.
 
 Generate the reference from the spec.
 
@@ -133,8 +128,9 @@ python3 -I <skill-dir>/scripts/openapi_lint.py openapi.json --strict
 ```
 
 - New API: zero findings, or an `x-lint-ignore` with a reason.
-- Live API: never change the wire format to turn the lint green. Use `--baseline <spec of the released build>` so only new findings count; record accepted ones as `x-lint-ignore: {"<rule>": "<reason>"}`.
-- `x-lint-ignore` goes on the operation, path item, property, component schema or document root (`--help` lists what each honours). A repeat-safe POST or state-guarded PUT/PATCH carries `x-idempotent: "<reason>"`.
+- Live API: never change the wire format to turn the lint green. `--baseline <spec of the released build>` skips a finding with the same level, rule, context and message as one in that spec (a renamed path or model looks new; unresolved refs, bad methods and bad security are never skipped; a secured operation that became public is an ERROR). Record accepted findings as `x-lint-ignore: {"<rule>": "<reason>"}`.
+- `x-lint-ignore` goes on the node the finding is reported at: operation, path item, property, component schema or document root (`--help` lists what each honours); one that suppresses nothing is a warning. A repeat-safe POST carries `x-idempotent: "<reason>"`; a PUT/PATCH guarded by state or deliberately last-write-wins carries `x-concurrency: "<reason>"`.
+- Input: OpenAPI 3.0 or 3.1 JSON (YAML without aliases if PyYAML is installed).
 - FastAPI spellings: `@app.post(..., openapi_extra={"x-idempotent": "...", "x-lint-ignore": {...}})`; property `Field(json_schema_extra={"x-lint-ignore": {...}})`; model `ConfigDict(json_schema_extra=...)`; document root: set the key on the `app.openapi()` dict.
 
 FastAPI dump (`<app>` is the FastAPI object, not an ASGI wrapper): `python -c "import json, <module>; print(json.dumps(<module>.<app>.openapi()))" > openapi.json`.

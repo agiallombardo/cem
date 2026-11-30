@@ -52,13 +52,14 @@ new_watermark = max(old, min(max_seen, request_start) - overlap)     # max(null,
 | Case | Rule |
 |---|---|
 | First run (`old` is null) | Query without `updated_since`; the formula gives the mark |
-| No items returned | Keep `old` (stay null on a first run) |
+| No items returned, or none with a usable `updated_at` | Keep `old` (stay null on a first run) |
 | `request_start` | The vendor's `Date` header from the first request; an item dated in the future (clock skew, bad data) must not poison the mark, and bare `max(updated_at)` does |
 | `Date` missing or unparseable | Local UTC clock minus a skew margin; log it. Never fall back to `max_seen` alone |
 | Overlap | Must be > 0: it covers late commits and equal timestamps across a page boundary. Applied at store time only, so the query sends the stored value unchanged; applying it again drifts the mark back every run |
 | Inclusive or exclusive `updated_since` | Does not matter given the overlap |
 | Mark never goes backwards | The outer `max` |
 | Missing or unparseable `updated_at` | Quarantine the record; it does not count toward `max_seen` |
+| Record without an id | Fail the run, or hold the watermark below its position: it cannot be quarantined or re-fetched by id |
 | Upsert by id | Ignore a record only if its `updated_at` is older than `min(stored.updated_at, stored request_start)`. A stored future date (2099) would otherwise reject every later correction |
 | Sub-second precision | Round down, never up |
 | Deletes | Not in `updated_since`: use tombstones, or a periodic full compare. A truncated or failed full pull never triggers deletes |
@@ -70,7 +71,7 @@ A paging generator also owes the caller quarantined records and the vendor-clock
 
 ## Bad records
 
-Quarantine the record with its id and the reason (no content), keep going, and fail the run if the bad fraction passes a threshold, judged only over a minimum sample (no division by zero; 1 of 1 is not 100% of a trend). Quarantined ids go to a **durable retry queue** that re-fetches by id until they parse or a human clears them; the watermark may advance past them only because of that queue. A vendor-wide shape change must be loud, not a pile of quarantined rows.
+Quarantine the record with its id and the reason (no content) and keep going. Fail the run when the bad fraction over a rolling window of runs passes a threshold, judged only over a minimum sample (no division by zero; 1 of 1 is not a trend); also alert on the queue's depth and oldest age. Quarantined ids go to a **durable retry queue**; the watermark may advance past them only because of that queue. It re-fetches by id with backoff and a per-run cap, until the record parses, a 404 (deleted: write a tombstone and drop it), or a human clears it. A vendor-wide shape change must be loud, not a pile of quarantined rows.
 
 ## Safety bounds
 
@@ -92,5 +93,5 @@ Use `httpx.MockTransport` with scrubbed recorded fixtures. Cases:
 - Read timeout on write; unreadable 2xx on write.
 - 401 once (refresh, replay), 401 twice (stop).
 - Future-dated item, then its correction; same-timestamp items across a page boundary; first run; missing `Date`.
-- Quarantined record is re-fetched; `next` link on another host is refused before sending.
+- Quarantined record is re-fetched, and a 404 on re-fetch becomes a tombstone; a record without an id; a batch with no usable dates; `next` link on another host is refused before sending.
 - `..` in an id; oversized body; redirect with credentials.
