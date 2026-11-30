@@ -3264,7 +3264,8 @@ LEFT JOIN win w ON w.root = e.root AND w.entity = p.entity
                AND w.lg = p.legacy_source_system_id AND w.su = p.successor_source_system_id;
 
 -- Account families. The advisory locks of the cut-over refresh are class 1128615218 ('CEM2'; the four letters are the
--- class; the allocation share check is 'CEM1' = 1128615217 and the pair-set decisions of the cut-over triggers
+-- class; the allocation share check is 'CEM1' = 1128615217 and the one edit lock of core.source_cutover (the pair-set
+-- decisions and the day_state read of the cut-over triggers run under it)
 -- 'CEM4' = 1128615220, key 0, see core.cutover_edit_lock; 'CEM3' = 1128615219 was the customer merge/link lock of an earlier
 -- draft and is no longer used: the customer row itself is locked with FOR KEY SHARE / FOR UPDATE, which takes no slot in
 -- the shared lock table):
@@ -3551,15 +3552,31 @@ WHERE e.cutover_at IS DISTINCT FROM c.cutover_at;
 -- it sees whatever the previous editor committed. The lock is held to the end of the transaction, so edits of cut-over
 -- rows take turns, a date-only move included (owner decision of revision 10: one lock instead of one per pair; an
 -- administrator's cut-over edit is not a bulk load, and per-pair keys needed an ordering that no row trigger could keep).
--- There is nothing to order, so no two cut-over edits can deadlock on this lock. Outside READ COMMITTED the snapshot
+-- There is nothing to order, so two transactions that only edit cut-over rows, at READ COMMITTED, with no earlier lock of
+-- the kinds named under Limits below, cannot deadlock on this lock. Outside READ COMMITTED the snapshot
 -- cannot move, so the tests (and the full recompute at commit, which runs on the same old snapshot) could not see what
 -- the previous editor committed: the lock is not taken there and every statement that inserts, updates or deletes at
 -- least one row is REFUSED by its AFTER statement trigger (P0001); a statement that changes no row passes at every level
 -- and records nothing. A "full marker" fallback was tried and is wrong: the recompute at commit on a stale snapshot misses
 -- a concurrent writer's committed change and leaves drift. The row that waited behind a committed change of the same row
--- is re-read by the executor (EvalPlanQual) and its trigger sees the new version as OLD. Limits (documented, not fixed):
--- an explicit row lock on a cut-over row (SELECT ... FOR UPDATE) followed by an edit can deadlock with another edit (the
--- other edit holds the advisory lock and waits for the row; detected, one is rolled back and can be retried); a transaction
+-- is re-read by the executor (EvalPlanQual) and its trigger sees the new version as OLD. Limits (documented, not fixed;
+-- the full statement is design item 55, "Limits that remain"): any lock taken earlier in a transaction that another
+-- cut-over edit needs, followed by a cut-over edit in the same transaction, can deadlock with that other editor (the other
+-- editor holds the advisory lock and waits for the earlier lock, this one waits for the advisory lock). The earlier lock can
+-- be a row lock on a cut-over row (SELECT ... FOR UPDATE); a lock on a referenced customer row, which core.merge_customer,
+-- a merge mark, a customer DELETE, a re-parent to that customer or a confirmed link write takes (the foreign key of a
+-- cut-over insert or re-point needs a share lock on the same row); or the CEM2 lock, through core.refresh_cutover_windows()
+-- or SET CONSTRAINTS ... IMMEDIATE. The deadlock is detected (40P01); one or more transactions are rolled back (the merge
+-- can be the victim, and an unrelated edit queued on the lock can be too); each can be retried; no wrong data. Run in the
+-- test suite: the row lock and CEM2 cases; run by the review only: the merge and re-parent cases; by reading only: link,
+-- mark and DELETE. An edit blocked behind an open merge holds the advisory lock while it waits, so unrelated edits stall,
+-- and a transaction holding customer row locks or CEM2 that waits for the advisory lock passes the wait on to link,
+-- hierarchy and merge writers. Safe order: make the cut-over edit first in such a transaction, or use two transactions;
+-- set lock_timeout on sessions that edit. A refused statement (outside READ COMMITTED) takes no advisory lock but can
+-- still wait for a row or a unique key and fail 40001, 23505 or 40P01 instead of P0001. Cost: edits take turns; a
+-- multi-row DELETE of cut-over rows tests "last row of the pair gone" once per row (a scan each: about 190 ms for 2,000
+-- rows, 1.8 to 3.3 s for 10,000, a reviewer's measurement), so a bulk edit should be one statement and is not fast. Other
+-- limits: a transaction
 -- left open after a cut-over edit holds the lock and blocks every other edit; any role that can connect can take the
 -- lock with pg_advisory_xact_lock(1128615220, 0) and hold it (the lock class is a convention, not a permission); a day that
 -- completes after a statement queued its rebuild and before its transaction commits is not covered (the queue row is
