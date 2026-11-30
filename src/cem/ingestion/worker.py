@@ -225,7 +225,11 @@ class Worker:
         return f"{self.worker_id}:{slot}"
 
     async def claim_bundle(self, owner: str) -> list[JobRow]:
-        async with self._jobs(owner) as store:
+        """Reclaim, then claim a new bundle. Bounded to half a lease (a heartbeat is at most a third,
+        so what the claim took still gets one renewal before it lapses): a hung claim is a failed
+        one. If it had committed, its rows wait for their lease and cost an attempt, like any lost
+        acknowledgement."""
+        async with asyncio.timeout(self.settings.ingest_lease_s / 2), self._jobs(owner) as store:
             await store.reclaim_expired()
             return await store.claim(
                 owner, self.settings.ingest_lease_s, self.settings.ingest_bundle_max
@@ -382,9 +386,13 @@ class Worker:
         for exactly those ids alone (a lapsed lease of a job still running here is the heartbeat
         fence's business) and the claim never returns them, so a live job is never taken back as a
         second run. A database blip is logged and means no refill now: the next job end or poll tick
-        tries again (repeats of a failure are WARNING, without a traceback, until one succeeds)."""
+        tries again (repeats of a failure are WARNING, without a traceback, until one succeeds). The
+        claim is bounded to half a lease like ``claim_bundle``: a hung one is a failed one."""
         try:
-            async with self._jobs(owner) as store:
+            async with (
+                asyncio.timeout(self.settings.ingest_lease_s / 2),
+                self._jobs(owner) as store,
+            ):
                 await store.reclaim_expired(live_owner=owner, live_ids=live_ids)
                 jobs = await store.claim(
                     owner, self.settings.ingest_lease_s, free, exclude_ids=live_ids
@@ -570,7 +578,10 @@ class Worker:
             note="caught by the spawn guard; handed back, no attempt",
         )
         try:
-            async with self._jobs(owner) as store:
+            async with (
+                asyncio.timeout(self.settings.ingest_lease_s / 2),
+                self._jobs(owner) as store,
+            ):
                 await store.release(job.job_id, owner)
         except Exception as exc:
             log.error(

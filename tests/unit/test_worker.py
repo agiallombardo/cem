@@ -2029,3 +2029,101 @@ async def test_a_slow_claim_does_not_postpone_the_first_proof_time(
     stub_execute(monkeypatch, fn)
     await make_worker(db, clock=lambda: now[0]).run(once=True)
     assert seen["initial"] == {1: 100.0}
+
+
+# ---- claims are bounded -----------------------------------------------------------------------
+
+
+def _hanging(monkeypatch: pytest.MonkeyPatch, op: str, hang_calls: Any) -> asyncio.Event:
+    """Make ``FakeJobStore.<op>`` hang (forever) on the calls ``hang_calls(n)`` says (n from 1);
+    the returned event is set when a call starts hanging."""
+    from tests.unit import fakes_orchestration
+
+    real = getattr(fakes_orchestration.FakeJobStore, op)
+    calls = [0]
+    hung = asyncio.Event()
+
+    async def maybe_hang(self: Any, *a: Any, **kw: Any) -> Any:
+        calls[0] += 1
+        if hang_calls(calls[0]):
+            hung.set()
+            await asyncio.sleep(30)
+        return await real(self, *a, **kw)
+
+    monkeypatch.setattr(fakes_orchestration.FakeJobStore, op, maybe_hang)
+    return hung
+
+
+async def test_a_hung_slot_claim_is_a_failed_claim_and_the_slot_goes_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = FakeJobDB()
+    db.add(1)
+    _hanging(monkeypatch, "claim", lambda n: n == 1)
+    stop = asyncio.Event()
+
+    async def fn(job: JobRow) -> RunResult:
+        stop.set()
+        return ok()
+
+    ran = stub_execute(monkeypatch, fn)
+    w = make_worker(db, settings=lease_settings())
+    with captured() as events:
+        await asyncio.wait_for(w.run(stop=stop), 3)  # before: the first claim never returns
+    assert ran == [1]  # the next claim ran it
+    (failed,) = named(events, "claim_failed")
+    assert failed["error_type"] == "TimeoutError" and "refill" not in failed
+
+
+async def test_a_hung_refill_claim_does_not_stall_the_bundle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = FakeJobDB()
+    db.add(1)
+    _hanging(monkeypatch, "claim", lambda n: n in (2, 3))  # the first two refills hang
+
+    async def fn(job: JobRow) -> RunResult:
+        await asyncio.sleep(0.5)
+        db.jobs[1].status = "succeeded"
+        return ok()
+
+    stub_execute(monkeypatch, fn)
+    w = make_worker(db, settings=lease_settings(ingest_bundle_max=2))
+    with captured() as events:
+        await asyncio.wait_for(w.run(once=True), 5)
+    refills = [e for e in named(events, "claim_failed") if e.get("refill")]
+    assert refills and refills[0]["error_type"] == "TimeoutError"
+
+
+async def test_stop_during_a_hung_refill_ends_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    db = FakeJobDB()
+    db.add(1)
+    hung = _hanging(monkeypatch, "claim", lambda n: n >= 2)
+    started = asyncio.Event()
+
+    async def fn(job: JobRow) -> RunResult:
+        started.set()
+        await asyncio.sleep(30)  # only the shutdown cancel ends it
+        return ok()
+
+    stub_execute(monkeypatch, fn)
+    w = make_worker(db, settings=lease_settings(ingest_bundle_max=2))
+    stop = asyncio.Event()
+    run = asyncio.create_task(w.run(stop=stop))
+    await started.wait()
+    await asyncio.wait_for(hung.wait(), 2)  # the refill is hanging in its claim
+    stop.set()
+    await asyncio.wait_for(run, 3)  # before: never ends
+
+
+async def test_a_hung_release_of_a_duplicate_claim_is_a_failed_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = FakeJobDB()
+    db.add(1)
+    _hanging(monkeypatch, "release", lambda n: True)
+    w = make_worker(db, settings=lease_settings())
+    with captured() as events:
+        await asyncio.wait_for(w._release_duplicate("w:0", db.jobs[1].row), 3)
+    (failed,) = named(events, "job_release_failed")
+    assert failed["reason"] == "claimed_twice" and failed["error_type"] == "TimeoutError"
