@@ -1,10 +1,13 @@
-.PHONY: install lint format typecheck test test-integration db-up db-test-create db-migrate serve
+.PHONY: install lint format typecheck test test-integration test-schema test-schema-migrated db-up db-test-create db-migrate serve
 
 # Container engine: `make db-up CONTAINER=podman` (uses `podman compose`, which needs a compose provider
 # such as docker-compose or podman-compose; or set COMPOSE=podman-compose).
 CONTAINER ?= docker
 COMPOSE ?= $(CONTAINER) compose
 TEST_DB_URL ?= postgresql+psycopg://cem:cem@localhost:5432/cem_test
+# psql command prefix of the schema tests (a role that may CREATE DATABASE and CREATE EXTENSION), e.g.
+# PSQL="podman exec -i dbarch-pgtest psql -U postgres"; test-schema-migrated also needs TEST_DB_URL on the same server.
+PSQL ?= psql
 
 install:
 	uv sync
@@ -22,6 +25,12 @@ typecheck:
 
 test:
 	uv run pytest -m "not integration"
+
+test-schema:
+	tests/schema/run_all.sh $(PSQL)
+
+test-schema-migrated:
+	CEM_TEST_DATABASE_URL=$(TEST_DB_URL) tests/schema/run_migrated.sh $(PSQL)
 
 db-up:
 	$(COMPOSE) up -d --wait postgres

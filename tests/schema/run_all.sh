@@ -20,6 +20,10 @@
 #   CEM_TEST_DB_PREFIX  prefix of the throw-away databases (default cem_schema_test)
 #   CEM_KEEP_DB=1       keep the databases (default: drop them at the end)
 #   CEM_SCHEMA          schema file (default: the committed draft)
+#   CEM_TEMPLATE_DB     name of a database already built by the migrations (run_migrated.sh makes one): every test
+#                       database is created TEMPLATE "<name>" instead of empty and the schema file is NOT applied.
+#                       The template must have no open connection. The same scripts and the same rules apply:
+#                       a migrated database has to pass what the draft passes.
 # The connecting role must be able to CREATE DATABASE and CREATE EXTENSION (round5_misc, round5_paths, round5_queue,
 # round6_cutover, round6_guards, round6_queue, round7_cutover, round7_guards and round8_fixes also need the dblink extension from
 # postgresql-contrib to be installable; find them with: grep -l dblink *.sql). round6_cutover also creates and drops
@@ -32,6 +36,7 @@ export PGTZ=UTC
 export PGDATESTYLE='ISO, MDY'
 here=$(cd "$(dirname "$0")" && pwd)
 schema=${CEM_SCHEMA:-$here/../../docs/superpowers/specs/2026-11-27-cem-schema-draft.sql}
+template=${CEM_TEMPLATE_DB:-}
 prefix=${CEM_TEST_DB_PREFIX:-cem_schema_test}
 fs=$(printf '\037')
 if [ $# -gt 0 ]; then psql_cmd=("$@"); else psql_cmd=(psql); fi
@@ -100,12 +105,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if [ ! -f "$schema" ]; then echo "FAIL: schema file $schema not found"; exit 1; fi
+if [ -z "$template" ] && [ ! -f "$schema" ]; then echo "FAIL: schema file $schema not found"; exit 1; fi
 tmp=$(mktemp -d)
 for s in "${scripts[@]}"; do
   db="${prefix}_${s}_$$"
   dbs+=("$db")
-  if ! run -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"$db\"" \
+  create="CREATE DATABASE \"$db\""
+  [ -n "$template" ] && create="$create TEMPLATE \"$template\""
+  if ! run -d postgres -v ON_ERROR_STOP=1 -c "$create" \
        -c "ALTER DATABASE \"$db\" SET timezone = 'UTC'" -c "ALTER DATABASE \"$db\" SET datestyle = 'ISO, MDY'" >/dev/null; then
     echo "FAIL $s: cannot create database $db"; status=1; continue
   fi
@@ -113,7 +120,7 @@ for s in "${scripts[@]}"; do
   if [ "$sess" != "UTC / ISO, MDY" ]; then
     echo "FAIL $s: session settings are '$sess', expected 'UTC / ISO, MDY'"; status=1; continue
   fi
-  if ! run -d "$db" -v ON_ERROR_STOP=1 -f - < "$schema" > "$tmp/schema.out" 2>&1; then
+  if [ -z "$template" ] && ! run -d "$db" -v ON_ERROR_STOP=1 -f - < "$schema" > "$tmp/schema.out" 2>&1; then
     echo "FAIL $s: schema did not apply"; tail -5 "$tmp/schema.out"; status=1; continue
   fi
   run -d "$db" -A -F "$fs" -P null=NULL -P footer=on -f - < "$here/$s.sql" > "$tmp/$s.out" 2>&1
@@ -134,5 +141,6 @@ $problems}"
   fi
 done
 rm -rf "$tmp"
+[ -n "$template" ] && echo "(databases were created from the migrated template $template; the schema file was not applied)"
 [ $status -eq 0 ] && echo "ALL PASSED" || echo "FAILED"
 exit $status

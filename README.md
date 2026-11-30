@@ -39,7 +39,7 @@ survive there, and every table carries a trigger that refuses writes from a non-
 So:
 
 - Open every transaction with `cem.db.transaction.transaction(engine, actor)`. Its first statement sets
-  `TimeZone = UTC`, `DateStyle = ISO, MDY` (exactly: the hub schema's guard requires it from revision 8) and `cem.actor` with `set_config(..., true)` (local to the
+  `TimeZone = UTC`, `DateStyle = ISO, MDY` (exactly: the hub schema's guard requires it from revision 8, which migration 0007 installs) and `cem.actor` with `set_config(..., true)` (local to the
   transaction). `cem.actor` is the audit actor read by the audit and cost triggers; an empty actor is an error.
 - A write from a session that is not UTC is refused by the database. Do not bypass the helper.
 - No advisory locks. The pooler does not keep them. Job ownership uses a lease plus `FOR UPDATE SKIP LOCKED`;
@@ -417,7 +417,9 @@ event carries the audit event's `audit_event_id`.
 **Stopped runs and feed health.** A run segment ended by pause or cancel closes its `load_batch` as
 `stopped` (migration 0003): neither a success nor a failure. It can be a feed's last run
 (`last_run_status = stopped`). Feed health counts only non-backfill successes as the feed's last
-success, so a backfill never makes a feed look healthy or late. Details: [section 9 of the design](docs/superpowers/specs/2026-11-28-ingest-control-schema.md).
+success, so a backfill never makes a feed look healthy or late. Since migration 0007 a failed backfill is not a
+failure either: `consecutive_failures` and the `failing` state count scheduled and manual runs only, so
+`/feeds/health` and `/feeds/late` no longer show a feed as failing because of its backfills. Details: [section 9 of the design](docs/superpowers/specs/2026-11-28-ingest-control-schema.md).
 
 **Start with a watermark override.** `start_watermark` (API) / `--from-watermark` (CLI) replaces the
 stored cursor as the job's starting point. It is valid for `manual` and `shadow` jobs only.
@@ -632,7 +634,7 @@ Deploy a migration before the worker and scheduler code that uses it. See "Deplo
 
 - **Back up first.** Take a backup or note a point-in-time-restore (PITR) point right before `cem db upgrade`.
 - **Forward-fix only.** Downgrades are not supported (every revision's `downgrade` raises, except 0005's,
-  which only works on a database whose head is 0005: from head, 0006's `downgrade` raises first). To go back, restore the backup / PITR point, or ship a new migration
+  which only works on a database whose head is 0005: from head, 0007's and 0006's `downgrade` raise first). To go back, restore the backup / PITR point, or ship a new migration
   that fixes forward.
 - **One transaction per migration.** Each revision commits on its own (`migrations/env.py`), so its locks are
   released when it commits; a failure rolls back that revision only, and the ones before it stay applied.
@@ -653,6 +655,63 @@ Deploy a migration before the worker and scheduler code that uses it. See "Deplo
     Fix the rows that query returns, then re-run `cem db upgrade`: that is safe.
   - Until then Alembic stays at 0002, and the new checks are already enforced on every new or updated row.
   - Every writer of `load_batch` must satisfy both checks once the file has committed.
+- **0007 brings the hub to schema revision 10** (cut-over windows, per-statement rebuild queue, http(s) URL checks, the
+  triggers the draft has and 0006 lacks). The file is `migrations/sql/0007_schema_rev10.sql`; its header lists every
+  change. Read the rest of this section before you run it.
+- **0007 pre-flight.** The wrapper runs three read-only checks first and fails with one error naming every
+  `table.column` and count (never a value) if any finds a row. Run the same queries yourself; each should return no row.
+  - URLs: one query per column. `<table>.<column>` is each of `core.source_system.record_url_template` and
+    `source_url` of `core.source_identity`, `core.ticket`, `core.alert`, `core.deal`, `core.sold_line`,
+    `core.automation_rule`, `core.health_finding` and `core.journey_event`:
+    `SELECT * FROM <table> WHERE <column> IS NOT NULL AND <column> !~* '^https?://';`
+    Fix each row: correct the URL or set it to NULL.
+  - Queue rows the file cannot convert (a day row for a customer without an identity, or an `all_sold` row with a target):
+    `SELECT * FROM summary.rebuild_queue WHERE (scope IN ('ticket_day', 'alert_day') AND source_identity_id IS NULL AND customer_id IS NOT NULL) OR (scope = 'all_sold' AND (source_identity_id IS NOT NULL OR customer_id IS NOT NULL));`
+    Before 0007, correct the row. After the file has committed, queue rows are immutable: `DELETE` the bad row and insert a correct one.
+  - Duplicate open proposals (the new unique index refuses them):
+    `SELECT source_identity_id, customer_id, count(*) FROM core.identity_link WHERE link_status = 'proposed' AND valid_to IS NULL GROUP BY source_identity_id, customer_id HAVING count(*) > 1;`
+    Links cannot be deleted. Set `link_status = 'rejected'` on all but one proposal of each group.
+  - Run every fix in a session that is UTC with `DateStyle = ISO, MDY`: the guards refuse other sessions.
+- **0007 locks and duration.** The file takes its table locks first, in one fixed order, with `lock_timeout = 5s`
+  (`SET LOCAL`). A busy table fails the file before anything changed: run `cem db upgrade` again. `ACCESS EXCLUSIVE` on
+  `core.source_system`, `source_identity`, `identity_link`, `deal`, `sold_line`, `ticket`, `automation_rule`, `alert`
+  (and its partitions), `health_finding`, `journey_event` (and its partitions) and `summary.rebuild_queue`;
+  `SHARE ROW EXCLUSIVE` (readers continue, writers wait) on `core.assignee`, `customer`, `identity_xref`,
+  `measure_definition`, `shared_key_rule`, `sku`, `sla_policy`, `source_cutover`, `ticket_sla_result`,
+  `unit_conversion`, `fin.cost_entry`, `fin.fx_rate`, `fin.sold_line_price` and `landing.source_record` (and its
+  partitions). They are held until the file's transaction commits, including the cut-over window refresh at its end.
+  The checks are added `NOT VALID`, so the locks are not held for validating scans (those run after the commit under a
+  lock that blocks no writer). Stop the writers or run in a quiet window anyway.
+- **0007 steps and a failure.** In order: pre-flight; `identity_link_open_proposal_uq` (`CREATE UNIQUE INDEX
+  CONCURRENTLY`, first, because the new `core.merge_customer` needs it); the file (one transaction); the other
+  indexes (`CONCURRENTLY`) and one `VALIDATE CONSTRAINT` per table, in autocommit on the server's default timeouts.
+  Index builds wait for every older transaction, database-wide. Everything is re-runnable. If a step after the
+  file fails, the file stays committed, Alembic stays at 0006, the new checks already guard every new or updated row
+  and `cem db upgrade` runs it all again (an invalid leftover index is dropped and rebuilt). If the unique index step
+  fails, nothing else has changed. Going back is a forward fix only.
+- **0007 behaviour changes.**
+  - Feed health: a failed backfill no longer counts in `consecutive_failures` and no longer makes a feed `failing`
+    (API `/feeds/health` and `/feeds/late`).
+  - Every writer must run with `DateStyle` exactly `ISO, MDY` (and UTC): `cem.db.transaction.transaction()` does.
+  - Rows of `core.source_cutover` change only at `READ COMMITTED`; other levels are refused.
+  - `identity_link.link_status` moves one way (`proposed` to `confirmed` or `rejected`).
+  - `TRUNCATE` is refused on `core.identity_link`, `core.source_cutover` and `landing.source_record`.
+  - A full rebuild is queued for each rollup that had complete days (`reason = 'migration 0007'`).
+  - Queue consumers must claim work with `summary.claim_rebuild()`. `max_rebuild_id` is gone from
+    `summary.v_rebuild_pending`, and a failed run can no longer clear `processed_at`.
+  - `summary.v_missing_day` has a new column, `never_built`.
+  - Dropped: `core.cutover_window`, view `core.v_cutover_identity`, `core.ticket_chain_head`,
+    `core.ticket_effective_parent` and the four-argument `core.deal_quantity`.
+- **0007 grants.** New tables exist (`core.cutover_identity_window`, `cutover_refresh_request`, `cutover_refresh_xact`) and
+  `core.v_deal_review`, `core.v_deal_offering` and `summary.v_rebuild_pending` are dropped and created again, so they lose
+  their grants. Re-run the infrastructure's grants after 0007. A role that writes links or inserts children also needs
+  `GRANT UPDATE (created_at) ON core.customer` (column level, never table level; design section 12).
+- **0007 operations to schedule.** Nightly: `SELECT core.refresh_cutover_windows();`. Daily:
+  `SELECT summary.purge_rebuild_queue();` (deletes processed queue rows older than 30 days; the argument changes that). Alert on any row of
+  `core.v_cutover_window_drift`: it must stay empty.
+- **0007 deploy order.** Back up, stop writers or pick a quiet window, fix the pre-flight rows, run `cem db upgrade`,
+  re-run the grants, deploy the code and the rebuild job that use `summary.claim_rebuild()`, then schedule the
+  operations above.
 - **A hub whose baseline was loaded with psql** (not through Alembic) has no `alembic_version` row: mark it
   with `uv run alembic stamp 0001` once (from the repository root, `CEM_DATABASE_URL` set; a bad one prints `FAILED: invalid configuration: ...`), then `cem db upgrade` applies 0002 onwards.
 
@@ -671,12 +730,13 @@ src/cem/
   cli.py config.py logging.py main.py
 migrations/
   sql/            numbered SQL migrations (0001 baseline, 0002 ingest control, 0003 stopped runs,
-                  0004 full_compare, 0005 purge / parity locks, 0006 job control log)
+                  0004 full_compare, 0005 purge / parity locks, 0006 job control log,
+                  0007 hub schema revision 10)
   versions/       Alembic revisions that apply them
   env.py
 tests/
   unit/           no database
   integration/    needs CEM_TEST_DATABASE_URL
-  schema/         SQL regression and smoke scripts
+  schema/         SQL regression and smoke scripts (run_all.sh: the draft; run_migrated.sh: the migrated database)
 docs/superpowers/specs/   design documents and the schema draft
 ```

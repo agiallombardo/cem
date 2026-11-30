@@ -205,6 +205,9 @@ audit actor is stored as `app/person`; a stopped run gets its own status (migrat
   the code that writes `stopped`; readers of `v_feed_health.last_run_status` must accept `stopped`.
 - `landing.v_feed_health` counts only non-backfill successes as the feed's last success. Same columns,
   so `v_late_feed` and grants are untouched.
+  Migration 0007 (hub schema revision 10) goes one step further: the consecutive-failures count also skips
+  backfills. A failed backfill no longer counts in `consecutive_failures` and no longer makes a feed `failing`
+  (API `/feeds/health` and `/feeds/late`). Same columns again.
 
 Executed on PostgreSQL 17 (0001, 0002, 0003 in order, no errors; lint 0 errors, 0 warnings):
 `stopped` accepted and an unknown status refused; a feed with only a stopped run and a backfill success

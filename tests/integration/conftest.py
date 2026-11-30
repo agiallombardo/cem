@@ -11,6 +11,7 @@ import asyncio
 import os
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
@@ -28,8 +29,15 @@ from cem.ingestion.session import SourceSession, TokenBucket
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
-@pytest.fixture(scope="session")
-def migrated_url() -> Iterator[str]:
+def alembic_config(url: str) -> Config:
+    cfg = Config(os.path.join(REPO_ROOT, "alembic.ini"))
+    cfg.set_main_option("sqlalchemy.url", url.replace("%", "%%"))
+    return cfg
+
+
+@contextmanager
+def throwaway_database() -> Iterator[str]:
+    """Create a uniquely named empty database on the test server; yield its URL; drop it afterwards."""
     admin_url = os.environ["CEM_TEST_DATABASE_URL"]
     name = f"cem_it_{uuid.uuid4().hex[:12]}_test"
     admin = create_engine(
@@ -39,14 +47,26 @@ def migrated_url() -> Iterator[str]:
         conn.execute(text(f'CREATE DATABASE "{name}"'))
     url = make_url(admin_url).set(database=name).render_as_string(hide_password=False)
     try:
-        cfg = Config(os.path.join(REPO_ROOT, "alembic.ini"))
-        cfg.set_main_option("sqlalchemy.url", url.replace("%", "%%"))
-        command.upgrade(cfg, "head")
         yield url
     finally:
         with admin.connect() as conn:
             conn.execute(text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
         admin.dispose()
+
+
+@pytest.fixture(scope="session")
+def migrated_url() -> Iterator[str]:
+    with throwaway_database() as url:
+        command.upgrade(alembic_config(url), "head")
+        yield url
+
+
+@pytest.fixture(scope="session")
+def clean_head_url() -> Iterator[str]:
+    """A database migrated to head that no other test writes to (``migrated_url`` is shared and written to)."""
+    with throwaway_database() as url:
+        command.upgrade(alembic_config(url), "head")
+        yield url
 
 
 @pytest.fixture

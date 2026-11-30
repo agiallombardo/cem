@@ -22,6 +22,30 @@ connecting role needs `CREATE DATABASE` and `CREATE EXTENSION`. It runs under ba
 non-zero when any script fails and prints `ALL PASSED` only when every script passed. The scripts are fed with
 `psql -f -`, so psql's own messages carry a `psql:<stdin>:<line>:` prefix.
 
+## Run against a migrated database
+
+The same scripts also run against a database built by the Alembic migrations (0001 to head), to show that the
+migrations converge to the draft:
+
+```
+CEM_TEST_DATABASE_URL=postgresql+psycopg://postgres@127.0.0.1:5432/postgres \
+  tests/schema/run_migrated.sh podman exec -i dbarch-pgtest psql -U postgres
+```
+
+`run_migrated.sh` creates a uniquely named template database on the server, upgrades it to head with Alembic (the
+URL goes through `set_main_option('sqlalchemy.url')`, as `tests/integration/conftest.py` does), runs `run_all.sh`
+with `CEM_TEMPLATE_DB` set and drops the template at the end, also on failure. `CEM_TEST_DATABASE_URL` and the psql
+command prefix must name the same server. In this mode `run_all.sh` creates every test database with
+`TEMPLATE "<name>"` instead of an empty one and does not apply the schema file. The rules under "What pass means"
+are the same: a migrated database has to pass every script unchanged. `make test-schema` and
+`make test-schema-migrated` call the two runners (psql command in `PSQL`, see the Makefile).
+
+A migrated database has two deliberate differences from the draft (the ingest tables and `v_partition_horizon`'s
+RANGE filter, see section 5.1 of the design). The scripts allow for them where they matter:
+`round4_regression.sql` expects `core.analyze_partitioned_parents()` to return 5 plus `landing.shadow_record` when that
+table exists, and `round5_paths.sql` lists `landing.empty_payload_hash` (inlined on purpose by 0004) among the
+unpinned SQL functions. `smoke4.sql` needs no allowance: `v_partition_horizon` lists the five RANGE tables in both.
+
 ## Run one script by hand
 
 Each script expects a fresh database with the schema loaded and a UTC, `ISO, MDY` session (the schema refuses
