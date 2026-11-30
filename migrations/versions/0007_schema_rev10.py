@@ -3,7 +3,9 @@
 Executes migrations/sql/0007_schema_rev10.sql as raw SQL, in this order: (1) read-only pre-flight, (2) the
 unique index the new core.merge_customer infers with ON CONFLICT (CONCURRENTLY, before the file commits),
 (3) the file, (4) the remaining indexes (CONCURRENTLY) and one VALIDATE per table, all in autocommit after the
-file's transaction committed. See the header of the SQL file for what changes, the locks and the re-run rules.
+file's transaction committed, (5) in the transaction that stamps the version: every index and constraint is
+checked, and a missing one raises, so that Alembic stays at 0006 and a re-run repairs it. Run ONE upgrade at a
+time. See the header of the SQL file for what changes, the locks and the re-run rules.
 
 Revision ID: 0007
 Revises: 0006
@@ -11,6 +13,7 @@ Revises: 0006
 
 from collections.abc import Sequence
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 
 import sqlalchemy as sa
@@ -60,66 +63,111 @@ DUPLICATE_PROPOSAL_SQL = (
     "WHERE link_status = 'proposed' AND valid_to IS NULL "
     "GROUP BY source_identity_id, customer_id HAVING count(*) > 1) d"
 )
+# Customers on a loop of COALESCE(merged_into_customer_id, parent_customer_id): the cut-over window views walk
+# that chain for at most 40 levels and would compute wrong windows. CYCLE ends the walk at the first repeat.
+CUSTOMER_LOOP_SQL = (
+    "WITH RECURSIVE walk(start_id, customer_id) AS ("
+    "SELECT customer_id, COALESCE(merged_into_customer_id, parent_customer_id) FROM core.customer "
+    "WHERE COALESCE(merged_into_customer_id, parent_customer_id) IS NOT NULL "
+    "UNION ALL "
+    "SELECT w.start_id, COALESCE(c.merged_into_customer_id, c.parent_customer_id) "
+    "FROM walk w JOIN core.customer c ON c.customer_id = w.customer_id "
+    "WHERE COALESCE(c.merged_into_customer_id, c.parent_customer_id) IS NOT NULL"
+    ") CYCLE customer_id SET is_cycle USING path "
+    "SELECT count(DISTINCT start_id) FROM walk WHERE customer_id = start_id"
+)
+# The pre-flight and the checks below must not depend on the caller's search_path (transaction-local).
+PIN_SEARCH_PATH = "SET LOCAL search_path = pg_catalog, pg_temp"
+
 
 # ---- indexes, built CONCURRENTLY (no SHARE lock, loaders keep writing; cannot run in a transaction) ----
-# (schema, table, name, definition, marker): marker is a text of the NEW definition that an index of the
-# same name from an earlier revision lacks (None: an existing valid index of that name is the right one).
-UNIQUE_INDEX = (
+@dataclass(frozen=True)
+class IndexSpec:
+    schema: str
+    table: str
+    name: str
+    definition: str  # what follows CREATE INDEX <name> ON <schema>.<table>
+    indexdef: (
+        str  # pg_get_indexdef of the finished index, search_path = pg_catalog (the draft's own)
+    )
+    unique: bool = False
+
+
+UNIQUE_INDEX = IndexSpec(
     "core",
     "identity_link",
     "identity_link_open_proposal_uq",
     "(source_identity_id, customer_id) WHERE link_status = 'proposed' AND valid_to IS NULL",
-    None,
+    "CREATE UNIQUE INDEX identity_link_open_proposal_uq ON core.identity_link USING btree "
+    "(source_identity_id, customer_id) WHERE ((link_status = 'proposed'::text) AND (valid_to IS NULL))",
+    unique=True,
 )
-_INDEXES: tuple[tuple[str, str, str, str, str | None], ...] = (
-    (
-        "core",
-        "source_identity",
-        "source_identity_sfkey_idx",
-        "(lower(core.sf_id18(source_key)))",
-        None,
-    ),
-    (
+# rebuild_queue_scope_day_idx is FIRST: it serves the trigger probes on summary.rebuild_queue while the other
+# queue indexes below are dropped and built again. load_batch_success_idx is rebuilt only to match the draft
+# (landing.v_feed_health uses 0003's load_batch_last_success_idx).
+_INDEXES: tuple[IndexSpec, ...] = (
+    IndexSpec(
         "summary",
         "rebuild_queue",
         "rebuild_queue_scope_day_idx",
         "(scope, queued_xid, from_day) WHERE processed_at IS NULL",
-        None,
+        "CREATE INDEX rebuild_queue_scope_day_idx ON summary.rebuild_queue USING btree "
+        "(scope, queued_xid, from_day) WHERE (processed_at IS NULL)",
     ),
-    (
+    IndexSpec(
+        "core",
+        "source_identity",
+        "source_identity_sfkey_idx",
+        "(lower(core.sf_id18(source_key)))",
+        "CREATE INDEX source_identity_sfkey_idx ON core.source_identity USING btree "
+        "(lower(core.sf_id18(source_key)))",
+    ),
+    IndexSpec(
         "summary",
         "rebuild_queue",
         "rebuild_queue_done_idx",
         "(processed_at) WHERE processed_at IS NOT NULL",
-        None,
+        "CREATE INDEX rebuild_queue_done_idx ON summary.rebuild_queue USING btree (processed_at) "
+        "WHERE (processed_at IS NOT NULL)",
     ),
-    (
+    IndexSpec(
         "summary",
         "rebuild_queue",
         "rebuild_queue_identity_idx",
         "(source_identity_id, queued_xid) WHERE processed_at IS NULL AND source_identity_id IS NOT NULL",
-        "queued_xid",
+        "CREATE INDEX rebuild_queue_identity_idx ON summary.rebuild_queue USING btree "
+        "(source_identity_id, queued_xid) WHERE ((processed_at IS NULL) AND (source_identity_id IS NOT NULL))",
     ),
-    (
+    IndexSpec(
         "summary",
         "rebuild_queue",
         "rebuild_queue_customer_idx",
         "(customer_id, queued_xid) WHERE processed_at IS NULL AND customer_id IS NOT NULL",
-        "queued_xid",
+        "CREATE INDEX rebuild_queue_customer_idx ON summary.rebuild_queue USING btree "
+        "(customer_id, queued_xid) WHERE ((processed_at IS NULL) AND (customer_id IS NOT NULL))",
     ),
-    (
+    IndexSpec(
         "landing",
         "load_batch",
         "load_batch_success_idx",
         "(source_system_id, entity, finished_at DESC NULLS LAST) WHERE status = 'succeeded'",
-        "NULLS LAST",
+        "CREATE INDEX load_batch_success_idx ON landing.load_batch USING btree "
+        "(source_system_id, entity, finished_at DESC NULLS LAST) WHERE (status = 'succeeded'::text)",
     ),
 )
 _OLD_INDEXES = (("summary", "rebuild_queue_ticket_day_idx"),)
+# (valid, definition, being built by a session right now) of the index of that name
 _INDEX_STATE_SQL = (
-    "SELECT i.indisvalid, pg_get_indexdef(i.indexrelid) FROM pg_index i "
-    "JOIN pg_class c ON c.oid = i.indexrelid "
+    "SELECT i.indisvalid, pg_get_indexdef(i.indexrelid), "
+    "EXISTS (SELECT 1 FROM pg_stat_progress_create_index p WHERE p.index_relid = i.indexrelid "
+    "AND p.datid = (SELECT d.oid FROM pg_database d WHERE d.datname = current_database())) "
+    "FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
     "WHERE c.relname = :name AND c.relnamespace = CAST(:schema AS regnamespace)"
+)
+_OLD_INDEX_EXISTS_SQL = "SELECT to_regclass(:name) IS NOT NULL"
+_CONSTRAINT_STATE_SQL = (
+    "SELECT convalidated FROM pg_constraint "
+    "WHERE conrelid = CAST(:table AS regclass) AND conname = :name"
 )
 
 # One ALTER per table, all that table's clauses in it: one lock, one scan. Run after the file's
@@ -144,6 +192,7 @@ _VALIDATE: tuple[tuple[str, tuple[str, ...]], ...] = (
 
 def _preflight() -> None:
     bind = op.get_bind()
+    bind.execute(sa.text(PIN_SEARCH_PATH))  # transaction-local; the autocommit block below ends it
     problems: list[str] = []
     for table, col in URL_COLUMNS:
         n = bind.execute(sa.text(URL_VIOLATION_SQL.format(table=table, col=col))).scalar_one()
@@ -157,34 +206,92 @@ def _preflight() -> None:
     n = bind.execute(sa.text(DUPLICATE_PROPOSAL_SQL)).scalar_one()
     if n:
         problems.append(f"core.identity_link: {n} group(s) of duplicate open proposals")
+    n = bind.execute(sa.text(CUSTOMER_LOOP_SQL)).scalar_one()
+    if n:
+        problems.append(
+            f"core.customer: {n} customer(s) on a loop of merged_into_customer_id / parent_customer_id"
+        )
     if problems:
         raise CommandError(
             "0007 pre-flight: " + "; ".join(problems) + "; see README 'Deploying migrations'"
         )
 
 
-def _build_index(
-    schema: str, table: str, name: str, definition: str, marker: str | None, *, unique: bool = False
-) -> None:
-    """CREATE INDEX CONCURRENTLY IF NOT EXISTS; first drop an invalid leftover of an interrupted build
-    and an index of an earlier revision under the same name (its definition lacks `marker`)."""
-    state = (
-        op.get_bind().execute(sa.text(_INDEX_STATE_SQL), {"name": name, "schema": schema}).first()
+def _index_state(spec: IndexSpec) -> tuple[bool, str, bool] | None:
+    row = (
+        op.get_bind()
+        .execute(sa.text(_INDEX_STATE_SQL), {"name": spec.name, "schema": spec.schema})
+        .first()
     )
+    return None if row is None else (bool(row[0]), str(row[1]), bool(row[2]))
+
+
+def _build_index(spec: IndexSpec) -> None:
+    """CREATE INDEX CONCURRENTLY IF NOT EXISTS. First drop what is in the way: an invalid leftover of an
+    interrupted build, and an index of that name with another definition (an earlier revision's). An index
+    that another session is building right now is not touched: a second upgrade is running."""
+    name = f"{spec.schema}.{spec.name}"
+    state = _index_state(spec)
     if state is not None:
-        valid, indexdef = state
-        if not valid or (marker is not None and marker not in indexdef):
-            op.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {schema}.{name}")
+        valid, indexdef, building = state
+        if building:
+            raise CommandError(
+                f"0007: index {name} is being built by another session; run one upgrade at a time"
+            )
+        if not valid or indexdef != spec.indexdef:
+            op.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {name}")
     try:
         op.execute(
-            f"CREATE {'UNIQUE ' if unique else ''}INDEX CONCURRENTLY IF NOT EXISTS {name} "
-            f"ON {schema}.{table} {definition}"
+            f"CREATE {'UNIQUE ' if spec.unique else ''}INDEX CONCURRENTLY IF NOT EXISTS {spec.name} "
+            f"ON {spec.schema}.{spec.table} {spec.definition}"
         )
     except Exception:
-        # A failed concurrent build leaves an invalid index behind: drop it (best effort) and re-raise.
+        # A failed concurrent build leaves an invalid index behind: drop it (best effort), unless another
+        # session is building one of that name, and re-raise.
         with suppress(Exception):
-            op.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {schema}.{name}")
+            state = _index_state(spec)
+            if state is not None and not state[0] and not state[2]:
+                op.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {name}")
         raise
+
+
+def _verify() -> None:
+    """Runs in the transaction that stamps the version: raise (Alembic stays at 0006, a re-run repairs) unless
+    every index exists, is valid and has the draft's definition, the old index is gone and every new check is
+    validated. The savepoint keeps the pinned search_path out of the version stamp's own statements."""
+    bind = op.get_bind()
+    problems: list[str] = []
+    with bind.begin_nested() as savepoint:
+        bind.execute(sa.text(PIN_SEARCH_PATH))
+        for spec in (UNIQUE_INDEX, *_INDEXES):
+            state = _index_state(spec)
+            name = f"{spec.schema}.{spec.name}"
+            if state is None:
+                problems.append(f"index {name} is missing")
+            elif not state[0]:
+                problems.append(f"index {name} is not valid")
+            elif state[1] != spec.indexdef:
+                problems.append(f"index {name} has another definition than the draft's")
+        for schema, name in _OLD_INDEXES:
+            exists = bind.execute(sa.text(_OLD_INDEX_EXISTS_SQL), {"name": f"{schema}.{name}"})
+            if exists.scalar_one():
+                problems.append(f"the old index {schema}.{name} still exists")
+        for table, constraints in _VALIDATE:
+            for constraint in constraints:
+                row = bind.execute(
+                    sa.text(_CONSTRAINT_STATE_SQL), {"table": table, "name": constraint}
+                ).first()
+                if row is None:
+                    problems.append(f"constraint {table}.{constraint} is missing")
+                elif not row[0]:
+                    problems.append(f"constraint {table}.{constraint} is not validated")
+        savepoint.rollback()
+    if problems:
+        raise CommandError(
+            "0007 is not complete: "
+            + "; ".join(problems)
+            + "; the version stays at 0006, run `cem db upgrade` again"
+        )
 
 
 def upgrade() -> None:
@@ -192,8 +299,7 @@ def upgrade() -> None:
     with op.get_context().autocommit_block():
         # The new core.merge_customer infers this index with ON CONFLICT: it must exist before the file
         # commits. A duplicate that appeared after the pre-flight fails the build here.
-        schema, table, name, definition, marker = UNIQUE_INDEX
-        _build_index(schema, table, name, definition, marker, unique=True)
+        _build_index(UNIQUE_INDEX)
     # autocommit_block restored the connection to transaction mode (psycopg opens the transaction with
     # the first statement): the file must run inside one, its SET LOCAL and the lock block need it.
     raw = op.get_bind().connection.driver_connection
@@ -206,14 +312,16 @@ def upgrade() -> None:
         # statements can land on different backends (see 0003). Every statement below runs on the
         # server's defaults: CREATE INDEX CONCURRENTLY and VALIDATE take SHARE UPDATE EXCLUSIVE only and
         # block no writer; the index steps wait for transactions older than their snapshot (database-wide),
-        # so run it in a quiet window; a re-run is safe.
-        for schema, table, name, definition, marker in _INDEXES:
-            _build_index(schema, table, name, definition, marker)
+        # so run it in a quiet window; a re-run is safe. Run ONE upgrade at a time.
+        for spec in _INDEXES:
+            _build_index(spec)
         for schema, name in _OLD_INDEXES:
             op.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {schema}.{name}")
         for table, constraints in _VALIDATE:
             clauses = ", ".join(f"VALIDATE CONSTRAINT {c}" for c in constraints)
             op.execute(f"ALTER TABLE {table} {clauses}")
+    # Back in the migration's transaction, the one that stamps the version: nothing may be missing.
+    _verify()
 
 
 def downgrade() -> None:

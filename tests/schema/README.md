@@ -40,8 +40,10 @@ command prefix must name the same server. In this mode `run_all.sh` creates ever
 are the same: a migrated database has to pass every script unchanged. `make test-schema` and
 `make test-schema-migrated` call the two runners (psql command in `PSQL`, see the Makefile).
 
-A migrated database has two deliberate differences from the draft (the ingest tables and `v_partition_horizon`'s
-RANGE filter, see section 5.1 of the design). The scripts allow for them where they matter:
+A migrated database differs from the draft in a few deliberate places, all listed in section 5.1 of the design: the
+ingest tables and their functions, the `load_batch` indexes of 0003, the `COALESCE` form of `v_feed_health`,
+`v_partition_horizon`'s RANGE filter, the last position of `summary.rebuild_queue.queued_xid` and the 2 `core.audit_log`
+rows that the draft's seeds leave (a migrated database has none). The scripts allow for the ones that matter:
 `round4_regression.sql` expects `core.analyze_partitioned_parents()` to return 5 plus `landing.shadow_record` when that
 table exists, and `round5_paths.sql` lists `landing.empty_payload_hash` (inlined on purpose by 0004) among the
 unpinned SQL functions. `smoke4.sql` needs no allowance: `v_partition_horizon` lists the five RANGE tables in both.

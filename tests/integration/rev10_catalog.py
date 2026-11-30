@@ -3,7 +3,9 @@
 ``snapshot`` reads everything that defines the four schemas (core, fin, landing, summary) from the
 catalog with ``search_path = pg_catalog`` (so every name comes back schema-qualified). ``compare``
 returns the differences as ``(kind, key)`` pairs; ``unexpected`` removes the allowlisted ones and
-reports allowlist entries that no longer differ.
+reports allowlist entries that no longer differ. The two deliberately changed views are not allowlisted:
+``with_changed_views`` builds what the migrated text must be (the draft's view text with the listed
+substitutions) and the comparison demands equality with it.
 """
 
 from __future__ import annotations
@@ -38,8 +40,8 @@ _QUERIES: dict[str, str] = {
         SELECT n.nspname || '.' || c.relname,
                concat_ws('|', c.relkind, c.relpersistence, c.relispartition,
                          pg_get_expr(c.relpartbound, c.oid), pg_get_partkeydef(c.oid),
-                         c.reloptions::text, c.relrowsecurity, c.relacl::text,
-                         obj_description(c.oid, 'pg_class'))
+                         c.reloptions::text, c.relrowsecurity, c.relforcerowsecurity, c.relreplident,
+                         c.relacl::text, obj_description(c.oid, 'pg_class'))
         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname IN __SCHEMAS__ AND c.relkind IN ('r', 'p', 'm', 'f', 'v')""",
     "sequence": """
@@ -55,7 +57,7 @@ _QUERIES: dict[str, str] = {
                concat_ws('|', format_type(a.atttypid, a.atttypmod), a.attnotnull, a.attidentity,
                          a.attgenerated, pg_get_expr(d.adbin, d.adrelid),
                          col_description(c.oid, a.attnum), a.attstattarget, a.attstorage,
-                         a.attcollation::regcollation)
+                         a.attcollation::regcollation, a.attacl::text)
         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
         JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
         LEFT JOIN pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum
@@ -99,6 +101,30 @@ _QUERIES: dict[str, str] = {
         FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
         JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname IN __SCHEMAS__ AND NOT t.tgisinternal""",
+    "internal_trigger": """
+        SELECT kn.nspname || '.' || kc.relname || '.' || k.conname || '.' || t.tgfoid::regproc::text || '.' || t.tgtype,
+               concat_ws('|', t.tgrelid::regclass::text, t.tgenabled, t.tgdeferrable, t.tginitdeferred)
+        FROM pg_trigger t JOIN pg_constraint k ON k.oid = t.tgconstraint
+        JOIN pg_class kc ON kc.oid = k.conrelid JOIN pg_namespace kn ON kn.oid = kc.relnamespace
+        WHERE kn.nspname IN __SCHEMAS__ AND t.tgisinternal""",
+    "rule": """
+        SELECT n.nspname || '.' || c.relname || '.' || r.rulename, pg_get_ruledef(r.oid)
+        FROM pg_rewrite r JOIN pg_class c ON c.oid = r.ev_class
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname IN __SCHEMAS__ AND r.rulename <> '_RETURN'""",
+    "policy": """
+        SELECT n.nspname || '.' || c.relname || '.' || p.polname,
+               concat_ws('|', p.polcmd, p.polpermissive,
+                         (SELECT string_agg(coalesce(r.rolname, 'public'), ',' ORDER BY coalesce(r.rolname, 'public'))
+                          FROM unnest(p.polroles) AS u(oid) LEFT JOIN pg_roles r ON r.oid = u.oid),
+                         pg_get_expr(p.polqual, p.polrelid), pg_get_expr(p.polwithcheck, p.polrelid))
+        FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname IN __SCHEMAS__""",
+    "statistics": """
+        SELECT n.nspname || '.' || e.stxname, pg_get_statisticsobjdef(e.oid)
+        FROM pg_statistic_ext e JOIN pg_namespace n ON n.oid = e.stxnamespace
+        WHERE n.nspname IN __SCHEMAS__""",
     "type": """
         SELECT n.nspname || '.' || t.typname,
                concat_ws('|', t.typtype, format_type(t.typbasetype, t.typtypmod),
@@ -198,9 +224,38 @@ EXTRA_INDEXES = (
     "landing.load_batch.load_batch_last_success_idx",
     "landing.load_batch.load_batch_running_idx",
 )
-# The migration keeps the 0003 view with one change (a backfill neither resets nor adds to the failure
-# count; the draft counts them), and lists only RANGE-partitioned tables in v_partition_horizon.
-CHANGED_VIEWS = ("landing.v_feed_health", "core.v_partition_horizon")
+# The two views the migration changes on purpose. The draft's CREATE VIEW text with these substitutions,
+# (old text, new text, how many times old occurs), is what the migrated view must equal. Not allowlisted:
+# any other change to either view fails the comparison.
+CHANGED_VIEWS: dict[str, tuple[tuple[str, str, int], ...]] = {
+    # the draft already skips backfills in the failure count; the only difference is the form of the
+    # started_at condition (an index condition, see the comment in the migration)
+    "landing.v_feed_health": (
+        (
+            "AND (ls.started_at IS NULL OR b.started_at > ls.started_at)) cf ON true",
+            "AND b.started_at > COALESCE(ls.started_at, '-infinity'::timestamptz)) cf ON true",
+            1,
+        ),
+    ),
+    # only tables partitioned by RANGE (year partitions): landing.shadow_record is partitioned by LIST
+    "core.v_partition_horizon": (
+        (
+            "JOIN pg_class p ON p.oid = i.inhparent\n",
+            "JOIN pg_class p ON p.oid = i.inhparent\n  JOIN pg_partitioned_table ppt ON ppt.partrelid = p.oid\n",
+            1,
+        ),
+        (
+            "AND p.relkind = 'p' AND c.relname ~",
+            "AND p.relkind = 'p' AND ppt.partstrat = 'r' AND c.relname ~",
+            1,
+        ),
+        (
+            "WHERE pn.nspname IN ('core', 'landing')\n  GROUP BY",
+            "WHERE pn.nspname IN ('core', 'landing') AND pt.partstrat = 'r'\n  GROUP BY",
+            1,
+        ),
+    ),
+}
 # queued_xid is added at the end of the table; the draft has it in the middle.
 COLUMN_ORDER_TABLES = ("summary.rebuild_queue",)
 
@@ -214,7 +269,15 @@ def _allowlist() -> dict[str, tuple[_Matcher, str]]:
         def match(kind: str, key: str) -> bool:
             if kind in ("relation", "column_order"):
                 return key == table
-            if kind in ("column", "constraint", "index", "trigger"):
+            if kind in (
+                "column",
+                "constraint",
+                "index",
+                "trigger",
+                "internal_trigger",
+                "rule",
+                "policy",
+            ):
                 return key.startswith(table + ".")
             return False
 
@@ -234,18 +297,15 @@ def _allowlist() -> dict[str, tuple[_Matcher, str]]:
         )
     for view in INGEST_VIEWS:
         rules[f"ingest view {view}"] = (
-            lambda kind, key, v=view: kind in ("view", "relation", "column") and key.startswith(v),
+            lambda kind, key, v=view: (
+                kind in ("view", "relation", "column") and (key == v or key.startswith(v + "."))
+            ),
             "ingest service, not in the draft",
         )
     for idx in EXTRA_INDEXES:
         rules[f"0003 index {idx}"] = (
             lambda kind, key, i=idx: kind == "index" and key == i,
             "kept from 0003",
-        )
-    for view in CHANGED_VIEWS:
-        rules[f"changed view {view}"] = (
-            lambda kind, key, v=view: kind == "view" and key == v,
-            "deliberate difference, see the header of 0007_schema_rev10.sql",
         )
     for table in COLUMN_ORDER_TABLES:
         rules[f"column order {table}"] = (
@@ -266,3 +326,44 @@ def unexpected(diffs: list[tuple[str, str]]) -> tuple[list[tuple[str, str]], lis
         if not hit:
             left.append((kind, key))
     return left, sorted(set(rules) - used)
+
+
+def _draft_view_ddl(name: str) -> str:
+    """The draft's CREATE VIEW statement of ``name``, without the final semicolon."""
+    text_ = DRAFT.read_text(encoding="utf-8")
+    start = text_.index(f"CREATE VIEW {name} AS\n")
+    return text_[start : text_.index(";\n", start)]
+
+
+def changed_view_ddl(name: str) -> str:
+    """The draft's view text with the substitutions of CHANGED_VIEWS; each must match exactly as often as stated."""
+    ddl = _draft_view_ddl(name)
+    for old, new, count in CHANGED_VIEWS[name]:
+        found = ddl.count(old)
+        assert found == count, f"{name}: {old!r} occurs {found} times, expected {count}"
+        ddl = ddl.replace(old, new)
+    return ddl
+
+
+def with_changed_views(
+    draft_url: str, draft: dict[tuple[str, str], str]
+) -> dict[tuple[str, str], str]:
+    """The draft's snapshot with the two changed views replaced by what the migration must produce: the
+    substituted draft DDL is created over the view in the draft database inside a transaction that is rolled
+    back, and read back with the snapshot's own view query."""
+    expected = dict(draft)
+    view_query = (
+        "SELECT concat_ws('|', pg_get_viewdef(c.oid), c.reloptions::text, c.relacl::text, "
+        "obj_description(c.oid, 'pg_class')) FROM pg_class c WHERE c.oid = CAST(%s AS regclass)"
+    )
+    with psycopg.connect(libpq_url(draft_url)) as conn:
+        for name in CHANGED_VIEWS:
+            conn.execute("SET LOCAL search_path = pg_catalog")
+            ddl = changed_view_ddl(name).replace("CREATE VIEW", "CREATE OR REPLACE VIEW", 1)
+            conn.execute(ddl)  # type: ignore[arg-type]
+            row = conn.execute(view_query, (name,)).fetchone()  # type: ignore[arg-type]
+            assert row is not None
+            assert row[0] != draft[("view", name)], f"{name}: the substitutions change nothing"
+            expected[("view", name)] = str(row[0])
+            conn.rollback()
+    return expected

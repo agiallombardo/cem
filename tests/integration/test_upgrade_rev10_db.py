@@ -19,6 +19,21 @@ from tests.integration.conftest import alembic_config, throwaway_database
 from tests.integration.rev10_catalog import compare, libpq_url, snapshot
 
 SEED = Path(__file__).with_name("rev10_seed.sql")
+README = Path(__file__).resolve().parents[2] / "README.md"
+# The repair shape the README documents for duplicate open proposals (a link is never deleted): the UPDATE
+# must set all three columns, identity_link_check1 demands decided_by on a rejected link.
+README_DUPLICATE_QUERY = (
+    "SELECT source_identity_id, customer_id, array_agg(identity_link_id ORDER BY identity_link_id) "
+    "FROM core.identity_link WHERE link_status = 'proposed' AND valid_to IS NULL "
+    "GROUP BY source_identity_id, customer_id HAVING count(*) > 1;"
+)
+README_DUPLICATE_REPAIR = (
+    "UPDATE core.identity_link SET link_status = 'rejected', decided_by = '<who>', decided_at = now() "
+    "WHERE identity_link_id = ANY ('{<all ids of the group but the first>}');"
+)
+README_LOOP_REPAIR = (
+    "UPDATE core.customer SET source_parent_customer_id = NULL WHERE customer_id = <customer_id>;"
+)
 _SESSION = (
     "SELECT set_config('TimeZone', 'UTC', true), set_config('DateStyle', 'ISO, MDY', true), "
     "set_config('cem.actor', 'test', true)"
@@ -336,6 +351,20 @@ def _break_0006_rows(url: str) -> None:
         conn.commit()
 
 
+def readme_repair_duplicate_proposals(conn: psycopg.Connection[Any]) -> int:
+    """Run the README's duplicate-proposal query and repair statement (all but the first id of each group)."""
+    text_ = README.read_text(encoding="utf-8")
+    assert README_DUPLICATE_QUERY in text_
+    assert README_DUPLICATE_REPAIR in text_
+    groups = rows(conn, README_DUPLICATE_QUERY)
+    for _identity, _customer, ids in groups:
+        statement = README_DUPLICATE_REPAIR.replace("<who>", "test").replace(
+            "{<all ids of the group but the first>}", "{" + ",".join(str(i) for i in ids[1:]) + "}"
+        )
+        conn.execute(statement)  # type: ignore[arg-type]
+    return len(groups)
+
+
 def _repair_0006_rows(url: str) -> None:
     with connect(url) as conn:
         begin(conn)
@@ -343,10 +372,7 @@ def _repair_0006_rows(url: str) -> None:
             "UPDATE core.ticket SET source_url = 'https://old.example/T-100' WHERE source_key = 'T-100'"
         )
         conn.execute("UPDATE core.alert SET source_url = 'https://old.example/AL-1'")
-        conn.execute(
-            "UPDATE core.identity_link SET link_status = 'rejected', decided_by = 'test' "
-            "WHERE link_status = 'proposed' AND match_method = 'name_suggested' AND confidence = 0.2"
-        )
+        assert readme_repair_duplicate_proposals(conn) == 2
         conn.execute("DELETE FROM summary.rebuild_queue WHERE reason = 'bad all_sold'")
         conn.commit()
 
@@ -460,10 +486,7 @@ def test_a_duplicate_proposal_fails_the_index_build_and_leaves_no_invalid_index(
                 == []
             )
             begin(conn)
-            conn.execute(
-                "UPDATE core.identity_link SET link_status = 'rejected', decided_by = 'test' "
-                "WHERE match_method = 'name_suggested' AND confidence = 0.2"
-            )
+            assert readme_repair_duplicate_proposals(conn) == 1
             conn.commit()
         upgrade(url)
         assert revision_of(url) == "0007"
@@ -563,3 +586,185 @@ def test_a_writer_that_arrives_between_the_preflight_and_the_validation_is_caugh
             conn.commit()
         upgrade(url)
         _equals_a_clean_head(url, clean_head_url)
+
+
+# ---- more pre-flight predicates, a re-run, the half state ----------------------------------------
+
+
+README_LOOP_QUERY = (
+    "WITH RECURSIVE walk(start_id, customer_id) AS ("
+    "SELECT customer_id, COALESCE(merged_into_customer_id, parent_customer_id) FROM core.customer "
+    "WHERE COALESCE(merged_into_customer_id, parent_customer_id) IS NOT NULL "
+    "UNION ALL "
+    "SELECT w.start_id, COALESCE(c.merged_into_customer_id, c.parent_customer_id) "
+    "FROM walk w JOIN core.customer c ON c.customer_id = w.customer_id "
+    "WHERE COALESCE(c.merged_into_customer_id, c.parent_customer_id) IS NOT NULL"
+    ") CYCLE customer_id SET is_cycle USING path "
+    "SELECT DISTINCT start_id AS customer_id FROM walk WHERE customer_id = start_id ORDER BY 1;"
+)
+
+
+def test_the_windows_are_filled_directly_without_per_identity_rebuild_rows(
+    upgraded: Upgraded,
+) -> None:
+    with connect(upgraded.url) as conn:
+        assert one(conn, "SELECT count(*) FROM core.cutover_identity_window") > 0
+        assert rows(conn, "SELECT * FROM core.v_cutover_window_drift") == []
+        assert (
+            one(
+                conn,
+                "SELECT count(*) FROM summary.rebuild_queue WHERE reason LIKE 'cut-over windows changed%'",
+            )
+            == 0
+        )
+
+
+def test_a_rerun_adds_one_rebuild_row_per_scope_at_most_and_changes_no_converted_row(
+    clean_head_url: str,
+) -> None:
+    with seeded_0006() as url:
+        upgrade(url)
+        with connect(url) as conn:
+            before = rows(conn, "SELECT r::text FROM summary.rebuild_queue r ORDER BY rebuild_id")
+        command.stamp(alembic_config(url), "0006")
+        assert revision_of(url) == "0006"
+        upgrade(url)  # the file and the index steps run again
+        assert revision_of(url) == "0007"
+        with connect(url) as conn:
+            after = rows(conn, "SELECT r::text FROM summary.rebuild_queue r ORDER BY rebuild_id")
+            per_scope = rows(
+                conn,
+                "SELECT scope, count(*) FROM summary.rebuild_queue "
+                "WHERE reason = 'migration 0007' AND processed_at IS NULL GROUP BY 1 ORDER BY 1",
+            )
+            assert rows(conn, "SELECT * FROM core.v_cutover_window_drift") == []
+        assert per_scope == [("alert_all_day", 1), ("all_sold", 1), ("ticket_all_day", 1)]
+        assert after == before  # nothing added, nothing converted twice, queued_xid unchanged
+        _equals_a_clean_head(url, clean_head_url)
+
+
+@pytest.mark.parametrize("scope", ["ticket_day", "alert_day"])
+def test_the_preflight_refuses_a_customer_only_day_row_and_ignores_an_ended_duplicate_proposal(
+    scope: str,
+) -> None:
+    with seeded_0006() as url, connect(url) as conn:
+        begin(conn)
+        conn.execute(
+            "INSERT INTO summary.rebuild_queue (scope, customer_id, from_day, reason) "
+            "SELECT %s, min(customer_id), '2026-01-01', 'customer only' FROM core.customer",
+            (scope,),
+        )
+        # an ENDED second proposal for one (identity, customer): the unique index ignores it
+        conn.execute(
+            "INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, confidence, "
+            "link_status, valid_from, valid_to) "
+            "SELECT source_identity_id, customer_id, 'name_suggested', 0.2, 'proposed', "
+            "'2025-01-01', '2025-02-01' FROM core.identity_link WHERE link_status = 'proposed' LIMIT 1"
+        )
+        conn.commit()
+        with pytest.raises(CommandError) as caught:
+            upgrade(url)
+        message = str(caught.value)
+        assert "summary.rebuild_queue: 1 row(s)" in message
+        assert "identity_link" not in message
+        assert revision_of(url) == "0006"
+        begin(conn)
+        conn.execute("DELETE FROM summary.rebuild_queue WHERE reason = 'customer only'")
+        conn.commit()
+        upgrade(url)
+        assert revision_of(url) == "0007"
+
+
+def test_a_customer_loop_stops_the_preflight_and_a_corrected_parent_lets_it_pass() -> None:
+    with seeded_0006() as url, connect(url) as conn:
+        begin(conn)
+        conn.execute("ALTER TABLE core.customer DISABLE TRIGGER USER")  # the trigger refuses loops
+        conn.execute(
+            "UPDATE core.customer SET parent_customer_id = "
+            "(SELECT customer_id FROM core.customer WHERE display_name = 'Child Co') "
+            "WHERE display_name = 'Parent Co'"
+        )
+        conn.execute("ALTER TABLE core.customer ENABLE TRIGGER USER")
+        conn.commit()
+        text_ = README.read_text(encoding="utf-8")
+        assert README_LOOP_QUERY in text_
+        assert README_LOOP_REPAIR in text_
+        loop = rows(conn, README_LOOP_QUERY)  # ends: a cycle does not run forever
+        assert len(loop) == 2
+        with pytest.raises(CommandError) as caught:
+            upgrade(url)
+        assert (
+            "core.customer: 2 customer(s) on a loop of merged_into_customer_id / parent_customer_id"
+            in str(caught.value)
+        )
+        assert revision_of(url) == "0006"
+        begin(conn)
+        child = one(conn, "SELECT customer_id FROM core.customer WHERE display_name = 'Child Co'")
+        conn.execute(README_LOOP_REPAIR.replace("<customer_id>", str(child)))  # type: ignore[arg-type]
+        conn.commit()
+        assert rows(conn, README_LOOP_QUERY) == []
+        upgrade(url)
+        assert revision_of(url) == "0007"
+
+
+def test_in_the_half_state_the_old_merge_fails_when_both_customers_hold_the_same_proposal() -> None:
+    """README / header: 0006 plus identity_link_open_proposal_uq (the file has not run yet)."""
+    with seeded_0006() as url, connect(url) as conn:
+        conn.autocommit = True
+        conn.execute(
+            "CREATE UNIQUE INDEX identity_link_open_proposal_uq ON core.identity_link "
+            "(source_identity_id, customer_id) WHERE link_status = 'proposed' AND valid_to IS NULL"
+        )
+        conn.autocommit = False
+        begin(conn)
+        conn.execute(
+            "INSERT INTO core.customer (display_name) VALUES ('Merge from'), ('Merge into')"
+        )
+        conn.execute(
+            "INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, confidence, link_status) "
+            "SELECT i.source_identity_id, c.customer_id, 'name_suggested', 0.4, 'proposed' "
+            "FROM core.source_identity i JOIN core.source_system s USING (source_system_id), core.customer c "
+            "WHERE s.code = 's_crm' AND i.source_key = 'A1' AND c.display_name IN ('Merge from', 'Merge into')"
+        )
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            conn.execute(
+                "SELECT core.merge_customer((SELECT customer_id FROM core.customer WHERE display_name = 'Merge from'), "
+                "(SELECT customer_id FROM core.customer WHERE display_name = 'Merge into'), 'test')"
+            )
+        conn.rollback()
+        upgrade(url)  # the re-run of the whole upgrade finishes it
+        assert revision_of(url) == "0007"
+
+
+def test_feed_health_counts_only_failures_that_are_not_backfills_and_that_follow_the_last_success(
+    upgraded: Upgraded,
+) -> None:
+    """Values, not text: a feed that never succeeded with one failed delta and one failed backfill reports 1;
+    a feed with a success followed by two failed deltas reports 2."""
+    with connect(upgraded.url) as conn:
+        begin(conn)
+        conn.execute(
+            "INSERT INTO core.source_system (code, name, domain) VALUES "
+            "('s_never', 'Never', 'crm'), ('s_after', 'After', 'crm')"
+        )
+        conn.execute(
+            "INSERT INTO landing.feed (source_system_id, entity, description, lands_in, expected_interval, late_after) "
+            "SELECT source_system_id, 'account', 'f', 'landing', interval '1 day', interval '2 days' "
+            "FROM core.source_system WHERE code IN ('s_never', 's_after')"
+        )
+        conn.execute(
+            "INSERT INTO landing.load_batch (source_system_id, entity, load_kind, status, started_at, finished_at, rows_received) "
+            "SELECT s.source_system_id, 'account', v.kind, v.status, now() - v.ago, now() - v.ago + interval '1 minute', 1 "
+            "FROM core.source_system s JOIN (VALUES "
+            "('s_never', 'delta', 'failed', interval '5 hours'), ('s_never', 'backfill', 'failed', interval '4 hours'), "
+            "('s_after', 'delta', 'succeeded', interval '6 hours'), ('s_after', 'delta', 'failed', interval '5 hours'), "
+            "('s_after', 'delta', 'failed', interval '4 hours'), ('s_after', 'backfill', 'failed', interval '3 hours')"
+            ") v(code, kind, status, ago) ON v.code = s.code"
+        )
+        got = rows(
+            conn,
+            "SELECT source_system, health, consecutive_failures FROM landing.v_feed_health "
+            "WHERE source_system IN ('s_never', 's_after') ORDER BY 1",
+        )
+        conn.rollback()
+    assert got == [("s_after", "failing", 2), ("s_never", "never_loaded", 1)]

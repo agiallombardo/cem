@@ -87,10 +87,28 @@ def _load_0007() -> Any:
 
 
 def _fake_0007_op(
-    statements: list[str], *, count: int = 0, index_state: tuple[bool, str] | None = None
+    statements: list[str],
+    *,
+    count: int = 0,
+    index_state: tuple[bool, str, bool] | None = None,
+    verify_problems: bool = False,
 ) -> SimpleNamespace:
     """An `op` that records what the wrapper sends, in order. `count` is what every pre-flight
-    query returns; `index_state` is the (valid, definition) of an index that already exists."""
+    query returns; `index_state` is the (valid, definition, being built) of an index that already
+    exists. Unless `verify_problems`, the final check finds every index and constraint in order."""
+
+    mod = _load_0007()
+    expected = {s.name: s.indexdef for s in (mod.UNIQUE_INDEX, *mod._INDEXES)}
+
+    class Result:
+        def __init__(self, row: Any = None) -> None:
+            self.row = row
+
+        def scalar_one(self) -> Any:
+            return count if self.row is None else self.row
+
+        def first(self) -> Any:
+            return self.row
 
     class Cursor:
         def execute(self, sql: str) -> None:
@@ -102,20 +120,41 @@ def _fake_0007_op(
         def __exit__(self, *exc: Any) -> None:
             return None
 
-    class Result:
-        def scalar_one(self) -> int:
-            return count
+    class Savepoint:
+        def __enter__(self) -> Savepoint:
+            statements.append("-- savepoint")
+            return self
 
-        def first(self) -> tuple[bool, str] | None:
-            return index_state
+        def __exit__(self, *exc: Any) -> None:
+            return None
+
+        def rollback(self) -> None:
+            statements.append("-- savepoint rolled back")
+
+    in_verify = {"on": False}
 
     class Bind:
         connection = SimpleNamespace(
             driver_connection=SimpleNamespace(cursor=Cursor, autocommit=False)
         )
 
+        def begin_nested(self) -> Savepoint:
+            in_verify["on"] = True
+            return Savepoint()
+
         def execute(self, clause: Any, params: Any = None) -> Result:
-            statements.append(str(clause))
+            sql = str(clause)
+            statements.append(sql)
+            if "pg_stat_progress_create_index" in sql:  # the state of an index
+                if in_verify["on"] and not verify_problems:
+                    return Result((True, expected[params["name"]], False))
+                if in_verify["on"]:
+                    return Result(None)
+                return Result(index_state)
+            if "to_regclass" in sql:  # the old index
+                return Result((verify_problems,)[0])
+            if "convalidated" in sql:
+                return Result((not verify_problems,))
             return Result()
 
     class Context:
@@ -145,10 +184,11 @@ def test_0007_wrapper_runs_preflight_unique_index_file_indexes_and_one_validate_
 
     preflight = [
         s for s in statements[: at("-- autocommit begins")] if s.startswith("SELECT count")
-    ]
+    ] + [s for s in statements[: at("-- autocommit begins")] if s.startswith("WITH RECURSIVE")]
     assert (
-        len(preflight) == len(mod.URL_COLUMNS) + 2
-    )  # URL columns, queue rows, duplicate proposals
+        len(preflight) == len(mod.URL_COLUMNS) + 3
+    )  # URL columns, queue rows, duplicate proposals, customer loops
+    assert statements[0] == "SET LOCAL search_path = pg_catalog, pg_temp"
     unique = at("CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS identity_link_open_proposal_uq")
     file_at = at("FILE ")
     first_block_end = at("-- autocommit ends")
@@ -158,13 +198,14 @@ def test_0007_wrapper_runs_preflight_unique_index_file_indexes_and_one_validate_
     )
     assert unique < first_block_end < file_at
     built = [s for s in statements[file_at:] if "CREATE INDEX CONCURRENTLY" in s]
-    assert sorted(re.search(r"EXISTS (\w+)", s).group(1) for s in built) == [  # type: ignore[union-attr]
-        "load_batch_success_idx",
-        "rebuild_queue_customer_idx",
-        "rebuild_queue_done_idx",
-        "rebuild_queue_identity_idx",
+    # in this order: the index that serves the trigger probes first
+    assert [re.search(r"EXISTS (\w+)", s).group(1) for s in built] == [  # type: ignore[union-attr]
         "rebuild_queue_scope_day_idx",
         "source_identity_sfkey_idx",
+        "rebuild_queue_done_idx",
+        "rebuild_queue_identity_idx",
+        "rebuild_queue_customer_idx",
+        "load_batch_success_idx",
     ]
     dropped = [s for s in statements[file_at:] if s.startswith("DROP INDEX")]
     assert dropped == ["DROP INDEX CONCURRENTLY IF EXISTS summary.rebuild_queue_ticket_day_idx"]
@@ -178,20 +219,157 @@ def test_0007_wrapper_runs_preflight_unique_index_file_indexes_and_one_validate_
     ]
     # the file runs after every index it needs and before every VALIDATE
     assert statements.index(validated[0]) > file_at
+    # the final check comes after the last autocommit block, in the version-stamping transaction
+    last_end = max(i for i, s in enumerate(statements) if s == "-- autocommit ends")
+    assert statements.index("-- savepoint") > last_end
     offending = [s for s in statements if not s.startswith("FILE ") and _SESSION_STATE.search(s)]
     assert offending == []
 
 
-def test_0007_sql_file_is_transaction_scoped_and_has_no_session_state() -> None:
+def test_0007_the_final_check_raises_for_every_missing_piece(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from alembic.util import CommandError
+
+    mod = _load_0007()
+    statements: list[str] = []
+    monkeypatch.setattr(mod, "op", _fake_0007_op(statements, verify_problems=True))
+    with pytest.raises(CommandError) as caught:
+        mod.upgrade()
+    message = str(caught.value)
+    assert message.startswith("0007 is not complete: ")
+    assert "index core.identity_link_open_proposal_uq is missing" in message
+    assert "index summary.rebuild_queue_scope_day_idx is missing" in message
+    assert "the old index summary.rebuild_queue_ticket_day_idx still exists" in message
+    assert "run `cem db upgrade` again" in message
+    # the check ran inside a savepoint that was rolled back (the pinned search_path must not leak)
+    assert statements[-1] == "-- savepoint rolled back"
+
+
+def test_0007_indexes_are_built_in_the_documented_order_and_match_the_draft_text() -> None:
+    mod = _load_0007()
+    assert [s.name for s in mod._INDEXES] == [
+        "rebuild_queue_scope_day_idx",
+        "source_identity_sfkey_idx",
+        "rebuild_queue_done_idx",
+        "rebuild_queue_identity_idx",
+        "rebuild_queue_customer_idx",
+        "load_batch_success_idx",
+    ]
+    draft = (REPO / "docs" / "superpowers" / "specs" / "2026-11-27-cem-schema-draft.sql").read_text(
+        encoding="utf-8"
+    )
+    for spec in (mod.UNIQUE_INDEX, *mod._INDEXES):
+        # every index is the draft's own (its CREATE INDEX statement names it)
+        assert f"INDEX {spec.name}" in draft or f"INDEX IF NOT EXISTS {spec.name}" in draft
+        assert spec.indexdef.startswith(
+            f"CREATE {'UNIQUE ' if spec.unique else ''}INDEX {spec.name} ON {spec.schema}.{spec.table} "
+        )
+    assert mod.UNIQUE_INDEX.unique and not any(s.unique for s in mod._INDEXES)
+
+
+def _sql_code() -> str:
     sql = (REPO / "migrations" / "sql" / "0007_schema_rev10.sql").read_text(encoding="utf-8")
-    code = re.sub(r"(?m)--[^\n]*$", "", sql)
+    return re.sub(r"(?m)--[^\n]*$", "", sql)
+
+
+def test_0007_sql_file_is_transaction_scoped_and_has_no_session_state() -> None:
+    code = _sql_code()
     # statement-level SET / RESET end in ';' (a function's own SET clause does not)
     assert re.findall(r"(?im)^\s*(?:RESET\b[^;\n]*;|SET\s+(?!LOCAL\b)[^;\n]*;)", code) == []
     assert re.findall(r"(?im)^\s*(?:BEGIN|COMMIT|ROLLBACK)\s*;", code) == []
     assert "CONCURRENTLY" not in code.upper()  # the builds belong to the wrapper
     assert code.lstrip().startswith(
-        "SET LOCAL lock_timeout = '5s';\nSET LOCAL timezone = 'UTC';\nSET LOCAL datestyle = 'ISO, MDY';"
+        "SET LOCAL lock_timeout = '5s';\nSET LOCAL timezone = 'UTC';\nSET LOCAL datestyle = 'ISO, MDY';\n"
+        "SET LOCAL search_path = pg_catalog, pg_temp;"
     )
+
+
+def _locked(code: str) -> dict[str, set[str]]:
+    """{lock mode: tables} of the LOCK TABLE statements of the file."""
+    out: dict[str, set[str]] = {}
+    for tables, mode in re.findall(r"(?is)LOCK TABLE\s+(.*?)\s+IN\s+(.*?)\s+MODE\s*;", code):
+        out.setdefault(mode.upper(), set()).update(t.strip() for t in tables.split(","))
+    return out
+
+
+def _created_tables(code: str) -> set[str]:
+    return set(re.findall(r"(?i)CREATE TABLE (?:IF NOT EXISTS )?([\w.]+)", code))
+
+
+def test_0007_lock_lists_name_every_table_the_file_alters_or_attaches_triggers_to() -> None:
+    code = _sql_code()
+    locked = _locked(code)
+    assert set(locked) == {
+        "ACCESS EXCLUSIVE",
+        "SHARE ROW EXCLUSIVE",
+        "SHARE UPDATE EXCLUSIVE",
+    }
+    # what the statements need: ADD COLUMN / CONSTRAINT and DROP TRIGGER need ACCESS EXCLUSIVE, a trigger
+    # needs SHARE ROW EXCLUSIVE, a comment SHARE UPDATE EXCLUSIVE
+    altered = set(re.findall(r"(?i)ALTER TABLE (?:IF EXISTS )?(?:ONLY )?([\w.]+)", code))
+    dropped = set(re.findall(r"(?i)DROP TRIGGER IF EXISTS \w+ ON ([\w.]+)", code))
+    triggers = set(
+        re.findall(
+            r"(?is)CREATE (?:OR REPLACE )?(?:CONSTRAINT )?TRIGGER\s+\w+\s+[^;]*?\bON\s+([\w.]+)",
+            code,
+        )
+    )
+    comments = {
+        ".".join(c.split(".")[:2]) for c in re.findall(r"(?i)COMMENT ON COLUMN ([\w.]+)", code)
+    }
+    new = _created_tables(code)
+    exclusive = (altered | dropped) - new
+    assert exclusive == locked["ACCESS EXCLUSIVE"]
+    assert (triggers - new - exclusive) == locked["SHARE ROW EXCLUSIVE"]
+    assert (comments - new - exclusive - triggers) == locked["SHARE UPDATE EXCLUSIVE"]
+    # no table twice
+    every = [t for tables in locked.values() for t in tables]
+    assert len(every) == len(set(every))
+
+
+def _file_views(code: str) -> set[str]:
+    return set(
+        re.findall(r"(?i)(?:CREATE (?:OR REPLACE )?VIEW|DROP VIEW IF EXISTS) ([\w.]+)", code)
+    )
+
+
+def _view_locks(code: str) -> list[str]:
+    return re.findall(r"(?m)^ALTER VIEW IF EXISTS ([\w.]+) RESET \(security_barrier\);$", code)
+
+
+def test_0007_every_view_the_file_creates_replaces_or_drops_is_locked_first_and_once() -> None:
+    code = _sql_code()
+    locks = _view_locks(code)
+    assert len(locks) == len(set(locks))
+    assert set(locks) == _file_views(code)
+    # all view locks come before the first table lock
+    assert code.index("ALTER VIEW IF EXISTS") < code.index("LOCK TABLE")
+    last_view_lock = code.rindex("ALTER VIEW IF EXISTS")
+    assert last_view_lock < code.index("LOCK TABLE")
+    assert not re.search(r"(?i)LOCK TABLE\s+\w+\.v_", code)  # LOCK TABLE on a view recurses
+
+
+def test_0007_the_nine_url_columns_are_the_ones_the_file_checks() -> None:
+    mod = _load_0007()
+    assert mod.URL_COLUMNS == (
+        ("core.source_system", "record_url_template"),
+        ("core.source_identity", "source_url"),
+        ("core.ticket", "source_url"),
+        ("core.alert", "source_url"),
+        ("core.deal", "source_url"),
+        ("core.sold_line", "source_url"),
+        ("core.automation_rule", "source_url"),
+        ("core.health_finding", "source_url"),
+        ("core.journey_event", "source_url"),
+    )
+    checks = re.findall(
+        r"(?is)ALTER TABLE ([\w.]+) ADD CONSTRAINT \w+\s+CHECK \((\w+) IS NULL OR \2 ~\* '\^https\?://'\)",
+        _sql_code(),
+    )
+    assert sorted(checks) == sorted(mod.URL_COLUMNS)
+    validated = {t for t, _ in mod._VALIDATE}
+    assert {t for t, _ in checks} <= validated
 
 
 def test_0007_preflight_names_every_problem_and_no_value(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -208,47 +386,72 @@ def test_0007_preflight_names_every_problem_and_no_value(monkeypatch: pytest.Mon
         assert f"{table}.{col}: 3 row(s) are not an http(s) URL" in message
     assert "summary.rebuild_queue: 3 row(s)" in message
     assert "core.identity_link: 3 group(s) of duplicate open proposals" in message
+    assert (
+        "core.customer: 3 customer(s) on a loop of merged_into_customer_id / parent_customer_id"
+        in message
+    )
     assert message.endswith("see README 'Deploying migrations'")
     assert not any(s.startswith(("CREATE", "FILE", "-- autocommit")) for s in statements)
 
 
+def _spec(mod: Any, name: str) -> Any:
+    return next(s for s in (mod.UNIQUE_INDEX, *mod._INDEXES) if s.name == name)
+
+
 @pytest.mark.parametrize(
-    ("state", "name", "rebuilt"),
+    ("valid", "same_definition", "rebuilt"),
     [
+        (False, True, True),  # invalid leftover
         (
-            (False, "CREATE INDEX x ON t (a, queued_xid)"),
-            "rebuild_queue_identity_idx",
             True,
-        ),  # invalid leftover
-        (
-            (True, "CREATE INDEX x ON t (source_identity_id)"),
-            "rebuild_queue_identity_idx",
-            True,
-        ),  # old shape
-        (
-            (True, "CREATE INDEX x ON t (a, queued_xid)"),
-            "rebuild_queue_identity_idx",
             False,
-        ),  # already right
-        (
-            (True, "CREATE INDEX x ON t (a DESC)"),
-            "load_batch_success_idx",
             True,
-        ),  # old shape, no NULLS LAST
-        ((True, "CREATE INDEX x ON t (a DESC NULLS LAST)"), "load_batch_success_idx", False),
+        ),  # an index of that name with another definition (also a non-unique one)
+        (True, True, False),  # already right
     ],
 )
-def test_0007_replaces_an_invalid_or_old_index_before_building_it(
-    monkeypatch: pytest.MonkeyPatch, state: tuple[bool, str], name: str, rebuilt: bool
+def test_0007_replaces_an_invalid_or_different_index_before_building_it(
+    monkeypatch: pytest.MonkeyPatch, valid: bool, same_definition: bool, rebuilt: bool
 ) -> None:
     mod = _load_0007()
     statements: list[str] = []
+    spec = _spec(mod, "rebuild_queue_identity_idx")
+    state = (valid, spec.indexdef if same_definition else "CREATE INDEX x ON t (a)", False)
     monkeypatch.setattr(mod, "op", _fake_0007_op(statements, index_state=state))
-    entry = next(e for e in mod._INDEXES if e[2] == name)
-    mod._build_index(*entry)
+    mod._build_index(spec)
     drops = [s for s in statements if s.startswith("DROP INDEX")]
     assert (drops != []) is rebuilt
-    assert any(f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {name}" in s for s in statements)
+    assert any(f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {spec.name}" in s for s in statements)
+
+
+def test_0007_a_unique_index_replaces_a_same_named_non_unique_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mod = _load_0007()
+    statements: list[str] = []
+    other = mod.UNIQUE_INDEX.indexdef.replace("CREATE UNIQUE", "CREATE")
+    monkeypatch.setattr(mod, "op", _fake_0007_op(statements, index_state=(True, other, False)))
+    mod._build_index(mod.UNIQUE_INDEX)
+    assert [s for s in statements if s.startswith("DROP INDEX")] == [
+        "DROP INDEX CONCURRENTLY IF EXISTS core.identity_link_open_proposal_uq"
+    ]
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_0007_refuses_an_index_another_session_is_building(
+    monkeypatch: pytest.MonkeyPatch, valid: bool
+) -> None:
+    from alembic.util import CommandError
+
+    mod = _load_0007()
+    statements: list[str] = []
+    spec = _spec(mod, "rebuild_queue_done_idx")
+    monkeypatch.setattr(mod, "op", _fake_0007_op(statements, index_state=(valid, "x", True)))
+    with pytest.raises(
+        CommandError, match="being built by another session; run one upgrade at a time"
+    ):
+        mod._build_index(spec)
+    assert not any(s.startswith(("DROP", "CREATE")) for s in statements)
 
 
 def test_0007_drops_the_invalid_leftover_of_a_failed_build_and_reraises(
@@ -257,6 +460,11 @@ def test_0007_drops_the_invalid_leftover_of_a_failed_build_and_reraises(
     mod = _load_0007()
     statements: list[str] = []
     fake = _fake_0007_op(statements)
+    # after the failure the catalog shows an invalid index that nobody is building
+    states = iter([None, (False, "x", False)])
+    fake.get_bind = lambda: SimpleNamespace(
+        execute=lambda clause, params=None: SimpleNamespace(first=lambda: next(states))
+    )
 
     def execute(sql: str) -> None:
         statements.append(str(sql))
@@ -265,10 +473,33 @@ def test_0007_drops_the_invalid_leftover_of_a_failed_build_and_reraises(
 
     fake.execute = execute
     monkeypatch.setattr(mod, "op", fake)
-    schema, table, name, definition, marker = mod.UNIQUE_INDEX
+    spec = mod.UNIQUE_INDEX
     with pytest.raises(RuntimeError, match="could not create unique index"):
-        mod._build_index(schema, table, name, definition, marker, unique=True)
-    assert statements[-1] == f"DROP INDEX CONCURRENTLY IF EXISTS {schema}.{name}"
+        mod._build_index(spec)
+    assert statements[-1] == f"DROP INDEX CONCURRENTLY IF EXISTS {spec.schema}.{spec.name}"
+
+
+def test_0007_a_failed_build_does_not_drop_an_index_another_session_is_building(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mod = _load_0007()
+    statements: list[str] = []
+    fake = _fake_0007_op(statements)
+    states = iter([None, (False, "x", True)])
+    fake.get_bind = lambda: SimpleNamespace(
+        execute=lambda clause, params=None: SimpleNamespace(first=lambda: next(states))
+    )
+
+    def execute(sql: str) -> None:
+        statements.append(str(sql))
+        if sql.startswith("CREATE UNIQUE"):
+            raise RuntimeError("could not create unique index")
+
+    fake.execute = execute
+    monkeypatch.setattr(mod, "op", fake)
+    with pytest.raises(RuntimeError, match="could not create unique index"):
+        mod._build_index(mod.UNIQUE_INDEX)
+    assert not any(s.startswith("DROP") for s in statements)
 
 
 def test_0007_refuses_to_run_the_file_in_autocommit(monkeypatch: pytest.MonkeyPatch) -> None:

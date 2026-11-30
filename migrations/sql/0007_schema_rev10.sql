@@ -25,8 +25,23 @@
 --   5. Indexes (built by the wrapper): identity_link_open_proposal_uq, source_identity_sfkey_idx,
 --      rebuild_queue_scope_day_idx, rebuild_queue_done_idx; rebuild_queue_identity_idx, rebuild_queue_customer_idx
 --      and load_batch_success_idx are rebuilt under the draft's definitions; rebuild_queue_ticket_day_idx is dropped.
---   6. Data: queue rows of revision 7 are converted, cut-over windows are computed, and a full rebuild is
---      queued for the rollups that were already built (see the end of the file).
+--   6. Data: queue rows of revision 7 are converted, cut-over windows are computed (filled directly: no per-identity
+--      rebuild rows), and a full rebuild is queued for the three rollups that were already built: ticket_daily,
+--      alert_daily and customer_offering_daily (see the end of the file). customer_risk_daily and alert_step_daily
+--      have no queue scope: their owner job must recompute them if their days are needed.
+--   7. Behaviour a caller can see (the draft's own rules; the README lists them for operators):
+--      * Every writer needs a UTC session with DateStyle exactly 'ISO, MDY' (the guards refuse others).
+--      * identity_link.link_status moves one way: proposed -> confirmed or rejected.
+--      * Rows of core.source_cutover change only at READ COMMITTED, and core.merge_customer() / marking a customer
+--        merged also needs READ COMMITTED; other levels are refused.
+--      * A cost entry is marked superseded only by inserting its superseding row (fin.cost_entry_mark_superseded());
+--        no session setting authorises it any more.
+--      * core.customer.parent_override_origin is a plain column (the merge override origin), not a session state.
+--      * core.v_deal_offering gains ends_before_start, placed before needs_review (a reader that reads columns by
+--        position sees them shift), and the quantity rule "1 means not stated" changes (core.deal_quantity, six
+--        arguments).
+--      * Every change to a ticket, an alert or an SLA result queues a rebuild row (summary.rebuild_queue grows from
+--        the commit on, before any consumer exists to claim the rows).
 --
 -- Differs from the draft:
 --   * landing.load_batch: 0003 already added the status and finished_at CHECKs and three indexes: not added
@@ -34,6 +49,8 @@
 --   * landing.v_feed_health is the 0003 view plus ONE change: the consecutive-failures lateral skips backfills
 --     ('AND b.load_kind <> ''backfill'''), as the draft does. THIS CHANGES THE HEALTH THE API REPORTS: a failed
 --     backfill no longer counts in consecutive_failures and no longer makes a feed 'failing'.
+--     The only other difference from the draft's text: its started_at condition reads
+--     'b.started_at > COALESCE(ls.started_at, ''-infinity'')' instead of '(ls.started_at IS NULL OR ...)' (same rows).
 --   * core.v_partition_horizon lists only tables partitioned by RANGE (year partitions). landing.shadow_record is
 --     partitioned by LIST (job_id) and its partitions are dropped by the purge: it must not be flagged.
 --   * summary.rebuild_queue.queued_xid is added at the end of the table (the draft has it in the middle).
@@ -44,34 +61,58 @@
 -- that uses the new objects after 0007 (README "Deploying migrations"). Once committed, going back is a forward
 -- fix only.
 --
--- Pre-flight (the wrapper, read-only, before anything is changed): fails with ONE error naming every
+-- Pre-flight (the wrapper, read-only, runs first and again on every re-run): fails with ONE error naming every
 -- table.column and count, never a value, when (i) a URL column holds a value that is not http(s), (ii) a
 -- rebuild_queue row cannot be converted (a ticket_day / alert_day row without an identity that names a
 -- customer, or an all_sold row that names an identity or customer), (iii) core.identity_link has two open
--- proposals for one (identity, customer). Fix those rows and run again.
+-- proposals for one (identity, customer), (iv) customers sit on a loop of COALESCE(merged_into_customer_id,
+-- parent_customer_id) (the cut-over window views stop at 40 levels and would compute wrong windows). Fix those rows
+-- and run again. The pre-flight, and the file below, run with search_path = pg_catalog, pg_temp (SET LOCAL).
 --
--- Locks (live tables): the first statements take the table locks for the whole file, in one fixed order, so
--- a busy table fails the file (lock_timeout 5s, SET LOCAL) before anything changed:
---   ACCESS EXCLUSIVE: core.source_system, source_identity, identity_link, deal, sold_line, ticket,
---     automation_rule, alert (and its partitions), health_finding, journey_event (and its partitions),
---     summary.rebuild_queue: ADD CONSTRAINT / ADD COLUMN / DROP TRIGGER need it.
---   SHARE ROW EXCLUSIVE: the tables that only get triggers (core.assignee, customer, identity_xref,
---     measure_definition, shared_key_rule, sku, sla_policy, source_cutover, ticket_sla_result, unit_conversion,
---     fin.cost_entry, fx_rate, sold_line_price, landing.source_record and its partitions): readers are not
---     blocked, writers wait.
+-- Locks (live tables and views): the first statements take every lock the file needs, in one fixed order, so a
+-- busy object fails the file (lock_timeout 5s PER LOCK, SET LOCAL) before this file changed anything. Order:
+--   1. ACCESS EXCLUSIVE on every VIEW the file replaces, drops or creates (25 of them; the ones that do not exist
+--      yet are skipped with IF EXISTS, a re-run finds them), dependents before the views they read (top-down, the
+--      order a reader takes its locks), each with ALTER VIEW IF EXISTS v RESET (security_barrier): it changes
+--      nothing, locks only that view and does not recurse (LOCK TABLE on a view locks everything it reads). A
+--      reader that holds a view and waits for a table the next step locks would otherwise deadlock with the
+--      DROP VIEW / CREATE OR REPLACE VIEW further down (the file holds the table locks first, the reader holds the
+--      view); with the views locked first, a reader and the file queue on the same lock in the same order. The
+--      order counts the views a view reaches through the functions it calls too (at 0006 core.cutover_window(text)
+--      reads v_cutover_identity and core.ticket_chain_head(bigint) reads v_ticket_live, at run time, after the
+--      reader holds its own view): the views that call them are locked before the views those read.
+--   2. ACCESS EXCLUSIVE on the tables: core.source_system, source_identity, identity_link, deal, sold_line, ticket,
+--      automation_rule, alert (and its partitions), health_finding, journey_event (and its partitions),
+--      summary.rebuild_queue: ADD CONSTRAINT / ADD COLUMN / DROP TRIGGER need it.
+--   3. SHARE ROW EXCLUSIVE on the tables that only get triggers (core.assignee, customer, identity_xref,
+--      measure_definition, shared_key_rule, sku, sla_policy, source_cutover, ticket_sla_result, unit_conversion,
+--      fin.cost_entry, fx_rate, sold_line_price, landing.source_record and its partitions): readers are not
+--      blocked, writers wait.
+--   4. SHARE UPDATE EXCLUSIVE on landing.load_batch (COMMENT ON COLUMN): readers and writers continue.
 -- All of them are held until this file's transaction commits (one transaction per migration,
--- migrations/env.py), i.e. through the whole file, including the cut-over window refresh at its end. The
--- NOT VALID checks skip the table scans, so the time is the DDL plus that refresh: run it in a quiet window.
+-- migrations/env.py), i.e. through the whole file, including the cut-over window fill at its end. The
+-- NOT VALID checks skip the table scans, so the time is the DDL plus that fill: run it in a quiet window.
+-- A deadlock (40P01) or lock timeout (55P03) rolls the file back and is safe to retry. Residual: a reader that joins
+-- the tables directly (no view), or lookup_by_any_id (reads tables with no locked view), can still deadlock with the
+-- table locks; stop such readers (the API included) for the upgrade.
 -- The wrapper builds identity_link_open_proposal_uq BEFORE this file (core.merge_customer infers it with
 -- ON CONFLICT), and the other indexes and the VALIDATE statements AFTER it, all in autocommit under
--- SHARE UPDATE EXCLUSIVE (no writer blocked; the index builds wait for older transactions, database-wide).
+-- SHARE UPDATE EXCLUSIVE (no writer blocked; the index builds wait for older transactions, database-wide), and
+-- checks at the end, in the transaction that stamps the version, that every index and constraint is there.
 -- No session-level SET / RESET anywhere (transaction-mode pooler, see 0003). Views are replaced with CREATE
 -- OR REPLACE VIEW wherever the columns allow (grants survive); core.v_deal_review, core.v_deal_offering and
 -- summary.v_rebuild_pending are dropped and created again (dependents first, no CASCADE), which loses any
--- grant on those three.
+-- grant on those three, and core.v_cutover_identity is dropped.
 --
--- Re-runnable: if this transaction committed but a later autocommit step failed, Alembic is still at 0006 and
--- runs everything again; every statement here is a no-op or a replacement the second time (CREATE OR
+-- Not all-or-nothing: the file's transaction commits BEFORE the wrapper's later steps. If a later step fails,
+-- Alembic stays at 0006 while the file's objects are already there. Half state A (the unique index was built, the
+-- file failed): 0006 plus identity_link_open_proposal_uq. Until the re-run, the old core.merge_customer fails with
+-- 23505 when both customers hold an open proposal for the same identity, and a loader's duplicate open proposal is
+-- refused: stop merges and run the upgrade again promptly. Half state B (the file committed, an index or VALIDATE
+-- failed): revision 10 code is in place, the NOT VALID checks guard every new or updated row; run the upgrade
+-- again. The wrapper runs one upgrade at a time: do not start two.
+--
+-- Re-runnable: every statement here is a no-op or a replacement the second time (CREATE OR
 -- REPLACE, IF NOT EXISTS, DROP ... IF EXISTS; the constraint trigger, which has no OR REPLACE, is dropped
 -- and created). The queue rows are converted once (nothing matches the second time), and the rebuild rows at
 -- the end are added only while no unprocessed row of the same scope and reason 'migration 0007' exists.
@@ -83,8 +124,38 @@
 SET LOCAL lock_timeout = '5s';
 SET LOCAL timezone = 'UTC';
 SET LOCAL datestyle = 'ISO, MDY';
+SET LOCAL search_path = pg_catalog, pg_temp;
 
--- All table locks first, in one fixed order, so a busy table fails the file before anything changed.
+-- All locks first, in one fixed order, so a busy object fails this file before it changed anything (the unique index built before it stays). Views first,
+-- readers before the views they read, also through the functions a view calls (see the header). RESET of an
+-- option that is not set changes nothing.
+ALTER VIEW IF EXISTS core.v_after_cutover_record RESET (security_barrier);
+ALTER VIEW IF EXISTS core.v_alert_effective RESET (security_barrier);
+ALTER VIEW IF EXISTS core.v_allocation_issue RESET (security_barrier);
+ALTER VIEW IF EXISTS core.v_contract RESET (security_barrier);
+ALTER VIEW IF EXISTS core.v_cutover_window RESET (security_barrier);
+ALTER VIEW IF EXISTS core.v_cutover_window_drift RESET (security_barrier);
+ALTER VIEW IF EXISTS core.v_cutover_window_expected RESET (security_barrier);
+ALTER VIEW IF EXISTS core.v_deal_review RESET (security_barrier);
+ALTER VIEW IF EXISTS core.v_deal_offering RESET (security_barrier);
+ALTER VIEW IF EXISTS core.v_deal_unattached RESET (security_barrier);
+ALTER VIEW IF EXISTS core.v_health_finding_effective RESET (security_barrier);
+ALTER VIEW IF EXISTS core.v_identity_edge RESET (security_barrier);
+ALTER VIEW IF EXISTS core.v_partition_horizon RESET (security_barrier);
+ALTER VIEW IF EXISTS core.v_ticket_audit_mode RESET (security_barrier);
+ALTER VIEW IF EXISTS core.v_ticket_chain_head RESET (security_barrier);
+ALTER VIEW IF EXISTS core.v_ticket_effective RESET (security_barrier);
+ALTER VIEW IF EXISTS core.v_ticket_live RESET (security_barrier);
+ALTER VIEW IF EXISTS core.v_cutover_default RESET (security_barrier);
+ALTER VIEW IF EXISTS core.v_cutover_identity RESET (security_barrier);
+ALTER VIEW IF EXISTS core.v_cutover_pair RESET (security_barrier);
+ALTER VIEW IF EXISTS landing.v_feed_health RESET (security_barrier);
+ALTER VIEW IF EXISTS summary.v_alert_daily_allocated RESET (security_barrier);
+ALTER VIEW IF EXISTS summary.v_missing_day RESET (security_barrier);
+ALTER VIEW IF EXISTS summary.v_rebuild_pending RESET (security_barrier);
+ALTER VIEW IF EXISTS summary.v_ticket_daily_allocated RESET (security_barrier);
+
+-- Then the tables.
 LOCK TABLE core.alert, core.automation_rule, core.deal, core.health_finding, core.identity_link,
            core.journey_event, core.sold_line, core.source_identity, core.source_system, core.ticket,
            summary.rebuild_queue
@@ -93,6 +164,7 @@ LOCK TABLE core.assignee, core.customer, core.identity_xref, core.measure_defini
            core.sku, core.sla_policy, core.source_cutover, core.ticket_sla_result, core.unit_conversion,
            fin.cost_entry, fin.fx_rate, fin.sold_line_price, landing.source_record
   IN SHARE ROW EXCLUSIVE MODE;
+LOCK TABLE landing.load_batch IN SHARE UPDATE EXCLUSIVE MODE;
 
 -- ---- summary.rebuild_queue: queued_xid, the 9 scopes, the old rows converted, the target checks ----
 -- Stable default: the column is not stored per row, so no rewrite; the rows already there read as this
@@ -3318,11 +3390,23 @@ COMMENT ON COLUMN landing.load_batch.status IS
   'running | succeeded | failed | stopped (ended by pause or cancel before the end of its data; neither success nor failure)';
 
 -- ---- data: cut-over windows, and a rebuild of the rollups that exist ----
--- Windows for the cut-over rows already there.
+-- Windows for the cut-over rows already there. First run (rows, no windows yet): fill the table directly, under the
+-- same advisory lock that core.refresh_cutover_windows() takes (CEM2), from the expected-windows view. Refresh
+-- would queue one 'cut-over windows changed' rebuild row per identity, inside this transaction's lock window; the
+-- *_all_day rows queued below already cover every identity from the same first complete day. A re-run (windows
+-- exist) and a database whose windows were filled earlier go through the refresh, which changes only what drifted.
 DO $$
 BEGIN
   IF EXISTS (SELECT 1 FROM core.source_cutover) THEN
-    PERFORM core.refresh_cutover_windows();
+    IF NOT EXISTS (SELECT 1 FROM core.cutover_identity_window) THEN
+      PERFORM pg_advisory_xact_lock(1128615218, 0);
+      INSERT INTO core.cutover_identity_window
+        (entity, source_identity_id, legacy_source_system_id, successor_source_system_id, cutover_at)
+      SELECT entity, source_identity_id, legacy_source_system_id, successor_source_system_id, cutover_at
+      FROM core.v_cutover_window_expected;
+    ELSE
+      PERFORM core.refresh_cutover_windows();
+    END IF;
   END IF;
 END $$;
 

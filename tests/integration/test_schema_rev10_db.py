@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+
 import psycopg
 import pytest
 
@@ -13,14 +15,16 @@ from tests.integration.rev10_catalog import (
     libpq_url,
     snapshot,
     unexpected,
+    with_changed_views,
 )
 
 
 @pytest.fixture(scope="module")
-def draft_snapshot() -> dict[tuple[str, str], str]:
+def draft_expected() -> Iterator[dict[tuple[str, str], str]]:
+    """The draft's snapshot, with the two deliberately changed views as the migration must produce them."""
     with throwaway_database() as url:
         build_draft_database(url)
-        return snapshot(libpq_url(url))
+        yield with_changed_views(url, snapshot(libpq_url(url)))
 
 
 def test_the_draft_seeds_only_the_reference_tables_we_compare(clean_head_url: str) -> None:
@@ -46,10 +50,10 @@ def test_the_draft_seeds_only_the_reference_tables_we_compare(clean_head_url: st
 
 
 def test_head_equals_the_draft_except_for_the_listed_differences(
-    clean_head_url: str, draft_snapshot: dict[tuple[str, str], str]
+    clean_head_url: str, draft_expected: dict[tuple[str, str], str]
 ) -> None:
     migrated = snapshot(libpq_url(clean_head_url))
-    diffs = compare(draft_snapshot, migrated)
+    diffs = compare(draft_expected, migrated)
     left, stale = unexpected(diffs)
     assert left == [], "differences nothing explains"
     assert stale == [], "allowlist entries that no longer differ"
