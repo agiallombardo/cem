@@ -39,11 +39,11 @@ SELECT pg_temp.clear();
 
 \echo ######## the queue table: scopes and targets
 \echo 'EXPECT a day scope for one identity must name it, and the scopes without a target must not'
-SELECT pg_temp.err($q$INSERT INTO summary.rebuild_queue (scope, from_day, reason) VALUES ('ticket_day', current_date, 'x')$q$) LIKE '23514:%' AS ok_ticket_day_needs_an_identity;
-SELECT pg_temp.err($q$INSERT INTO summary.rebuild_queue (scope, from_day, reason) VALUES ('alert_day', current_date, 'x')$q$) LIKE '23514:%' AS ok_alert_day_needs_an_identity;
-SELECT pg_temp.err(format($q$INSERT INTO summary.rebuild_queue (scope, source_identity_id, from_day, reason) VALUES ('ticket_noid_day', %s, current_date, 'x')$q$, :i1)) LIKE '23514:%' AS ok_noid_scope_names_no_identity;
-SELECT pg_temp.err(format($q$INSERT INTO summary.rebuild_queue (scope, source_identity_id, from_day, reason) VALUES ('alert_all_day', %s, current_date, 'x')$q$, :i1)) LIKE '23514:%' AS ok_all_scope_names_no_identity;
-SELECT pg_temp.err($q$INSERT INTO summary.rebuild_queue (scope, from_day, reason) VALUES ('bogus_day', current_date, 'x')$q$) LIKE '23514:%' AS ok_unknown_scope_refused;
+SELECT pg_temp.err($q$INSERT INTO summary.rebuild_queue (scope, from_day, reason) VALUES ('ticket_day', current_date, 'x')$q$) = '23514: new row for relation "rebuild_queue" violates check constraint "rebuild_queue_check"' AS ok_ticket_day_needs_an_identity;
+SELECT pg_temp.err($q$INSERT INTO summary.rebuild_queue (scope, from_day, reason) VALUES ('alert_day', current_date, 'x')$q$) = '23514: new row for relation "rebuild_queue" violates check constraint "rebuild_queue_check"' AS ok_alert_day_needs_an_identity;
+SELECT pg_temp.err(format($q$INSERT INTO summary.rebuild_queue (scope, source_identity_id, from_day, reason) VALUES ('ticket_noid_day', %s, current_date, 'x')$q$, :i1)) = '23514: new row for relation "rebuild_queue" violates check constraint "rebuild_queue_check1"' AS ok_noid_scope_names_no_identity;
+SELECT pg_temp.err(format($q$INSERT INTO summary.rebuild_queue (scope, source_identity_id, from_day, reason) VALUES ('alert_all_day', %s, current_date, 'x')$q$, :i1)) = '23514: new row for relation "rebuild_queue" violates check constraint "rebuild_queue_check1"' AS ok_all_scope_names_no_identity;
+SELECT pg_temp.err($q$INSERT INTO summary.rebuild_queue (scope, from_day, reason) VALUES ('bogus_day', current_date, 'x')$q$) = '23514: new row for relation "rebuild_queue" violates check constraint "rebuild_queue_scope_check"' AS ok_unknown_scope_refused;
 SELECT count(*) = 0 AS ok_the_refused_rows_left_nothing FROM pg_temp.pend;
 
 \echo ######## N1 a change to a migrated ticket reaches back to the start of its chain (reviewer case: L1 opened long ago, S1 later, UPDATE S1 severity)

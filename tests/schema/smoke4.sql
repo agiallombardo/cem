@@ -2,7 +2,6 @@
 -- it builds the few rows it needs (it does not rely on smoke3.sql having run). Every ok_* column must be t;
 -- no ERROR line is expected in the output.
 \set ON_ERROR_STOP 0
-\pset footer off
 -- pg_temp.err(sql): runs sql in a subtransaction that is always rolled back and returns 'SQLSTATE message'
 -- of the error it raised, or 'none' when it did not fail. Expected failures are asserted as ok_* columns.
 CREATE FUNCTION pg_temp.err(p_sql text) RETURNS text LANGUAGE plpgsql AS $$

@@ -1,7 +1,6 @@
 -- Round 6 feeds: the two changes of migration 0003 folded into the draft. Run against a fresh database loaded
 -- with the current schema. It builds its own data. Every ok_* column must be t.
 \set ON_ERROR_STOP 0
-\pset footer off
 SET timezone = 'UTC';
 CREATE FUNCTION pg_temp.err(p_sql text) RETURNS text LANGUAGE plpgsql AS $$
 BEGIN
@@ -48,7 +47,9 @@ SELECT last_run_status = 'stopped' AS ok_last_run_is_stopped,
 FROM landing.v_feed_health WHERE entity = 'f_stopped_last';
 
 \echo == EXPECT the earlier fix survives: a success without a finish time cannot exist, and the lookup orders NULLS LAST
-SELECT pg_get_viewdef('landing.v_feed_health'::regclass) LIKE '%NULLS LAST%' AS ok_nulls_last_kept;
+SELECT pg_temp.err($q$INSERT INTO landing.load_batch (source_system_id,entity,load_kind,status,started_at) VALUES (1,'f_stopped_last','delta','succeeded',now())$q$)
+         = '23514 new row for relation "load_batch" violates check constraint "load_batch_check"' AS ok_a_success_without_a_finish_time_is_refused,
+       pg_get_viewdef('landing.v_feed_health'::regclass) LIKE '%NULLS LAST%' AS ok_nulls_last_kept;
 
 \echo == EXPECT measure definitions are audited; a manual identity reference is audited, a loader-found one is not
 INSERT INTO core.measure_definition (code,name,measure_kind,source_system_id) VALUES ('m_endpoints','Endpoints','usage',1);

@@ -23,9 +23,9 @@ BEGIN
   IF to_regclass('core.cutover_refresh_request') IS NULL THEN RETURN -1; END IF;
   EXECUTE 'SELECT count(*) FROM core.cutover_refresh_request' INTO n; RETURN n;
 END $$;
--- How often core.refresh_cutover_windows() has run in this session (track_functions; stats flushed on demand).
+-- How often the commit-time refresh (core.cutover_refresh_run) has run in this session (track_functions; stats flushed on demand).
 CREATE FUNCTION pg_temp.refresh_calls() RETURNS bigint LANGUAGE sql AS $$
-  SELECT COALESCE((SELECT calls FROM pg_stat_user_functions WHERE funcid = 'core.refresh_cutover_windows()'::regprocedure), 0)
+  SELECT COALESCE((SELECT calls FROM pg_stat_user_functions WHERE funcid = 'core.cutover_refresh_run(bigint[], boolean)'::regprocedure), 0)
 $$;
 -- Day rebuild work waiting, for reading.
 CREATE VIEW pg_temp.pend AS
@@ -61,7 +61,8 @@ INSERT INTO core.customer (display_name) VALUES ('R6C F1 top') RETURNING custome
 INSERT INTO core.customer (display_name, source_parent_customer_id) VALUES ('R6C F1 child', :p1) RETURNING customer_id AS c1 \gset
 INSERT INTO core.customer (display_name) VALUES ('R6C F2 top') RETURNING customer_id AS p2 \gset
 INSERT INTO core.customer (display_name) VALUES ('R6C loose') RETURNING customer_id AS p3 \gset
--- identities live on the systems that hold their records (ticket and alert identities of a pair on its own systems)
+-- identities sit on whichever system holds their records; a covered customer's identities get windows on every pair of the
+-- entity whatever their own system is (there is no filter to the pair's own systems)
 SELECT pg_temp.ident('tix_a',    'p1-ta', :p1) AS p1ta \gset
 SELECT pg_temp.ident('tix_b',    'p1-tb', :p1) AS p1tb \gset
 SELECT pg_temp.ident('tix_c',    'p1-tc', :p1) AS p1tc \gset
@@ -84,19 +85,20 @@ SELECT pg_temp.clear();
 SELECT count(*) = 0 AS ok_no_windows_without_cutover_rows, pg_temp.reqs() = 0 AS ok_no_request_row_left_behind FROM core.cutover_identity_window;
 
 \echo ######## the guard and the table: v_missing_utc_guard stays empty; a writer cannot choose the request key; the lock settings
-\echo 'EXPECT the new table has the UTC guard, a request row is always the writer''s own transaction, and both functions wait at most 5 s for the advisory lock'
+\echo 'EXPECT the new table has the UTC guard, a request row is always the writer''s own transaction, the direct refresh waits at most 5 s for its lock and the commit path never times out'
 SELECT count(*) = 0 AS ok_no_table_lacks_the_utc_guard FROM core.v_missing_utc_guard;
 BEGIN;
 INSERT INTO core.cutover_refresh_request VALUES ('999999999'::xid8);
 SELECT (SELECT count(*) = 1 AND min(queued_xid) = pg_current_xact_id() FROM core.cutover_refresh_request) AS ok_request_key_is_the_writers_own_transaction;
 ROLLBACK;
-SELECT (SELECT proconfig @> ARRAY['lock_timeout=5s', 'search_path=pg_catalog, pg_temp'] FROM pg_proc WHERE oid = 'core.refresh_cutover_windows()'::regprocedure) AS ok_refresh_sets_lock_timeout,
-       (SELECT proconfig @> ARRAY['lock_timeout=5s', 'search_path=pg_catalog, pg_temp'] FROM pg_proc WHERE oid = 'core.cutover_refresh_at_commit()'::regprocedure) AS ok_commit_function_sets_lock_timeout;
--- the refresh holds the CEM-class advisory lock with its own second key (the allocation check uses the identity as second key)
+SELECT (SELECT proconfig @> ARRAY['lock_timeout=5s', 'search_path=pg_catalog, pg_temp'] FROM pg_proc WHERE oid = 'core.refresh_cutover_windows()'::regprocedure) AS ok_direct_refresh_keeps_its_lock_timeout,
+       (SELECT NOT EXISTS (SELECT 1 FROM unnest(proconfig) c WHERE c LIKE 'lock_timeout=%') AND proconfig @> ARRAY['search_path=pg_catalog, pg_temp'] FROM pg_proc WHERE oid = 'core.cutover_refresh_at_commit()'::regprocedure) AS ok_commit_function_has_no_lock_timeout,
+       (SELECT NOT EXISTS (SELECT 1 FROM unnest(proconfig) c WHERE c LIKE 'lock_timeout=%') AND proconfig @> ARRAY['search_path=pg_catalog, pg_temp'] FROM pg_proc WHERE oid = 'core.cutover_refresh_run(bigint[], boolean)'::regprocedure) AS ok_run_function_has_no_lock_timeout;
+-- the direct refresh holds the CEM2-class advisory lock (1128615218) on the global key 0, exclusive
 BEGIN;
 SELECT core.refresh_cutover_windows() AS _ \gset
 SELECT count(*) = 1 AS ok_refresh_takes_the_two_key_lock FROM pg_locks
-WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND classid = 1128746289 AND objid = 1 AND objsubid = 2;
+WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND classid = 1128615218 AND objid = 0 AND objsubid = 2 AND mode = 'ExclusiveLock';
 ROLLBACK;
 
 \echo ######## N3 the first cut-over row races a link confirm: drift must be empty after both commit, in both orders
@@ -361,9 +363,23 @@ SELECT count(*) = 0 AS ok_a_building_day_queues_nothing FROM pg_temp.pend;
 DELETE FROM summary.day_state;
 
 \echo ######## S8 the table is writable by loaders, which the schema comments say; the drift view is the monitor
-SELECT has_table_privilege(current_user, 'core.cutover_identity_window', 'INSERT') AS ok_a_direct_write_is_possible_drift_view_must_be_monitored;
+-- A superuser can write anything, so the write is made as a plain role that holds only what a loader of core would get
+-- (usage on the schema, select and insert on its tables; it owns nothing): if a trigger, a rule or a missing grant stopped
+-- a direct write the INSERT below would fail and so would the drift check after it.
+-- (a role is cluster-wide: the name carries the database name, so two runs of the suite in parallel, each in its own
+-- database, do not meet)
+SELECT 'r6c_' || substr(md5(current_database()), 1, 12) AS ldr \gset
+DROP ROLE IF EXISTS :"ldr";
+CREATE ROLE :"ldr" NOLOGIN;
+GRANT USAGE ON SCHEMA core TO :"ldr";
+GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA core TO :"ldr";
+SET ROLE :"ldr";
+SELECT NOT r.rolsuper AS ok_the_writing_role_is_not_a_superuser FROM pg_roles r WHERE r.rolname = current_user;
 INSERT INTO core.cutover_identity_window VALUES ('ticket', :p3ta, :ta, :tb, '-infinity');
+RESET ROLE;
 SELECT (SELECT count(*) FROM core.v_cutover_window_drift) = 1 AS ok_the_drift_view_shows_a_forged_row;
 SELECT core.refresh_cutover_windows() = 1 AS ok_the_refresh_removes_it;
 SELECT (SELECT count(*) FROM core.v_cutover_window_drift) = 0 AS ok_drift_empty_at_the_end, pg_temp.reqs() = 0 AS ok_no_request_row_left_at_the_end;
+DROP OWNED BY :"ldr";
+DROP ROLE :"ldr";
 \echo END_OF_SCRIPT
