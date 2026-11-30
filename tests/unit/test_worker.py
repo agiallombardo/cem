@@ -1136,6 +1136,38 @@ async def test_repeated_refill_claim_failures_are_logged_once_with_a_traceback()
     assert [("exc_info" in e) for e in failed] == [True, False, False, True]
 
 
+async def test_a_refill_that_keeps_failing_is_an_error_again_every_alert_interval() -> None:
+    """Repeats are WARNING (no traceback) with ``failing_for_s``, but once REFILL_ALERT_S have passed
+    since the last ERROR the event is an ERROR again (with a traceback); a success resets it all."""
+    db = FakeJobDB()
+    db.always_fail_ops["claim"] = ConnectionError("db down")
+    now = [1000.0]
+    w = make_worker(db, clock=lambda: now[0])
+    state = _RefillState()
+    alert = worker_mod.REFILL_ALERT_S
+    steps = [0.0, 100.0, alert - 1, alert, alert + 100, 2 * alert - 1, 2 * alert]
+    with captured() as events:
+        for t in steps:
+            now[0] = 1000.0 + t
+            assert await w._refill("w:0", 1, [], state) == []
+        del db.always_fail_ops["claim"]
+        assert await w._refill("w:0", 1, [], state) == []  # succeeds: resets
+        db.always_fail_ops["claim"] = ConnectionError("db down")
+        now[0] += 1
+        assert await w._refill("w:0", 1, [], state) == []
+    failed = named(events, "claim_failed")
+    assert [e["log_level"] for e in failed] == (
+        ["error", "warning", "warning", "error", "warning", "warning", "error", "error"]
+    )
+    assert [("exc_info" in e) for e in failed] == (
+        [True, False, False, True, False, False, True, True]
+    )
+    assert [e.get("repeat") for e in failed] == [None] + [True] * 6 + [None]
+    assert [e.get("failing_for_s") for e in failed] == (
+        [None, 100, alert - 1, alert, alert + 100, 2 * alert - 1, 2 * alert, None]
+    )
+
+
 async def test_a_run_unwinding_as_lost_does_not_taint_the_next_claim_of_the_id(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

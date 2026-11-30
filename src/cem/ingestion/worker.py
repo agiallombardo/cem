@@ -97,6 +97,8 @@ ERR_LEASE_NOT_RENEWED = "lease_not_renewed"
 
 #: A job deferred for longer than this in total is logged at ERROR (something holds its partition).
 DEFER_ALERT_S = 3600.0
+#: A refill claim that keeps failing is logged at ERROR (with a traceback) again after this long.
+REFILL_ALERT_S = 900.0
 #: Deferrals beyond this many only repeat the capped delay (keeps ``2 ** n`` small).
 MAX_DEFER_STEP = 20
 
@@ -113,10 +115,14 @@ class _BeatHealth:
 @dataclass(slots=True)
 class _RefillState:
     """Per bundle: whether the last refill claim failed (repeats are logged at WARNING, no traceback,
-    until one succeeds), and whether the refill is suspended because the heartbeat is failing (one
-    ``refill_suspended`` event per episode)."""
+    until one succeeds, except one ERROR with a traceback each ``REFILL_ALERT_S``; ``failed_since``
+    and ``alerted_at`` are the clock() of the first failure and of the last ERROR), and whether the
+    refill is suspended because the heartbeat is failing (one ``refill_suspended`` event per
+    episode)."""
 
     failing: bool = False
+    failed_since: float = 0.0
+    alerted_at: float = 0.0
     suspended: bool = False  # the refill is being skipped for lack of lease proof (logged once)
 
 
@@ -371,16 +377,23 @@ class Worker:
                     owner, self.settings.ingest_lease_s, free, exclude_ids=live_ids
                 )
         except Exception as exc:
+            now = self._clock()
             repeat = state is not None and state.failing
-            if state is not None:
-                state.failing = True
-            if repeat:
+            if state is not None and not repeat:
+                state.failing, state.failed_since, state.alerted_at = True, now, now
+            fields: dict[str, object] = {}
+            if repeat and state is not None:
+                fields = {"repeat": True, "failing_for_s": round(now - state.failed_since)}
+            alert = repeat and state is not None and now - state.alerted_at >= REFILL_ALERT_S
+            if alert and state is not None:
+                state.alerted_at = now
+            if repeat and not alert:
                 log.warning(
                     "claim_failed",
                     worker=self.worker_id,
                     lease_owner=owner,
                     refill=True,
-                    repeat=True,
+                    **fields,
                     **error_fields(exc, error_code=ERR_CLAIM_FAILED),
                 )
             else:
@@ -389,6 +402,7 @@ class Worker:
                     worker=self.worker_id,
                     lease_owner=owner,
                     refill=True,
+                    **fields,
                     **error_fields(exc, error_code=ERR_CLAIM_FAILED),
                     exc_info=exc,
                 )
