@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import os
+import re
 
 import pytest
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from cem.db.transaction import transaction
 from cem.repositories import customers, feeds, ingest
@@ -244,39 +245,119 @@ async def test_the_job_list_without_a_status_filter_reads_an_ordered_index(
     assert index in plan and "Sort" not in plan, plan
 
 
-@pytest.mark.parametrize(
-    ("filters", "index"),
-    [
-        ({"source_system": "x"}, ("ingest_job_source_idx",)),
-        # either index serves the order (on an empty test table the planner may pick the source one
-        # and filter the entity); what matters is that it is an index scan keyed on the id
-        (
-            {"source_system": "x", "entity": "account"},
-            ("ingest_job_feed_idx", "ingest_job_source_idx"),
+_PLAN_SOURCES = 12
+_PLAN_JOBS = 20_000
+_PLAN_TABLES = (
+    "landing.ingest_job",
+    "landing.ingest_checkpoint",
+    "core.source_system",
+    "landing.parity_run",
+    "landing.full_compare_state",
+)
+
+
+async def _seed_job_history(conn: AsyncConnection) -> list[str]:
+    """A dozen source systems with two feeds each and ~20k finished jobs (one checkpoint per job)
+    spread over them, inserted oldest first so ``job_id`` and the heap follow ``created_at`` as they
+    do in production (the planner's cost of an index depends on that correlation). Returns the
+    source codes."""
+    await conn.execute(
+        text(
+            "INSERT INTO core.source_system (code, name, domain) "
+            "SELECT 'plan_' || lpad(i::text, 2, '0'), 'plan', 'ticketing' "
+            "FROM generate_series(1, :n) i"
         ),
+        {"n": _PLAN_SOURCES},
+    )
+    await conn.execute(
+        text(
+            "INSERT INTO landing.feed (source_system_id, entity, description, lands_in, "
+            "expected_interval, late_after) "
+            "SELECT s.source_system_id, e.entity, 'plan', 'landing', interval '1 hour', "
+            "interval '2 hours' FROM core.source_system s "
+            "CROSS JOIN (VALUES ('account'), ('deal')) e(entity) WHERE s.code LIKE 'plan\\_%'"
+        )
+    )
+    await conn.execute(
+        text(
+            "WITH f AS (SELECT source_system_id, entity, (row_number() OVER (ORDER BY feed_id) - 1) "
+            "AS slot FROM landing.feed f JOIN core.source_system s USING (source_system_id) "
+            "WHERE s.code LIKE 'plan\\_%') "
+            "INSERT INTO landing.ingest_job (kind, source_system_id, entity, status, requested_by, "
+            "created_at, started_at, finished_at) "
+            "SELECT 'scheduled', f.source_system_id, f.entity, 'succeeded', 'scheduler', "
+            "t, t, t FROM (SELECT g, now() - (:jobs - g) * interval '1 minute' AS t "
+            "FROM generate_series(1, :jobs) g) h JOIN f ON f.slot = h.g % (:n * 2) "
+            "ORDER BY h.g"
+        ),
+        {"jobs": _PLAN_JOBS, "n": _PLAN_SOURCES},
+    )
+    await conn.execute(
+        text(
+            "INSERT INTO landing.ingest_checkpoint (job_id, pages_done, rows_done) "
+            "SELECT j.job_id, 3, 300 FROM landing.ingest_job j "
+            "JOIN core.source_system s USING (source_system_id) WHERE s.code LIKE 'plan\\_%'"
+        )
+    )
+    for table in _PLAN_TABLES:
+        await conn.execute(text(f"ANALYZE {table}"))
+    return [f"plan_{i:02}" for i in range(1, _PLAN_SOURCES + 1)]
+
+
+@pytest.mark.parametrize(
+    ("with_entity", "index"),
+    [
+        (False, ("ingest_job_source_idx",)),
+        # either index serves the order (the feed one holds the entity as well); what matters is
+        # that it is an index scan keyed on the id
+        (True, ("ingest_job_feed_idx", "ingest_job_source_idx")),
     ],
 )
 async def test_the_real_job_list_statement_with_a_source_filter_reads_an_ordered_index(
-    engine: AsyncEngine, filters: dict[str, str], index: tuple[str, ...]
+    engine: AsyncEngine, with_entity: bool, index: tuple[str, ...]
 ) -> None:
     """P6 (round 2): the statement list_jobs really runs, filtered by source system code (alone, and
     with an entity), is served by an index in the ORDER BY: no sort of the kept-forever table, and
-    on a keyset page (a cursor) too."""
+    on a keyset page (a cursor) too.
+
+    Planned on realistic data with NO planner switches: ~20k finished jobs over a dozen sources,
+    with their checkpoints, analysed. (Turning hash and merge joins and sequential scans off would
+    let a join that reads the whole table pass.) Everything is rolled back; the statistics the
+    ANALYZE left in pg_class (updated in place, not transactionally) are refreshed afterwards."""
     from datetime import UTC, datetime
 
     from cem.repositories.ingest import list_jobs_query
 
-    for after in (None, (datetime(2030, 1, 1, tzinfo=UTC), 10)):
-        sql, params = list_jobs_query(**filters, after=after)
-        async with transaction(engine, "test") as conn:
-            await conn.execute(text("SET LOCAL enable_seqscan = off"))
-            await conn.execute(text("SET LOCAL enable_hashjoin = off"))
-            await conn.execute(text("SET LOCAL enable_mergejoin = off"))
-            plan = "\n".join(
-                str(r[0]) for r in (await conn.execute(text("EXPLAIN " + sql), params)).all()
-            )
-        assert any(i in plan for i in index) and "Sort" not in plan, plan
-        assert "Index Cond: (source_system_id = (InitPlan" in plan, plan
+    try:
+        with pytest.raises(_Rollback):
+            async with transaction(engine, "test") as conn:
+                code = (await _seed_job_history(conn))[3]
+                for after in (None, (datetime(2030, 1, 1, tzinfo=UTC), 10)):
+                    filters = {
+                        "source_system": code,
+                        **({"entity": "account"} if with_entity else {}),
+                    }
+                    sql, params = list_jobs_query(**filters, after=after)
+                    plan = "\n".join(
+                        str(r[0])
+                        for r in (await conn.execute(text("EXPLAIN " + sql), params)).all()
+                    )
+                    assert any(i in plan for i in index), plan
+                    assert "Sort" not in plan, plan
+                    assert not re.search(r"\b(Hash|Merge)\b", plan), plan  # no whole-table join
+                    assert not re.search(r"Seq Scan on (ingest_job|ingest_checkpoint)\b", plan), (
+                        plan
+                    )
+                    # the InitPlan's value is an index condition (alone, or with the entity / cursor)
+                    assert re.search(r"Index Cond: \(+source_system_id = \(InitPlan", plan), plan
+                raise _Rollback
+    finally:
+        # pg_class.reltuples / relpages were set by the ANALYZE above and survive the rollback:
+        # put honest numbers back for the tests that run after this one.
+        autocommit = engine.execution_options(isolation_level="AUTOCOMMIT")
+        async with autocommit.connect() as conn:
+            for table in _PLAN_TABLES:
+                await conn.execute(text(f"VACUUM (ANALYZE) {table}"))
 
 
 _FUNCTION_ARGS = {
