@@ -481,7 +481,7 @@ ol.rules li::marker, ol.open li::marker { color: var(--muted); font-variant-nume
     <text class="lg-m" x="54" y="508">rejected_row</text>
     <text class="lg-lbl" x="54" y="528">bad rows, with a reason</text>
     <text class="lg-lbl" x="54" y="544">reason holds no values</text>
-    <text class="lg-lbl" x="54" y="558">payload and key kept</text>
+    <text class="lg-lbl" x="54" y="558">payload, key if storable</text>
     <rect class="lg-src" x="228" y="486" width="176" height="78"/>
     <text class="lg-m" x="238" y="508">ingest_checkpoint</text>
     <text class="lg-lbl" x="238" y="528">page_token, watermark</text>
@@ -531,7 +531,7 @@ ol.rules li::marker, ol.open li::marker { color: var(--muted); font-variant-nume
     <text class="lg-lbl" x="770" y="708">scheduler: own query, same rule</text>
 </svg>
 </div>
-        <figcaption><b>Figure 1.</b> A job waits in <code>landing.ingest_job</code> (one active job per feed and lane), a worker claims it under a lease, and each page is fetched, written and committed with its checkpoint in one transaction. The finish step closes the load batch and, for live runs, moves the cursor. A core feed hands the page to the loader's own core writer, a shadow job stores only keys and hashes, and a parity job fetches nothing; a rejected row keeps its payload and source key, except rows the loader itself rejects, which keep no payload.</figcaption>
+        <figcaption><b>Figure 1.</b> A job waits in <code>landing.ingest_job</code> (one active job per feed and lane), a worker claims it under a lease, and each page is fetched, written and committed with its checkpoint in one transaction. The finish step closes the load batch and, for live runs, moves the cursor. A core feed hands the page to the loader's own core writer, a shadow job stores only keys and hashes, and a parity job fetches nothing; a rejected row keeps its payload and source key when they can be stored (a payload that cannot be serialised, or a key that is empty, not text, or holds a NUL or a lone surrogate, is stored as NULL); a row the loader itself rejects keeps no payload.</figcaption>
       </figure>
       <figure class="fig">
 <div class="scroll">
@@ -742,7 +742,7 @@ ol.rules li::marker, ol.open li::marker { color: var(--muted); font-variant-nume
 <div class="scroll">
 <svg viewBox="0 0 1000 240" width="1000" height="240" role="img" aria-label="How another web application queries the hub" aria-describedby="f4-d">
     <title>How another web application queries the hub</title>
-    <desc id="f4-d">The browser asks the other web application's server for a page. The server holds the API key and sends a GET request with an Authorization Bearer header, and an X-CEM-Actor header when the route needs it, to the CEM API. The API checks the key, validates the request and runs one repository query in a UTC transaction on the hub database. The rows come back, become JSON, and the server renders them as cards or a table for the browser.</desc>
+    <desc id="f4-d">The browser asks the other web application's server for a page. The server holds the API key and sends a GET request with an Authorization Bearer header, and, optionally on reads, an X-CEM-Actor header to the CEM API. The API checks the key, validates the request and runs one repository query in a UTC transaction on the hub database. The rows come back, become JSON, and the server renders them as cards or a table for the browser.</desc>
     <defs><marker id="f4a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path class="lg-arrow" d="M0 0 L10 5 L0 10 z"/></marker><marker id="f4d" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path class="lg-arrow-d" d="M0 0 L10 5 L0 10 z"/></marker></defs>
     <rect class="lg-src" x="12" y="40" width="140" height="150"/>
     <text class="lg-src-t" x="22" y="62">Browser</text>
@@ -789,7 +789,7 @@ ol.rules li::marker, ol.open li::marker { color: var(--muted); font-variant-nume
       <h3 class="sub">Example: look up a customer</h3>
       <p class="ex-note"><code>GET /api/v1/customers/lookup?key=</code> runs one query, <code>core.lookup_by_any_id</code>. All values below are example data.</p>
       <div class="panels">
-        <div class="panel"><h4>Request</h4><div class="codebox" tabindex="0" role="region" aria-label="Request"><pre>curl -sS &quot;https://cem.example.internal/api/v1/customers/lookup?key=EX-SF-0001&quot; \
+        <div class="panel"><h4>Request</h4><div class="codebox" tabindex="0" role="region" aria-label="Request"><pre>curl -sS &quot;https://cem.example.internal/api/v1/customers/lookup?key=001EX0000000001YAA&quot; \
   -H &quot;Authorization: Bearer $CEM_API_KEY&quot; \
   -H &quot;X-CEM-Actor: pat.example&quot;</pre></div></div>
         <div class="panel"><h4>SQL, in a UTC transaction</h4><div class="codebox" tabindex="0" role="region" aria-label="SQL"><pre>SELECT
@@ -800,7 +800,7 @@ ol.rules li::marker, ol.open li::marker { color: var(--muted); font-variant-nume
 SELECT
   customer_id, customer_name, lifecycle_status, source_system, entity_kind,
   source_key, source_name, source_status, norm_status, is_live, link_is_current, source_url, matched_input
-FROM core.lookup_by_any_id(:key)</pre></div><p class="ex-note">Bound: <code>:actor</code> = <code>example-app/pat.example</code> (the key's app name, then the person), <code>:key</code> = <code>EX-SF-0001</code>.</p></div>
+FROM core.lookup_by_any_id(:key)</pre></div><p class="ex-note">Bound: <code>:actor</code> = <code>example-app/pat.example</code> (the key's app name, then the person), <code>:key</code> = <code>001EX0000000001YAA</code>.</p></div>
         <div class="panel"><h4>Response, 200 (example data)</h4><div class="codebox" tabindex="0" role="region" aria-label="Response"><pre>[
   {
     &quot;customer_id&quot;: 1001,
@@ -808,13 +808,13 @@ FROM core.lookup_by_any_id(:key)</pre></div><p class="ex-note">Bound: <code>:act
     &quot;lifecycle_status&quot;: &quot;active&quot;,
     &quot;source_system&quot;: &quot;salesforce&quot;,
     &quot;entity_kind&quot;: &quot;account&quot;,
-    &quot;source_key&quot;: &quot;EX-SF-0001&quot;,
+    &quot;source_key&quot;: &quot;001EX0000000001YAA&quot;,
     &quot;source_name&quot;: &quot;Example Customer A&quot;,
     &quot;source_status&quot;: &quot;Active&quot;,
     &quot;norm_status&quot;: &quot;active&quot;,
     &quot;is_live&quot;: true,
     &quot;link_is_current&quot;: true,
-    &quot;source_url&quot;: &quot;https://crm.example.invalid/EX-SF-0001&quot;,
+    &quot;source_url&quot;: &quot;https://crm.example.invalid/001EX0000000001YAA&quot;,
     &quot;matched_input&quot;: true
   },
   {
@@ -841,14 +841,15 @@ url.searchParams.set(&quot;key&quot;, key);
 const r = await fetch(url, {
   headers: {
     Authorization: `Bearer ${process.env.CEM_API_KEY}`,
-    &quot;X-CEM-Actor&quot;: person,
+    // the API reads these bytes as UTF-8
+    &quot;X-CEM-Actor&quot;: Buffer.from(person, &quot;utf8&quot;).toString(&quot;latin1&quot;),
   },
 });
 if (!r.ok) throw new Error((await r.json()).error.code);
 const rows = await r.json(); // [] when nothing matches
 return renderCards(rows);</pre></div></div>
         <div class="panel"><h4>What its page might show</h4><div class="scroll"><table class="qs" aria-label="Rendered example"><thead><tr><th scope="col">Customer</th><th scope="col">Source</th><th scope="col">Key</th><th scope="col">Status</th><th scope="col">Match</th></tr></thead><tbody>
-<tr><td>Example Customer A</td><td>salesforce</td><td><code>EX-SF-0001</code></td><td>active, live</td><td>searched key</td></tr>
+<tr><td>Example Customer A</td><td>salesforce</td><td><code>001EX0000000001YAA</code></td><td>active, live</td><td>searched key</td></tr>
 <tr><td>Example Customer A</td><td>servicenow</td><td><code>EX-SN-0001</code></td><td>active, live</td><td>same customer</td></tr>
 </tbody></table></div>
           <p class="ex-note">No match is <code>200</code> with <code>[]</code>, not a 404. A bad or missing key is the same envelope as every failure:</p><div class="codebox" tabindex="0" role="region" aria-label="Error"><pre>401 {&quot;error&quot;: {&quot;code&quot;: &quot;unauthorized&quot;, &quot;message&quot;: &quot;Invalid API key&quot;, &quot;request_id&quot;: &quot;0f3c9a7e5b1d4c2a8e6f1b3d5a7c9e02&quot;}}</pre></div>
@@ -870,7 +871,7 @@ return renderCards(rows);</pre></div></div>
     &quot;last_success_at&quot;: &quot;2026-11-30T08:05:00Z&quot;,
     &quot;consecutive_failures&quot;: 0,
     &quot;health&quot;: &quot;healthy&quot;,
-    &quot;health_reason&quot;: &quot;last run succeeded within the expected interval&quot;
+    &quot;health_reason&quot;: &quot;Last success 00:05:00 ago.&quot;
   }
 ]</pre></div><p class="ex-note">Excerpt: 9 of the 24 fields of each row.</p></div>
       </div>
