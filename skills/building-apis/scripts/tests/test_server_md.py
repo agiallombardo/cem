@@ -13,7 +13,7 @@ for block in re.findall(r"```sql\n(.*?)```", DOC, re.S):
     parts = re.split(r"^-- (\w+)[^\n]*\n", block, flags=re.M)
     for name, body in zip(parts[1::2], parts[2::2]):
         SQL[name] = body.strip()
-P = {"t": "ten", "p": "", "op": "orders.pay:42", "k": "key-1", "hash": "h1", "lease": 30, "retention": 1000}
+P = {"t": "ten", "p": "", "op": "orders.pay:42", "k": "key-1", "hash": "h1", "lease": 30, "retention": 1000, "now": 100}
 
 
 def db():
@@ -32,7 +32,7 @@ def row(conn, **kw):
 
 
 def test_sql_blocks_are_all_present():
-    assert set(SQL) == {"schema", "claim", "read", "takeover", "finish", "forget"}
+    assert set(SQL) == {"schema", "open", "claim", "read", "takeover", "finish", "forget", "resolve", "keyset_index", "keyset"}
 
 
 def test_paused_owner_cannot_overwrite_or_delete_after_takeover():
@@ -82,6 +82,104 @@ def test_forget_deletes_only_the_owners_in_progress_row_and_parked_is_never_take
     assert c.execute(purge, {"now": 10**9}).rowcount == 0 and row(c) is not None  # unresolved rows are never purged
 
 
+def settle(c, state, me):  # step 3, with another SET
+    return c.execute("UPDATE idempotency SET state=:st WHERE tenant_id=:t AND principal=:p AND operation=:op AND key=:k AND owner=:me AND state='in_progress'",
+                     {**P, "st": state, "me": me}).rowcount
+
+
+def test_forget_is_for_the_first_executor_only():
+    c = db()
+    assert run(c, "claim", me="A", now=100) == 1 and row(c)["attempts"] == 1
+    assert settle(c, "unknown", "A") == 1  # the send timed out: the outcome is unknown
+    assert run(c, "takeover", me="B", now=500) == 1 and row(c)["attempts"] == 2
+    assert run(c, "forget", me="B") == 0  # B's connect failure must not delete: A's send may have gone through
+    assert row(c)["owner"] == "B" and row(c)["state"] == "in_progress"
+    assert settle(c, "unknown", "B") == 1  # so after a takeover that outcome is `unknown`
+    assert run(c, "claim", me="C", now=501, hash="different") == 0  # the intent survives: a different body still reads 422
+    assert row(c)["request_hash"] == "h1"
+
+
+def test_done_and_resolve_restart_retention():
+    c = db()
+    assert run(c, "claim", me="A", now=100) == 1 and row(c)["state"] == "in_progress"
+    assert c.execute("SELECT expires_at FROM idempotency").fetchone()[0] == 1100
+    assert run(c, "takeover", me="B", now=5000) == 1
+    assert run(c, "finish", me="B", now=5000, s=200, h="{}", b="late") == 1
+    assert c.execute("SELECT expires_at FROM idempotency").fetchone()[0] == 6000  # not purgeable the moment it settles
+    purge = "DELETE FROM idempotency WHERE state IN ('done', 'failed') AND expires_at < :now"
+    assert c.execute(purge, {"now": 5001}).rowcount == 0
+    assert run(c, "claim", me="A", now=100, k="p") == 1
+    c.execute("UPDATE idempotency SET state='parked' WHERE key='p'")
+    assert run(c, "resolve", k="p", now=9000, s2="failed", s=402, h="{}", b="declined") == 1
+    assert c.execute("SELECT state, expires_at FROM idempotency WHERE key='p'").fetchone()[:] == ("failed", 10000)
+    assert run(c, "resolve", k=P["k"], now=9000, s2="failed", s=1, h="{}", b="x") == 0  # only a parked row can be resolved
+
+
+def respond(r, req_hash):  # step 1's table, applied after a read or after a fenced-out write
+    if r is None:
+        return "claim again"
+    if r["request_hash"] != req_hash:
+        return 422
+    return ("replay", r["status"]) if r["state"] in ("done", "failed") else 409
+
+
+def test_no_row_means_claim_again_and_a_fenced_out_write_applies_the_state_table():
+    c = db()
+    assert run(c, "claim", me="A", now=100) == 1 and run(c, "claim", me="B", now=101) == 0
+    c.execute("DELETE FROM idempotency")  # A forgot the row between B's claim and read
+    assert respond(row(c), "h1") == "claim again" and run(c, "claim", me="B", now=102) == 1  # the bounded retry wins
+    assert run(c, "takeover", me="C", now=500) == 1
+    assert run(c, "finish", me="B", s=200, h="{}", b="x") == 0  # B was fenced out: re-read, do not replay a NULL status
+    r = row(c)
+    assert r["status"] is None and respond(r, "h1") == 409 and respond(r, "other") == 422
+    assert run(c, "finish", me="C", now=501, s=201, h="{}", b="y") == 1 and respond(row(c), "h1") == ("replay", 201)
+
+
+def plan(c, sql, **kw):
+    return " ".join(r[3] for r in c.execute("EXPLAIN QUERY PLAN " + sql, {**P, **kw}))
+
+
+def test_open_rows_index_serves_recovery_and_alerts():
+    c = db()
+    for state in ("in_progress", "unknown", "parked"):
+        run(c, "claim", me="A", now=100, k=state)
+        c.execute("UPDATE idempotency SET state=? WHERE key=?", (state, state))
+    assert "idem_open" in plan(c, SQL["open"])
+    assert "idem_open" in plan(c, SQL["open"].rstrip(";") + " AND lease_until < :now", now=500)
+    assert len(c.execute(SQL["open"]).fetchall()) == 3
+    assert "idem_expiry" in plan(c, "SELECT key FROM idempotency WHERE state IN ('done', 'failed') AND expires_at < :now", now=1)
+
+
+def test_keyset_with_mixed_directions_seeks_on_the_sort_column():
+    c = sqlite3.connect(":memory:")
+    c.execute("CREATE TABLE items (tenant_id TEXT NOT NULL, id INT NOT NULL, sort INT NOT NULL, PRIMARY KEY (tenant_id, id))")
+    c.executescript(SQL["keyset_index"])
+    rows = [("t", i, i // 7) for i in range(1, 600)] + [("other", i + 1000, 1) for i in range(50)]
+    c.executemany("INSERT INTO items VALUES (?, ?, ?)", rows)
+    c.execute("ANALYZE")
+    walked, after = [], {"s": -1, "id": 10**9}
+    while True:
+        page = [r[0] for r in c.execute(SQL["keyset"].replace("LIMIT 50", "LIMIT 20"), {"t": "t", **after})]
+        if not page:
+            break
+        walked += page
+        last = next(r for r in rows if r[1] == page[-1])
+        after = {"s": last[2], "id": last[1]}
+    assert walked == [r[1] for r in sorted((r for r in rows if r[0] == "t"), key=lambda r: (r[2], -r[1]))]  # every row once, mixed order
+    assert "sort>?" in plan(c, SQL["keyset"], s=3, id=5, t="t")  # the range bound reaches the index, not only tenant_id
+
+
+def test_begin_immediate_needs_the_default_connection_mode(tmp_path):
+    if sys.version_info < (3, 12):
+        return
+    conn = sqlite3.connect(str(tmp_path / "m.db"), autocommit=False)  # a transaction is already open
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError:
+        return
+    raise AssertionError("expected OperationalError")
+
+
 def test_request_hash_is_compared_before_the_lease_state():
     c = db()
     assert run(c, "claim", me="A", now=100) == 1
@@ -98,7 +196,10 @@ def test_python_block_runs_with_eight_threads(tmp_path):
     setup.commit()
     seen = []
 
-    def do_effect(conn, tenant, body):
+    got = []
+
+    def do_effect(conn, tenant, principal, body):
+        got.append((tenant, principal))
         conn.execute("INSERT INTO payments (tenant_id) VALUES (?)", (tenant,))
         if body == "boom":
             raise RuntimeError("409")
@@ -134,3 +235,4 @@ def test_python_block_runs_with_eight_threads(tmp_path):
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     assert ns["create_payment"](conn, "ten", "user-2", "k", "h1", "ok").kind == "new" and count() == 2
+    assert got[-1] == ("ten", "user-2") and ("ten", "") in got  # do_effect gets tenant and principal

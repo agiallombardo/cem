@@ -45,9 +45,12 @@ class PaymentOut(BaseModel):
 class Page(BaseModel):
     items: list[PaymentOut]; next_cursor: str | None
 
+def digits(v):  # a query value is a string: "1_0", "+5", "5.0", " 5" never reach int()
+    return v if not isinstance(v, str) or re.fullmatch(r"[1-9][0-9]{0,2}", v) else None
+
 class ListQuery(BaseModel):
     model_config = ConfigDict(extra="forbid")  # unknown params: 400
-    limit: int = Field(50, ge=1, le=100)
+    limit: Annotated[int, Field(ge=1, le=100), BeforeValidator(digits)] = 50
     cursor: str | None = Field(None, max_length=256)
     currency: Currency | None = None
 
@@ -60,7 +63,7 @@ api_key = APIKeyHeader(name="X-API-Key", auto_error=False)
 def openapi():  # FastAPI adds its default 422 to every route with parameters; only key reuse is 422, so drop the default
     spec = app.openapi_schema or FastAPI.openapi(app)
     for item in spec["paths"].values():
-        for op in item.values():
+        for op in (v for v in item.values() if isinstance(v, dict) and "responses" in v):
             r = op["responses"].get("422", {}).get("content", {}).get("application/json", {}).get("schema", {})
             if r.get("$ref", "").endswith("/HTTPValidationError"):
                 del op["responses"]["422"]
@@ -81,16 +84,24 @@ def authenticate(key, scope="payments:read"):
             return tenant
     raise HTTPException(401, "invalid api key", headers={"WWW-Authenticate": "ApiKey"})
 
+PARSE_ERROR = "There was an error parsing the body"  # the HTTPException(400) FastAPI raises for bad JSON, bad UTF-8, too deep
+
+def route_scope(request):  # the scope the matched route's own `require(...)` enforces; None: a public route
+    for dep in getattr(getattr(request.scope.get("route"), "dependant", None), "dependencies", []):
+        if hasattr(dep.call, "required_scope"):
+            return dep.call.required_scope
+
 def fail(request, exc):  # `def`: Starlette runs it in the threadpool, so a real (blocking) key lookup is safe here
-    if isinstance(exc, RequestValidationError) or (isinstance(exc, HTTPException) and exc.status_code == 400):
-        # body-parse failures (bad JSON, bad UTF-8, too deep) are raised before dependencies run: authenticate first
+    parse_failure = isinstance(exc, RequestValidationError) or (isinstance(exc, HTTPException) and exc.detail == PARSE_ERROR)
+    needed = route_scope(request) if parse_failure and not hasattr(request.state, "tenant") else None
+    if needed:  # body parsing runs before dependencies: only then, and only on a protected route, authenticate here
         try:
-            authenticate(request.headers.get("X-API-Key"), "payments:read" if request.method == "GET" else "payments:write")
+            authenticate(request.headers.get("X-API-Key"), needed)
         except HTTPException as e:
             exc = e
-        else:
-            return problem(request.scope, 400, exc.detail if isinstance(exc, HTTPException) else "invalid request")  # never echo input
-    if isinstance(exc, HTTPException):  # keeps Allow, WWW-Authenticate
+    if isinstance(exc, RequestValidationError):
+        return problem(request.scope, 400, "invalid request")  # never echo input
+    if isinstance(exc, HTTPException):  # keeps Allow, WWW-Authenticate; a route's own 400 stays 400
         return problem(request.scope, exc.status_code, str(exc.detail), exc.headers)
     return problem(request.scope, 500, "internal error")
 
@@ -98,16 +109,19 @@ for cls in (RequestValidationError, HTTPException, Exception):
     app.add_exception_handler(cls, fail)
 
 def require(scope):
-    def dep(key: Annotated[str | None, Security(api_key)]) -> str:
-        return authenticate(key, scope)
+    def dep(request: Request, key: Annotated[str | None, Security(api_key)]) -> str:
+        request.state.tenant = authenticate(key, scope)  # one lookup per request: `fail` skips it when this ran
+        return request.state.tenant
+    dep.required_scope = scope
     return dep
 
 @app.post("/payments", status_code=201, response_model=PaymentOut, responses=errors(400, 401, 403, 413, 422))
 def create(request: Request, body: PaymentIn, response: Response,
            t: Annotated[str, Depends(require("payments:write"))],
-           key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=128, pattern=r"^[\x21-\x7e]+$")]):
-    # slot: tenant (+ principal if ownership is per user) + logical operation (not the URL) + key; digest of the request as sent
-    slot, digest = (t, "payments.create", key), hashlib.sha256(body.model_dump_json(exclude_unset=True).encode()).hexdigest()
+           key: Annotated[str, Header(alias="Idempotency-Key", max_length=128, pattern=r"^[\x21-\x7e]+$")]):
+    # slot: tenant (+ principal if ownership is per user) + logical operation (not the URL) + key; digest of the canonical values
+    canon = json.dumps({**body.model_dump(exclude={"amount"}), "amount": f"{body.amount:.2f}"}, sort_keys=True)  # "5" and "5.00" are one request
+    slot, digest = (t, "payments.create", key), hashlib.sha256(canon.encode()).hexdigest()
     with LOCK:  # real: INSERT ... ON CONFLICT in the effect's transaction (never hold a lock across a provider call)
         if slot in IDEM and IDEM[slot][0] != digest:
             return problem(request.scope, 422, "key used with a different request")
@@ -159,7 +173,7 @@ def body_limit(inner, limit=MAX_BODY):
                 st["ours"] = True
                 await problem(scope, 413, "body too large")(scope, receive, send)
         async def counted():
-            if st["ours"] or st["n"] > limit:
+            if st["n"] > limit:
                 return {"type": "http.disconnect"}
             m = await receive()
             st["n"] += len(m.get("body", b""))

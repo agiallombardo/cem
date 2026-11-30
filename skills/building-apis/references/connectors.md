@@ -60,7 +60,7 @@ new_watermark = max(old, min(max_seen, request_start) - overlap)     # max(null,
 | Mark never goes backwards | The outer `max` |
 | Missing or unparseable `updated_at` | Quarantine the record; it does not count toward `max_seen` |
 | Record without an id | Fail the run, or hold the watermark below its position: it cannot be quarantined or re-fetched by id |
-| Upsert by id | Ignore a record only if its `updated_at` is older than `min(stored.updated_at, stored request_start)`. A stored future date (2099) would otherwise reject every later correction |
+| Upsert by id | Ignore a record only if its `updated_at` is older than `min(stored.updated_at, stored request_start)`. A stored future date (2099) would otherwise reject every later correction. A null stored `request_start` (rows synced before this rule): accept the fetch |
 | Sub-second precision | Round down, never up |
 | Deletes | Not in `updated_since`: use tombstones, or a periodic full compare. A truncated or failed full pull never triggers deletes |
 | Cursor expired | Restart from the watermark. If a full pass outlasts the cursor TTL it livelocks: narrow the window, or fail after N restarts |
@@ -71,7 +71,7 @@ A paging generator also owes the caller quarantined records and the vendor-clock
 
 ## Bad records
 
-Quarantine the record with its id and the reason (no content) and keep going. Fail the run when the bad fraction over a rolling window of runs passes a threshold, judged only over a minimum sample (no division by zero; 1 of 1 is not a trend); also alert on the queue's depth and oldest age. Quarantined ids go to a **durable retry queue**; the watermark may advance past them only because of that queue. It re-fetches by id with backoff and a per-run cap, until the record parses, a 404 (deleted: write a tombstone and drop it), or a human clears it. A vendor-wide shape change must be loud, not a pile of quarantined rows.
+Quarantine the record with its id and the reason (no content) and keep going. Fail the run when the bad fraction over a rolling window of runs passes a threshold, judged only over a minimum sample (no division by zero; 1 of 1 is not a trend); also alert on the queue's depth and oldest age. Quarantined ids go to a **durable retry queue**; the watermark may advance past them only because of that queue. It re-fetches by id with backoff and a per-run cap, until the record parses, a 404 (deleted: write a tombstone and drop it), a human clears it, or N attempts dead-letter it. A vendor-wide shape change must be loud, not a pile of quarantined rows.
 
 ## Safety bounds
 

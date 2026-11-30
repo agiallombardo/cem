@@ -51,7 +51,7 @@ Rules apply by predicate:
 | Read-only API | No idempotency |
 | Internal tool, under ~5 known callers | Rate limit may sit at the gateway |
 
-**Live endpoints:** every rule below that would reject or alter a currently accepted request or response (required headers, 428, unknown-field rejection, strictness, caps, error shape) goes through [evolution.md](references/evolution.md), which wins. The one exception: rejecting a request that would cause a wrong money or data effect or is exploitable (over-refund, missing ownership check). Requiring keys, rejecting JSON numbers or unknown fields, `If-Match` and format strictness are never exceptions.
+**Live endpoints:** every rule below that would reject or alter a currently accepted request or response (required headers, 428, unknown-field rejection, strictness, caps, error shape) goes through [evolution.md](references/evolution.md), which wins. The one exception: a change that stops an exploitable hole or a wrong money/data effect ships to everyone, whether it rejects a request or changes a response (leaked field, cross-tenant rows, error detail, over-refund, missing ownership check, SSRF or path-traversal input, mass assignment: ignore the field). Requiring keys or `If-Match`, JSON-number, unknown-field or format strictness for style alone is never an exception.
 
 Rules tagged ★ are the ones most often missed.
 
@@ -66,7 +66,7 @@ Rules tagged ★ are the ones most often missed.
 **Lost updates ★.** Read-modify-write resources expose an ETag (or `version`). New endpoints: updates require `If-Match` (412 on mismatch, 428 if absent). Or write "last write wins - why" in the contract table.
 
 **Authorization.**
-- Tenant id comes from the credential only, never body, path or query.
+- Tenant id (and principal, if ownership is per user) comes from the credential only, never body, path or query.
 - Every query is filtered by it: children, cursors, idempotency rows, exports, jobs.
 - Another tenant's resource returns 404, identical to a missing one apart from `request_id`.
 - Write a two-tenant test for every route.
@@ -90,7 +90,7 @@ Rules tagged ★ are the ones most often missed.
 
 **OpenAPI is contract ★.** The generated spec declares security, response models and every error. A spec with empty response schemas and no security scheme fails review. Run the lint (§7).
 
-**Live API ★.** Additive or opt-in only. Never truncate, default-cap, re-map or null a field existing callers read. A timing-out bare-array list is fixed by making it work or adding an opt-in, not by silently capping: a caller that mirrors the list reads the missing rows as deleted.
+**Live API ★.** Additive or opt-in only (the §4 exception aside). Never truncate, default-cap, re-map or null a field existing callers read. A timing-out bare-array list is fixed by making it work or adding an opt-in, not by silently capping (a Link header goes unread): a caller that mirrors the list reads the missing rows as deleted.
 
 **Upstream data is untrusted ★.**
 - Validate shape. A *missing* `next_cursor` is not an *explicit null*; treating it as end-of-data is a silent partial sync.
@@ -103,7 +103,6 @@ Assumed known (do them): plural nouns, status codes, keyset pagination, integer 
 
 | Thought | Reality |
 |---|---|
-| "Cap the legacy list for now, add a Link header" | Callers don't read the header; they read the rows. Silent cap = silent data loss. |
 | "The key is optional, document it" | The client that skips it double-charges. Require it. |
 | "404 vs 403 doesn't matter" | 403 confirms the resource exists in another tenant. |
 | "One writer / SQLite, so no lost update" | Two requests interleave at the application layer regardless. |
@@ -128,12 +127,11 @@ python3 -I <skill-dir>/scripts/openapi_lint.py openapi.json --strict
 ```
 
 - New API: zero findings, or an `x-lint-ignore` with a reason.
-- Live API: never change the wire format to turn the lint green. `--baseline <spec of the released build>` skips a finding with the same level, rule, context and message as one in that spec (a renamed path or model looks new; unresolved refs, bad methods and bad security are never skipped; a secured operation that became public is an ERROR). Record accepted findings as `x-lint-ignore: {"<rule>": "<reason>"}`.
+- Live API: never change the wire format to turn the lint green. `--baseline <spec of the released build>` skips a finding that spec already has (same rule, path and detail: a renamed model looks new; unresolved refs, bad methods and bad security are never skipped; a secured operation made public is an ERROR). Record accepted findings as `x-lint-ignore: {"<rule>": "<reason>"}`.
 - `x-lint-ignore` goes on the node the finding is reported at: operation, path item, property, component schema or document root (`--help` lists what each honours); one that suppresses nothing is a warning. A repeat-safe POST carries `x-idempotent: "<reason>"`; a PUT/PATCH guarded by state or deliberately last-write-wins carries `x-concurrency: "<reason>"`.
-- Input: OpenAPI 3.0 or 3.1 JSON (YAML without aliases if PyYAML is installed).
 - FastAPI spellings: `@app.post(..., openapi_extra={"x-idempotent": "...", "x-lint-ignore": {...}})`; property `Field(json_schema_extra={"x-lint-ignore": {...}})`; model `ConfigDict(json_schema_extra=...)`; document root: set the key on the `app.openapi()` dict.
 
-FastAPI dump (`<app>` is the FastAPI object, not an ASGI wrapper): `python -c "import json, <module>; print(json.dumps(<module>.<app>.openapi()))" > openapi.json`.
+Input: 3.0 or 3.1 JSON (YAML without aliases if PyYAML is installed). FastAPI dump (`<app>` is the FastAPI object, not an ASGI wrapper): `python -c "import json, <module>; print(json.dumps(<module>.<app>.openapi()))" > openapi.json`.
 
 Then turn this probe list into tests:
 - Two tenants x every route; viewer role x every write.

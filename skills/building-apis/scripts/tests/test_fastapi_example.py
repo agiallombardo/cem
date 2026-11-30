@@ -61,6 +61,13 @@ def test_money_output_is_quantized(c):
     assert post(c, {**OK, "amount": "1.5"}).json()["amount"] == "1.50"
 
 
+def test_the_digest_is_over_canonical_values(c):
+    first = post(c, {**OK, "amount": "5"})
+    again = post(c, {**OK, "amount": "5.00"})  # the same payment spelled differently: a replay, not 422
+    assert first.status_code == again.status_code == 201 and again.json() == first.json() and len(X.PAYMENTS) == 1
+    assert post(c, {**OK, "amount": "5.01"}).status_code == 422
+
+
 @pytest.mark.parametrize("ref", ["", "   ", "a\x00", "\ud800", "x" * 65])
 def test_reference_rejects_blank_nul_surrogate_and_long(c, ref):
     r = c.post("/payments", content=json.dumps({**OK, "reference": ref}), headers={**A, "Idempotency-Key": "r", "Content-Type": "application/json"})
@@ -147,8 +154,10 @@ def test_tampered_cursors_are_400_never_500(c, cursor):
 
 
 def test_query_params_are_strict(c):
-    for q in ("limit=0", "limit=101", "x=1", "currency=XXX"):
-        assert c.get("/payments?" + q, headers=A).status_code == 400
+    for q in ("limit=0", "limit=101", "x=1", "currency=XXX", "limit=1_0", "limit=%2B5", "limit=5.0", "limit=%205", "limit=050", "limit=", "limit=1000"):
+        assert c.get("/payments?" + q, headers=A).status_code == 400, q
+    for q in ("limit=1", "limit=100", "limit=50"):
+        assert c.get("/payments?" + q, headers=A).status_code == 200, q
 
 
 def test_framework_errors_share_one_shape_and_keep_headers(c):
@@ -168,6 +177,7 @@ def test_non_ascii_key_is_401_not_500(c):
 def test_a_valid_cursor_for_this_scope_works(c):
     post(c)
     assert c.get("/payments", params={"cursor": b64([0, H])}, headers=A).json()["items"][0]["id"] == 1
+    assert c.get("/payments", params={"cursor": b64([2**63 - 1, H])}, headers=A).json() == {"items": [], "next_cursor": None}  # the int64 bound is inclusive
 
 
 def test_body_cap_413_on_content_length_and_chunked(c):
@@ -248,6 +258,22 @@ def test_declared_length_is_checked_without_int_overflow(length):
     assert sent[0]["status"] == 413
 
 
+def test_a_body_of_exactly_the_cap_reaches_the_app_whole():
+    got = []
+
+    async def reader(scope, receive, send):
+        while (m := await receive())["type"] == "http.request":
+            got.append(m["body"])
+            if not m.get("more_body"):
+                got.append(b"<end>")
+                break
+        await send({"type": "http.response.start", "status": 204, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+    sent = asgi_call(X.body_limit(reader, limit=10), [], [b"x" * 5, b"x" * 5])
+    assert sent[0]["status"] == 204 and b"".join(got) == b"x" * 10 + b"<end>"  # the app saw the end of the body, not a disconnect
+    assert asgi_call(X.body_limit(reader, limit=10), [], [b"x" * 5, b"x" * 6])[0]["status"] == 413
+
+
 def test_declared_length_within_the_cap_passes_through():
     async def ok(scope, receive, send):
         await send({"type": "http.response.start", "status": 204, "headers": []})
@@ -270,6 +296,89 @@ def snippet(name):
     raise AssertionError(name)
 
 
+@pytest.fixture()
+def extra(c):
+    """Routes a copier would add: a read-scope POST, a public POST, each raising its own 400; removed afterwards."""
+    from fastapi import Depends, HTTPException as FH
+    n = len(X.app.router.routes)
+
+    @X.app.post("/search")
+    def search(body: dict, t=Depends(X.require("payments:read"))):
+        raise FH(400, "bad range", headers={"X-Hint": "range"})
+
+    @X.app.post("/hook")
+    def hook(body: dict):
+        raise FH(400, "bad signature")
+    yield c
+    del X.app.router.routes[n:]
+
+
+@pytest.mark.parametrize("path", ["/search", "/hook"])
+def test_a_routes_own_400_stays_400_with_its_headers(extra, path):
+    r = extra.post(path, json={}, headers=RO)  # authenticated by the read-scope dependency, or public: no re-authentication
+    assert r.status_code == 400 and r.json()["message"] == ("bad range" if path == "/search" else "bad signature")
+    assert r.headers.get("X-Hint") == ("range" if path == "/search" else None)
+    if path == "/hook":
+        assert extra.post(path, json={}).status_code == 400  # anonymous caller of a public route: still 400, never 401
+
+
+def test_parse_failures_use_the_matched_routes_own_scope(extra):
+    h = {"Content-Type": "application/json"}
+    assert extra.post("/search", content=b"{", headers={**h, **RO}).status_code == 400  # read key, read route: the scope is the route's, not POST's
+    assert extra.post("/search", content=b"{", headers=h).status_code == 401
+    assert extra.post("/search", content=b"{", headers={**h, "X-API-Key": "nope"}).status_code == 401
+    assert extra.post("/payments", content=b"{", headers={**h, **RO}).status_code == 403  # write route, read key
+    assert extra.post("/hook", content=b"{", headers=h).status_code == 400  # public route: nothing to authenticate
+    assert extra.post("/hook", content=b"[" * 60000, headers=h).status_code == 400
+    assert extra.post("/search", content=b'{"a":"\xff"}', headers={**h, **A}).status_code == 400
+
+
+def test_a_route_raising_400_before_its_own_auth_dependency_stays_400(c):
+    from fastapi import Depends, HTTPException as FH
+    n = len(X.app.router.routes)
+
+    def precheck():
+        raise FH(400, "pre-auth check")
+
+    @X.app.post("/odd", dependencies=[Depends(precheck)])
+    def odd(body: dict, t=Depends(X.require("payments:write"))):
+        return {}
+    try:
+        r = c.post("/odd", json={}, headers=RO)  # a read-only key on a write route: the route's own 400 is not replaced by a 403
+        assert r.status_code == 400 and r.json()["message"] == "pre-auth check"
+    finally:
+        del X.app.router.routes[n:]
+
+
+def test_the_digest_slot_is_claimed_under_a_lock(c, monkeypatch):
+    import time
+    real = X.PaymentOut
+
+    class Slow(real):
+        def __init__(self, **kw):
+            time.sleep(0.02)  # widen the window between "slot absent" and "slot stored"
+            super().__init__(**kw)
+    monkeypatch.setattr(X, "PaymentOut", Slow)
+    codes = []
+    threads = [threading.Thread(target=lambda: codes.append(post(c, key="race").status_code)) for _ in range(8)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert set(codes) == {201} and len(X.PAYMENTS) == 1
+
+
+def test_one_key_lookup_per_request(c, monkeypatch):
+    calls = []
+    real = X.authenticate
+    monkeypatch.setattr(X, "authenticate", lambda *a, **k: calls.append(a) or real(*a, **k))
+    for call in (lambda: c.get("/payments?cursor=bad", headers=A), lambda: c.post("/payments", json=OK, headers={**A, "Idempotency-Key": " "}),
+                 lambda: c.post("/payments", content=b"{", headers={**A, "Idempotency-Key": "k", "Content-Type": "application/json"}),
+                 lambda: c.get("/payments/abc", headers=A), lambda: c.get("/payments", headers=A), lambda: c.get("/payments", headers={"X-API-Key": "nope"}),
+                 lambda: c.post("/payments", content=b"{", headers={"Content-Type": "application/json"})):
+        calls.clear()
+        call()
+        assert len(calls) == 1, calls
+
+
 def test_reqid_snippet_gives_one_header_equal_to_the_body_id(c):
     ns = {"uuid": uuid, "asgi": X.asgi}
     exec(snippet("class ReqId"), ns)  # noqa: S102 - the documented snippet, run as written
@@ -284,3 +393,16 @@ def test_reqid_snippet_gives_one_header_equal_to_the_body_id(c):
             assert r.json()["request_id"] == ids[0]
     a, b = wrapped.get("/payments", headers=A).headers["x-request-id"], wrapped.get("/payments", headers=A).headers["x-request-id"]
     assert a != b
+
+
+def test_an_id_seeded_by_an_outer_layer_is_the_one_in_the_body_and_header(c):
+    def seed(app):
+        async def wrapper(scope, receive, send):
+            if scope["type"] == "http":
+                scope.setdefault("state", {})["request_id"] = "outer-1"
+            await app(scope, receive, send)
+        return wrapper
+    ns = {"uuid": uuid, "asgi": seed(X.asgi)}
+    exec(snippet("class ReqId"), ns)  # noqa: S102
+    r = TestClient(ns["asgi"], raise_server_exceptions=False).get("/nope", headers=A)
+    assert r.status_code == 404 and r.json()["request_id"] == "outer-1" and r.headers.get_list("x-request-id") == ["outer-1"]
