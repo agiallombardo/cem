@@ -760,7 +760,7 @@ async def test_named_resume_finds_pairs_lost_in_the_middle_even_when_the_counts_
             )
         ).scalar_one()
     # the premise: the whole run's count agrees (and in same_range / insert_and_delete so does the
-    # count of the one range holding both keys; different_ranges is only caught by the key sets)
+    # count of the one range holding both keys: only the key sets catch those two)
     assert pair_total == len([k for k in now_keys if k <= keys[19]])
     loads = hook(monkeypatch, "load_pair_batch")
     result = await run_parity(job, world.uow, slice_keys=7, key_batch=10)

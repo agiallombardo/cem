@@ -12,8 +12,8 @@ on every run):
   walks the payload once AFTER it serialised (a Python walk next to json's C encoder, so it is not
   free: measured on top of ``json.dumps``, about +17% for 60 flat str fields, +85% for 80 custom
   fields as ``{id, value}`` dicts, +170% for 200 nested objects, +30% for a list of 10k ints and
-  +320% for 10k empty lists or 10k empty dicts and +290% for 3000 ``{"a": [i]}``
-  dicts, the dict-dense worst case); a dict mixing key types is refused earlier by json's own sort, as a
+  +320% for 10k empty lists or 10k empty dicts and +370% for 3000 nested one-key dicts
+  ``{"a": {"a": {}}}``); a dict mixing key types is refused earlier by json's own sort, as a
   ``TypeError`` that names the types;
 * ``datetime``: aware only, written as UTC ISO 8601 (the same instant in two zones hashes the same).
   A naive datetime is refused: the database cannot tell a wrong instant from a right one, so
