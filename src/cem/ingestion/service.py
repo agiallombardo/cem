@@ -29,14 +29,19 @@ from cem.ingestion.parity_store import ParityStore, Side
 from cem.ingestion.registry import UnknownLoaderError, get_loader
 from cem.ingestion.store import JobRow, LandingStore
 from cem.logging import audit_event, error_fields
-from cem.schemas.types import MAX_PAUSE_SPAN
+from cem.schemas.types import (
+    MAX_NAME_LENGTH,
+    MAX_PAUSE_DAYS,
+    MAX_PAUSE_SPAN,
+    MAX_WATERMARK_LENGTH,
+    has_control_chars,
+)
 
 log = structlog.get_logger(__name__)
 
 #: Higher runs first. Backfills sit well below scheduled deltas.
 PRIORITY = {"scheduled": 100, "manual": 100, "backfill": 10, "shadow": 20, "parity": 20}
 REQUESTABLE_KINDS = ("manual", "backfill", "shadow", "parity")
-MAX_NAME_LENGTH = 100  # key map names, source system codes and entities in a request
 #: A control call that finds the job's row locked by a worker's page transaction waits up to the
 #: store's 2 s lock timeout per try; it is tried this many times (about 6 s) before ``job_busy``.
 #: A backfill window lies between these bounds (a far-off bound would overflow chunking).
@@ -86,6 +91,8 @@ class StartResult:
     status: str
     created: bool
     coalesced: bool
+    #: Names (never values) of the queued job's fields a coalescing request changed.
+    merged_fields: tuple[str, ...] = ()
 
 
 def _clip(value: object) -> str:
@@ -94,9 +101,17 @@ def _clip(value: object) -> str:
     return shown if len(shown) <= MAX_NAME_LENGTH else shown[:MAX_NAME_LENGTH] + "..."
 
 
-def _check_length(label: str, value: str | None) -> None:
-    if value is not None and len(value) > MAX_NAME_LENGTH:
-        raise InvalidJobRequestError(f"{label} is longer than {MAX_NAME_LENGTH} characters")
+def check_text(label: str, value: str | None, limit: int = MAX_NAME_LENGTH) -> None:
+    """The API's rules for a caller-supplied string, for every caller of this module (the CLI too):
+    at most ``limit`` characters (checked first, so a huge value is never scanned), no control
+    characters (NUL, C0/C1, lone surrogates such as an invalid UTF-8 argument). The message never
+    quotes the value."""
+    if value is None:
+        return
+    if len(value) > limit:
+        raise InvalidJobRequestError(f"{label} is longer than {limit} characters")
+    if has_control_chars(value):
+        raise InvalidJobRequestError(f"{label} must not contain control characters")
 
 
 async def _resolve_side(conn: AsyncConnection, spec: SideSpec) -> Side:
@@ -163,6 +178,13 @@ def validate_request(
             )
     elif window_from is not None or window_to is not None:
         raise InvalidJobRequestError("a window is only valid for a backfill")
+    if start_watermark is not None:
+        check_text("start_watermark", start_watermark, MAX_WATERMARK_LENGTH)
+        if not start_watermark:
+            # An empty start point reads as "from the beginning": a silent full reload.
+            raise InvalidJobRequestError(
+                "start_watermark must not be empty (omit it to start where the feed left off)"
+            )
     if start_watermark is not None and kind not in ("manual", "shadow"):
         raise InvalidJobRequestError("start_watermark is only valid for manual and shadow jobs")
     if priority is not None:
@@ -180,13 +202,13 @@ def validate_request(
         ):
             raise InvalidJobRequestError("projection_hash compares two shadow runs")
         for side in (parity.left, parity.right):
-            _check_length("a side's source_system", side.source_system)
-            _check_length("a side's entity", side.entity)
+            check_text("a side's source_system", side.source_system)
+            check_text("a side's entity", side.entity)
         left_id, right_id = parity.left.shadow_job_id, parity.right.shadow_job_id
         if left_id is not None and left_id == right_id:
             raise InvalidJobRequestError("left and right must be different shadow jobs")
         if parity.key_map is not None:
-            _check_length("key_map", parity.key_map)
+            check_text("key_map", parity.key_map)
             try:
                 get_key_map(parity.key_map)
             except KeyError:
@@ -227,6 +249,7 @@ async def start_job(
     priority: int | None = None,
     max_attempts: int | None = None,
     parity: ParitySpec | None = None,
+    wide_event: MutableMapping[str, Any] | None = None,
 ) -> StartResult:
     """Enqueue a manual / backfill / shadow / parity job.
 
@@ -242,9 +265,12 @@ async def start_job(
     For a parity job the top-level feed is the LEFT side's feed: a current-state left side must be
     that feed, and a shadow left side must be a shadow job of that feed (422 otherwise), so the job
     is queued, coalesced and listed in the lane of the feed it really reads.
+
+    A merge that changes a queued job emits the ``job_control`` audit event (``merge``) and, when
+    ``wide_event`` is given (the API's ``request_log``), sets its ``audit_event_id`` there.
     """
-    _check_length("source_system", source_system)
-    _check_length("entity", entity)
+    check_text("source_system", source_system)
+    check_text("entity", entity)
     settings = get_settings()
     validate_request(
         kind,
@@ -328,9 +354,12 @@ async def start_job(
     if result.merged_fields:
         # A merge that changed a queued job (the control log has the 'merge' row, with the actor).
         _audit_control(
-            "merge", result.job_id, "applied", None, changed_fields=list(result.merged_fields)
-        )
-    return StartResult(result.job_id, result.status, result.created, result.coalesced)
+            "merge", result.job_id, "applied", wide_event,
+            changed_fields=list(result.merged_fields),
+        )  # fmt: skip
+    return StartResult(
+        result.job_id, result.status, result.created, result.coalesced, tuple(result.merged_fields)
+    )
 
 
 #: The shared ``outcome`` enum of the logging standard, for each control outcome (the domain value
@@ -410,8 +439,11 @@ async def pause_feed(
     engine: AsyncEngine, actor: str, source_system: str, entity: str, until: datetime | None
 ) -> None:
     """Without ``until``: switch the feed off (``is_enabled = false``). With it: ``paused_until``,
-    which must carry a UTC offset and lie in the future, at most 10 years ahead (the API's own rule, enforced here so the
-    CLI agrees with it: a past or naive time would silently pause nothing)."""
+    which must carry a UTC offset and lie in the future, at most 3650 days (about 10 years) ahead
+    (the API's own rule, enforced here so the CLI agrees with it: a past or naive time would
+    silently pause nothing)."""
+    check_text("source_system", source_system)
+    check_text("entity", entity)
     if until is not None:
         if until.tzinfo is None or until.utcoffset() is None:
             raise InvalidJobRequestError("until must carry a UTC offset")
@@ -420,7 +452,7 @@ async def pause_feed(
         if until > datetime.now(UTC) + MAX_PAUSE_SPAN:
             # Far-future instants (year 9999 and beyond in UTC) cannot be read back by the driver
             # and would stall every scheduler pass.
-            raise InvalidJobRequestError("until must be within 10 years")
+            raise InvalidJobRequestError(f"until must be at most {MAX_PAUSE_DAYS} days ahead")
     async with transaction(engine, actor) as conn:
         result = await conn.execute(
             _PAUSE_FEED, {"code": source_system, "entity": entity, "until": until}
@@ -430,6 +462,8 @@ async def pause_feed(
 
 
 async def resume_feed(engine: AsyncEngine, actor: str, source_system: str, entity: str) -> None:
+    check_text("source_system", source_system)
+    check_text("entity", entity)
     async with transaction(engine, actor) as conn:
         result = await conn.execute(_RESUME_FEED, {"code": source_system, "entity": entity})
         if result.rowcount == 0:

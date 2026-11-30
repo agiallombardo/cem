@@ -37,7 +37,12 @@
   changed or that left 'running' is reported lost and cancelled. Each job carries the time its lease
   was last PROVEN (set when it was claimed, moved on every successful renewal): when heartbeats fail,
   only a job not proven for a full lease is fenced (its lease is gone anyway), so a job claimed
-  seconds ago with a fresh lease is never cancelled for older failures and costs no attempt.
+  seconds ago with a fresh lease is never cancelled for older failures and costs no attempt. A
+  lost job stays out of the renewed set, but one still not done a lease (``ingest_lease_s``) after
+  it was fenced is cancelled again, and again every further lease (its close hung); with every job
+  lost the beat is still an empty round trip to the database, so ``last_ok`` moves only when the
+  database answered. A hung renewal is cut off after one heartbeat interval plus up to about 10 s of
+  psycopg cancel/drain on a dead connection.
 * Shutdown: when ``stop`` is set, no new bundle is claimed, claimed-but-unstarted jobs are
   requeued, and running jobs get ``ingest_shutdown_grace_s`` to finish before being cancelled. A
   cancelled job's open page rolls back (the checkpoint is the last committed page) and the runner
@@ -107,9 +112,11 @@ class _BeatHealth:
 @dataclass(slots=True)
 class _RefillState:
     """Per bundle: whether the last refill claim failed (repeats are logged at WARNING, no traceback,
-    until one succeeds)."""
+    until one succeeds), and whether the refill is suspended because the heartbeat is failing (one
+    ``refill_suspended`` event per episode)."""
 
     failing: bool = False
+    suspended: bool = False  # the refill is being skipped for lack of lease proof (logged once)
 
 
 @dataclass(slots=True)
@@ -175,6 +182,9 @@ class Worker:
         # (job_id, generation) of the runs cancelled because their lease could not be renewed. Keyed
         # by generation so a run that is still unwinding never taints a later claim of the same id.
         self._lost: set[tuple[int, int]] = set()
+        # (job_id, generation) -> clock() of its last cancel for a lost lease (re-cancelled a lease
+        # later while it is still not done).
+        self._lost_at: dict[tuple[int, int], float] = {}
         # One counter for the whole worker: ``_lost`` is shared by every slot's bundle.
         self._generations = itertools.count(1)
         # job_id -> (consecutive deferrals, clock() of the first, clock() of the last): the delay
@@ -223,14 +233,39 @@ class Worker:
         born = self._clock()
         while True:
             await asyncio.sleep(s.ingest_heartbeat_s)
-            sampled = dict(active)
+            # A job already fenced as lost is left out of the renewal: it is unwinding, and renewing
+            # its dead lease would be wrong. It is not left alone for ever: one still not done a
+            # lease after it was fenced (its close hung) is cancelled again, and again every
+            # further lease, whether or not the renewal below works. ``active`` itself keeps it, so
+            # the refill still excludes its id.
+            sampled = {i: g for i, g in active.items() if (i, g) not in self._lost}
             ids = sorted(sampled)
             started = self._clock()  # the lease is renewed after this: a safe lower bound
-            if not ids:
-                health.last_ok = started
+            for job_id, gen in list(active.items()):
+                at = self._lost_at.get((job_id, gen))
+                if (
+                    (job_id, gen) in self._lost
+                    and at is not None
+                    and started - at >= s.ingest_lease_s
+                ):
+                    self._lost_at[(job_id, gen)] = started
+                    log.warning(
+                        "lost_job_recancelled",
+                        worker=self.worker_id,
+                        lease_owner=owner,
+                        job_id=job_id,
+                    )
+                    self._cancel(tasks, job_id)
+            if not active:
+                health.last_ok = started  # an empty bundle is healthy; there is nothing to renew
                 continue
             try:
-                async with self._jobs(owner) as store:
+                # Bounded to one interval (plus up to about 10 s of psycopg cancel/drain on a dead
+                # connection): a hung renewal is a failed one (the except below), never proof, and
+                # must not stall this loop (it would suspend the refill and the fence). With every
+                # job lost ``ids`` is empty and this is still a real round trip, so ``last_ok``
+                # only moves when the database answered.
+                async with asyncio.timeout(s.ingest_heartbeat_s), self._jobs(owner) as store:
                     alive = await store.heartbeat(owner, ids, s.ingest_lease_s)
             except Exception as exc:
                 log.warning(
@@ -274,6 +309,7 @@ class Worker:
     ) -> None:
         """Cancel a job whose lease is gone; ``_run_one`` reports it as ``lost``, not ``cancelled``."""
         self._lost.add((job_id, generation))
+        self._lost_at[(job_id, generation)] = self._clock()
         self._cancel(tasks, job_id)
 
     @staticmethod
@@ -390,7 +426,16 @@ class Worker:
                 if free <= 0 or (stop is not None and stop.is_set()):
                     continue
                 if self._clock() - health.last_ok > 2 * self.settings.ingest_heartbeat_s:
+                    if not refill_state.suspended:
+                        refill_state.suspended = True
+                        log.warning(
+                            "refill_suspended",
+                            worker=self.worker_id,
+                            lease_owner=owner,
+                            since_last_renewal_s=round(self._clock() - health.last_ok, 1),
+                        )
                     continue  # heartbeats are failing: a claim now could not be kept alive
+                refill_state.suspended = False
                 claimed_at = self._clock()  # the new leases start after this
                 live_ids = sorted(set(active) | {i for i, t in tasks.items() if not t.done()})
                 more = []
@@ -500,6 +545,7 @@ class Worker:
                 )
             finally:
                 self._lost.discard((job.job_id, generation))
+                self._lost_at.pop((job.job_id, generation), None)
                 if out.outcome != "deferred":
                     self._deferrals.pop(job.job_id, None)
                 if active.get(job.job_id, generation) == generation:

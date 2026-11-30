@@ -4,7 +4,9 @@ from pydantic import ValidationError
 from cem.config import Settings, parse_api_keys
 
 #: A database URL that passes the non-dev TLS rule (the default URL and plain URLs do not).
-TLS_URL = "postgresql+psycopg://cem:pw@db.example.com:6432/cem?sslmode=verify-full"
+TLS_URL = (
+    "postgresql+psycopg://cem:pw@db.example.com:6432/cem?sslmode=verify-full&sslrootcert=system"
+)
 
 
 def test_parse_api_keys() -> None:
@@ -91,7 +93,8 @@ def test_placeholder_secrets_are_refused_outside_dev() -> None:
         with pytest.raises(ValidationError) as info:
             Settings(_env_file=None, api_keys=raw, environment=env, database_url=TLS_URL)  # type: ignore[call-arg]
         assert "change-me-dashboards-key" not in str(info.value)
-        assert "dashboards" in str(info.value)  # the app name is fine to name
+        assert "dashboards" not in str(info.value)  # entries are named by position, not name
+        assert "entry 1" in str(info.value)
 
 
 def test_env_example_placeholders_never_pass_in_prod() -> None:
@@ -228,9 +231,10 @@ def test_a_malformed_database_url_is_refused_without_quoting_it(env: str) -> Non
         Settings(_env_file=None, environment=env, database_url=MALFORMED_URL)  # type: ignore[call-arg]
     assert CANARY not in str(info.value)
     assert CANARY not in repr(info.value)
-    assert describe_config_error(info.value) == [
-        "CEM_DATABASE_URL: CEM_DATABASE_URL is not a valid database URL"
-    ]
+    (line,) = describe_config_error(info.value)
+    assert line.startswith("CEM_DATABASE_URL: must be a URL like")
+    assert "percent-encode" in line
+    assert line.count("CEM_DATABASE_URL") == 1
     assert info.value.__cause__ is None
 
 
@@ -279,3 +283,244 @@ def test_non_dev_accepts_verifying_sslmodes(mode: str) -> None:
     url = f"postgresql+psycopg://cem:pw@db.example.com/cem?sslmode={mode}&sslrootcert=/etc/ca.pem"
     s = Settings(_env_file=None, environment="prod", database_url=url)  # type: ignore[call-arg]
     assert s.database_url.get_secret_value() == url
+
+
+def test_non_dev_requires_a_root_certificate(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PGSSLROOTCERT", raising=False)
+    url = "postgresql+psycopg://cem:pw@db.example.com/cem?sslmode=verify-full"
+    with pytest.raises(ValidationError, match="sslrootcert") as info:
+        Settings(_env_file=None, environment="prod", database_url=url)  # type: ignore[call-arg]
+    assert "does not use the system store by default" in str(info.value)
+    with pytest.raises(ValidationError, match="sslrootcert"):
+        Settings(_env_file=None, environment="prod", database_url=url + "&sslrootcert=")  # type: ignore[call-arg]
+    # PGSSLROOTCERT in the environment supplies it, as it does for libpq.
+    monkeypatch.setenv("PGSSLROOTCERT", "/etc/ca.pem")
+    assert Settings(_env_file=None, environment="prod", database_url=url)  # type: ignore[call-arg]
+    # dev needs none.
+    monkeypatch.delenv("PGSSLROOTCERT")
+    assert Settings(_env_file=None, environment="dev", database_url=url)  # type: ignore[call-arg]
+
+
+def test_the_tls_messages_lead_with_a_ca_file_path_and_system_is_the_exception() -> None:
+    url = "postgresql+psycopg://cem:pw@db.example.com/cem"
+    with pytest.raises(ValidationError) as no_mode:
+        Settings(_env_file=None, environment="prod", database_url=url)  # type: ignore[call-arg]
+    with pytest.raises(ValidationError) as no_root:
+        Settings(_env_file=None, environment="prod", database_url=url + "?sslmode=verify-full")  # type: ignore[call-arg]
+    for info in (no_mode, no_root):
+        text = str(info.value)
+        assert "sslrootcert=<CA file path>" in text and "sslmode=verify-full" in text
+        assert "verify-full only" in text and "SSL_CERT_FILE" in text
+        assert text.index("<CA file path>") < text.index("system is for")
+
+
+@pytest.mark.parametrize("blank", ["%20", "", "+", "%09"])
+def test_a_blank_sslrootcert_is_refused_and_pgsslrootcert_only_fills_an_absent_one(
+    monkeypatch: pytest.MonkeyPatch, blank: str
+) -> None:
+    monkeypatch.setenv("PGSSLROOTCERT", "/etc/ca.pem")
+    base = "postgresql+psycopg://cem:pw@db.example.com/cem?sslmode=verify-full"
+    assert Settings(_env_file=None, environment="prod", database_url=base)  # type: ignore[call-arg]  # absent
+    with pytest.raises(ValidationError, match="sslrootcert must not be empty"):
+        Settings(_env_file=None, environment="prod", database_url=f"{base}&sslrootcert={blank}")  # type: ignore[call-arg]
+
+
+def test_a_comma_multi_host_url_is_accepted() -> None:
+    url = "postgresql+psycopg://cem:pw@/cem?host=h1,h2&port=5432,5433"
+    assert Settings(_env_file=None, environment="dev", database_url=url)  # type: ignore[call-arg]
+
+
+def test_a_percent_encoded_at_in_a_query_value_is_fine() -> None:
+    url = f"{TLS_URL.split('&sslrootcert')[0]}&sslrootcert=/etc/a%40b/ca.pem"
+    assert Settings(_env_file=None, environment="prod", database_url=url)  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "postgresql+psycopg://u:p@PWCANARY?w@h/db",
+        "postgresql+psycopg://u:p@PWCANARY/w?x@h/db",
+        "postgresql+psycopg://u:p@PWCANARY?x=1@h/d",
+        "postgresql+psycopg://u:p@PWCANARY/?x@h/d&sslmode=verify-full&sslrootcert=system",
+        "postgresql+psycopg://u:pw@h/d?host=PWCANARY@h",
+        "postgresql+psycopg://u:p@PWCANARY?w@h/db?a=1&sslmode=verify-full&sslrootcert=system",
+        "postgresql+psycopg://u:pw@h/d?a=b?PWCANARY",
+        "postgresql+psycopg://u:pw@h/d?sslrootcert=&sslrootcert=/x&a=PWCANARY",
+    ],
+)
+@pytest.mark.parametrize("env", ["dev", "prod"])
+def test_a_password_fragment_in_the_query_string_is_refused_without_quoting_it(
+    url: str, env: str
+) -> None:
+    from cem.config import describe_config_error
+
+    with pytest.raises(ValidationError) as info:
+        Settings(_env_file=None, environment=env, database_url=url)  # type: ignore[call-arg]
+    (line,) = describe_config_error(info.value)
+    assert line.startswith("CEM_DATABASE_URL: must ")
+    for fragment in ("PWCANARY", "u:p", "w@h"):
+        assert fragment not in line + str(info.value) + repr(info.value)
+
+
+def test_verify_ca_with_the_system_store_is_refused_too() -> None:
+    base = "postgresql+psycopg://cem:pw@db.example.com/cem?sslrootcert=system&sslmode="
+    with pytest.raises(ValidationError, match="verify-full") as info:
+        Settings(_env_file=None, environment="prod", database_url=base + "verify-ca")  # type: ignore[call-arg]
+    assert "use sslrootcert=<CA file path> with verify-ca" in str(info.value)
+    assert Settings(_env_file=None, environment="prod", database_url=base + "verify-full")  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize(
+    ("url", "text"),
+    [
+        ("postgres://u:PWCANARY@db.example.com/cem", "postgresql+psycopg driver"),
+        ("mysql://u:PWCANARY@db.example.com/cem", "postgresql+psycopg driver"),
+        ("sqlite:///PWCANARY.db", "postgresql+psycopg driver"),
+        ("postgresql+asyncpg://u:PWCANARY@db.example.com/cem", "postgresql+psycopg driver"),
+        ("postgresql://u:PWCANARY@db.example.com/cem", "postgresql+psycopg driver"),
+        ("postgresql+psycopg://u:PWCANARY@/cem", "must name a database host"),
+        ("postgresql+psycopg:///cem?host=/var/run/PWCANARY&host=/tmp", "repeat"),
+        ("postgresql+psycopg://u:p@ss-PWCANARY@db.example.com/cem", "must be a URL like"),
+        ("postgresql+psycopg://u:ab@PWCANARY@db.example.com/cem", "must be a URL like"),
+        ("postgresql+psycopg://u:pw@db.example.com/ce@PWCANARY", "must be a URL like"),
+    ],
+)
+@pytest.mark.parametrize("env", ["dev", "prod"])
+def test_a_wrong_database_url_is_refused_with_a_fixed_message(
+    url: str, text: str, env: str
+) -> None:
+    from cem.config import describe_config_error
+
+    with pytest.raises(ValidationError) as info:
+        Settings(_env_file=None, environment=env, database_url=url)  # type: ignore[call-arg]
+    (line,) = describe_config_error(info.value)
+    assert line.startswith("CEM_DATABASE_URL: must ")
+    assert text in line
+    for fragment in ("PWCANARY", "db.example.com", "u:", "/cem"):
+        assert fragment not in line + str(info.value) + repr(info.value)
+
+
+def test_a_unix_socket_url_with_a_host_parameter_is_accepted() -> None:
+    url = "postgresql+psycopg://cem@/cem?host=/var/run/postgresql"
+    assert Settings(_env_file=None, environment="dev", database_url=url)  # type: ignore[call-arg]
+
+
+def test_a_repeated_sslmode_is_refused() -> None:
+    url = f"{TLS_URL}&sslmode=disable"
+    with pytest.raises(ValidationError, match="must not repeat a query parameter"):
+        Settings(_env_file=None, environment="prod", database_url=url)  # type: ignore[call-arg]
+
+
+# ---- database URL: whitespace, control characters, unread tails --------------------------------
+
+_SSL = "sslmode=verify-full&sslrootcert=/ca.pem"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "postgresql+psycopg://u:SECRETPW@h/db?sslmode=verify-full\n&sslrootcert=/ca.pem",
+        "postgresql+psycopg://u:SECRETPW@h/db?sslmode=verify-ca system\nx",
+        "postgresql+psycopg://u:SECRETPW@h/db?sslmode=verify-full&sslrootcert=/ca.pem\r\nx",
+        "postgresql+psycopg://u:SECRETPW@h/db ?a=1",
+        "postgresql+psycopg://u:SECRETPW@h/db\t",
+        "postgresql+psycopg://u:SECRETPW@h/d\x00b",
+        "postgresql+psycopg://u:a@[SECRETPW]c@h/db",
+        "postgresql+psycopg://u:a@[SECRETPW]c@h/db?" + _SSL,
+    ],
+)
+@pytest.mark.parametrize("env", ["dev", "prod"])
+def test_a_truncated_or_unread_url_is_refused_in_every_environment(url: str, env: str) -> None:
+    with pytest.raises(ValidationError) as info:
+        Settings(_env_file=None, environment=env, database_url=url)  # type: ignore[call-arg]
+    text = str(info.value) + repr(info.value)
+    assert "must be a URL like" in text
+    for fragment in ("SECRETPW", "u:a", "c@h"):
+        assert fragment not in text
+
+
+def test_a_trailing_newline_is_dropped_and_the_stored_url_is_the_stripped_one() -> None:
+    url = f"postgresql+psycopg://u:pw@h/db?{_SSL}"
+    for tail in ("\n", "\r\n"):
+        s = Settings(_env_file=None, environment="prod", database_url=url + tail)  # type: ignore[call-arg]
+        assert s.database_url.get_secret_value() == url
+
+
+@pytest.mark.parametrize(
+    "host", ["[::1]:5432", "[::1]", "[fe80::1%25eth0]:5432", "[2001:db8::2]:6432", "db.example.com"]
+)
+def test_ipv6_hosts_with_a_port_or_zone_are_still_accepted(host: str) -> None:
+    url = f"postgresql+psycopg://u:pw@{host}/db?{_SSL}"
+    assert Settings(_env_file=None, environment="prod", database_url=url)  # type: ignore[call-arg]
+
+
+# ---- API keys: duplicates, non-ASCII, scope typos ----------------------------------------------
+
+
+def test_two_apps_with_the_same_secret_are_refused_without_the_secret() -> None:
+    from cem.config import parse_api_key_entries
+
+    with pytest.raises(ValueError, match="same secret") as info:
+        parse_api_key_entries("a:read:SHAREDSECRET-0123456,b:operate:SHAREDSECRET-0123456")
+    assert "SHAREDSECRET" not in str(info.value)
+    assert "entries 1 and 2" in str(info.value)  # by position, never by the name
+
+
+def test_a_duplicate_app_name_is_reported_by_entry_positions() -> None:
+    from cem.config import parse_api_key_entries
+
+    with pytest.raises(ValueError, match="entries 1 and 2 name the same app") as info:
+        parse_api_key_entries("dupapp:read:AAAAAAAAAAAAAAAA1,dupapp:read:BBBBBBBBBBBBBBBB2")
+    assert "dupapp" not in str(info.value)
+
+
+@pytest.mark.parametrize(
+    "raw", ["ok:read:AAAAAAAAAAAAAAAA1,nocolon", "ok:read:AAAAAAAAAAAAAAAA1,bad name:x"]
+)
+def test_every_parse_message_states_its_entry_number(raw: str) -> None:
+    from cem.config import parse_api_key_entries
+
+    with pytest.raises(ValueError, match="entry 2"):
+        parse_api_key_entries(raw)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "SWAPPEDSECRET0123:read:short",  # name is a secret, the real secret is too short
+        "ok:read:SECRETVALUE0123456789,SWAPPEDSECRET0123:read:SECRETVALUE0123456789",  # same secret
+        "ok:read:SECRETVALUE0123456789,SWAPPEDSECRET0123:read:other-caf\u00e9-0123456789",
+        "SWAPPEDSECRET0123:operat:SECRETVALUE0123456789",  # scope typo
+        "SWAPPEDSECRET0123:read:SECRETVALUE0123456789,SWAPPEDSECRET0123:read:SECRETVALUE9876543210",
+    ],
+)
+def test_a_key_error_names_the_entry_by_position_never_by_its_name(raw: str) -> None:
+    from cem.config import parse_api_key_entries
+
+    with pytest.raises(ValueError, match=r"entr(y|ies) \d") as info:
+        parse_api_key_entries(raw)
+    assert "SWAPPEDSECRET" not in str(info.value)
+    assert "SECRETVALUE" not in str(info.value)
+
+
+def test_a_non_ascii_secret_is_refused_without_the_secret() -> None:
+    from cem.config import parse_api_key_entries
+
+    with pytest.raises(ValueError, match="ASCII") as info:
+        parse_api_key_entries("a:read:caf\u00e9-secret-0123456789")
+    assert "caf" not in str(info.value)
+
+
+@pytest.mark.parametrize("raw", ["a:operat:SECRETVALUE0123456789", "a:Read:SECRETVALUE0123456789"])
+def test_a_scope_typo_is_not_a_silent_read_only_key(raw: str) -> None:
+    from cem.config import parse_api_key_entries
+
+    with pytest.raises(ValueError, match="unknown scope") as info:
+        parse_api_key_entries(raw)
+    assert "SECRETVALUE" not in str(info.value)
+
+
+def test_a_legacy_secret_with_a_long_first_segment_stays_valid() -> None:
+    from cem.config import parse_api_key_entries
+
+    assert parse_api_key_entries("a:aaaaaaaaaaaaaaaa:rest")["a"].legacy

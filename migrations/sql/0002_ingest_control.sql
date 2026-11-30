@@ -106,6 +106,12 @@ CREATE INDEX ingest_job_claim_source_idx ON landing.ingest_job (source_system_id
 CREATE INDEX ingest_job_lease_idx ON landing.ingest_job (job_id) WHERE status = 'running';
 -- Job history of a feed, newest first (API list, scheduler "last run" checks). Also serves the feed FK.
 CREATE INDEX ingest_job_feed_idx ON landing.ingest_job (source_system_id, entity, created_at DESC, job_id DESC);
+-- The retry hold-off probe (cem.ingestion.jobs._FEED_STATES) reads a feed's newest DELTA jobs
+-- (lane = 'delta'). ingest_job_feed_idx also holds the backfill, shadow and parity jobs, which are
+-- kept forever and can outnumber the delta ones, so a LIMIT 16 over it can walk past many of them.
+-- This partial index holds only the delta lane: the probe reads at most RECENT_JOBS entries.
+CREATE INDEX ingest_job_feed_delta_idx ON landing.ingest_job (source_system_id, entity, created_at DESC, job_id DESC)
+  WHERE lane = 'delta';
 -- All jobs newest first with a status filter (API list, status summary). Not partial: the API list
 -- filters on any status, terminal ones included.
 CREATE INDEX ingest_job_status_idx ON landing.ingest_job (status, created_at DESC, job_id DESC);

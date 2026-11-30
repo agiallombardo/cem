@@ -29,8 +29,11 @@ byte limit (``MAX_RESPONSE_BYTES``). An item that cannot be parsed is reported i
 
 A loader is STATELESS between pages: the page number is the ``page_token`` and the cursor reached
 is returned in ``Page.watermark``, so a crashed job resumes at the last committed page. The
-watermark never passes the fetch time plus ``MAX_CLOCK_SKEW``: an item dated far in the future is
-loaded, but must not move the watermark past real later changes.
+watermark never moves for an item dated later than the clock taken BEFORE the request plus
+``MAX_CLOCK_SKEW``: that item is still loaded, but it is ignored for the cursor (never clamped: a
+clamped value would match every later ``updated_since`` and push the cursor past real changes on
+every run). Residual: an item dated 0 to 5 minutes ahead of the fetch can still move the cursor
+ahead of changes stamped in that gap, so those can be skipped, up to 5 minutes per such item.
 
 PII / content rule (spec section 11): strip content and personal data BEFORE returning records.
 Do it with an allow-list (``ALLOWED_FIELDS``), never a deny-list: a new field upstream must not
@@ -58,7 +61,8 @@ ALLOWED_FIELDS = ("name", "status", "updated_at")
 MAX_RESPONSE_BYTES = 20 * 1024 * 1024
 
 #: How far ahead of the fetch time an item's ``updated_at`` may move the watermark (clock skew
-#: between the source and CEM). Anything later is clamped to fetch time + this.
+#: between the source and CEM). An item dated later than the pre-request clock + this does not move
+#: the watermark at all (it is loaded, not clamped).
 MAX_CLOCK_SKEW = timedelta(minutes=5)
 
 #: Longest source key stored (matches the runner's limit).
@@ -66,7 +70,22 @@ _MAX_KEY_LENGTH = 512
 
 #: Query parameters that look like credentials; the URL setting must not carry any.
 _SECRET_PARAMS = frozenset(
-    {"api_key", "apikey", "key", "token", "access_token", "auth", "password", "secret", "sig"}
+    {
+        "api_key",
+        "apikey",
+        "key",
+        "token",
+        "access_token",
+        "auth",
+        "password",
+        "secret",
+        "sig",
+        "code",
+        "client_secret",
+        "signature",
+        "subscription_key",
+        "x_api_key",
+    }
 )
 
 
@@ -137,7 +156,7 @@ class ExampleHttpLoader(Loader):
         if (
             parts.username
             or parts.password
-            or any(k.lower() in _SECRET_PARAMS for k, _ in parse_qsl(parts.query))
+            or any(k.lower().replace("-", "_") in _SECRET_PARAMS for k, _ in parse_qsl(parts.query))
         ):
             raise LoaderConfigError(
                 "CEM_EXAMPLE_HTTP_URL must not contain credentials; "
@@ -159,8 +178,10 @@ class ExampleHttpLoader(Loader):
             params["updated_until"] = ctx.window_to.isoformat()
         elif ctx.watermark:
             params["updated_since"] = ctx.watermark
-        body = await _get_json(ctx.session, url, params, headers)
+        # The clock is read BEFORE the request, and so before any rate-limit wait the session makes
+        # for it: an item stamped after it cannot have been seen as a real change at fetch time.
         watermark_cap = datetime.now(UTC) + MAX_CLOCK_SKEW
+        body = await _get_json(ctx.session, url, params, headers)
 
         watermark = ctx.progress_watermark
         records: list[SourceRecord] = []
@@ -174,9 +195,11 @@ class ExampleHttpLoader(Loader):
                 instant = None
                 if updated is not None and updated.tzinfo is not None:
                     try:
-                        instant = min(updated.astimezone(UTC), watermark_cap)
+                        instant = updated.astimezone(UTC)
                     except OverflowError:  # 9999-12-31T23:59:59-05:00 is year 10000 in UTC
                         raise ValueError("updated_at is out of range") from None
+                    if instant > watermark_cap:
+                        instant = None  # loaded, but it must not move the cursor
             except (ValueError, TypeError, KeyError, AttributeError) as exc:
                 rejects.append(SourceReject(self._safe_key(item), self._reason(exc)))
                 continue

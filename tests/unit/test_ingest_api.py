@@ -546,7 +546,7 @@ async def test_the_service_refuses_an_until_beyond_ten_years() -> None:
     from cem.ingestion.errors import InvalidJobRequestError
 
     far = datetime.now(UTC) + timedelta(days=3700)
-    with pytest.raises(InvalidJobRequestError, match="within 10 years"):
+    with pytest.raises(InvalidJobRequestError, match="at most 3650 days"):
         await service.pause_feed(FakeEngine(), "cli/jane", "sf", "a", far)  # type: ignore[arg-type]
     near = datetime.now(UTC) + timedelta(days=3600)
     await service.pause_feed(FakeEngine(), "cli/jane", "sf", "a", near)  # type: ignore[arg-type]
@@ -602,3 +602,127 @@ def test_safe_text_also_refuses_a_lone_surrogate() -> None:
         with pytest.raises(ValidationError) as err:
             ta.validate_python(bad)
         assert "control characters" in str(err.value)
+
+
+# ---- round 5 minors 9, 10, 12, 13, 16 ----------------------------------------------------------
+
+
+def _fake_start(monkeypatch: pytest.MonkeyPatch, merged: tuple[str, ...]) -> dict[str, object]:
+    from cem.ingestion import service
+
+    seen: dict[str, object] = {}
+
+    async def fake(engine: object, actor: str, **kw: object) -> service.StartResult:
+        seen.update(kw)
+        return service.StartResult(7, "queued", False, True, merged)
+
+    monkeypatch.setattr(service, "start_job", fake)
+    return seen
+
+
+def test_start_passes_the_requests_wide_event_so_the_merge_audit_links(
+    client: TestClient, fake_engine: FakeEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = _fake_start(monkeypatch, ())
+    fake_engine.conn.script = {"FROM landing.ingest_job j": [_job_row(7)]}
+    body = {"kind": "manual", "source_system": "sf", "entity": "account"}
+    r = client.post(JOBS, json=body, headers=auth(actor="jane"))
+    assert r.status_code == 200
+    wide = seen["wide_event"]
+    assert isinstance(wide, dict) and wide["job_id"] == 7  # the very dict the request logs from
+    assert "merged_fields" in r.json() and r.json()["merged_fields"] is None  # null, not absent
+
+
+def test_started_answer_names_the_fields_a_merge_changed(
+    client: TestClient, fake_engine: FakeEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_start(monkeypatch, ("priority", "not_before"))
+    fake_engine.conn.script = {"FROM landing.ingest_job j": [_job_row(7)]}
+    body = {"kind": "manual", "source_system": "sf", "entity": "account"}
+    r = client.post(JOBS, json=body, headers=auth(actor="jane"))
+    assert r.json()["merged_fields"] == ["priority", "not_before"]
+
+
+def _rules(r: object) -> str:
+    return r.json()["error"]["message"]  # type: ignore[attr-defined,no-any-return]
+
+
+def test_the_422_names_the_rule_that_failed(client: TestClient, fake_engine: FakeEngine) -> None:
+    h = auth(actor="jane")
+    far = (datetime.now(UTC) + timedelta(days=3700)).isoformat()
+    cases = {
+        "body.until (until_in_past)": "2020-01-01T00:00:00Z",
+        "body.until (until_too_far)": far,
+    }
+    for expected, until in cases.items():
+        r = client.post("/api/v1/feeds/sf/account/pause", json={"until": until}, headers=h)
+        assert r.status_code == 422 and expected in _rules(r), r.text
+    body = {"kind": "manual", "source_system": "sf\x00", "entity": "account"}
+    r = client.post(JOBS, json=body, headers=h)
+    assert "body.source_system (control_characters)" in _rules(r)
+    assert "sf" not in _rules(r).replace("source_system", "")  # the value is never echoed
+
+
+def test_a_too_long_optional_value_is_refused_by_its_length_not_scanned() -> None:
+    """The limit runs before the control-character scan on optional fields too."""
+    from pydantic import ValidationError
+
+    from cem.schemas.ingest import JobCreate, SideIn
+
+    with pytest.raises(ValidationError) as err:
+        SideIn(source_system="\x00" * 101)
+    assert [e["type"] for e in err.value.errors()] == ["string_too_long"]
+    with pytest.raises(ValidationError) as err:
+        JobCreate(kind="manual", source_system="sf", entity="a", start_watermark="\x00" * 501)
+    assert [e["type"] for e in err.value.errors()] == ["string_too_long"]
+    with pytest.raises(ValidationError) as err:
+        SideIn(source_system="\x00")
+    assert [e["type"] for e in err.value.errors()] == ["control_characters"]
+
+
+def test_the_control_character_scan_is_not_quadratic_on_a_huge_value() -> None:
+    import time
+
+    from pydantic import TypeAdapter, ValidationError
+
+    from cem.schemas.types import SafeName
+
+    ta = TypeAdapter(SafeName | None)
+    t0 = time.perf_counter()
+    with pytest.raises(ValidationError):
+        ta.validate_python("a" * 10_000_000)
+    assert time.perf_counter() - t0 < 0.2  # refused by length: the 10 MB are never scanned
+
+
+def test_an_empty_start_watermark_is_422_and_would_otherwise_reload_everything(
+    client: TestClient, fake_engine: FakeEngine
+) -> None:
+    body = {"kind": "manual", "source_system": "sf", "entity": "account", "start_watermark": ""}
+    r = client.post(JOBS, json=body, headers=auth(actor="jane"))
+    assert r.status_code == 422 and "body.start_watermark" in r.json()["error"]["fields"]
+    assert fake_engine.conn.calls == []
+
+
+def test_the_pause_limit_is_documented_in_days(client: TestClient) -> None:
+    spec = client.get("/openapi.json").json()
+    desc = spec["components"]["schemas"]["FeedPause"]["properties"]["until"]["description"]
+    assert "3650 days" in desc
+
+
+async def test_the_service_refuses_an_empty_start_watermark_and_control_characters() -> None:
+    from cem.ingestion import service
+    from cem.ingestion.errors import InvalidJobRequestError
+
+    with pytest.raises(InvalidJobRequestError, match="must not be empty"):
+        service.validate_request("manual", "", None, None, None)
+    with pytest.raises(InvalidJobRequestError, match="start_watermark must not contain control"):
+        service.validate_request("manual", "a\x00", None, None, None)
+    with pytest.raises(InvalidJobRequestError, match="source_system must not contain control"):
+        await service.resume_feed(FakeEngine(), "cli/jane", "a\udcffb", "x")  # type: ignore[arg-type]
+    with pytest.raises(InvalidJobRequestError, match="entity must not contain control"):
+        await service.pause_feed(FakeEngine(), "cli/jane", "sf", "a\nb", None)  # type: ignore[arg-type]
+    with pytest.raises(InvalidJobRequestError, match="key_map is longer than 100"):
+        spec = service.ParitySpec(
+            service.SideSpec(shadow_job_id=1), service.SideSpec(shadow_job_id=2), key_map="k" * 101
+        )
+        service.validate_request("parity", None, None, None, spec)

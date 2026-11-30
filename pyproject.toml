@@ -5,7 +5,7 @@ description = "CEM (Customer Enterprise Management): API-first PostgreSQL hub an
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "fastapi>=0.115",
+    "fastapi>=0.121",
     "uvicorn[standard]>=0.30",
     "pydantic>=2.8",
     "pydantic-settings>=2.4",

@@ -276,3 +276,37 @@ async def test_a_full_compare_loader_needs_a_landing_feed(
     else:
         await go()
         assert store.enqueued["kind"] == "manual"
+
+
+async def test_a_merge_audit_event_links_to_the_requests_wide_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 5 minors 9 and 10: the merge event id goes on the request's wide event, and the
+    caller is told which fields the merge changed (names only)."""
+    from types import SimpleNamespace
+
+    class MergingStore(_Store):
+        async def enqueue(self, **kw: Any) -> EnqueueResult:
+            return EnqueueResult(7, False, True, "queued", merged_fields=("priority", "not_before"))
+
+    _patch(monkeypatch, MergingStore(None))
+    get_settings.cache_clear()
+    monkeypatch.setattr(service, "get_loader", lambda ss, e: object)
+
+    class Landing:
+        def __init__(self, conn: Any) -> None: ...
+
+        async def find_feed(self, ss: str, entity: str) -> Any:
+            return SimpleNamespace(source_system_id=1, is_enabled=True, retired_at=None)
+
+    monkeypatch.setattr(service, "LandingStore", Landing)
+    wide: dict[str, Any] = {}
+    with capture_logs() as events:
+        r = await service.start_job(
+            None, "cli/jane", kind="manual", source_system="sf", entity="account",  # type: ignore[arg-type]
+            wide_event=wide,
+        )  # fmt: skip
+    assert r.merged_fields == ("priority", "not_before")
+    e = _audit(events)
+    assert (e["action"], e["changed_fields"]) == ("merge", ["priority", "not_before"])
+    assert wide["audit_event_id"] == e["audit_event_id"]

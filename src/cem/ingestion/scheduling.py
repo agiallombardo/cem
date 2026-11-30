@@ -63,21 +63,31 @@ def retry_hold_s(feed: FeedState, base_s: float, cap_s: float) -> float:
     return 0.0
 
 
+def is_due_ignoring_hold(feed: FeedState, now: datetime) -> bool:
+    """Due but for the hold-off: switched on, not retired or paused, no active job, and the last
+    success older than ``expected_interval`` (or none)."""
+    if not feed.is_enabled or feed.retired_at is not None or feed.has_active_job:
+        return False
+    if feed.paused_until is not None and feed.paused_until > now:
+        return False
+    return feed.last_success_at is None or feed.last_success_at + feed.expected_interval <= now
+
+
+def held_off_s(feed: FeedState, retry_base_s: float = 30.0, retry_max_s: float = 3600.0) -> float:
+    """Seconds of the hold-off still to run after the last failed or cancelled job (0 = not held),
+    measured on the database clock: ``last_job_age_s`` against ``retry_hold_s``."""
+    if feed.last_job_age_s is None:
+        return 0.0
+    return max(0.0, retry_hold_s(feed, retry_base_s, retry_max_s) - feed.last_job_age_s)
+
+
 def is_due(
     feed: FeedState, now: datetime, retry_base_s: float = 30.0, retry_max_s: float = 3600.0
 ) -> bool:
     """Due: switched on, not retired or paused, no active job, the last success older than
     ``expected_interval`` (or none), and not inside the hold-off after a failed or cancelled job
     (``retry_hold_s``, measured on the database clock: ``last_job_age_s``)."""
-    if not feed.is_enabled or feed.retired_at is not None or feed.has_active_job:
-        return False
-    if feed.paused_until is not None and feed.paused_until > now:
-        return False
-    if feed.last_success_at is not None and feed.last_success_at + feed.expected_interval > now:
-        return False
-    if feed.last_job_age_s is not None:
-        return feed.last_job_age_s >= retry_hold_s(feed, retry_base_s, retry_max_s)
-    return True
+    return is_due_ignoring_hold(feed, now) and held_off_s(feed, retry_base_s, retry_max_s) <= 0.0
 
 
 def due_feeds(

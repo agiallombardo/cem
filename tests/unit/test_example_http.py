@@ -185,6 +185,13 @@ async def test_garbage_and_wrong_shape_are_clear_errors() -> None:
         "https://user:pass@source.test/items",
         "https://source.test/items?api_key=SECRET",
         "https://source.test/items?x=1&Token=SECRET",
+        "https://source.test/items?code=SECRET",
+        "https://source.test/items?client_secret=SECRET",
+        "https://source.test/items?Signature=SECRET",
+        "https://source.test/items?subscription-key=SECRET",
+        "https://source.test/items?X-Api-Key=SECRET",
+        "https://source.test/items?x_api_key=SECRET",
+        "https://source.test/items?subscription_key=SECRET",
     ],
 )
 async def test_credentials_in_the_url_are_refused(url: str) -> None:
@@ -237,20 +244,51 @@ async def test_an_overflowing_updated_at_rejects_the_item_not_the_page() -> None
 
 
 async def test_a_far_future_item_does_not_push_the_watermark_past_fetch_time() -> None:
-    from datetime import timedelta
-
-    from cem.ingestion.sources.example_http import MAX_CLOCK_SKEW
-
     loader = ExampleHttpLoader(_settings())
     items = [{"id": "f", "updated_at": "2099-01-01T00:00:00Z"}]
-    before = datetime.now(UTC)
     page = await loader.fetch_page(_ctx(_session(_one_page(items), [])))
-    after = datetime.now(UTC)
     assert [r.source_key for r in page.records] == ["f"]  # still loaded
-    assert page.watermark is not None
-    mark = datetime.fromisoformat(page.watermark)
-    assert before + MAX_CLOCK_SKEW <= mark <= after + MAX_CLOCK_SKEW
-    assert mark < datetime.now(UTC) + timedelta(days=1)
+    assert page.watermark is None  # and the cursor did not move
+    page = await loader.fetch_page(
+        _ctx(
+            _session(_one_page(items), []),
+            watermark="2026-11-01T00:00:00+00:00",
+            progress_watermark="2026-11-01T00:00:00+00:00",
+        )
+    )
+    assert [r.source_key for r in page.records] == ["f"]
+    assert page.watermark == "2026-11-01T00:00:00+00:00"
+
+
+async def test_a_page_mixing_a_normal_and_a_far_future_item_keeps_the_normal_watermark() -> None:
+    items = [
+        {"id": "far", "updated_at": "2099-01-01T00:00:00Z"},
+        {"id": "ok", "updated_at": "2026-11-27T10:00:00Z"},
+    ]
+    page = await ExampleHttpLoader(_settings()).fetch_page(_ctx(_session(_one_page(items), [])))
+    assert [r.source_key for r in page.records] == ["far", "ok"]
+    assert page.watermark == datetime(2026, 11, 27, 10, tzinfo=UTC).isoformat()
+
+
+async def test_after_a_far_future_item_the_next_run_asks_from_the_same_point() -> None:
+    """A change stamped in the minutes after run 1 is still fetched by run 2."""
+    loader = ExampleHttpLoader(_settings())
+    far = [{"id": "far", "updated_at": "2099-01-01T00:00:00Z"}]
+    seen1: list[httpx.Request] = []
+    first = await loader.fetch_page(
+        _ctx(_session(_one_page(far), seen1), watermark="2026-11-01T00:00:00+00:00")
+    )
+    seen2: list[httpx.Request] = []
+    changed = [{"id": "c", "updated_at": datetime.now(UTC).isoformat()}]
+    second = await loader.fetch_page(
+        _ctx(
+            _session(_one_page(changed), seen2),
+            watermark=first.watermark or "2026-11-01T00:00:00+00:00",
+        )
+    )
+    assert first.watermark is None  # the runner keeps the job's old watermark
+    assert seen2[0].url.params["updated_since"] == seen1[0].url.params["updated_since"]
+    assert [r.source_key for r in second.records] == ["c"]
 
 
 async def test_the_configured_query_string_is_kept_and_merged() -> None:

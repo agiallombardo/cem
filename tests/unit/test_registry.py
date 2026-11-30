@@ -1,3 +1,5 @@
+from collections.abc import Iterator
+from pathlib import Path
 from typing import ClassVar
 
 import pytest
@@ -75,3 +77,152 @@ def test_load_sources_discovers_the_example_template(monkeypatch: pytest.MonkeyP
     cls = registry.get_loader("example_http", "items")
     assert cls.__name__ == "ExampleHttpLoader"
     importlib.invalidate_caches()
+
+
+# ---- load_sources after a module that registered and then raised -------------------------------
+
+_LOADER_BODY = """
+from typing import ClassVar
+
+from cem.ingestion.base import FetchContext, Loader, Page
+from cem.ingestion.registry import register
+
+
+@register
+class {cls}(Loader):
+    source_system: ClassVar[str] = "t"
+    entity: ClassVar[str] = "{entity}"
+    load_kind: ClassVar[str] = "delta"
+
+    async def fetch_page(self, ctx: FetchContext) -> Page:
+        return Page([])
+"""
+
+
+@pytest.fixture
+def package(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Path]:
+    """A throwaway ``cem.ingestion.sources`` search path (the real example module is not on it)."""
+    import importlib
+    import sys
+
+    from cem.ingestion import sources
+
+    monkeypatch.setattr(sources, "__path__", [str(tmp_path)])
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    before = set(sys.modules)
+    importlib.invalidate_caches()
+    yield tmp_path
+    for name in set(sys.modules) - before:
+        del sys.modules[name]
+        if name.startswith(f"{sources.__name__}."):  # the import also set the leaf on the package
+            leaf = name.rsplit(".", 1)[1]
+            if hasattr(sources, leaf):
+                delattr(sources, leaf)
+    importlib.invalidate_caches()
+
+
+def _write(package: Path, name: str, entity: str, tail: str = "") -> None:
+    body = _LOADER_BODY.format(cls=name.title().replace("_", ""), entity=entity) + tail
+    (package / f"{name}.py").write_text(body)
+
+
+def test_a_module_that_registered_then_raised_leaves_nothing_behind(package: Path) -> None:
+    _write(package, "aa_dep", "dep")
+    _write(package, "bb_broken", "broken", tail="\nraise RuntimeError('the real error')\n")
+    for _ in range(2):  # the retry must hit the SAME error, not 'already registered'
+        with pytest.raises(RuntimeError, match="the real error"):
+            registry.load_sources()
+    keys = {key for key in registry._REGISTRY}
+    assert ("t", "broken") not in keys
+    assert ("t", "dep") in keys  # a module that imported fine keeps its loader
+
+
+def test_a_fixed_module_loads_on_the_next_call(package: Path) -> None:
+    _write(package, "bb_broken", "broken", tail="\nraise RuntimeError('the real error')\n")
+    with pytest.raises(RuntimeError):
+        registry.load_sources()
+    _write(package, "bb_broken", "broken")
+    registry.load_sources()
+    assert registry.get_loader("t", "broken").entity == "broken"
+
+
+def test_a_sibling_imported_by_the_broken_module_keeps_its_loader(package: Path) -> None:
+    # ``cc_helper`` sorts after the broken module, so it is first imported (and registered) by
+    # the broken module itself; it stays in sys.modules, is never re-executed, so its loader
+    # must survive the clean-up.
+    _write(package, "cc_helper", "helper")
+    _write(
+        package,
+        "bb_broken",
+        "broken",
+        tail="\nfrom cem.ingestion.sources import cc_helper  # noqa: F401\nraise RuntimeError('x')\n",
+    )
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="x"):
+            registry.load_sources()
+        assert ("t", "helper") in registry._REGISTRY
+        assert ("t", "broken") not in registry._REGISTRY
+
+
+def test_on_error_gets_the_real_error_every_time_and_the_registry_stays_clean(
+    package: Path,
+) -> None:
+    _write(package, "aa_ok", "ok")
+    _write(package, "bb_broken", "broken", tail="\nraise RuntimeError('the real error')\n")
+    seen: list[tuple[str, Exception]] = []
+    for _ in range(2):
+        registry.load_sources(on_error=lambda name, exc: seen.append((name, exc)))
+    assert [(n, type(e), str(e)) for n, e in seen] == [
+        ("cem.ingestion.sources.bb_broken", RuntimeError, "the real error")
+    ] * 2
+    assert ("t", "broken") not in registry._REGISTRY and ("t", "ok") in registry._REGISTRY
+
+
+def test_a_genuine_duplicate_is_still_refused_and_the_first_owner_stays(package: Path) -> None:
+    first = registry.register(_make("t", "dup"))
+    _write(package, "aa_dup", "dup")
+    for _ in range(2):
+        with pytest.raises(ValueError, match="already registered"):
+            registry.load_sources()
+    assert registry.get_loader("t", "dup") is first
+
+
+def test_a_base_exception_is_not_passed_to_on_error_but_still_cleans_up(package: Path) -> None:
+    _write(package, "bb_broken", "broken", tail="\nraise KeyboardInterrupt\n")
+    seen: list[str] = []
+    with pytest.raises(KeyboardInterrupt):
+        registry.load_sources(on_error=lambda name, exc: seen.append(name))
+    assert seen == [] and ("t", "broken") not in registry._REGISTRY
+
+
+def test_a_module_imported_and_swallowed_by_a_sibling_leaves_no_registration(
+    package: Path,
+) -> None:
+    # aa imports bb inside try/except: bb registered, then raised; aa itself succeeds, so the
+    # failure-time clean-up (which only runs for the module being imported) never sees bb
+    _write(
+        package,
+        "aa_swallower",
+        "swallow",
+        tail=(
+            "\ntry:\n    from cem.ingestion.sources import bb_broken  # noqa: F401\n"
+            "except RuntimeError:\n    pass\n"
+        ),
+    )
+    _write(package, "bb_broken", "broken", tail="\nraise RuntimeError('the real error')\n")
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="the real error"):  # not 'already registered'
+            registry.load_sources()
+    assert ("t", "swallow") in registry._REGISTRY and ("t", "broken") not in registry._REGISTRY
+
+
+def test_a_stale_entry_of_a_gone_sources_module_is_dropped_before_the_first_import(
+    package: Path,
+) -> None:
+    stale = _make("t", "stale")
+    stale.__module__ = "cem.ingestion.sources.vanished"
+    registry.register(stale)
+    other = registry.register(_make("t", "elsewhere"))  # not a sources module: untouched
+    registry.load_sources()
+    assert ("t", "stale") not in registry._REGISTRY
+    assert registry.get_loader("t", "elsewhere") is other

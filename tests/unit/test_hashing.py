@@ -88,6 +88,13 @@ def test_non_finite_decimal_is_refused(value: Decimal) -> None:
         canonical_json({"d": value})
 
 
+def test_decimal_with_over_1000_fractional_digits_is_refused_and_the_text_stays_short() -> None:
+    longest = Decimal("1" * 1001 + "." + "1" * 1000)  # the largest accepted: 1001 + 1000 digits
+    assert len(canonical_json({"d": longest})) < 2100
+    with pytest.raises(ValueError, match="out of range"):
+        canonical_json({"d": Decimal("0." + "0" * 1000 + "1")})  # 1001 fractional digits
+
+
 def test_uuid_is_its_hyphenated_string() -> None:
     u = UUID("12345678-1234-5678-1234-567812345678")
     assert canonical_json({"u": u}) == '{"u":"12345678-1234-5678-1234-567812345678"}'
@@ -167,3 +174,84 @@ def test_a_datetime_that_overflows_in_utc_is_a_value_error() -> None:
     sentinel = datetime(9999, 12, 31, 23, 59, 59, tzinfo=timezone(timedelta(hours=-5)))
     with pytest.raises(ValueError, match="out of range"):
         canonical_json({"t": sentinel})
+
+
+# ---- non-str dict keys --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("key", "name"),
+    [(1, "int"), (True, "bool"), (None, "NoneType"), (1.5, "float")],
+)
+def test_a_non_str_dict_key_is_refused_at_any_depth(key: object, name: str) -> None:
+    # json would write 1 / True / None / 1.5 as "1" / "true" / "null" / "1.5", so {1: x} and
+    # {"1": x} would hash the same although they are different payloads.
+    message = f"unsupported type in payload: dict key {name}"
+    for payload in (
+        {key: "v"},
+        {"a": {"b": {key: 1}}},
+        {"a": [{"ok": 1}, {key: 1}]},
+        {"a": ({"x": [({key: 1},)]},)},
+    ):
+        with pytest.raises(TypeError) as err:
+            canonical_json(payload)  # type: ignore[arg-type]
+        assert str(err.value) == message
+
+
+def test_the_key_refusal_is_value_free() -> None:
+    with pytest.raises(TypeError) as err:
+        canonical_json({"outer": {12345678: "v"}})
+    assert "12345678" not in str(err.value) and "outer" not in str(err.value)
+
+
+def test_str_keys_and_shared_substructure_are_still_fine() -> None:
+    shared = {"k": [1, 2]}
+    assert canonical_json({"a": shared, "b": shared, "c": [shared]}) == (
+        '{"a":{"k":[1,2]},"b":{"k":[1,2]},"c":[{"k":[1,2]}]}'
+    )
+
+    class Name(str):
+        pass
+
+    assert canonical_json({Name("n"): 1}) == '{"n":1}'
+
+
+def test_the_key_walk_survives_deep_nesting_and_cycles() -> None:
+    nested: dict[str, object] = {}
+    node = nested
+    for _ in range(200_000):
+        child: dict[str, object] = {}
+        node["a"] = child
+        node = child
+    with pytest.raises(ValueError, match="nested too deeply"):
+        canonical_json(nested)
+    cyclic: dict[str, object] = {"a": []}
+    cyclic["a"].append(cyclic)  # type: ignore[attr-defined]
+    with pytest.raises(ValueError, match=r"[Cc]ircular"):
+        canonical_json(cyclic)
+    loop: list[object] = []
+    loop.append(loop)
+    with pytest.raises(ValueError, match=r"[Cc]ircular"):
+        canonical_json({"a": loop})
+
+
+def test_top_level_scalars_and_containers_behave_as_before() -> None:
+    assert canonical_json(5) == "5"  # type: ignore[arg-type]
+    assert canonical_json("s") == '"s"'  # type: ignore[arg-type]
+    assert canonical_json(None) == "null"  # type: ignore[arg-type]
+    assert canonical_json([1, {"a": [2]}]) == '[1,{"a":[2]}]'  # type: ignore[arg-type]
+    assert canonical_json({"a": [[], {}, (1, 2)]}) == '{"a":[[],{},[1,2]]}'
+
+
+def test_mixed_and_unserialisable_keys_are_a_value_free_type_error() -> None:
+    # json itself refuses these (sorting int against str, bytes keys): type names only
+    payloads = (
+        {1: "SECRET", "SECRET": 2},
+        {b"SECRET": "SECRET"},
+        {"SECRET": {(1, "SECRET"): "x"}},
+        {"SECRET": 1, 2: "SECRET"},
+    )
+    for payload in payloads:
+        with pytest.raises(TypeError) as err:
+            canonical_json(payload)  # type: ignore[arg-type]
+        assert "SECRET" not in str(err.value), payload

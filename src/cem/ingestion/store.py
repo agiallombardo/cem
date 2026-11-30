@@ -78,7 +78,7 @@ _GET_CURSOR = text(
     "SELECT watermark FROM landing.source_cursor WHERE source_system_id = :ssid AND entity = :entity"
 )
 _FINISH_BATCH = text(
-    "UPDATE landing.load_batch SET status = :status, finished_at = clock_timestamp(), "
+    "UPDATE landing.load_batch SET status = :status, finished_at = GREATEST(clock_timestamp(), started_at), "
     "rows_received = :received, rows_changed = :changed, rows_rejected = :rejected, "
     "watermark_to = :watermark_to, error = :error "
     "WHERE load_batch_id = :id AND status = 'running'"  # a closed batch is never rewritten

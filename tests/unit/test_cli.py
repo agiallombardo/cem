@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import socket
+import ssl
 from collections.abc import Iterator
 from typing import Any, get_args
 
@@ -69,11 +72,169 @@ def test_database_unavailable_is_one_line_exit_3(monkeypatch: pytest.MonkeyPatch
     assert "SECRET" not in r.output
 
 
-def test_oserror_is_also_exit_3(monkeypatch: pytest.MonkeyPatch) -> None:
-    _use_engine(monkeypatch, _Engine(error=OSError("refused to 10.0.0.1")))
+@pytest.mark.parametrize(
+    "exc",
+    [
+        ConnectionRefusedError("refused to 10.0.0.1"),
+        TimeoutError("timed out 10.0.0.1"),
+        socket.gaierror(-2, "Name or service not known 10.0.0.1"),
+        ssl.SSLError("certificate verify failed 10.0.0.1"),
+        OSError(errno.ENETUNREACH, "Network is unreachable 10.0.0.1"),
+    ],
+)
+def test_a_connection_oserror_is_also_exit_3(monkeypatch: pytest.MonkeyPatch, exc: OSError) -> None:
+    _use_engine(monkeypatch, _Engine(error=exc))
     r = runner.invoke(cli.app, ["ingest", "jobs"])
     assert r.exit_code == 3 and "10.0.0.1" not in r.output
-    assert "database_unavailable: OSError" in r.stderr
+    assert f"database_unavailable: {type(exc).__name__}" in r.stderr
+
+
+def test_another_oserror_is_not_a_database_outage(monkeypatch: pytest.MonkeyPatch) -> None:
+    """R5 minor: a full disk or a permission error on our own side is not 'retry later'."""
+    for exc in (OSError(errno.ENOSPC, "No space left on device"), PermissionError("secret-path")):
+        _use_engine(monkeypatch, _Engine(error=exc))
+        with capture_logs() as events:
+            r = runner.invoke(cli.app, ["ingest", "jobs"])
+        assert r.exit_code == 1
+        assert r.stderr.strip() == f"error: unexpected_error: {type(exc).__name__}"
+        assert "secret-path" not in r.output
+        assert not [e for e in events if e["event"] == "database_unavailable"]
+
+
+def test_a_broken_pipe_is_quiet_and_not_a_database_outage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _use_engine(monkeypatch, _Engine(error=BrokenPipeError(errno.EPIPE, "Broken pipe")))
+    with capture_logs() as events:
+        r = runner.invoke(cli.app, ["ingest", "jobs"])
+    assert r.exit_code == cli.EXIT_BROKEN_PIPE == 141
+    assert r.stderr == "" and "database" not in r.output
+    assert events == []
+
+
+@pytest.mark.parametrize("daemon", ["worker", "scheduler"])
+def test_a_daemon_broken_pipe_is_its_crash_event_not_the_quiet_exit(daemon: str) -> None:
+    with capture_logs() as events:
+        exit_ = cli._db_failure(BrokenPipeError(errno.EPIPE, "Broken pipe"), daemon)
+    assert exit_.exit_code == 1
+    assert [e["event"] for e in events] == [f"{daemon}_crashed"]
+
+
+def test_a_closed_pipe_exits_141_for_the_commands_that_echo_outside_the_engine(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ingest list, and the job line of start / parity, are printed outside ``_with_engine``."""
+    from types import SimpleNamespace
+
+    def pipe(*a: Any, **k: Any) -> None:
+        raise BrokenPipeError(errno.EPIPE, "Broken pipe")
+
+    monkeypatch.setattr(cli.typer, "echo", pipe)
+    r = runner.invoke(cli.app, ["ingest", "list", "--json"])
+    assert r.exit_code == 141 and r.stderr == ""
+    started = SimpleNamespace(job_id=1, status="queued", created=True, coalesced=False,
+                              merged_fields=[])  # fmt: skip
+    monkeypatch.setattr(cli, "_setup", lambda: None)
+    monkeypatch.setattr(cli, "_with_engine", lambda settings, fn, **kw: started)
+    monkeypatch.setattr(cli, "_actor", lambda person: "cli/x")
+    for argv in (["ingest", "start", "s", "e"], ["ingest", "parity", "s", "e"]):
+        r = runner.invoke(cli.app, argv)
+        assert r.exit_code == 141, (argv, r.output)
+
+
+def test_a_really_closed_pipe_ends_the_process_with_141() -> None:
+    """The real thing: the reader closes before the process writes (no CliRunner)."""
+    import os
+    import subprocess
+    import sys
+
+    env = {**os.environ, "CEM_ENVIRONMENT": "dev"}
+    p = subprocess.Popen(
+        [sys.executable, "-c", "from cem.cli import app; app()", "ingest", "list", "--json"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+    )  # fmt: skip
+    assert p.stdout is not None
+    p.stdout.close()  # the reader went away before the first byte
+    err = p.stderr.read() if p.stderr else b""
+    assert p.wait(timeout=60) == 141, err
+    assert err == b""
+
+
+def _run_cem(
+    argv: list[str], *, env: dict[str, str], close_stdout: bool, close_stderr: bool
+) -> tuple[int, bytes]:
+    """Run ``cem`` for real with the reader of stdout and/or stderr already gone.
+
+    Returns (exit code, the stderr bytes read when stderr stayed open)."""
+    import os
+    import subprocess
+    import sys
+
+    full_env = {**os.environ, **env}
+    out_r, out_w = os.pipe()
+    err_r, err_w = os.pipe()
+    if close_stdout:
+        os.close(out_r)
+    if close_stderr:
+        os.close(err_r)
+    p = subprocess.Popen(  # noqa: S603  (fixed interpreter, test-owned argv)
+        [sys.executable, "-c", "from cem.cli import app; app()", *argv],
+        stdout=out_w, stderr=err_w, env=full_env,
+    )  # fmt: skip
+    os.close(out_w)
+    os.close(err_w)
+    try:
+        err = b"" if close_stderr else os.read(err_r, 65536)
+        return p.wait(timeout=60), err
+    finally:
+        if not close_stdout:
+            os.close(out_r)
+        if not close_stderr:
+            os.close(err_r)
+
+
+_REFUSED = {"CEM_ENVIRONMENT": "dev", "CEM_DATABASE_URL": "postgresql+psycopg://u:p@127.0.0.1:1/db"}
+
+
+@pytest.mark.parametrize("argv", [["ingest", "jobs"], ["ingest", "worker", "--once"]])
+def test_a_closed_stderr_does_not_replace_the_database_unavailable_exit_3(argv: list[str]) -> None:
+    code, _ = _run_cem(argv, env=_REFUSED, close_stdout=False, close_stderr=True)
+    assert code == 3
+
+
+def test_a_closed_stderr_does_not_replace_the_configuration_exit_2() -> None:
+    code, _ = _run_cem(
+        ["ingest", "jobs"], env={"CEM_ENVIRONMENT": ""}, close_stdout=False, close_stderr=True
+    )
+    assert code == 2
+
+
+def test_an_open_stderr_still_carries_the_error_line() -> None:
+    code, err = _run_cem(["ingest", "jobs"], env=_REFUSED, close_stdout=False, close_stderr=False)
+    assert code == 3 and b"database_unavailable" in err
+
+
+@pytest.mark.parametrize("close_stderr", [False, True])
+def test_a_closed_stdout_is_141_whether_or_not_stderr_is_closed(close_stderr: bool) -> None:
+    code, err = _run_cem(
+        ["ingest", "list", "--json"],
+        env={"CEM_ENVIRONMENT": "dev"},
+        close_stdout=True,
+        close_stderr=close_stderr,
+    )
+    assert code == 141 and err == b""
+
+
+def test_db_upgrade_broken_pipe_and_other_oserror(monkeypatch: pytest.MonkeyPatch) -> None:
+    for exc, code in ((BrokenPipeError(), 141), (OSError(errno.ENOSPC, "full"), 1),
+                      (ConnectionRefusedError(), 3)):  # fmt: skip
+
+        def boom(cfg: Any, rev: str, exc: OSError = exc) -> None:
+            raise exc
+
+        monkeypatch.setattr("alembic.command.upgrade", boom)
+        r = runner.invoke(cli.app, ["db", "upgrade"])
+        assert r.exit_code == code, r.output
 
 
 def test_bad_configuration_is_exit_2_without_values(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -466,7 +627,7 @@ def test_database_unavailable_keeps_exit_3_and_logs_it(
     (crash,) = [e for e in events if e["event"] == "worker_crashed"]
     assert (crash["log_level"], crash["error_code"]) == ("critical", "database_unavailable")
 
-    _use_engine(monkeypatch, _Engine(error=OSError("refused to 10.0.0.1")))
+    _use_engine(monkeypatch, _Engine(error=ConnectionRefusedError("refused to 10.0.0.1")))
     with capture_logs() as events:
         assert runner.invoke(cli.app, ["ingest", "status"]).exit_code == 3
     (err,) = [e for e in events if e["event"] == "database_unavailable"]
@@ -735,14 +896,14 @@ def test_db_upgrade_unexpected_error_prints_the_class_only(monkeypatch: pytest.M
     assert _CANARY not in r.output
 
 
-def test_feed_pause_refuses_an_until_beyond_ten_years(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_feed_pause_refuses_an_until_beyond_3650_days(monkeypatch: pytest.MonkeyPatch) -> None:
     _use_engine(monkeypatch, _Engine())
     r = runner.invoke(
         cli.app,
         ["ingest", "feed-pause", "sf", "a", "--until", "9999-12-31T23:59:59-05:00", "--actor", "x"],
     )
     assert r.exit_code == 2  # EXIT_BAD_INPUT
-    assert "within 10 years" in r.output
+    assert "at most 3650 days" in r.output
 
 
 @pytest.mark.parametrize("argv", [["db", "upgrade"], ["ingest", "status"]])
@@ -757,3 +918,474 @@ def test_non_dev_without_database_tls_exits_2_before_touching_anything(
     r = runner.invoke(cli.app, argv)
     assert r.exit_code == 2 and "sslmode=verify-full" in r.output
     assert "db.example.com" not in r.output and called == []
+
+
+# ---- R5-5: a database error names the SQLSTATE and the constraint, never the message -----------
+
+
+class _Diag:
+    def __init__(self, constraint_name: object) -> None:
+        self.constraint_name = constraint_name
+        self.message_primary = "new row for relation violates check SECRET-ROW-VALUE"
+        self.message_detail = "Failing row contains (SECRET-ROW-VALUE)"
+
+
+class _DriverError(Exception):
+    def __init__(self, sqlstate: object, constraint: object) -> None:
+        super().__init__("failing row SECRET-ROW-VALUE")
+        self.sqlstate = sqlstate
+        self.diag = _Diag(constraint)
+
+
+def test_a_database_error_prints_sqlstate_and_constraint_name(
+    monkeypatch: pytest.MonkeyPatch, configured: _Configured
+) -> None:
+    orig = _DriverError("23514", "load_batch_check")
+    _use_engine(monkeypatch, _Engine(error=IntegrityError("INSERT secret", {"p": "S"}, orig)))
+    with capture_logs() as events:
+        r = runner.invoke(cli.app, ["ingest", "status"])
+    assert r.exit_code == 1
+    assert r.stderr.strip() == "error: database_error: IntegrityError [23514] load_batch_check"
+    assert "SECRET-ROW-VALUE" not in r.output
+    (err,) = [e for e in events if e["event"] == "database_error"]
+    assert (err["sqlstate"], err["constraint"]) == ("23514", "load_batch_check")
+    assert "SECRET-ROW-VALUE" not in str({k: v for k, v in err.items() if k != "exc_info"})
+
+
+@pytest.mark.parametrize(
+    ("orig", "line"),
+    [
+        (_DriverError("23514", None), "IntegrityError [23514]"),
+        (_DriverError(None, "load_batch_check1"), "IntegrityError load_batch_check1"),
+        (_DriverError(None, None), "IntegrityError"),
+        (_DriverError("not a state", "bad name; DROP"), "IntegrityError"),  # wrong shape: omitted
+        (Exception("plain"), "IntegrityError"),
+    ],
+)
+def test_the_sqlstate_and_constraint_suffix_is_omitted_when_absent(
+    monkeypatch: pytest.MonkeyPatch, orig: Exception, line: str
+) -> None:
+    _use_engine(monkeypatch, _Engine(error=IntegrityError("INSERT", {}, orig)))
+    r = runner.invoke(cli.app, ["ingest", "status"])
+    assert r.stderr.strip() == f"error: database_error: {line}"
+
+
+def test_db_upgrade_prints_the_failed_constraint_of_a_raw_psycopg_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import psycopg
+
+    class _Check(psycopg.errors.CheckViolation):
+        sqlstate = "23514"  # type: ignore[assignment]
+
+        @property
+        def diag(self) -> Any:  # type: ignore[override]
+            return _Diag("load_batch_check")
+
+    def boom(cfg: Any, rev: str) -> None:
+        raise _Check("violates check constraint SECRET-ROW-VALUE")
+
+    monkeypatch.setattr("alembic.command.upgrade", boom)
+    r = runner.invoke(cli.app, ["db", "upgrade"])
+    assert r.exit_code == 1
+    assert "database_error: _Check [23514] load_batch_check" in r.stderr
+    assert "SECRET-ROW-VALUE" not in r.output
+
+
+# ---- R5-6: a database URL the application cannot use exits 2 naming the setting ----------------
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "postgres://cem:pw@db.example.com/cem",
+        "mysql://cem:pw@db.example.com/cem",
+        "postgresql+asyncpg://cem:pw@db.example.com/cem",
+        "postgresql+psycopg:///cem",  # no host
+    ],
+)
+@pytest.mark.parametrize("argv", [["db", "upgrade"], ["ingest", "status"]])
+def test_an_unusable_database_driver_or_host_exits_2_naming_the_setting(
+    monkeypatch: pytest.MonkeyPatch, argv: list[str], url: str
+) -> None:
+    monkeypatch.setenv("CEM_DATABASE_URL", url)
+    get_settings.cache_clear()
+    r = runner.invoke(cli.app, argv)
+    assert r.exit_code == 2
+    assert "CEM_DATABASE_URL" in r.output
+    assert "pw" not in r.output.replace("CEM_DATABASE_URL", "")
+
+
+# ---- minors 9, 10, 12, 14: merged fields, argument rules --------------------------------------
+
+
+def test_start_echoes_the_fields_a_merge_changed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cem.ingestion import service
+
+    async def fake_start(engine: Any, actor: str, **kw: Any) -> service.StartResult:
+        return service.StartResult(7, "queued", False, True, ("priority", "not_before"))
+
+    monkeypatch.setattr("cem.ingestion.service.start_job", fake_start)
+    _use_engine(monkeypatch, _Engine())
+    r = runner.invoke(cli.app, ["ingest", "start", "sf", "account", "--actor", "x"])
+    assert r.exit_code == 0, r.output
+    assert r.stdout.strip() == (
+        "job=7 status=queued created=False coalesced=True merged=priority,not_before"
+    )
+
+    async def plain(engine: Any, actor: str, **kw: Any) -> service.StartResult:
+        return service.StartResult(7, "queued", True, False)
+
+    monkeypatch.setattr("cem.ingestion.service.start_job", plain)
+    r = runner.invoke(cli.app, ["ingest", "start", "sf", "account", "--actor", "x"])
+    assert r.stdout.strip() == "job=7 status=queued created=True coalesced=False"
+
+
+_BAD_ARGS = [
+    pytest.param("a\x00b", id="nul"),
+    pytest.param("a\nb", id="newline"),
+    pytest.param("bad\udcffbyte", id="invalid-utf8-surrogate"),
+]
+_CASES = [
+    ["ingest", "start", "{}", "account", "--actor", "x"],
+    ["ingest", "start", "sf", "{}", "--actor", "x"],
+    ["ingest", "start", "sf", "account", "--from-watermark", "{}", "--actor", "x"],
+    ["ingest", "parity", "{}", "account", "--right-system", "sf", "--right-entity", "a"],
+    ["ingest", "parity", "sf", "account", "--right-system", "{}", "--right-entity", "a"],
+    ["ingest", "parity", "sf", "account", "--right-system", "sf", "--right-entity", "{}"],
+    ["ingest", "parity", "sf", "account", "--right-system", "sf", "--right-entity", "a",
+     "--key-map", "{}"],
+    ["ingest", "feed-pause", "{}", "account", "--actor", "x", "--yes"],
+    ["ingest", "feed-pause", "sf", "{}", "--actor", "x", "--yes"],
+    ["ingest", "feed-resume", "{}", "account", "--actor", "x"],
+    ["ingest", "feed-resume", "sf", "{}", "--actor", "x"],
+    ["ingest", "jobs", "--source-system", "{}"],
+    ["ingest", "jobs", "--entity", "{}"],
+    ["ingest", "run", "{}", "account"],
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("bad", _BAD_ARGS)
+@pytest.mark.parametrize("template", _CASES)
+def test_control_characters_and_invalid_utf8_in_arguments_exit_2(
+    monkeypatch: pytest.MonkeyPatch, template: list[str], bad: str
+) -> None:
+    _use_engine(monkeypatch, _Engine())
+    argv = [bad if a == "{}" else a for a in template]
+    r = runner.invoke(cli.app, argv)
+    assert r.exit_code == 2, (argv, r.output, r.exception)
+    assert "control characters" in r.stderr
+    assert "bad" not in r.stderr and "\udcff" not in r.stderr
+
+
+def test_an_overlong_argument_is_refused_before_it_is_scanned_or_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _use_engine(monkeypatch, _Engine())
+    r = runner.invoke(cli.app, ["ingest", "jobs", "--source-system", "x" * 101])
+    assert r.exit_code == 2 and "longer than 100" in r.stderr
+
+
+def test_an_empty_start_watermark_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An empty start point reads as 'from the beginning': a silent full reload."""
+    _use_engine(monkeypatch, _Engine())
+    r = runner.invoke(
+        cli.app, ["ingest", "start", "sf", "account", "--from-watermark", "", "--actor", "x"]
+    )
+    assert r.exit_code == 2 and "start_watermark must not be empty" in r.stderr
+
+
+# ---- a dead stderr never replaces the intended exit code (CR8) ---------------------------------
+
+_PROBE = """
+import asyncio, sys
+from cem import cli
+
+@cli.app.command("probe-log")
+def probe_log() -> None:
+    cli._configure(cli.get_settings_or_exit(), cli.SERVICE_CLI)
+    cli.log.error("probe")
+    cli.typer.echo("result")
+
+@cli.app.command("probe-crash")
+def probe_crash() -> None:
+    def boom(coro):
+        coro.close()
+        raise RuntimeError("secret")
+    asyncio.run = boom
+    settings = cli.get_settings_or_exit()
+    cli._configure(settings, cli.SERVICE_WORKER)
+    cli._with_engine(settings, lambda e: None, daemon="worker")
+
+@cli.app.command("probe-confirm")
+def probe_confirm() -> None:
+    cli.typer.confirm("Go?", abort=True)
+    cli.typer.echo("DONE")
+
+@cli.app.command("probe-escape")
+def probe_escape() -> None:
+    raise RuntimeError("escapes the command")
+
+@cli.app.command("probe-exit")
+def probe_exit() -> None:
+    raise SystemExit("message")
+
+{prelude}
+cli.app()
+"""
+
+_PROBE_ENV = {
+    "CEM_ENVIRONMENT": "dev",
+    "CEM_LOG_LEVEL": "INFO",  # the autouse fixture lowers it to CRITICAL for this process
+    "CEM_DATABASE_URL": "postgresql+psycopg://u:p@127.0.0.1:1/db",
+}
+
+
+def _run_probe(
+    argv: list[str],
+    *,
+    stderr_mode: str,
+    prelude: str = "",
+    stdin: bytes = b"",
+    env: dict[str, str] | None = None,
+    code_template: str | None = None,
+) -> tuple[int, bytes, bytes]:
+    """Run the CLI for real; ``stderr_mode``: ``dead-pipe`` (reader closed), ``closed`` (``2>&-``),
+    ``readonly`` (fd 2 opened read-only: every write is EBADF) or ``open``. Returns (exit code,
+    stdout, stderr when it was readable). A run over 60 s is killed."""
+    import os
+    import subprocess
+    import sys
+
+    code = (code_template or _PROBE).replace("{prelude}", prelude)
+    full_env = {**os.environ, **_PROBE_ENV, **(env or {})}
+    cmd = [sys.executable, "-c", code, *argv]
+    if stderr_mode == "closed":  # `2>&-` through the shell, as an operator would write it
+        cmd = ["/bin/sh", "-c", 'exec 2>&-; exec "$@"', "sh", *cmd]
+    err_r, err_w = os.pipe()
+    if stderr_mode == "dead-pipe":
+        os.close(err_r)
+    ro = os.open(os.devnull, os.O_RDONLY) if stderr_mode == "readonly" else -1
+    target: Any = {
+        "open": subprocess.PIPE,
+        "closed": subprocess.DEVNULL,
+        "readonly": ro,
+    }.get(stderr_mode, err_w)
+    p = subprocess.Popen(  # noqa: S603
+        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=target, env=full_env
+    )
+    try:
+        try:
+            out, err = p.communicate(stdin, timeout=60)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.communicate()
+            raise
+        return p.returncode, out, err or b""
+    finally:
+        os.close(err_w)
+        if ro >= 0:
+            os.close(ro)
+        if stderr_mode != "dead-pipe":
+            os.close(err_r)
+
+
+_DEAD_STDERR_CASES = [
+    pytest.param(["probe-crash"], 1, id="daemon-crash-non-database"),
+    pytest.param(["probe-log"], 0, id="log-only-success"),
+    pytest.param(["ingest", "start"], 2, id="click-usage-error"),
+    pytest.param(["ingest", "parity-show"], 2, id="bad-parameter"),
+    pytest.param(["probe-confirm"], 1, id="declined-confirmation"),
+    pytest.param(["probe-escape"], 1, id="escaping-exception"),
+    pytest.param(["probe-exit"], 1, id="system-exit-with-message"),
+]
+
+
+@pytest.mark.parametrize(("argv", "want"), _DEAD_STDERR_CASES)
+def test_a_dead_stderr_pipe_keeps_the_intended_exit_code(argv: list[str], want: int) -> None:
+    code, _, _ = _run_probe(argv, stderr_mode="dead-pipe", stdin=b"n\n")
+    assert code == want
+
+
+@pytest.mark.parametrize(("argv", "want"), _DEAD_STDERR_CASES)
+def test_a_stderr_that_fails_with_ebadf_keeps_the_intended_exit_code(
+    argv: list[str], want: int
+) -> None:
+    code, _, _ = _run_probe(argv, stderr_mode="readonly", stdin=b"n\n")
+    assert code == want
+
+
+@pytest.mark.parametrize(("argv", "want"), _DEAD_STDERR_CASES)
+def test_a_closed_stderr_keeps_the_code_and_stdout_clean(argv: list[str], want: int) -> None:
+    code, out, _ = _run_probe(argv, stderr_mode="closed", stdin=b"n\n")
+    assert code == want
+    assert b"probe" not in out and b"error" not in out and b"Usage" not in out
+    assert b"Traceback" not in out and b"message" not in out
+    assert out in (b"", b"result\n") or b"Go?" in out  # prompts keep their stdout place
+
+
+def test_a_confirmation_can_be_answered_with_a_closed_stderr() -> None:
+    """``n`` declines without running the command, ``y`` runs it (fd 2 was reserved: the prompt
+    and the answer do not depend on it)."""
+    code, out, _ = _run_probe(["probe-confirm"], stderr_mode="closed", stdin=b"n\n")
+    assert code == 1 and b"DONE" not in out
+    code, out, _ = _run_probe(["probe-confirm"], stderr_mode="closed", stdin=b"y\n")
+    assert code == 0 and b"DONE" in out
+
+
+def test_a_bad_configuration_under_a_closed_stderr_exits_2_with_empty_stdout() -> None:
+    code, out, _ = _run_probe(["ingest", "jobs"], stderr_mode="closed", env={"CEM_ENVIRONMENT": ""})
+    assert code == 2 and out == b""
+
+
+def test_a_bad_configuration_without_a_stderr_prints_nothing_to_stdout(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``get_settings_or_exit`` is also called outside the command group: its own None guard."""
+    import sys
+
+    from cem.config import get_settings_or_exit
+
+    monkeypatch.setenv("CEM_ENVIRONMENT", "")
+    get_settings.cache_clear()
+    monkeypatch.setattr(sys, "stderr", None)
+    with pytest.raises(SystemExit) as exc:
+        get_settings_or_exit()
+    assert exc.value.code == 2
+    assert capsys.readouterr().out == ""
+
+
+def test_an_escaping_exception_from_the_loader_registry_exits_1_with_a_dead_stderr() -> None:
+    prelude = (
+        "import cem.ingestion.registry as r\n"
+        "def boom(*a, **k): raise ImportError('no loader')\n"
+        "r.load_sources = boom\n"
+    )
+    code, _, _ = _run_probe(["ingest", "list"], stderr_mode="dead-pipe", prelude=prelude, stdin=b"")
+    assert code == 1
+
+
+def test_a_closed_stream_as_stderr_keeps_the_exit_code() -> None:
+    prelude = "import os, sys\nsys.stderr = open(os.devnull, 'w')\nsys.stderr.close()\n"
+    for argv, want in ((["probe-log"], 0), (["ingest", "start"], 2), (["probe-escape"], 1)):
+        code, _, _ = _run_probe(argv, stderr_mode="open", prelude=prelude)
+        assert code == want, argv
+
+
+def test_serve_under_a_closed_stderr_behaves_as_with_an_open_one() -> None:
+    """uvloop aborts when fd 2 is free and a file takes it: reserved, serve reports a busy port as
+    it does with an open stderr, and a missing CEM_ENVIRONMENT as the configuration error."""
+    import socket
+
+    with socket.socket() as busy:
+        busy.bind(("127.0.0.1", 0))
+        busy.listen()
+        port = str(busy.getsockname()[1])
+        argv = ["serve", "--port", port]
+        open_code, _, _ = _run_probe(argv, stderr_mode="open")
+        closed_code, _, _ = _run_probe(argv, stderr_mode="closed")
+    assert closed_code == open_code
+    assert closed_code == 3  # the bind failure, as with an open stderr
+    unset = {"CEM_ENVIRONMENT": ""}
+    open_code, _, _ = _run_probe(["serve"], stderr_mode="open", env=unset)
+    closed_code, out, _ = _run_probe(["serve"], stderr_mode="closed", env=unset)
+    assert closed_code == open_code == 2 and out == b""
+
+
+def test_a_non_epipe_stderr_error_keeps_the_exit_code() -> None:
+    """EIO on every stderr write, and on a flush until the descriptor is repointed (/dev/full does
+    not exist on macOS): the exit code must still be the intended one."""
+    prelude = (
+        "import errno, io, os, sys\n"
+        "class Bad(io.TextIOBase):\n"
+        "    fixed = False\n"
+        "    def write(self, s): raise OSError(errno.EIO, 'io')\n"
+        "    def flush(self):\n"
+        "        if not self.fixed: raise OSError(errno.EIO, 'io')\n"
+        "    def fileno(self):\n"
+        "        self.fixed = True\n"
+        "        return os.open(os.devnull, os.O_WRONLY)\n"
+        "sys.stderr = Bad()\n"
+    )
+    for argv, want in ((["probe-crash"], 1), (["probe-log"], 0), (["ingest", "start"], 2)):
+        code, _, _ = _run_probe(argv, stderr_mode="open", prelude=prelude)
+        assert code == want, argv
+
+
+def test_an_open_stderr_still_carries_the_usage_error_and_logs() -> None:
+    code, _, err = _run_probe(["ingest", "start"], stderr_mode="open")
+    assert code == 2 and b"Usage" in err
+    code, out, err = _run_probe(["probe-log"], stderr_mode="open")
+    assert code == 0 and out == b"result\n", (code, out, err)
+    assert b"probe" in err, err
+
+
+def test_a_stderr_that_recovers_is_written_again() -> None:
+    """One failed write (EAGAIN, a full disk) must not silence a daemon's logs for good."""
+    import errno
+    import os
+
+    from cem.cli import _BestEffortStream
+
+    read_fd, write_fd = os.pipe()
+
+    class Flaky:
+        fail = True
+
+        def write(self, text: str) -> int:
+            if self.fail:
+                raise OSError(errno.EAGAIN, "try again")
+            return os.write(write_fd, text.encode())
+
+        def flush(self) -> None:
+            if self.fail:
+                raise OSError(errno.ENOSPC, "full")
+
+        def fileno(self) -> int:
+            return write_fd
+
+    real = Flaky()
+    stream = _BestEffortStream(real)
+    try:
+        assert stream.write("lost") == 4
+        stream.flush()
+        real.fail = False
+        stream.write("kept")
+        os.close(write_fd)
+        assert os.read(read_fd, 100) == b"kept"
+    finally:
+        os.close(read_fd)
+
+
+def test_the_best_effort_stream_never_raises_on_a_stream_failure() -> None:
+    import io
+
+    from cem.cli import _BestEffortStream
+
+    class NoneWriter:
+        def write(self, text: str) -> None:  # returns None, as some wrappers do
+            return None
+
+        def flush(self) -> None:
+            return None
+
+    assert _BestEffortStream(NoneWriter()).write("abc") == 3
+    closed = io.StringIO()
+    closed.close()
+    stream = _BestEffortStream(closed)
+    assert stream.write("abc") == 3  # ValueError: I/O operation on a closed file
+    stream.flush()
+    stream.writelines(["a", "b"])
+    sink = io.StringIO()
+    _BestEffortStream(sink).writelines(["a", "b", "c"])
+    assert sink.getvalue() == "abc"
+
+
+def test_the_best_effort_stream_still_raises_an_encoding_error() -> None:
+    import io
+
+    from cem.cli import _BestEffortStream
+
+    ascii_only = io.TextIOWrapper(io.BytesIO(), encoding="ascii", errors="strict")
+    with pytest.raises(UnicodeEncodeError):
+        _BestEffortStream(ascii_only).write("é")

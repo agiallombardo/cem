@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import hmac
+import os
 import re
 import sys
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Annotated, Literal
+from urllib.parse import parse_qsl
 
 from pydantic import (
     BaseModel,
@@ -34,6 +38,38 @@ _PLACEHOLDER_MARKERS = ("change-me", "changeme")
 DEFAULT_DATABASE_URL = "postgresql+psycopg://cem:cem@localhost:5432/cem"
 #: libpq sslmodes that verify the server certificate (``require`` and below do not).
 _VERIFYING_SSLMODES = ("verify-ca", "verify-full")
+_DB_DRIVER = "postgresql+psycopg"
+#: Fixed texts: none quotes (any part of) the URL, which holds the password.
+_DB_URL_SHAPE = (
+    "must be a URL like postgresql+psycopg://user:password@host:5432/dbname; percent-encode "
+    "special characters in the user or password and in query values (for example @ as %40, "
+    ": as %3A, / as %2F, ? as %3F); the URL must not contain spaces or control characters"
+)
+_DB_URL_DRIVER = f"must use the {_DB_DRIVER} driver (postgresql+psycopg://...)"
+_DB_URL_HOST = "must name a database host (or a host= query parameter for a Unix socket)"
+_DB_URL_REPEAT = "must not repeat a query parameter"
+#: SQLAlchemy's own URL grammar (``make_url``), kept here to read the raw query string: the parsed
+#: ``url.query`` has percent-escapes decoded and drops blank values, so it cannot tell an escaped
+#: ``%40`` from a password fragment that spilled into the query.
+_URL_PARTS = re.compile(
+    r"[\w+]+://(?:[^:/]*(?::[^@]*)?@)?"
+    r"(?:(?:\[(?P<ipv6>[^/?]+)\]|(?P<ipv4>[^/:?]+))?(?::[^/?]*)?)?"
+    r"(?:/[^?]*)?(?:\?(?P<query>.*))?",
+)
+
+
+def _url_parts(url: str) -> tuple[str | None, str] | None:
+    """``(host, raw query)`` as the grammar above reads ``url``, or ``None`` when it does not read
+    all of it (make_url's own pattern is not anchored, so it silently drops an unread tail)."""
+    m = _URL_PARTS.fullmatch(url)
+    if m is None:
+        return None
+    return (m.group("ipv4") or m.group("ipv6")), (m.group("query") or "")
+
+
+def _raw_query(url: str) -> str:
+    parts = _url_parts(url)
+    return parts[1] if parts else ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,20 +88,28 @@ def parse_api_key_entries(raw: str) -> dict[str, ApiKey]:
     ``scope`` is ``read`` or ``operate`` (write routes need ``operate``). The deprecated form
     ``name:secret`` is still accepted and means read-only. The name identifies the calling app (the
     ``app`` half of the audit actor); the secret is the bearer token. Raises ``ValueError`` (never
-    quoting the input) on anything malformed so a bad deploy fails at startup.
+    quoting the input) on anything malformed so a bad deploy fails at startup. A message names an
+    entry by its position ("entry 2"), never by the name taken from the input: that name may be a
+    secret written in the wrong place.
     """
     keys: dict[str, ApiKey] = {}
+    positions: dict[str, int] = {}  # name -> 1-based position of its entry (names are not echoed)
+    position = 0
     for item in raw.split(","):
         entry = item.strip()
         if not entry:
             continue
+        position += 1
         name, sep, rest = entry.partition(":")
         name, rest = name.strip(), rest.strip()
         if not sep or not name or not rest:
-            raise ValueError("CEM_API_KEYS entries must look like 'app-name:scope:secret'")
+            raise ValueError(
+                f"CEM_API_KEYS entry {position} must look like 'app-name:scope:secret'"
+            )
         if not _KEY_NAME.fullmatch(name):
             raise ValueError(
-                "CEM_API_KEYS app names may use letters, digits, '.', '_' and '-' only"
+                f"CEM_API_KEYS entry {position}: the app name may use letters, digits, '.', '_' "
+                f"and '-' only (1 to 64 characters)"
             )
         maybe_scope, sep2, tail = rest.partition(":")
         scope: Scope
@@ -75,14 +119,34 @@ def parse_api_key_entries(raw: str) -> dict[str, ApiKey]:
         else:
             scope, secret, legacy = "read", rest, True
         if not secret:
-            raise ValueError("CEM_API_KEYS entries must look like 'app-name:scope:secret'")
+            raise ValueError(
+                f"CEM_API_KEYS entry {position} must look like 'app-name:scope:secret'"
+            )
+        if legacy and ":" in secret and len(secret.partition(":")[0]) < MIN_SECRET_LENGTH:
+            # 'app:operat:secret' (a scope typo) would otherwise become a useless read-only key.
+            # A legacy secret whose first part is 16+ characters with ':' in it is accepted.
+            raise ValueError(
+                f"CEM_API_KEYS entry {position} has an unknown scope (use read or operate); "
+                f"a secret with ':' in it needs a scope before it"
+            )
+        if not secret.isascii():
+            raise ValueError(f"CEM_API_KEYS entry {position}: the secret must be ASCII")
         if len(secret) < MIN_SECRET_LENGTH:
             raise ValueError(
-                f"CEM_API_KEYS secret for '{name}' is shorter than {MIN_SECRET_LENGTH}"
+                f"CEM_API_KEYS entry {position}: the secret is shorter than {MIN_SECRET_LENGTH}"
             )
         if name in keys:
-            raise ValueError(f"CEM_API_KEYS names app '{name}' twice")
+            raise ValueError(
+                f"CEM_API_KEYS entries {positions[name]} and {position} name the same app"
+            )
+        for other in keys.values():
+            if hmac.compare_digest(other.secret.encode(), secret.encode()):
+                raise ValueError(
+                    f"CEM_API_KEYS entries {positions[other.name]} and {position} have the same "
+                    f"secret"
+                )
         keys[name] = ApiKey(name, secret, scope, legacy)
+        positions[name] = position
     return keys
 
 
@@ -116,7 +180,8 @@ class Settings(BaseSettings):
     log_json: bool = True
 
     # Async psycopg URL. Behind the Azure transaction-mode pooler (see cem.db.engine). Outside
-    # CEM_ENVIRONMENT=dev it must carry sslmode=verify-ca or verify-full (see ``_check_database_tls``).
+    # CEM_ENVIRONMENT=dev it must carry sslmode=verify-full (or verify-ca) and sslrootcert=<CA file
+    # path> (see ``_check_database_tls``).
     database_url: SecretStr = SecretStr(DEFAULT_DATABASE_URL)
     # A worker needs db_pool_size + db_max_overflow >= concurrency * (ingest_bundle_max + 1) + 1.
     db_pool_size: int = Field(10, ge=1)
@@ -194,13 +259,41 @@ class Settings(BaseSettings):
     @field_validator("database_url", mode="after")
     @classmethod
     def _valid_database_url(cls, value: SecretStr) -> SecretStr:
+        # A secret file ends in a newline: that one is not part of the URL. Any other whitespace or
+        # control character is refused before parsing (make_url stops reading at a newline, so what
+        # follows it would be checked by nobody and still reach the driver).
+        text = value.get_secret_value().rstrip("\r\n")
+        if any(c.isspace() or not c.isprintable() for c in text):
+            raise ValueError(_DB_URL_SHAPE)
         # make_url quotes a fragment of the URL (it can hold the password) in its error: replace
         # the message and drop the cause so neither reaches a traceback, a log or stderr.
         try:
-            make_url(value.get_secret_value())
+            url = make_url(text)
         except Exception:
-            raise ValueError("CEM_DATABASE_URL is not a valid database URL") from None
-        return value
+            raise ValueError(_DB_URL_SHAPE) from None
+        if url.drivername != _DB_DRIVER:
+            raise ValueError(_DB_URL_DRIVER)
+        if any(isinstance(v, tuple) for v in url.query.values()):
+            raise ValueError(_DB_URL_REPEAT)
+        # An unescaped '@' in the password leaves part of it in the host or database name, or in a
+        # tail make_url does not read (``u:a@[SEC]c@h/db``): our copy of its grammar must read the
+        # whole URL and agree with it on the host.
+        if "@" in (url.host or "") or "@" in (url.database or ""):
+            raise ValueError(_DB_URL_SHAPE)
+        parts = _url_parts(text)
+        if parts is None or parts[0] != url.host:
+            raise ValueError(_DB_URL_SHAPE)
+        # An unescaped '@' in the password can also land in the query string (``u:p@SEC?w@h/db``):
+        # no key or value may hold a raw '@' or '?' (a percent-escaped one is fine).
+        raw_query = parts[1]
+        if "@" in raw_query or "?" in raw_query:
+            raise ValueError(_DB_URL_SHAPE)
+        pairs = parse_qsl(raw_query, keep_blank_values=True)
+        if len({k for k, _ in pairs}) != len(pairs):
+            raise ValueError(_DB_URL_REPEAT)
+        if not (url.host or url.query.get("host")):
+            raise ValueError(_DB_URL_HOST)
+        return SecretStr(text)
 
     @model_validator(mode="after")
     def _check_database_tls(self) -> Settings:
@@ -213,13 +306,39 @@ class Settings(BaseSettings):
                 "CEM_DATABASE_URL is the built-in development default; set a real URL outside "
                 "CEM_ENVIRONMENT=dev"
             )
-        mode = make_url(raw).query.get("sslmode")
-        if isinstance(mode, tuple):  # repeated parameter: libpq uses the last
-            mode = mode[-1]
+        query = make_url(raw).query
+        mode = query.get("sslmode")
         if mode not in _VERIFYING_SSLMODES:
             raise ValueError(
                 "CEM_DATABASE_URL must set sslmode=verify-full (or verify-ca) outside "
-                "CEM_ENVIRONMENT=dev; add sslrootcert=<CA bundle path> for a private CA"
+                "CEM_ENVIRONMENT=dev, with sslrootcert=<CA file path>; libpq does not use the "
+                "system store by default (sslrootcert=system is for verify-full only and may "
+                "need SSL_CERT_FILE)"
+            )
+        # What the engine gets (make_url) decides; the raw query only tells a blank value (which
+        # make_url drops) from an absent one. A blank value is an error, never a fall-back:
+        # PGSSLROOTCERT is read only when the parameter is absent.
+        given = query.get("sslrootcert")
+        if isinstance(given, str) and given.strip():
+            root = given
+        elif "sslrootcert" in dict(parse_qsl(_raw_query(raw), keep_blank_values=True)):
+            raise ValueError(
+                "CEM_DATABASE_URL: sslrootcert must not be empty; give sslrootcert=<CA file "
+                "path> (PGSSLROOTCERT is read only when the parameter is absent)"
+            )
+        else:
+            root = os.environ.get("PGSSLROOTCERT", "")
+        if not root.strip():
+            raise ValueError(
+                "CEM_DATABASE_URL must set sslrootcert=<CA file path> outside CEM_ENVIRONMENT=dev, "
+                "next to sslmode=verify-full (or verify-ca); libpq does not use the system store "
+                "by default (PGSSLROOTCERT is also read when the parameter is absent; "
+                "sslrootcert=system is for verify-full only and may need SSL_CERT_FILE)"
+            )
+        if mode == "verify-ca" and root.strip() == "system":
+            raise ValueError(
+                "CEM_DATABASE_URL: sslrootcert=system needs sslmode=verify-full; use "
+                "sslrootcert=<CA file path> with verify-ca"
             )
         return self
 
@@ -244,11 +363,14 @@ class Settings(BaseSettings):
     def _parse_keys(self) -> Settings:
         keys = parse_api_key_entries(self.api_keys.get_secret_value())
         if self.environment != "dev":
-            placeholders = sorted(k.name for k in keys.values() if is_placeholder_secret(k.secret))
+            placeholders = [
+                str(i) for i, k in enumerate(keys.values(), 1) if is_placeholder_secret(k.secret)
+            ]
             if placeholders:
                 raise ValueError(
-                    "CEM_API_KEYS uses a placeholder secret (contains 'change-me') for "
-                    f"{', '.join(placeholders)}; generate real secrets outside CEM_ENVIRONMENT=dev"
+                    "CEM_API_KEYS uses a placeholder secret (contains 'change-me') in "
+                    f"entry {', '.join(placeholders)}; generate real secrets outside "
+                    "CEM_ENVIRONMENT=dev"
                 )
         self._api_keys = keys
         return self
@@ -292,7 +414,18 @@ def get_settings_or_exit() -> Settings:
     try:
         return get_settings()
     except (ValidationError, SettingsError) as exc:
-        print("error: invalid configuration", file=sys.stderr)
-        for line in describe_config_error(exc):
-            print(f"  {line}", file=sys.stderr)
+        lines = ["error: invalid configuration", *(f"  {m}" for m in describe_config_error(exc))]
+        if sys.stderr is not None:  # no stderr (2>&-): print nothing, never fall to stdout
+            try:
+                for line in lines:
+                    print(line, file=sys.stderr)
+            except UnicodeError:
+                raise
+            except (OSError, ValueError):  # a dead stderr must not replace exit 2
+                with contextlib.suppress(OSError, ValueError, AttributeError, TypeError):
+                    devnull = os.open(os.devnull, os.O_WRONLY)
+                    try:
+                        os.dup2(devnull, sys.stderr.fileno())
+                    finally:
+                        os.close(devnull)
         raise SystemExit(2) from None

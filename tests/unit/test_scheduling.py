@@ -11,6 +11,8 @@ from cem.ingestion.scheduling import (
     consecutive_failed_jobs,
     decide_retry,
     due_feeds,
+    held_off_s,
+    is_due_ignoring_hold,
     maintenance_due,
     next_window,
     plan_enqueue,
@@ -63,6 +65,16 @@ def test_the_hold_off_doubles_per_consecutive_failed_job_up_to_the_cap() -> None
 def test_the_hold_off_never_exceeds_the_expected_interval() -> None:
     f = held(("failed", "failed", "failed"), 0, expected_interval=timedelta(seconds=100))
     assert retry_hold_s(f, 30.0, 3600.0) == 100
+
+
+def test_held_off_s_is_the_hold_still_to_run_and_separable_from_due() -> None:
+    f = held(("failed",), 10.0)
+    assert held_off_s(f, 60.0, 600.0) == 50.0
+    assert held_off_s(held(("failed",), 90.0), 60.0, 600.0) == 0.0
+    assert held_off_s(feed(), 60.0, 600.0) == 0.0  # no job yet
+    assert is_due_ignoring_hold(f, NOW)  # would be due but for the hold
+    assert not is_due_ignoring_hold(held(("failed",), 10.0, has_active_job=True), NOW)
+    assert not is_due_ignoring_hold(held(("failed",), 10.0, last_success_at=NOW - HOUR / 2), NOW)
 
 
 def test_a_cancelled_job_holds_for_the_base_delay_only() -> None:

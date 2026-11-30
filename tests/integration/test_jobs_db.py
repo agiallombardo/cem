@@ -997,6 +997,87 @@ async def _batch(engine: AsyncEngine, batch_id: int) -> tuple[str, str | None, d
     return row[0], row[1], row[2]
 
 
+async def test_closing_a_batch_that_started_in_the_future_keeps_finished_at_after_it(
+    engine: AsyncEngine, quiet_queue: None
+) -> None:
+    """Finding 18: the three batch closes in jobs.py use GREATEST(clock_timestamp(), started_at),
+    so a started_at ahead of the database clock cannot trip load_batch_check1."""
+    feed = await register_feed(engine)
+    job = (await _enqueue(engine, feed)).job_id
+    await _claim(engine, "w1", lease_s=-60)
+    batch_id = await _open_batch(engine, feed, job)
+    async with transaction(engine, "t") as conn:
+        await conn.execute(
+            text(
+                "UPDATE landing.load_batch SET started_at = clock_timestamp() + interval '1 hour' "
+                "WHERE load_batch_id = :b"
+            ),
+            {"b": batch_id},
+        )
+        await JobStore(conn).reclaim_expired()
+    status, _, finished = await _batch(engine, batch_id)
+    assert status == "failed" and finished is not None
+    async with transaction(engine, "t") as conn:
+        ok = (
+            await conn.execute(
+                text(
+                    "SELECT finished_at >= started_at FROM landing.load_batch WHERE load_batch_id = :b"
+                ),
+                {"b": batch_id},
+            )
+        ).scalar_one()
+    assert ok is True
+
+
+@pytest.mark.parametrize(
+    ("close", "status"),
+    [
+        ("release_after_cancel", "stopped"),  # _CLOSE_CANCELLED_BATCHES
+        ("requeue", "failed"),  # _CLOSE_FAILED_RUN_BATCHES
+        ("defer", "failed"),
+        ("fail", "failed"),
+    ],
+)
+async def test_the_cancelled_and_failed_run_closes_keep_finished_at_after_a_future_start(
+    engine: AsyncEngine, quiet_queue: None, close: str, status: str
+) -> None:
+    """Finding 18, the other closes: the cancelled-run and failed-run closes use the same
+    GREATEST(clock_timestamp(), started_at), so a future started_at cannot trip load_batch_check1."""
+    feed = await register_feed(engine)
+    job = (await _enqueue(engine, feed)).job_id
+    await _claim(engine, "w1")
+    batch_id = await _open_batch(engine, feed, job)
+    async with transaction(engine, "t") as conn:
+        await conn.execute(
+            text(
+                "UPDATE landing.load_batch SET started_at = clock_timestamp() + interval '1 hour' "
+                "WHERE load_batch_id = :b"
+            ),
+            {"b": batch_id},
+        )
+        store = JobStore(conn)
+        if close == "release_after_cancel":
+            assert await store.release_after_cancel(job, "w1")
+        elif close == "requeue":
+            await store.requeue(job, "w1", 5.0, "boom")
+        elif close == "defer":
+            await store.defer(job, "w1", 5.0, "held")
+        else:
+            await store.fail(job, "w1", "boom")
+    got, _, finished = await _batch(engine, batch_id)
+    assert got == status and finished is not None
+    async with transaction(engine, "t") as conn:
+        ok = (
+            await conn.execute(
+                text(
+                    "SELECT finished_at >= started_at FROM landing.load_batch WHERE load_batch_id = :b"
+                ),
+                {"b": batch_id},
+            )
+        ).scalar_one()
+    assert ok is True
+
+
 # ---- round 5: NULLS LAST, hold-off probe, merge log (findings G7, G1, G4) -------------------------
 
 
@@ -1078,12 +1159,18 @@ async def test_feed_states_without_an_ended_job_has_no_hold_off_state(engine: As
     assert (got.recent_job_statuses, got.last_job_age_s) == ((), None)
 
 
-async def test_the_hold_off_probe_is_bounded_and_uses_the_feed_index(engine: AsyncEngine) -> None:
+async def test_the_hold_off_probe_is_bounded_and_uses_the_delta_feed_index(
+    engine: AsyncEngine,
+) -> None:
     from cem.ingestion.jobs import _FEED_STATES, RECENT_JOBS
 
     feed = await register_feed(engine)
     for _ in range(RECENT_JOBS + 5):
         await _terminal_job(engine, feed, "failed", "1 hour")
+    # Many newer backfill jobs (kept forever): through ingest_job_feed_idx they would sit in front
+    # of the delta jobs and make the LIMIT walk past all of them.
+    for _ in range(60):
+        await _terminal_job(engine, feed, "succeeded", "1 minute", kind="backfill")
     async with transaction(engine, "t") as conn:
         got = next(
             f
@@ -1091,18 +1178,26 @@ async def test_the_hold_off_probe_is_bounded_and_uses_the_feed_index(engine: Asy
             if f.source_system_id == feed.source_system_id
         )
         assert len(got.recent_job_statuses) == RECENT_JOBS  # bounded
-    # Which index the planner picks depends on table statistics (several indexes start with the
-    # source system); what must hold is that ingest_job_feed_idx SERVES the probe: with the other
-    # indexes that could answer it dropped (in a transaction that is rolled back), it is the one used
-    # and no Sort is needed for the ORDER BY.
+        assert set(got.recent_job_statuses) == {"failed"}  # and never a backfill job
+    # The plan the planner picks depends on table statistics left by earlier tests (the first
+    # version of this test failed once in the full suite with a Sort on created_at): with few rows
+    # per feed a bitmap scan plus a top-N Sort is as cheap as an ordered index scan. What must hold
+    # is that an index CAN serve the probe in order. So, in a transaction that is rolled back: drop
+    # the other indexes that could answer it, switch off seq scans, bitmap scans and sorts (a
+    # missing index still shows as a Sort node, only costlier), and read the executed plan: the
+    # delta index, no Sort, and no filter on lane (every entry read is a delta job).
     with pytest.raises(_Rollback):
         async with transaction(engine, "t") as conn:
-            for other in ("source", "status", "created", "kind"):
+            for other in ("feed", "source", "status", "created", "kind"):
                 await conn.execute(text(f"DROP INDEX landing.ingest_job_{other}_idx"))
-            await conn.execute(text("SET LOCAL enable_seqscan = off"))
-            plan = "\n".join(r[0] for r in await conn.execute(text("EXPLAIN " + _FEED_STATES.text)))
-            assert "ingest_job_feed_idx" in plan, plan
+            for setting in ("seqscan", "bitmapscan", "sort"):
+                await conn.execute(text(f"SET LOCAL enable_{setting} = off"))
+            plan = "\n".join(
+                r[0] for r in await conn.execute(text("EXPLAIN (ANALYZE) " + _FEED_STATES.text))
+            )
+            assert "ingest_job_feed_delta_idx" in plan, plan
             assert "Sort Key: j.created_at" not in plan, plan
+            assert not [ln for ln in plan.splitlines() if "Filter" in ln and "lane" in ln], plan
             raise _Rollback
 
 
@@ -1169,6 +1264,25 @@ async def test_a_merge_that_only_pulls_not_before_forward_is_logged(
         await JobStore(conn).requeue(job, "w1", 3600, "boom")  # queued, not_before in an hour
     merged = await _enqueue(engine, feed, "scheduled", requested_by="jane")
     assert merged.merged_fields == ("not_before",)
+
+
+async def test_a_no_op_merge_from_an_older_transaction_reports_no_change(
+    engine: AsyncEngine, quiet_queue: None
+) -> None:
+    """Finding 8: LEAST(not_before, now()) reported a change when the merging transaction began
+    before the job's not_before was set (now() is the transaction start). A due job is unchanged."""
+    feed = await register_feed(engine)
+    async with transaction(engine, "old") as old_conn:
+        await old_conn.execute(text("SELECT now()"))  # pin this transaction's start
+        await asyncio.sleep(0.05)
+        job = (await _enqueue(engine, feed, "scheduled")).job_id  # not_before > old now()
+        merged = await JobStore(old_conn).enqueue(
+            kind="scheduled",
+            source_system_id=feed.source_system_id,
+            entity=feed.entity,
+            requested_by="scheduler",
+        )
+    assert (merged.job_id, merged.coalesced, merged.merged_fields) == (job, True, ())
 
 
 async def test_the_control_log_checks_refuse_a_malformed_merge_row(engine: AsyncEngine) -> None:

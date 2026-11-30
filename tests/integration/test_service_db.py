@@ -591,3 +591,50 @@ async def test_start_job_that_merges_into_a_queued_job_audits_and_the_log_names_
     (item,) = items
     assert (item.action, item.outcome, item.actor) == ("merge", "applied", "jane")
     assert sorted(item.changed_fields or []) == ["kind", "priority", "start_watermark"]
+
+
+async def test_start_job_reports_the_merged_fields_and_links_the_audit_event(
+    engine: AsyncEngine,
+) -> None:
+    """Round 5 minors 9 and 10: a request merged into a queued scheduled job names the fields it
+    changed (never values) and its audit event id lands on the request's wide event."""
+    feed = await register_feed(engine)
+    _loader_for(feed)
+    async with transaction(engine, "scheduler") as conn:
+        queued = await JobStore(conn).enqueue(
+            kind="scheduled",
+            source_system_id=feed.source_system_id,
+            entity=feed.entity,
+            requested_by="scheduler",
+            priority=50,
+        )
+    wide: dict[str, object] = {}
+    with capture_logs() as events:
+        r = await start_job(
+            engine,
+            "jane",
+            kind="manual",
+            source_system=feed.code,
+            entity=feed.entity,
+            start_watermark="wm-secret-9",
+            wide_event=wide,
+        )
+    assert (r.job_id, r.created, r.coalesced) == (queued.job_id, False, True)
+    assert set(r.merged_fields) == {"kind", "priority", "start_watermark"}
+    (audit,) = [e for e in events if e["event"] == "job_control"]
+    assert audit["action"] == "merge" and wide["audit_event_id"] == audit["audit_event_id"]
+    assert "wm-secret-9" not in str(events)
+
+
+async def test_start_job_refuses_an_empty_start_watermark(engine: AsyncEngine) -> None:
+    feed = await register_feed(engine)
+    _loader_for(feed)
+    with pytest.raises(InvalidJobRequestError, match="must not be empty"):
+        await start_job(
+            engine,
+            "jane",
+            kind="manual",
+            source_system=feed.code,
+            entity=feed.entity,
+            start_watermark="",
+        )

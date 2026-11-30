@@ -6,23 +6,34 @@ Tests may pass a URL via ``config.set_main_option('sqlalchemy.url', ...)``.
 """
 
 from alembic import context
+from alembic.util import CommandError
+from pydantic import ValidationError
+from pydantic_settings.exceptions import SettingsError
 from sqlalchemy import create_engine, pool
 
-from cem.config import get_settings
+from cem.config import describe_config_error, get_settings
 
 config = context.config
 
 if context.is_offline_mode():
-    raise RuntimeError("offline (--sql) migrations are not supported: files run as raw SQL")
+    raise CommandError("offline (--sql) migrations are not supported: files run as raw SQL")
 
-url = config.get_main_option("sqlalchemy.url") or get_settings().database_url.get_secret_value()
+url = config.get_main_option("sqlalchemy.url")
+if not url:
+    try:
+        url = get_settings().database_url.get_secret_value()
+    except (ValidationError, SettingsError) as exc:
+        # Names the settings and rules, never a value (describe_config_error).
+        raise CommandError(
+            "invalid configuration: " + "; ".join(describe_config_error(exc))
+        ) from None
 try:
     connectable = create_engine(
         url, poolclass=pool.NullPool, connect_args={"prepare_threshold": None}
     )
 except Exception:
     # A URL parse error quotes part of the URL (a password): say only that it is invalid.
-    raise RuntimeError("the database URL is not valid") from None
+    raise CommandError("the database URL is not valid") from None
 
 with connectable.connect() as connection:
     # One transaction per migration: a migration's locks are released when IT commits, not held to

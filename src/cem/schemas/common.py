@@ -13,7 +13,8 @@ class ErrorBody(BaseModel):
     )
     fields: list[str] | None = Field(
         None,
-        description="422 only: the request fields that failed validation (paths, never values).",
+        description="422 only: the paths of the request fields that failed validation (paths only, "
+        "never values; the rule each one broke is in `message`).",
         examples=[["body.window_from", "query.limit"]],
     )
     active_job_id: int | None = Field(
@@ -38,7 +39,13 @@ _DESCRIPTIONS: dict[int, str] = {
     403: "The API key has the read scope only; this call needs operate (forbidden_scope)",
     404: "Not found",
     409: "Conflict with the current state",
-    422: "Validation error: the body lists the failing fields, never their values",
+    422: (
+        "Validation error. validation_error: `message` names each failing field with the rule it "
+        "broke (for example control_characters: a text value must not contain control "
+        "characters) and `fields` lists the failing paths. invalid_cursor: `fields` names the "
+        "cursor parameter, `message` no rule. invalid_job_request: `message` only, no `fields`. "
+        "None contains a value"
+    ),
     500: "Unexpected server error (internal_error, database_error)",
     503: "The database is unavailable (database_unavailable)",
 }
