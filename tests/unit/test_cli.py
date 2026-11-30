@@ -1093,3 +1093,115 @@ def test_an_empty_start_watermark_is_refused(monkeypatch: pytest.MonkeyPatch) ->
         cli.app, ["ingest", "start", "sf", "account", "--from-watermark", "", "--actor", "x"]
     )
     assert r.exit_code == 2 and "start_watermark must not be empty" in r.stderr
+
+
+# ---- a dead stderr never replaces the intended exit code (CR8) ---------------------------------
+
+_PROBE = """
+import asyncio, sys
+from cem import cli
+
+@cli.app.command("probe-log")
+def probe_log() -> None:
+    cli._configure(cli.get_settings_or_exit(), cli.SERVICE_CLI)
+    cli.log.error("probe")
+    cli.typer.echo("result")
+
+@cli.app.command("probe-crash")
+def probe_crash() -> None:
+    def boom(coro):
+        coro.close()
+        raise RuntimeError("secret")
+    asyncio.run = boom
+    settings = cli.get_settings_or_exit()
+    cli._configure(settings, cli.SERVICE_WORKER)
+    cli._with_engine(settings, lambda e: None, daemon="worker")
+
+{prelude}
+cli.app()
+"""
+
+_PROBE_ENV = {
+    "CEM_ENVIRONMENT": "dev",
+    "CEM_LOG_LEVEL": "INFO",  # the autouse fixture lowers it to CRITICAL for this process
+    "CEM_DATABASE_URL": "postgresql+psycopg://u:p@127.0.0.1:1/db",
+}
+
+
+def _run_probe(argv: list[str], *, stderr_mode: str, prelude: str = "") -> tuple[int, bytes, bytes]:
+    """Run the CLI for real; ``stderr_mode``: ``dead-pipe`` (reader closed), ``closed`` (``2>&-``)
+    or ``open``. Returns (exit code, stdout, stderr when it was readable)."""
+    import os
+    import subprocess
+    import sys
+
+    code = _PROBE.replace("{prelude}", prelude)
+    env = {**os.environ, **_PROBE_ENV}
+    cmd = [sys.executable, "-c", code, *argv]
+    if stderr_mode == "closed":  # `2>&-` through the shell, as an operator would write it
+        cmd = ["/bin/sh", "-c", 'exec 2>&-; exec "$@"', "sh", *cmd]
+    err_r, err_w = os.pipe()
+    if stderr_mode == "dead-pipe":
+        os.close(err_r)
+    target = {"open": subprocess.PIPE, "closed": subprocess.DEVNULL}.get(stderr_mode, err_w)
+    try:
+        p = subprocess.Popen(  # noqa: S603
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=target, env=env
+        )
+        out, err = p.communicate(timeout=60)
+        return p.returncode, out, err or b""
+    finally:
+        os.close(err_w)
+        if stderr_mode != "dead-pipe":
+            os.close(err_r)
+
+
+_DEAD_STDERR_CASES = [
+    pytest.param(["probe-crash"], 1, id="daemon-crash-non-database"),
+    pytest.param(["probe-log"], 0, id="log-only-success"),
+    pytest.param(["ingest", "start"], 2, id="click-usage-error"),
+    pytest.param(["ingest", "parity-show"], 2, id="bad-parameter"),
+    pytest.param(["ingest", "cancel", "1"], 1, id="declined-confirmation"),
+]
+
+
+@pytest.mark.parametrize(("argv", "want"), _DEAD_STDERR_CASES)
+def test_a_dead_stderr_pipe_keeps_the_intended_exit_code(argv: list[str], want: int) -> None:
+    code, _, _ = _run_probe(argv, stderr_mode="dead-pipe")
+    assert code == want
+
+
+@pytest.mark.parametrize(("argv", "want"), _DEAD_STDERR_CASES)
+def test_a_closed_stderr_keeps_the_code_and_stdout_clean(argv: list[str], want: int) -> None:
+    code, out, _ = _run_probe(argv, stderr_mode="closed")
+    assert code == want
+    assert b"probe" not in out and b"error" not in out and b"Usage" not in out
+    assert out in (b"", b"result\n") or b"Cancel job" in out  # prompts keep their stdout place
+
+
+def test_a_non_epipe_stderr_error_keeps_the_exit_code() -> None:
+    """EIO on every stderr write, and on a flush until the descriptor is repointed (/dev/full does
+    not exist on macOS): the exit code must still be the intended one."""
+    prelude = (
+        "import errno, io, os, sys\n"
+        "class Bad(io.TextIOBase):\n"
+        "    fixed = False\n"
+        "    def write(self, s): raise OSError(errno.EIO, 'io')\n"
+        "    def flush(self):\n"
+        "        if not self.fixed: raise OSError(errno.EIO, 'io')\n"
+        "    def fileno(self):\n"
+        "        self.fixed = True\n"
+        "        return os.open(os.devnull, os.O_WRONLY)\n"
+        "sys.stderr = Bad()\n"
+    )
+    for argv, want in ((["probe-crash"], 1), (["probe-log"], 0), (["ingest", "start"], 2)):
+        code, _, _ = _run_probe(argv, stderr_mode="open", prelude=prelude)
+        assert code == want, argv
+
+
+def test_an_open_stderr_still_carries_the_usage_error_and_logs() -> None:
+    code, _, err = _run_probe(["ingest", "start"], stderr_mode="open")
+    assert code == 2 and b"Usage" in err
+    code, out, err = _run_probe(["probe-log"], stderr_mode="open")
+    assert code == 0 and out == b"result\n", (code, out, err)
+    assert b"probe" in err, err

@@ -7,8 +7,9 @@ refused statement) exits 1 as ``database_error`` (with the SQLSTATE and constrai
 driver gives them); any other unexpected failure exits 1 as ``unexpected_error`` (the class name
 only); 4 transient, try again (``job_busy``: a worker holds the job's row, see
 ``cem ingest pause``). A closed stdout (``| head``) ends an interactive command quietly
-with 141 (``--help`` is not covered: click prints it before any command runs); a closed stderr
-never replaces the intended code.
+with 141 (``--help`` is not covered: click prints it before any command runs). A stderr that is
+closed (``2>&-``), whose reader went away or that fails on write (EPIPE, EIO, a full disk) does not
+change the exit code: the message is lost, and with ``2>&-`` nothing is printed to stdout instead.
 """
 
 from __future__ import annotations
@@ -56,6 +57,58 @@ log = structlog.get_logger(__name__)
 SERVICE_CLI, SERVICE_WORKER, SERVICE_SCHEDULER = "cem-cli", "cem-worker", "cem-scheduler"
 
 
+def _null_fd(stream: Any) -> None:
+    """Point a standard stream's descriptor at /dev/null so the interpreter's final flush cannot
+    fail on it again (that would turn the exit code into 120). Best effort: no stream, no fd."""
+    with contextlib.suppress(OSError, ValueError, AttributeError, TypeError):
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, stream.fileno())
+        finally:
+            os.close(devnull)
+
+
+def _settle(stream: Any) -> None:
+    """Flush a standard stream now; when that fails, point its descriptor at /dev/null so the
+    flush at interpreter exit cannot fail on the same buffered text (exit 120)."""
+    if stream is None:
+        return
+    try:
+        stream.flush()
+    except (OSError, ValueError):
+        _null_fd(stream)
+
+
+class _BestEffortStream:
+    """``sys.stderr`` for the length of a command: a write or flush that fails with an OSError is
+    dropped (and the descriptor pointed at /dev/null), never raised. Everything else is the real
+    stream's."""
+
+    def __init__(self, real: Any) -> None:
+        self._real = real
+
+    def write(self, text: str) -> int:
+        try:
+            return int(self._real.write(text))
+        except OSError:
+            _null_fd(self._real)
+            return len(text)
+
+    def flush(self) -> None:
+        try:
+            self._real.flush()
+        except OSError:
+            _null_fd(self._real)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+
+def _null_stream() -> Any:
+    """A text sink for logging when there is no stderr (``2>&-``): stdout carries results only."""
+    return open(os.devnull, "w")
+
+
 class _CemGroup(TyperGroup):
     """The one place a closed output pipe (``cem ... | head``) ends every interactive command quietly
     with 141, whichever echo hit it (ingest list, the start and parity job line, ...). The daemons
@@ -66,6 +119,21 @@ class _CemGroup(TyperGroup):
             return super().invoke(ctx)
         except BrokenPipeError:
             raise _broken_pipe() from None
+
+    def main(self, *args: Any, **kwargs: Any) -> Any:
+        """Run the command with a stderr that cannot raise, then settle the real one.
+
+        A dead stderr (reader gone, ``2>&-``, EIO, a full disk) must not replace the intended exit
+        code: not through a write (click's own error printing, rich, logging, a prompt), and not
+        through the interpreter's final flush of what is still buffered (that exits 120)."""
+        real = sys.stderr
+        if real is not None:
+            sys.stderr = _BestEffortStream(real)
+        try:
+            return super().main(*args, **kwargs)
+        finally:
+            sys.stderr = real
+            _settle(real)
 
 
 app = typer.Typer(no_args_is_help=True, help="CEM hub: API, loaders and migrations.", cls=_CemGroup)
@@ -166,25 +234,13 @@ YesOpt = Annotated[bool, typer.Option("--yes", "-y", help="Do not ask for confir
 _READ_ACTOR = "cli"
 
 
-def _null_fd(stream: Any) -> None:
-    """Point a standard stream's descriptor at /dev/null so the interpreter's final flush cannot
-    fail on it again (that would turn the exit code into 120). Best effort: no stream, no fd."""
-    with contextlib.suppress(OSError, ValueError, AttributeError, TypeError):
-        devnull = os.open(os.devnull, os.O_WRONLY)
-        try:
-            os.dup2(devnull, stream.fileno())
-        finally:
-            os.close(devnull)
-
-
 def _echo_err(text: str) -> None:
-    """Print an error line to stderr, best effort: a closed stderr (``2>&-``, a reader that went
-    away) must never replace the exit code the caller is about to raise."""
+    """Print an error line to stderr, best effort: whatever is wrong with stderr (a closed pipe, a
+    closed descriptor, EIO, a full disk) must never replace the exit code the caller is about to
+    raise. With no stderr at all the line is skipped, never printed to stdout."""
     try:
         typer.echo(text, err=True)
-    except OSError as exc:
-        if exc.errno != errno.EPIPE:  # BrokenPipeError is EPIPE; a full disk is not ours to hide
-            raise
+    except OSError:
         _null_fd(sys.stderr)
 
 
@@ -260,7 +316,7 @@ def _configure(settings: Settings, service: str, instance: str | None = None) ->
         version=__version__,
         environment=settings.environment,
         instance=instance or _instance(),
-        stream=sys.stderr,  # stdout carries results only
+        stream=sys.stderr if sys.stderr is not None else _null_stream(),  # stdout: results only
     )
 
 

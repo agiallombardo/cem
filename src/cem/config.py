@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import errno
 import hmac
 import os
 import re
@@ -416,16 +415,15 @@ def get_settings_or_exit() -> Settings:
         return get_settings()
     except (ValidationError, SettingsError) as exc:
         lines = ["error: invalid configuration", *(f"  {m}" for m in describe_config_error(exc))]
-        try:
-            for line in lines:
-                print(line, file=sys.stderr)
-        except OSError as err:  # a closed stderr must not replace exit 2
-            if err.errno != errno.EPIPE:
-                raise
-            with contextlib.suppress(OSError, ValueError, AttributeError, TypeError):
-                devnull = os.open(os.devnull, os.O_WRONLY)
-                try:
-                    os.dup2(devnull, sys.stderr.fileno())
-                finally:
-                    os.close(devnull)
+        if sys.stderr is not None:  # no stderr (2>&-): print nothing, never fall to stdout
+            try:
+                for line in lines:
+                    print(line, file=sys.stderr)
+            except OSError:  # a dead stderr must not replace exit 2
+                with contextlib.suppress(OSError, ValueError, AttributeError, TypeError):
+                    devnull = os.open(os.devnull, os.O_WRONLY)
+                    try:
+                        os.dup2(devnull, sys.stderr.fileno())
+                    finally:
+                        os.close(devnull)
         raise SystemExit(2) from None
