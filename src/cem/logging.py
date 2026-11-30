@@ -16,6 +16,7 @@ import sys
 import traceback
 import uuid
 from collections.abc import Sequence
+from datetime import UTC, date, datetime
 from typing import IO, Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -79,16 +80,29 @@ def error_fields(exc: BaseException, *, error_code: str | None = None) -> dict[s
     root).
     """
     chain = _chain(exc)
-    causes = chain[1:]
-    if len(causes) > MAX_CAUSES:
-        causes = [*causes[: MAX_CAUSES - 1], causes[-1]]
+    return {
+        **_identity_fields(exc, chain, error_code),
+        "frames": _frames(exc),
+        "causes": _cause_fields(chain),
+    }
+
+
+def _identity_fields(
+    exc: BaseException, chain: list[BaseException], error_code: str | None = None
+) -> dict[str, str]:
+    """The cheap fields (no traceback walk): types and the stable code."""
     return {
         "error_type": type(exc).__name__,
         "root_error_type": type(chain[-1]).__name__,
         "error_code": error_code or _derive_code(exc),
-        "frames": _frames(exc),
-        "causes": [{"type": type(c).__name__, "frames": _frames(c)} for c in causes],
     }
+
+
+def _cause_fields(chain: list[BaseException]) -> list[dict[str, object]]:
+    causes = chain[1:]
+    if len(causes) > MAX_CAUSES:
+        causes = [*causes[: MAX_CAUSES - 1], causes[-1]]
+    return [{"type": type(c).__name__, "frames": _frames(c)} for c in causes]
 
 
 def _exception_of(value: object) -> BaseException | None:
@@ -102,13 +116,22 @@ def _exception_of(value: object) -> BaseException | None:
 
 
 def safe_exception_fields(_logger: object, _method: str, event_dict: EventDict) -> EventDict:
-    """Replace ``exc_info`` with :func:`error_fields` (type, code, frames, cause chain)."""
+    """Replace ``exc_info`` with :func:`error_fields` (type, code, frames, cause chain).
+
+    Callers usually spread ``**error_fields(exc)`` next to ``exc_info=exc``; the traceback walks
+    (``frames``, ``causes``) are only done for the fields still missing.
+    """
     if "exc_info" not in event_dict:
         return event_dict
     exc = _exception_of(event_dict.pop("exc_info"))
     if exc is not None:
-        for key, value in error_fields(exc).items():
+        chain = _chain(exc)
+        for key, value in _identity_fields(exc, chain).items():
             event_dict.setdefault(key, value)
+        if "frames" not in event_dict:
+            event_dict["frames"] = _frames(exc)
+        if "causes" not in event_dict:
+            event_dict["causes"] = _cause_fields(chain)
     return event_dict
 
 
@@ -165,25 +188,22 @@ _KNOWN = _NOUNS | _SAFE_LAST | _ALWAYS | {w for p in _PHRASES + _ALWAYS_PHRASES 
 _SEGMENT = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+[a-z]*")
 _SPLIT = re.compile(r"[_.\-\s]+")
 
-# Value patterns: our API key format ``name:scope:secret``, bearer tokens, JWTs.
-_VALUE_PATTERNS = (
-    re.compile(r"[A-Za-z0-9._-]{1,64}:(?:read|operate):[^\s,]{8,}"),
-    re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}"),
-    re.compile(r"eyJ[\w-]+\.[\w-]+\.[\w-]+"),
-)
+# Value patterns: our API key format ``name:scope:secret``, bearer tokens, JWTs. The key and JWT
+# forms are guarded by a cheap literal test first; the JWT scan (:func:`_redact_jwts`) is a
+# function, not a regex: ``eyJ[\w-]+\.[\w-]+\.[\w-]+`` measured quadratic at the length cap.
+_API_KEY_VALUE = re.compile(r"[A-Za-z0-9._-]{1,64}:(?:read|operate):[^\s,]{8,}")
+_BEARER_VALUE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}")
+_JWT_RUN = re.compile(r"[\w-]++(?:\.[\w-]++)*+")  # possessive: linear, no backtracking
 _URL_VALUE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
-# URL userinfo anywhere in a string (``postgresql+psycopg://user:pw@host``, ``(redis://:pw@h)``):
-# the text after ``://`` up to the LAST ``@`` before the next whitespace when it has the
-# ``user:password`` shape (a password can hold ``#``, ``?``, ``/`` or ``@`` itself, so the authority
-# cannot be delimited any earlier); a user-only userinfo ends at the first ``@`` before any ``/``,
-# ``?`` or ``#`` (so an ``@`` in a plain path is left alone). A ``host:port/a@b`` URL is
-# over-redacted (fails closed). No ``\b``: ``url_postgresql://`` must match too.
-_URL_USERINFO = re.compile(r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*://)(?:[^\s/?#@:]*:\S*|[^\s/?#@]*)@")
+_NON_SPACE = re.compile(r"\S+")
+_AUTHORITY_END = re.compile(r"[/?#@:]")
 
 
 def _singular(seg: str) -> str:
     if seg.endswith("s") and seg[:-1] in _KNOWN:
         return seg[:-1]
+    if seg in _KNOWN:  # ``status`` is a word of its own, not the plural of ``statu``
+        return seg
     if len(seg) > 3 and seg.endswith("ies"):
         return seg[:-3] + "y"
     if len(seg) > 3 and seg.endswith("s") and not seg.endswith("ss"):
@@ -220,21 +240,103 @@ def sensitive_key(path: tuple[str, ...]) -> bool:
     return False
 
 
+def _strip_token_userinfo(token: str) -> str:
+    """URL userinfo in one whitespace-free token, in a single left-to-right pass.
+
+    After each ``://`` read up to the first of ``/ ? # @ :``. ``:`` means a ``user:password``
+    shape: the password can hold ``#``, ``?``, ``/`` or ``@`` itself, so the authority cannot be
+    delimited any earlier than the token's LAST ``@``, and everything up to it goes. ``@`` first
+    means a user-only userinfo, which ends at that ``@`` (an ``@`` in a plain path, after ``/``,
+    ``?`` or ``#``, is left alone). A ``host:port/a@b`` URL is over-redacted (fails closed). The
+    letters of the scheme are not required, a superset of what a scheme-anchored pattern removes.
+    The pointer only moves forward, so the cost is linear (the regex it replaced was quadratic).
+    """
+    last_at = token.rfind("@")
+    out: list[str] = []
+    pos = 0  # text before ``pos`` is already in ``out``
+    scan = token.find("://")
+    while scan != -1:
+        start = scan + 3
+        end = _AUTHORITY_END.search(token, start)
+        if end is None:
+            break
+        delimiter = token[end.start()]
+        if delimiter == ":" and last_at > end.start():
+            out.append(token[pos:start])
+            pos = last_at + 1
+            break  # nothing after the last ``@`` can hold userinfo that is still unread
+        if delimiter == "@":
+            out.append(token[pos:start])
+            pos = end.start() + 1
+            scan = token.find("://", pos)
+        else:
+            scan = token.find("://", start)
+    out.append(token[pos:])
+    return "".join(out)
+
+
+def _strip_userinfo(value: str) -> str:
+    if "://" not in value or "@" not in value:
+        return value
+    return _NON_SPACE.sub(lambda m: _strip_token_userinfo(m.group()), value)
+
+
+def _redact_run(match: re.Match[str]) -> str:
+    """A run of ``.``-joined segments: ``eyJ`` + one more character, then two more segments."""
+    segments = match.group().split(".")
+    out: list[str] = []
+    i = 0
+    while i < len(segments):
+        segment = segments[i]
+        at = segment.find("eyJ")
+        if at != -1 and at + 3 < len(segment) and i + 2 < len(segments):
+            out.append(segment[:at] + REDACTED)
+            i += 3
+        else:
+            out.append(segment)
+            i += 1
+    return ".".join(out)
+
+
+def _redact_jwts(value: str) -> str:
+    if "eyJ" not in value:
+        return value
+    return _JWT_RUN.sub(_redact_run, value)
+
+
 def _scrub_string(value: str) -> str:
     if len(value) > MAX_STRING_LENGTH:
         value = value[:MAX_STRING_LENGTH] + TRUNCATED
+    return _scrub_text(value)
+
+
+def _scrub_text(value: str) -> str:
+    """The pattern scrubs on an already length-capped string (split out so cost can be measured
+    beyond the cap)."""
     # Userinfo first, before urlsplit: a password with '#', '?' or '/' would otherwise be split off
     # as path / query / fragment and survive.
-    value = _URL_USERINFO.sub(r"\g<scheme>", value)
+    value = _strip_userinfo(value)
     if _URL_VALUE.match(value):  # a bare URL value: no query or fragment either
         try:
             parts = urlsplit(value)
             value = urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
         except ValueError:
             return REDACTED
-    for pattern in _VALUE_PATTERNS:
-        value = pattern.sub(REDACTED, value)
-    return value
+    if ":read:" in value or ":operate:" in value:
+        value = _API_KEY_VALUE.sub(REDACTED, value)
+    value = _BEARER_VALUE.sub(REDACTED, value)
+    return _redact_jwts(value)
+
+
+def _iso(value: date) -> str:
+    """ISO 8601: an aware datetime in UTC with a trailing ``Z``, a naive one or a date as is."""
+    if isinstance(value, datetime) and value.tzinfo is not None:
+        try:
+            utc = value.astimezone(UTC)
+        except (OverflowError, ValueError):  # e.g. 9999-12-31T23:00-05:00 has no UTC form
+            return value.isoformat()
+        return utc.replace(tzinfo=None).isoformat() + "Z"
+    return value.isoformat()
 
 
 def _redact(path: tuple[str, ...], value: Any, depth: int, seen: frozenset[int]) -> Any:
@@ -242,6 +344,8 @@ def _redact(path: tuple[str, ...], value: Any, depth: int, seen: frozenset[int])
         return REDACTED
     if isinstance(value, str):
         return _scrub_string(value)
+    if isinstance(value, datetime | date):  # JSONRenderer would repr() them
+        return _iso(value)
     if isinstance(value, dict | list | tuple | set | frozenset):
         if depth >= MAX_REDACT_DEPTH or id(value) in seen:
             return TRUNCATED
@@ -250,6 +354,14 @@ def _redact(path: tuple[str, ...], value: Any, depth: int, seen: frozenset[int])
             return {str(k): _redact((*path, str(k)), v, depth + 1, seen) for k, v in value.items()}
         return [_redact(path, v, depth + 1, seen) for v in value]
     return value
+
+
+_SAFE_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
+_FAILURE_SAFE = {
+    "request_id": _SAFE_ID,
+    "audit_event_id": _SAFE_ID,
+    "timestamp": re.compile(r"[0-9T:.+Z-]{1,40}"),
+}
 
 
 def redact_processor(_logger: object, _method: str, event_dict: EventDict) -> EventDict:
@@ -261,11 +373,18 @@ def redact_processor(_logger: object, _method: str, event_dict: EventDict) -> Ev
         out: EventDict = _redact((), dict(event_dict), 0, frozenset())
         return out
     except Exception:
-        return {
+        line: EventDict = {
             "event": "redaction_failed",
             "redaction_failed": True,
             "level": event_dict.get("level"),
         }
+        # Correlation survives so the line can still be tied to its request or audit event. This
+        # path must not run the redaction code, so only a value of a strictly safe shape passes.
+        for key, safe in _FAILURE_SAFE.items():
+            value = event_dict.get(key)
+            if isinstance(value, str) and safe.fullmatch(value):
+                line[key] = value
+        return line
 
 
 # ---- audit stream -----------------------------------------------------------------------------

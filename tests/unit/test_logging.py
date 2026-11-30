@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
+from datetime import UTC, date, datetime, timedelta, timezone
 from typing import Any
 
 import pytest
@@ -16,7 +17,13 @@ from sqlalchemy.exc import OperationalError
 from cem.api.deps import get_engine
 from cem.api.middleware import RequestContextMiddleware, classify_status
 from cem.config import ApiKey, Settings
-from cem.logging import configure_logging, error_fields, redact_processor, sensitive_key
+from cem.logging import (
+    configure_logging,
+    error_fields,
+    redact_processor,
+    safe_exception_fields,
+    sensitive_key,
+)
 from tests.conftest import APP_KEY, OTHER_KEY, FakeEngine, LogCapture, auth
 
 Capture = Callable[..., LogCapture]
@@ -180,6 +187,136 @@ def test_redaction_fails_closed() -> None:
 
     out = redact_processor(None, "info", {"event": "x", "level": "info", "v": Evil(a=1)})
     assert out["redaction_failed"] is True and "v" not in out
+
+
+def test_redaction_failure_line_keeps_only_strictly_safe_correlation_fields() -> None:
+    class Evil(dict):  # type: ignore[type-arg]
+        def items(self) -> Any:
+            raise RuntimeError("boom")
+
+    event = {
+        "event": "x",
+        "level": "error",
+        "request_id": "req-1.a_B",
+        "audit_event_id": "0123456789abcdef0123456789abcdef",
+        "timestamp": "2026-07-01T10:20:30.123456Z",
+        "v": Evil(a=1),
+    }
+    out = redact_processor(None, "info", event)
+    assert out["redaction_failed"] is True and "v" not in out
+    assert out["request_id"] == "req-1.a_B"
+    assert out["audit_event_id"] == "0123456789abcdef0123456789abcdef"
+    assert out["timestamp"] == "2026-07-01T10:20:30.123456Z"
+    # Anything that is not a short, plain str is left out: this path never redacts, so it must
+    # not let a value through that could carry a secret.
+    for bad in ("has space", "tok:pw@host", "x" * 65, "", 5, None, ["a"]):
+        out = redact_processor(None, "info", {**event, "request_id": bad, "audit_event_id": bad})
+        assert "request_id" not in out and "audit_event_id" not in out, bad
+    out = redact_processor(None, "info", {**event, "timestamp": "x" * 41})
+    assert "timestamp" not in out
+    out = redact_processor(None, "info", {**event, "timestamp": "2026 07"})
+    assert "timestamp" not in out
+    out = redact_processor(None, "info", {"event": "x", "v": Evil(a=1)})
+    assert set(out) == {"event", "redaction_failed", "level"}
+
+
+@pytest.mark.parametrize("key", ["auth_status", "session_status", "token_status", "status"])
+def test_status_keys_are_not_mistaken_for_secrets(key: str) -> None:
+    assert not sensitive_key((key,))
+    assert redact_processor(None, "info", {key: "ok"})[key] == "ok"
+
+
+@pytest.mark.parametrize(
+    ("key", "sensitive"),
+    [
+        ("tax_ids", True),
+        ("api_keys", True),
+        ("credentials", True),
+        ("tokens", True),
+        ("account_numbers", True),
+        ("scopes", False),
+        ("scope", False),
+        ("token_ids", False),
+        ("ids", False),
+    ],
+)
+def test_plural_key_handling_is_unchanged(key: str, sensitive: bool) -> None:
+    assert sensitive_key((key,)) is sensitive
+
+
+def test_datetimes_and_dates_are_logged_as_iso_8601(log_capture: Capture) -> None:
+    cap = log_capture("INFO")
+    log = structlog.get_logger("cem.t")
+    log.info(
+        "job_retry",
+        not_before=datetime(2026, 7, 1, 10, 0, 5, 250000, tzinfo=timezone(timedelta(hours=2))),
+        naive=datetime(2026, 7, 1, 10, 0, 5),
+        day=date(2026, 7, 1),
+        nested={"at": [datetime(2026, 7, 1, tzinfo=UTC)]},
+    )
+    (event,) = cap.named("job_retry")
+    assert event["not_before"] == "2026-07-01T08:00:05.250000Z"
+    assert event["naive"] == "2026-07-01T10:00:05"
+    assert event["day"] == "2026-07-01"
+    assert event["nested"] == {"at": ["2026-07-01T00:00:00Z"]}
+
+
+def test_a_datetime_that_cannot_be_moved_to_utc_keeps_its_own_offset() -> None:
+    late = datetime(9999, 12, 31, 23, 0, tzinfo=timezone(-timedelta(hours=5)))
+    out = redact_processor(None, "info", {"event": "x", "t": late})
+    assert out["t"] == late.isoformat()
+
+
+def _boom() -> BaseException:
+    try:
+        try:
+            raise KeyError("k")
+        except KeyError as inner:
+            raise RuntimeError("r") from inner
+    except RuntimeError as exc:
+        return exc
+    raise AssertionError  # pragma: no cover
+
+
+def test_safe_exception_fields_reuses_fields_the_caller_already_computed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import cem.logging as mod
+
+    exc = _boom()
+    event: dict[str, Any] = {"event": "e", **error_fields(exc), "exc_info": exc}
+    calls: list[BaseException] = []
+    real = mod._frames
+    monkeypatch.setattr(mod, "_frames", lambda e: calls.append(e) or real(e))
+    out = safe_exception_fields(None, "error", dict(event))
+    assert calls == []  # no second traceback walk
+    assert "exc_info" not in out
+    assert {k: v for k, v in out.items() if k != "exc_info"} == {
+        k: v for k, v in event.items() if k != "exc_info"
+    }
+
+
+def test_safe_exception_fields_fills_what_is_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    import cem.logging as mod
+
+    exc = _boom()
+    full = error_fields(exc)
+    out = safe_exception_fields(None, "error", {"event": "e", "exc_info": exc})
+    assert {k: out[k] for k in full} == full
+    # Only the missing piece is computed: frames given, causes absent -> just the causes' frames.
+    calls: list[BaseException] = []
+    real = mod._frames
+    monkeypatch.setattr(mod, "_frames", lambda e: calls.append(e) or real(e))
+    partial = {k: v for k, v in full.items() if k in ("error_type", "frames")}
+    out = safe_exception_fields(None, "error", {"event": "e", **partial, "exc_info": exc})
+    assert out["causes"] == full["causes"] and out["error_code"] == full["error_code"]
+    assert out["root_error_type"] == "KeyError"
+    assert calls == [exc.__cause__]  # the caller's own frames are not recomputed
+    # A caller-supplied value always wins.
+    out = safe_exception_fields(
+        None, "error", {"event": "e", "error_code": "mine", "exc_info": exc}
+    )
+    assert out["error_code"] == "mine"
 
 
 # ---- configuration ----------------------------------------------------------------------------
