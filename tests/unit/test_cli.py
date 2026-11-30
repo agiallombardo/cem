@@ -1117,6 +1117,19 @@ def probe_crash() -> None:
     cli._configure(settings, cli.SERVICE_WORKER)
     cli._with_engine(settings, lambda e: None, daemon="worker")
 
+@cli.app.command("probe-confirm")
+def probe_confirm() -> None:
+    cli.typer.confirm("Go?", abort=True)
+    cli.typer.echo("DONE")
+
+@cli.app.command("probe-escape")
+def probe_escape() -> None:
+    raise RuntimeError("escapes the command")
+
+@cli.app.command("probe-exit")
+def probe_exit() -> None:
+    raise SystemExit("message")
+
 {prelude}
 cli.app()
 """
@@ -1128,30 +1141,51 @@ _PROBE_ENV = {
 }
 
 
-def _run_probe(argv: list[str], *, stderr_mode: str, prelude: str = "") -> tuple[int, bytes, bytes]:
-    """Run the CLI for real; ``stderr_mode``: ``dead-pipe`` (reader closed), ``closed`` (``2>&-``)
-    or ``open``. Returns (exit code, stdout, stderr when it was readable)."""
+def _run_probe(
+    argv: list[str],
+    *,
+    stderr_mode: str,
+    prelude: str = "",
+    stdin: bytes = b"",
+    env: dict[str, str] | None = None,
+    code_template: str | None = None,
+) -> tuple[int, bytes, bytes]:
+    """Run the CLI for real; ``stderr_mode``: ``dead-pipe`` (reader closed), ``closed`` (``2>&-``),
+    ``readonly`` (fd 2 opened read-only: every write is EBADF) or ``open``. Returns (exit code,
+    stdout, stderr when it was readable). A run over 60 s is killed."""
     import os
     import subprocess
     import sys
 
-    code = _PROBE.replace("{prelude}", prelude)
-    env = {**os.environ, **_PROBE_ENV}
+    code = (code_template or _PROBE).replace("{prelude}", prelude)
+    full_env = {**os.environ, **_PROBE_ENV, **(env or {})}
     cmd = [sys.executable, "-c", code, *argv]
     if stderr_mode == "closed":  # `2>&-` through the shell, as an operator would write it
         cmd = ["/bin/sh", "-c", 'exec 2>&-; exec "$@"', "sh", *cmd]
     err_r, err_w = os.pipe()
     if stderr_mode == "dead-pipe":
         os.close(err_r)
-    target = {"open": subprocess.PIPE, "closed": subprocess.DEVNULL}.get(stderr_mode, err_w)
+    ro = os.open(os.devnull, os.O_RDONLY) if stderr_mode == "readonly" else -1
+    target: Any = {
+        "open": subprocess.PIPE,
+        "closed": subprocess.DEVNULL,
+        "readonly": ro,
+    }.get(stderr_mode, err_w)
+    p = subprocess.Popen(  # noqa: S603
+        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=target, env=full_env
+    )
     try:
-        p = subprocess.Popen(  # noqa: S603
-            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=target, env=env
-        )
-        out, err = p.communicate(timeout=60)
+        try:
+            out, err = p.communicate(stdin, timeout=60)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.communicate()
+            raise
         return p.returncode, out, err or b""
     finally:
         os.close(err_w)
+        if ro >= 0:
+            os.close(ro)
         if stderr_mode != "dead-pipe":
             os.close(err_r)
 
@@ -1161,22 +1195,101 @@ _DEAD_STDERR_CASES = [
     pytest.param(["probe-log"], 0, id="log-only-success"),
     pytest.param(["ingest", "start"], 2, id="click-usage-error"),
     pytest.param(["ingest", "parity-show"], 2, id="bad-parameter"),
-    pytest.param(["ingest", "cancel", "1"], 1, id="declined-confirmation"),
+    pytest.param(["probe-confirm"], 1, id="declined-confirmation"),
+    pytest.param(["probe-escape"], 1, id="escaping-exception"),
+    pytest.param(["probe-exit"], 1, id="system-exit-with-message"),
 ]
 
 
 @pytest.mark.parametrize(("argv", "want"), _DEAD_STDERR_CASES)
 def test_a_dead_stderr_pipe_keeps_the_intended_exit_code(argv: list[str], want: int) -> None:
-    code, _, _ = _run_probe(argv, stderr_mode="dead-pipe")
+    code, _, _ = _run_probe(argv, stderr_mode="dead-pipe", stdin=b"n\n")
+    assert code == want
+
+
+@pytest.mark.parametrize(("argv", "want"), _DEAD_STDERR_CASES)
+def test_a_stderr_that_fails_with_ebadf_keeps_the_intended_exit_code(
+    argv: list[str], want: int
+) -> None:
+    code, _, _ = _run_probe(argv, stderr_mode="readonly", stdin=b"n\n")
     assert code == want
 
 
 @pytest.mark.parametrize(("argv", "want"), _DEAD_STDERR_CASES)
 def test_a_closed_stderr_keeps_the_code_and_stdout_clean(argv: list[str], want: int) -> None:
-    code, out, _ = _run_probe(argv, stderr_mode="closed")
+    code, out, _ = _run_probe(argv, stderr_mode="closed", stdin=b"n\n")
     assert code == want
     assert b"probe" not in out and b"error" not in out and b"Usage" not in out
-    assert out in (b"", b"result\n") or b"Cancel job" in out  # prompts keep their stdout place
+    assert b"Traceback" not in out and b"message" not in out
+    assert out in (b"", b"result\n") or b"Go?" in out  # prompts keep their stdout place
+
+
+def test_a_confirmation_can_be_answered_with_a_closed_stderr() -> None:
+    """``n`` declines without running the command, ``y`` runs it (fd 2 was reserved: the prompt
+    and the answer do not depend on it)."""
+    code, out, _ = _run_probe(["probe-confirm"], stderr_mode="closed", stdin=b"n\n")
+    assert code == 1 and b"DONE" not in out
+    code, out, _ = _run_probe(["probe-confirm"], stderr_mode="closed", stdin=b"y\n")
+    assert code == 0 and b"DONE" in out
+
+
+def test_a_bad_configuration_under_a_closed_stderr_exits_2_with_empty_stdout() -> None:
+    code, out, _ = _run_probe(["ingest", "jobs"], stderr_mode="closed", env={"CEM_ENVIRONMENT": ""})
+    assert code == 2 and out == b""
+
+
+def test_a_bad_configuration_without_a_stderr_prints_nothing_to_stdout(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``get_settings_or_exit`` is also called outside the command group: its own None guard."""
+    import sys
+
+    from cem.config import get_settings_or_exit
+
+    monkeypatch.setenv("CEM_ENVIRONMENT", "")
+    get_settings.cache_clear()
+    monkeypatch.setattr(sys, "stderr", None)
+    with pytest.raises(SystemExit) as exc:
+        get_settings_or_exit()
+    assert exc.value.code == 2
+    assert capsys.readouterr().out == ""
+
+
+def test_an_escaping_exception_from_the_loader_registry_exits_1_with_a_dead_stderr() -> None:
+    prelude = (
+        "import cem.ingestion.registry as r\n"
+        "def boom(*a, **k): raise ImportError('no loader')\n"
+        "r.load_sources = boom\n"
+    )
+    code, _, _ = _run_probe(["ingest", "list"], stderr_mode="dead-pipe", prelude=prelude, stdin=b"")
+    assert code == 1
+
+
+def test_a_closed_stream_as_stderr_keeps_the_exit_code() -> None:
+    prelude = "import os, sys\nsys.stderr = open(os.devnull, 'w')\nsys.stderr.close()\n"
+    for argv, want in ((["probe-log"], 0), (["ingest", "start"], 2), (["probe-escape"], 1)):
+        code, _, _ = _run_probe(argv, stderr_mode="open", prelude=prelude)
+        assert code == want, argv
+
+
+def test_serve_under_a_closed_stderr_behaves_as_with_an_open_one() -> None:
+    """uvloop aborts when fd 2 is free and a file takes it: reserved, serve reports a busy port as
+    it does with an open stderr, and a missing CEM_ENVIRONMENT as the configuration error."""
+    import socket
+
+    with socket.socket() as busy:
+        busy.bind(("127.0.0.1", 0))
+        busy.listen()
+        port = str(busy.getsockname()[1])
+        argv = ["serve", "--port", port]
+        open_code, _, _ = _run_probe(argv, stderr_mode="open")
+        closed_code, _, _ = _run_probe(argv, stderr_mode="closed")
+    assert closed_code == open_code
+    assert closed_code == 3  # the bind failure, as with an open stderr
+    unset = {"CEM_ENVIRONMENT": ""}
+    open_code, _, _ = _run_probe(["serve"], stderr_mode="open", env=unset)
+    closed_code, out, _ = _run_probe(["serve"], stderr_mode="closed", env=unset)
+    assert closed_code == open_code == 2 and out == b""
 
 
 def test_a_non_epipe_stderr_error_keeps_the_exit_code() -> None:
@@ -1242,3 +1355,37 @@ def test_a_stderr_that_recovers_is_written_again() -> None:
         assert os.read(read_fd, 100) == b"kept"
     finally:
         os.close(read_fd)
+
+
+def test_the_best_effort_stream_never_raises_on_a_stream_failure() -> None:
+    import io
+
+    from cem.cli import _BestEffortStream
+
+    class NoneWriter:
+        def write(self, text: str) -> None:  # returns None, as some wrappers do
+            return None
+
+        def flush(self) -> None:
+            return None
+
+    assert _BestEffortStream(NoneWriter()).write("abc") == 3
+    closed = io.StringIO()
+    closed.close()
+    stream = _BestEffortStream(closed)
+    assert stream.write("abc") == 3  # ValueError: I/O operation on a closed file
+    stream.flush()
+    stream.writelines(["a", "b"])
+    sink = io.StringIO()
+    _BestEffortStream(sink).writelines(["a", "b", "c"])
+    assert sink.getvalue() == "abc"
+
+
+def test_the_best_effort_stream_still_raises_an_encoding_error() -> None:
+    import io
+
+    from cem.cli import _BestEffortStream
+
+    ascii_only = io.TextIOWrapper(io.BytesIO(), encoding="ascii", errors="strict")
+    with pytest.raises(UnicodeEncodeError):
+        _BestEffortStream(ascii_only).write("é")

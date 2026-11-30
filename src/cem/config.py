@@ -419,7 +419,9 @@ def get_settings_or_exit() -> Settings:
             try:
                 for line in lines:
                     print(line, file=sys.stderr)
-            except OSError:  # a dead stderr must not replace exit 2
+            except UnicodeError:
+                raise
+            except (OSError, ValueError):  # a dead stderr must not replace exit 2
                 with contextlib.suppress(OSError, ValueError, AttributeError, TypeError):
                     devnull = os.open(os.devnull, os.O_WRONLY)
                     try:

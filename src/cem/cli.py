@@ -8,13 +8,16 @@ driver gives them); any other unexpected failure exits 1 as ``unexpected_error``
 only); 4 transient, try again (``job_busy``: a worker holds the job's row, see
 ``cem ingest pause``). A closed stdout (``| head``) ends an interactive command quietly
 with 141 (``--help`` is not covered: click prints it before any command runs). A stderr that is
-closed (``2>&-``), whose reader went away or that fails on write (EPIPE, EIO, a full disk) does not
-change the exit code: the message is lost, and with ``2>&-`` nothing is printed to stdout instead.
+closed (``2>&-``), whose reader went away, that is closed or that fails on write (EPIPE, EIO, EBADF,
+a full disk) does not change the exit code, also for an exception that escapes a command: its
+messages are lost and nothing is printed to stdout instead. Under ``2>&-`` fd 2 is pointed at
+/dev/null for the process, so prompts can be answered and ``serve`` starts.
 """
 
 from __future__ import annotations
 
 import asyncio
+import atexit
 import contextlib
 import enum
 import errno
@@ -25,7 +28,7 @@ import signal
 import socket
 import ssl
 import sys
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -90,21 +93,55 @@ class _BestEffortStream:
 
     def write(self, text: str) -> int:
         try:
-            return int(self._real.write(text))
-        except OSError:
-            return len(text)
+            self._real.write(text)
+        except UnicodeError:
+            raise  # the text cannot be encoded: not a stream failure, the caller's to handle
+        except (OSError, ValueError):  # ValueError: a closed stream
+            pass
+        return len(text)
+
+    def writelines(self, lines: Iterable[str]) -> None:
+        for line in lines:
+            self.write(line)
 
     def flush(self) -> None:
-        with contextlib.suppress(OSError):
+        with contextlib.suppress(OSError, ValueError):
             self._real.flush()
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._real, name)
 
 
-def _null_stream() -> Any:
-    """A text sink for logging when there is no stderr (``2>&-``): stdout carries results only."""
-    return open(os.devnull, "w")
+def _reserve_stderr() -> None:
+    """Make sure the process has a stderr before anything else opens a file.
+
+    ``2>&-`` leaves ``sys.stderr`` None and fd 2 free, so the next file opened would take it
+    (uvicorn's loop, a prompt, a log file) and any later write to "stderr" would land in it. fd 2
+    is pointed at /dev/null and ``sys.stderr`` is a text stream on it, left installed for the
+    process (the excepthook and ``input()`` need one). When fd 2 is valid but ``sys.stderr`` is
+    None (an embedding), the descriptor is not ours: a /dev/null text stream is used."""
+    if sys.stderr is not None:
+        return
+    try:
+        os.fstat(2)
+    except OSError:
+        fd = os.open(os.devnull, os.O_WRONLY)
+        if fd != 2:
+            os.dup2(fd, 2)
+            os.close(fd)
+        sys.stderr = open(2, "w", buffering=1, errors="backslashreplace", closefd=False)  # noqa: SIM115
+    else:
+        sys.stderr = open(os.devnull, "w")  # noqa: SIM115
+
+
+def _settle_current() -> None:
+    """Exit hook: settle whatever ``sys.stderr`` is now. An exception that escapes a command is
+    printed by the excepthook after ``main`` has returned, so only a hook that runs after it (and
+    before the interpreter's final flush) can keep that flush from exiting 120."""
+    _settle(sys.stderr)
+
+
+_exit_hook_registered = False
 
 
 class _CemGroup(TyperGroup):
@@ -124,9 +161,13 @@ class _CemGroup(TyperGroup):
         A dead stderr (reader gone, ``2>&-``, EIO, a full disk) must not replace the intended exit
         code: not through a write (click's own error printing, rich, logging, a prompt), and not
         through the interpreter's final flush of what is still buffered (that exits 120)."""
+        global _exit_hook_registered
+        _reserve_stderr()
+        if not _exit_hook_registered:
+            _exit_hook_registered = True
+            atexit.register(_settle_current)
         real = sys.stderr
-        if real is not None:
-            sys.stderr = _BestEffortStream(real)
+        sys.stderr = _BestEffortStream(real)
         try:
             return super().main(*args, **kwargs)
         finally:
@@ -238,7 +279,9 @@ def _echo_err(text: str) -> None:
     raise. With no stderr at all the line is skipped, never printed to stdout."""
     try:
         typer.echo(text, err=True)
-    except OSError:
+    except UnicodeError:
+        raise
+    except (OSError, ValueError):
         _null_fd(sys.stderr)
 
 
@@ -314,7 +357,7 @@ def _configure(settings: Settings, service: str, instance: str | None = None) ->
         version=__version__,
         environment=settings.environment,
         instance=instance or _instance(),
-        stream=sys.stderr if sys.stderr is not None else _null_stream(),  # stdout: results only
+        stream=sys.stderr,  # stdout carries results only
     )
 
 
