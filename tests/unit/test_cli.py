@@ -1205,3 +1205,40 @@ def test_an_open_stderr_still_carries_the_usage_error_and_logs() -> None:
     code, out, err = _run_probe(["probe-log"], stderr_mode="open")
     assert code == 0 and out == b"result\n", (code, out, err)
     assert b"probe" in err, err
+
+
+def test_a_stderr_that_recovers_is_written_again() -> None:
+    """One failed write (EAGAIN, a full disk) must not silence a daemon's logs for good."""
+    import errno
+    import os
+
+    from cem.cli import _BestEffortStream
+
+    read_fd, write_fd = os.pipe()
+
+    class Flaky:
+        fail = True
+
+        def write(self, text: str) -> int:
+            if self.fail:
+                raise OSError(errno.EAGAIN, "try again")
+            return os.write(write_fd, text.encode())
+
+        def flush(self) -> None:
+            if self.fail:
+                raise OSError(errno.ENOSPC, "full")
+
+        def fileno(self) -> int:
+            return write_fd
+
+    real = Flaky()
+    stream = _BestEffortStream(real)
+    try:
+        assert stream.write("lost") == 4
+        stream.flush()
+        real.fail = False
+        stream.write("kept")
+        os.close(write_fd)
+        assert os.read(read_fd, 100) == b"kept"
+    finally:
+        os.close(read_fd)

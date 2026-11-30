@@ -531,7 +531,7 @@ ol.rules li::marker, ol.open li::marker { color: var(--muted); font-variant-nume
     <text class="lg-lbl" x="770" y="708">scheduler: own query, same rule</text>
 </svg>
 </div>
-        <figcaption><b>Figure 1.</b> A job waits in <code>landing.ingest_job</code> (one active job per feed and lane), a worker claims it under a lease, and each page is fetched, written and committed with its checkpoint in one transaction. The finish step closes the load batch and, for live runs, moves the cursor. A core feed hands the page to the loader's own core writer, a shadow job stores only keys and hashes, and a parity job fetches nothing; a rejected row keeps its payload and source key when they can be stored (a payload that cannot be serialised, or a key that is empty, not text, or holds a NUL or a lone surrogate, is stored as NULL); a row the loader itself rejects keeps no payload.</figcaption>
+        <figcaption><b>Figure 1.</b> A job waits in <code>landing.ingest_job</code> (one active job per feed and lane), a worker claims it under a lease, and each page is fetched, written and committed with its checkpoint in one transaction. The finish step closes the load batch and, for live runs, moves the cursor. A core feed hands the page to the loader's own core writer, a shadow job stores only keys and hashes, and a parity job fetches nothing; a rejected row keeps its payload and source key when they can be stored; a row the loader itself rejects keeps no payload.</figcaption>
       </figure>
       <figure class="fig">
 <div class="scroll">

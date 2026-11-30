@@ -81,8 +81,9 @@ def _settle(stream: Any) -> None:
 
 class _BestEffortStream:
     """``sys.stderr`` for the length of a command: a write or flush that fails with an OSError is
-    dropped (and the descriptor pointed at /dev/null), never raised. Everything else is the real
-    stream's."""
+    dropped, never raised. Only that write: the descriptor is left alone, so a daemon whose stderr
+    recovers (EAGAIN, a disk that was full) logs again; ``_settle`` decides at the end. Everything
+    else is the real stream's."""
 
     def __init__(self, real: Any) -> None:
         self._real = real
@@ -91,14 +92,11 @@ class _BestEffortStream:
         try:
             return int(self._real.write(text))
         except OSError:
-            _null_fd(self._real)
             return len(text)
 
     def flush(self) -> None:
-        try:
+        with contextlib.suppress(OSError):
             self._real.flush()
-        except OSError:
-            _null_fd(self._real)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._real, name)
