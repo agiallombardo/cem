@@ -637,6 +637,163 @@ async def test_named_resume_mid_slices_after_pairs_lost_skips_done_slices(
     )  # a partition: no gap, no overlap
 
 
+async def _crash_after_three_load_batches(
+    world: World, monkeypatch: pytest.MonkeyPatch, **kwargs: Any
+) -> tuple[JobRow, Any, Any]:
+    """A named run that loaded 20 pairs (two batches of 10) and crashed in the third; the key map
+    is registered again for the resume. Returns the job, the oracle result and the parity id."""
+    job, expected = await named_world(world, monkeypatch, **kwargs)
+    hook(monkeypatch, "load_pair_batch", 3, after=True)
+    with pytest.raises(Crash):
+        await run_parity(job, world.uow, slice_keys=7, key_batch=10)
+    parity_id = (await world.run_row(job))["parity_id"]
+    assert await pair_count(world, parity_id) == 20
+    monkeypatch.undo()
+    monkeypatch.setitem(parity._KEY_MAPS, "t_named", to_new)
+    return job, expected, parity_id
+
+
+async def _left_keys(world: World, job: JobRow) -> list[str]:
+    async with transaction(world.engine, "test") as conn:
+        rows = await conn.execute(
+            text(
+                "SELECT source_key FROM landing.source_record_current WHERE source_system_id = :s "
+                'AND entity = :e AND NOT is_deleted ORDER BY source_key COLLATE "C"'
+            ),
+            {"s": job.source_system_id, "e": job.entity},
+        )
+        return [r[0] for r in rows]
+
+
+async def test_named_resume_verifies_the_pairs_range_by_range_in_gated_transactions(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job, expected, _ = await _crash_after_three_load_batches(world, monkeypatch)
+    gates = hook(monkeypatch, "job_gate")
+    seen: dict[str, int] = {}
+    orig = ParityStore.load_pair_batch
+
+    async def spy(self: ParityStore, *args: Any, **kwargs: Any) -> Any:
+        seen.setdefault("gates", gates.n)
+        return await orig(self, *args, **kwargs)
+
+    monkeypatch.setattr(ParityStore, "load_pair_batch", spy)
+    result = await run_parity(job, world.uow, slice_keys=7, key_batch=10)
+    assert result.status == "succeeded", result.error
+    await assert_run_equals(world, job, expected)
+    # Before the first new batch: the run's own opening gate, one gate per verified key range (the
+    # 20 loaded keys are four ranges: 6 + 6 + 6 + 2) and the load batch's own gate.
+    assert seen["gates"] == 1 + 4 + 1, seen
+
+
+async def test_a_cancel_during_the_resume_verification_is_honoured_before_any_load(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job, _, parity_id = await _crash_after_three_load_batches(world, monkeypatch)
+    loads = hook(monkeypatch, "load_pair_batch")
+    entries: list[str] = []
+
+    @asynccontextmanager
+    async def counting(actor: str) -> AsyncIterator[LandingStore]:
+        entries.append(actor)
+        async with world.uow(actor) as store:
+            yield store
+
+    async def cancel() -> None:
+        async with transaction(world.engine, "api") as conn:
+            await conn.execute(
+                text(
+                    "UPDATE landing.ingest_job SET control_request = 'cancel', "
+                    "control_requested_by = 'app/jane' WHERE job_id = :j"
+                ),
+                {"j": job.job_id},
+            )
+
+    # after the run's opening transaction, the last-key probe and the first verified range
+    uow = after_tx(counting, cancel, lambda: len(entries) == 3)
+    result = await run_parity(job, uow, slice_keys=7, key_batch=10)
+    assert result.status == "cancelled"
+    assert loads.n == 0  # nothing was loaded after the request
+    row = await world.run_row(job)
+    assert row["error"] == "cancelled by operator"
+    assert await world.job_status(job) == "cancelled"
+    assert await pair_count(world, parity_id) == 0
+
+
+async def test_named_resume_finds_pairs_lost_in_the_middle_even_when_the_counts_agree(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job, _, parity_id = await _crash_after_three_load_batches(world, monkeypatch)
+    keys = await _left_keys(world, job)
+    lost, vanished = keys[3], keys[10]  # in different verified ranges; both ahead of the last key
+    async with transaction(world.engine, "crash") as conn:
+        await conn.execute(  # the pair of one key is gone ...
+            text("DELETE FROM landing.parity_pair WHERE parity_id = :p AND left_key = :k"),
+            {"p": parity_id, "k": lost},
+        )
+        await conn.execute(  # ... and another key left the source: the totals still agree (19 = 19)
+            text(
+                "UPDATE landing.source_record_current SET is_deleted = true "
+                "WHERE source_system_id = :s AND entity = :e AND source_key = :k"
+            ),
+            {"s": job.source_system_id, "e": job.entity, "k": vanished},
+        )
+    now_keys = await _left_keys(world, job)
+    async with transaction(world.engine, "test") as conn:
+        pair_total = (
+            await conn.execute(
+                text("SELECT count(*) FROM landing.parity_pair WHERE parity_id = :p"),
+                {"p": parity_id},
+            )
+        ).scalar_one()
+    assert pair_total == 19 and len([k for k in now_keys if k <= keys[19]]) == 19
+    loads = hook(monkeypatch, "load_pair_batch")
+    result = await run_parity(job, world.uow, slice_keys=7, key_batch=10)
+    assert result.status == "succeeded", result.error
+
+    # the oracle on what the two sides hold now
+    async def side(feed_job_side: Side) -> dict[str, bytes]:
+        async with transaction(world.engine, "test") as conn:
+            rows = await conn.execute(
+                text(
+                    "SELECT source_key, payload_hash FROM landing.source_record_current "
+                    "WHERE source_system_id = :s AND entity = :e AND NOT is_deleted"
+                ),
+                {"s": feed_job_side.source_system_id, "e": feed_job_side.entity},
+            )
+            return {r[0]: r[1] for r in rows}
+
+    async with transaction(world.engine, "test") as conn:
+        run = (
+            await conn.execute(
+                text(
+                    "SELECT right_source_system_id, right_entity FROM landing.parity_run "
+                    "WHERE parity_id = :p"
+                ),
+                {"p": parity_id},
+            )
+        ).one()
+    now_left = await side(Side(job.source_system_id, job.entity))
+    now_right = await side(Side(int(run[0]), str(run[1])))
+    assert vanished not in now_left and len(now_left) == len(keys) - 1
+    await assert_run_equals(world, job, diff_sides(now_left, now_right, to_new))
+    assert loads.n == -(-len(now_left) // 10)  # every key was loaded again, from the start
+
+
+async def test_an_intact_named_resume_keeps_the_pairs_and_loads_only_the_rest(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job, expected, _ = await _crash_after_three_load_batches(world, monkeypatch)
+    total = len(await _left_keys(world, job))
+    loads = hook(monkeypatch, "load_pair_batch")
+    cleared = hook(monkeypatch, "delete_pair_batch")
+    result = await run_parity(job, world.uow, slice_keys=7, key_batch=10)
+    assert result.status == "succeeded", result.error
+    await assert_run_equals(world, job, expected)
+    assert cleared.n == 0  # the 20 loaded pairs were verified, not discarded
+    assert loads.n == -(-(total - 20) // 10)  # only the keys after the last loaded one
+
+
 async def test_identity_resume_skips_committed_slices(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:

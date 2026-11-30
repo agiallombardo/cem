@@ -155,9 +155,8 @@ _INSERT_SLICE = (
     "matched, missing_left, missing_right, differing) "
 )
 
-_PAIR_STATE = text(
-    "SELECT count(*), max(left_key) FROM landing.parity_pair WHERE parity_id = :parity_id"
-)
+# The last loaded left key of a run: an index probe on the pair key (parity_id, left_key).
+_PAIR_LAST_KEY = text("SELECT max(left_key) FROM landing.parity_pair WHERE parity_id = :parity_id")
 # One keyset batch of a RUNNING run's pairs (a resume that found them stale); the pairs of an ended
 # run go through landing.purge_parity_pairs instead.
 _PAIR_DELETE_BATCH = text(
@@ -184,6 +183,11 @@ _PAIR_MAPPED_SQL = (
 _PAIR_UNMAPPED_SQL = (
     "SELECT left_key AS k, left_hash AS h FROM landing.parity_pair "
     "WHERE parity_id = :parity_id AND right_key IS NULL"
+)
+
+# Every pair of a run by its left key: what a resume checks against the left side.
+_PAIR_LEFT_SQL = (
+    "SELECT left_key AS k, left_hash AS h FROM landing.parity_pair WHERE parity_id = :parity_id"
 )
 
 Range = tuple[str | None, str | None]  # [lo, hi); None = unbounded
@@ -516,19 +520,37 @@ class ParityStore:
 
     # ---- named key map path ------------------------------------------------------------------
 
-    async def pair_state(self, parity_id: int) -> tuple[int, str | None]:
-        row = (await self.conn.execute(_PAIR_STATE, {"parity_id": parity_id})).one()
-        return int(row[0]), row[1]
+    async def last_pair_key(self, parity_id: int) -> str | None:
+        """The largest left key already loaded as a pair (None = no pairs): where a resume goes on."""
+        row = (await self.conn.execute(_PAIR_LAST_KEY, {"parity_id": parity_id})).scalar_one()
+        return None if row is None else str(row)
 
-    async def count_left_upto(self, run: ParityRunRow, last_key: str) -> int:
+    def loaded_left_source(self, run: ParityRunRow, last: str) -> tuple[str, dict[str, Any]]:
+        """The left side up to ``last`` (the keys that must already be pairs), as a (k, h) source."""
         sql, params = self.left_source(run)
-        return int(
-            (
-                await self.conn.execute(
-                    text(f"SELECT count(*) FROM ({sql}) s WHERE k <= :last"),
-                    {**params, "last": last_key},
-                )
-            ).scalar_one()
+        return (
+            f"SELECT k, h FROM ({sql}) s WHERE k <= CAST(:last AS text)",
+            {**params, "last": last},
+        )
+
+    @staticmethod
+    def pair_left_source(run: ParityRunRow) -> tuple[str, dict[str, Any]]:
+        return _PAIR_LEFT_SQL, {"parity_id": run.parity_id}
+
+    async def pairs_cover_left(
+        self, run: ParityRunRow, last: str, lo: str | None, hi: str | None
+    ) -> bool:
+        """True when [lo, hi) holds as many pairs as left keys up to ``last``: both counts in one
+        statement, so one snapshot."""
+        lsql, lparams = self.loaded_left_source(run, last)
+        psql, pparams = self.pair_left_source(run)
+        where = _range_sql(lo, hi)
+        stmt = text(
+            f"SELECT (SELECT count(*) FROM ({lsql}) l{where}) = "
+            f"(SELECT count(*) FROM ({psql}) p{where})"
+        )
+        return bool(
+            (await self.conn.execute(stmt, {**lparams, **pparams, "lo": lo, "hi": hi})).scalar_one()
         )
 
     async def delete_pair_batch(
@@ -784,6 +806,39 @@ async def _clear_stale_pairs(
         after = last
 
 
+async def _verify_pairs(
+    unit_of_work: UnitOfWork,
+    actor: str,
+    job: JobRow,
+    owner: str,
+    run: ParityRunRow,
+    last: str,
+    slice_keys: int,
+) -> str:
+    """Check, range by range, that the pairs a resume found are the left keys up to ``last``.
+
+    The UNLOGGED pair table can lose rows in a crash (it comes back empty or partly so), and a loss
+    in the middle is invisible to a count of the whole run once the left side also changed. Each
+    range [lo, hi) is bounded like a slice (``slice_keys`` keys of the smaller source) and is its
+    own gated transaction, so a cancel or a lost lease is honoured between ranges and no transaction
+    counts a whole side. Returns 'intact' | 'stale' | the gate's 'cancelled' / 'lost'."""
+    lo: str | None = None
+    while True:
+        async with unit_of_work(actor) as store:
+            ps = ParityStore(store.conn)
+            verdict = await _gate(store, ps, job, owner, run.parity_id)
+            if verdict != "continue":
+                return verdict
+            hi = await ps.next_bound(
+                [ps.loaded_left_source(run, last), ps.pair_left_source(run)], lo, None, slice_keys
+            )
+            if not await ps.pairs_cover_left(run, last, lo, hi):
+                return "stale"
+        if hi is None:
+            return "intact"
+        lo = hi
+
+
 async def _load_pairs(
     unit_of_work: UnitOfWork,
     actor: str,
@@ -792,21 +847,25 @@ async def _load_pairs(
     run: ParityRunRow,
     key_map: KeyMap,
     key_batch: int,
+    slice_keys: int = SLICE_KEYS,
 ) -> str:
     """Load (key, mapped key, hash) pairs, one transaction per batch, after the last loaded key.
-    Pairs the UNLOGGED table lost in a crash (count differs from the left keys up to the last
-    loaded one) are discarded (in key batches) and the load starts again."""
-    async with unit_of_work(actor) as store:
-        ps = ParityStore(store.conn)
-        n, after = await ps.pair_state(run.parity_id)
-        stale = bool(n) and (after is None or await ps.count_left_upto(run, after) != n)
-    if stale:
-        verdict = await _clear_stale_pairs(
-            unit_of_work, actor, job, owner, run.parity_id, PAIR_PURGE_BATCH
-        )
-        if verdict != "continue":
-            return verdict
-        after = None
+    On a resume the pairs found are first verified against the left keys up to that last key, in
+    key ranges of ``slice_keys`` (:func:`_verify_pairs`); pairs the UNLOGGED table lost in a crash
+    are discarded (in key batches) and the load starts again."""
+    async with unit_of_work(actor) as store:  # an index probe
+        after = await ParityStore(store.conn).last_pair_key(run.parity_id)
+    if after is not None:
+        state = await _verify_pairs(unit_of_work, actor, job, owner, run, after, slice_keys)
+        if state not in ("intact", "stale"):
+            return state
+        if state == "stale":
+            verdict = await _clear_stale_pairs(
+                unit_of_work, actor, job, owner, run.parity_id, PAIR_PURGE_BATCH
+            )
+            if verdict != "continue":
+                return verdict
+            after = None
     while True:
         try:
             async with unit_of_work(actor) as store:
@@ -903,7 +962,9 @@ async def _execute(
         if outcome != "continue":
             return outcome, None, run
     else:
-        outcome = await _load_pairs(unit_of_work, actor, job, owner, run, key_map, key_batch)
+        outcome = await _load_pairs(
+            unit_of_work, actor, job, owner, run, key_map, key_batch, slice_keys
+        )
         if outcome != "continue":
             return outcome, None, run
         async with unit_of_work(actor) as store:
