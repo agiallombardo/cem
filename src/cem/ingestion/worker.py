@@ -95,7 +95,8 @@ ERR_HEARTBEAT_FAILED = "heartbeat_failed"
 ERR_LEASE_EXPIRED = "lease_expired_unrenewed"
 ERR_LEASE_NOT_RENEWED = "lease_not_renewed"
 
-#: A job deferred for longer than this in total is logged at ERROR (something holds its partition).
+#: A job whose deferrals add up to more than this (the delays the worker imposed) is logged at ERROR
+#: (something holds its partition).
 DEFER_ALERT_S = 3600.0
 #: A refill claim that keeps failing is logged at ERROR (with a traceback) again after this long.
 REFILL_ALERT_S = 900.0
@@ -110,6 +111,18 @@ class _BeatHealth:
     intervals old. Not a fence: that is per job, by the time each lease was last proven."""
 
     last_ok: float
+
+
+@dataclass(slots=True)
+class _Deferral:
+    """A job's run of consecutive deferrals in this worker: how many, the seconds the worker itself
+    imposed so far (the delays that have run out; never a pause or a wait for a place), the clock()
+    of the last one and the delay it imposed."""
+
+    count: int
+    deferred_s: float
+    last: float
+    delay: float
 
 
 @dataclass(slots=True)
@@ -196,11 +209,11 @@ class Worker:
         self._lost_at: dict[tuple[int, int], float] = {}
         # One counter for the whole worker: ``_lost`` is shared by every slot's bundle.
         self._generations = itertools.count(1)
-        # job_id -> (consecutive deferrals, clock() of the first, clock() of the last): the delay
-        # grows with the count. Per worker process, kept here, not in the row (JobRow carries no
-        # params / last_error); a restart resets it. An entry not touched for DEFER_ALERT_S +
-        # ingest_retry_max_s is dropped when the next deferral is recorded (the job ran or is gone).
-        self._deferrals: dict[int, tuple[int, float, float]] = {}
+        # job_id -> its consecutive deferrals: the delay grows with the count. Per worker process,
+        # kept here, not in the row (JobRow carries no params / last_error); a restart resets it. An
+        # entry not touched for DEFER_ALERT_S + ingest_retry_max_s is dropped when the next deferral
+        # is recorded (the job ran or is gone).
+        self._deferrals: dict[int, _Deferral] = {}
 
     @asynccontextmanager
     async def _sql_jobs(self, owner: str) -> AsyncIterator[JobsPort]:
@@ -725,15 +738,18 @@ class Worker:
         lock): requeue counting NO attempt, so a long DETACH only delays shadow jobs and never fails
         them. The delay is the backoff step of the job's consecutive deferrals (capped at
         ``ingest_retry_max_s``, with jitter), so a purge that holds the lock for long is not
-        re-polled every few seconds; an hour of deferral in total is logged at ERROR."""
+        re-polled every few seconds; deferral totalling more than an hour (the delays imposed, not
+        a pause or a wait for a place between them) is logged at ERROR."""
         s = self.settings
         now = self._clock()
         horizon = DEFER_ALERT_S + s.ingest_retry_max_s
         self._deferrals = {
-            i: d for i, d in self._deferrals.items() if now - d[2] <= horizon or i == job.job_id
+            i: d for i, d in self._deferrals.items() if now - d.last <= horizon or i == job.job_id
         }
-        count, first, _ = self._deferrals.get(job.job_id, (0, now, now))
-        count += 1
+        prev = self._deferrals.get(job.job_id)
+        count = (prev.count if prev else 0) + 1
+        # Only the delay the worker imposed counts: a pause, or a wait for a place, in between does not.
+        deferred_s = prev.deferred_s + min(now - prev.last, prev.delay) if prev else 0.0
         delay = backoff_delay(
             min(count, MAX_DEFER_STEP), s.ingest_retry_base_s, s.ingest_retry_max_s
         ).total_seconds()
@@ -751,9 +767,9 @@ class Worker:
             )
             async with self._jobs(owner) as store:
                 await store.defer(job.job_id, owner, delay, error)
-        self._deferrals[job.job_id] = (count, first, self._clock())
+        self._deferrals[job.job_id] = _Deferral(count, deferred_s, self._clock(), delay)
         out.outcome, out.error_code = "deferred", ERR_RUN_DEFERRED
-        deferred_for_s = self._clock() - first
+        deferred_for_s = deferred_s
         log.log(
             logging.ERROR if deferred_for_s > DEFER_ALERT_S else logging.WARNING,
             "job_deferred",

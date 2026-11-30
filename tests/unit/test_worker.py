@@ -23,6 +23,7 @@ from cem.ingestion.worker import (
     DEFER_ALERT_S,
     Worker,
     _BeatHealth,
+    _Deferral,
     _JobOutcome,
     _RefillState,
     new_worker_id,
@@ -212,8 +213,10 @@ async def test_a_deferred_run_is_requeued_with_a_delay_and_costs_no_attempt(
 async def test_a_job_deferred_for_over_an_hour_is_logged_at_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The deferral count lives in the worker; a job deferred for more than an hour in total logs
-    ``job_deferred`` at ERROR, shorter ones at WARNING; any other outcome resets the count."""
+    """The deferral count lives in the worker; the delays the worker imposed add up (a job whose
+    deferrals total more than an hour logs ``job_deferred`` at ERROR, shorter ones at WARNING); any
+    other outcome resets the count."""
+    monkeypatch.setattr(worker_mod, "backoff_delay", lambda *a: timedelta(seconds=2000))
     db = FakeJobDB()
     db.add(1)
     results = [ok("failed", error="busy", deferred=True)] * 3 + [ok()]
@@ -225,15 +228,40 @@ async def test_a_job_deferred_for_over_an_hour_is_logged_at_error(
     stub_execute(monkeypatch, fn)
     w = make_worker(db, clock=lambda: now[0])
     with captured() as events:
-        for t in (0.0, 1800.0, 3601.0):
+        for t in (0.0, 2000.0, 4000.0):
             now[0], db.jobs[1].not_before = t, None
             await w.run_bundle("w:0", await w.claim_bundle("w:0"))
-        now[0], db.jobs[1].not_before = 3700.0, None
+        now[0], db.jobs[1].not_before = 4100.0, None
         await w.run_bundle("w:0", await w.claim_bundle("w:0"))  # succeeds: the count is dropped
-    levels = [e["log_level"] for e in named(events, "job_deferred")]
-    assert levels == ["warning", "warning", "error"]
-    assert [e["deferrals"] for e in named(events, "job_deferred")] == [1, 2, 3]
+    deferred = named(events, "job_deferred")
+    assert [e["log_level"] for e in deferred] == ["warning", "warning", "error"]
+    assert [e["deferrals"] for e in deferred] == [1, 2, 3]
+    assert [e["deferred_for_s"] for e in deferred] == [0, 2000, 4000]
     assert w._deferrals == {}
+
+
+async def test_a_pause_or_a_wait_between_deferrals_is_not_deferral_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the delay the worker imposed counts: a job deferred, then paused (or queued behind other
+    work) for hours and deferred again is not "deferred for over an hour"."""
+    monkeypatch.setattr(worker_mod, "backoff_delay", lambda *a: timedelta(seconds=60))
+    db = FakeJobDB()
+    db.add(1)
+
+    async def fn(job: JobRow) -> RunResult:
+        return ok("failed", error="busy", deferred=True)
+
+    stub_execute(monkeypatch, fn)
+    now = [0.0]
+    w = make_worker(db, clock=lambda: now[0])
+    with captured() as events:
+        for t in (0.0, 5 * 3600.0, 10 * 3600.0):  # paused five hours between the deferrals
+            now[0], db.jobs[1].not_before = t, None
+            await w.run_bundle("w:0", await w.claim_bundle("w:0"))
+    deferred = named(events, "job_deferred")
+    assert [e["log_level"] for e in deferred] == ["warning"] * 3
+    assert [e["deferred_for_s"] for e in deferred] == [0, 60, 120]
 
 
 async def test_max_attempts_counts_failed_attempts_not_claims(
@@ -1112,7 +1140,7 @@ async def test_the_deferral_table_evicts_entries_not_touched_for_the_horizon() -
     now = [0.0]
     w = make_worker(db, clock=lambda: now[0])
     horizon = DEFER_ALERT_S + w.settings.ingest_retry_max_s
-    w._deferrals = {1: (1, 0.0, 0.0), 2: (5, 0.0, horizon - 10)}
+    w._deferrals = {1: _Deferral(1, 0.0, 0.0, 10.0), 2: _Deferral(5, 0.0, horizon - 10, 10.0)}
     now[0] = horizon + 1
     await w._defer("w:0", db.jobs[3].row, "partition busy", _JobOutcome())
     assert set(w._deferrals) == {2, 3}  # 1 evicted (idle past the horizon); 2 still deferring
@@ -1900,7 +1928,7 @@ async def test_a_deferral_whose_acknowledgement_is_lost_is_not_a_crash(
     assert "exc_info" not in retried
     assert not named(events, "job_crashed")
     assert completed(events)["result"] == "deferred"
-    assert w._deferrals[1][0] == 1  # counted once
+    assert w._deferrals[1].count == 1  # counted once
 
 
 async def test_a_deferral_that_failed_before_applying_succeeds_on_the_second_try(
