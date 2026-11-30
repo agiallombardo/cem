@@ -17,7 +17,7 @@ from cem.api.router import api_router
 from cem.config import Settings, get_settings_or_exit
 from cem.db.engine import create_engine
 from cem.ingestion.registry import load_sources
-from cem.logging import configure_logging
+from cem.logging import configure_logging, error_fields
 
 API_PREFIX = "/api/v1"
 
@@ -77,7 +77,12 @@ def create_app(settings: Settings | None = None, *, configure_logs: bool = True)
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         load_sources()  # registers loaders so job requests can be validated
-        engine = create_engine(settings)  # lazy: connects on first use
+        try:
+            engine = create_engine(settings)  # lazy: connects on first use
+        except Exception as exc:
+            # Value-free: the driver's message can quote part of the database URL (a password).
+            log.critical("startup_failed", **error_fields(exc, error_code="engine_unavailable"))
+            raise RuntimeError("could not create the database engine") from None
         app.state.engine = engine
         log.info("startup")
         try:

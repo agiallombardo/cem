@@ -6,6 +6,7 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 
 import pytest
+import structlog
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -994,3 +995,198 @@ async def _batch(engine: AsyncEngine, batch_id: int) -> tuple[str, str | None, d
             )
         ).one()
     return row[0], row[1], row[2]
+
+
+# ---- round 5: NULLS LAST, hold-off probe, merge log (findings G7, G1, G4) -------------------------
+
+
+class _Rollback(Exception):
+    pass
+
+
+async def test_feed_states_last_success_skips_a_row_without_finished_at(
+    engine: AsyncEngine,
+) -> None:
+    """Finding G7: ORDER BY finished_at DESC sorts a NULL first; NULLS LAST (the rule of
+    v_feed_health) makes an older real success win. load_batch_check forbids such a row, so the
+    test drops that CHECK inside a transaction it rolls back."""
+    feed = await register_feed(engine)
+    with pytest.raises(_Rollback):
+        async with transaction(engine, "t") as conn:
+            await conn.execute(
+                text("ALTER TABLE landing.load_batch DROP CONSTRAINT load_batch_check")
+            )
+            for finished in ("3 hours", None):
+                await conn.execute(
+                    text(
+                        "INSERT INTO landing.load_batch (source_system_id, entity, load_kind, "
+                        "status, started_at, finished_at) VALUES (:s, :e, 'delta', 'succeeded', "
+                        "now() - interval '4 hours', now() - CAST(:ago AS interval))"
+                    ),
+                    {"s": feed.source_system_id, "e": feed.entity, "ago": finished},
+                )
+            states = await JobStore(conn).feed_states()
+            got = next(f for f in states if f.source_system_id == feed.source_system_id)
+            assert got.last_success_at is not None  # the NULL row did not win
+            raise _Rollback
+
+
+async def _terminal_job(
+    engine: AsyncEngine, feed: Feed, status: str, created_ago: str, *, kind: str = "scheduled"
+) -> None:
+    async with transaction(engine, "t") as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO landing.ingest_job (kind, source_system_id, entity, status, "
+                "requested_by, created_at, finished_at, window_from, window_to) "
+                "VALUES (:k, :s, :e, :st, 'scheduler', now() - CAST(:ago AS interval), "
+                "now() - interval '10 seconds', "
+                "CASE WHEN :k = 'backfill' THEN now() - interval '2 days' END, "
+                "CASE WHEN :k = 'backfill' THEN now() - interval '1 day' END)"
+            ),
+            {
+                "k": kind,
+                "s": feed.source_system_id,
+                "e": feed.entity,
+                "st": status,
+                "ago": created_ago,
+            },
+        )
+
+
+async def test_feed_states_report_the_recent_delta_jobs_and_their_age(engine: AsyncEngine) -> None:
+    """Finding G1: the newest ended delta jobs (never backfill) and the age of the newest, on the
+    database clock."""
+    feed = await register_feed(engine)
+    await _terminal_job(engine, feed, "succeeded", "5 hours")
+    await _terminal_job(engine, feed, "failed", "3 hours")
+    await _terminal_job(engine, feed, "failed", "2 hours")
+    await _terminal_job(engine, feed, "failed", "1 hour", kind="backfill")  # another lane: ignored
+    async with transaction(engine, "t") as conn:
+        states = await JobStore(conn).feed_states()
+    got = next(f for f in states if f.source_system_id == feed.source_system_id)
+    assert got.recent_job_statuses == ("failed", "failed", "succeeded")
+    assert got.last_job_age_s is not None and 9 < got.last_job_age_s < 120
+
+
+async def test_feed_states_without_an_ended_job_has_no_hold_off_state(engine: AsyncEngine) -> None:
+    feed = await register_feed(engine)
+    await _enqueue(engine, feed)  # queued: not ended
+    async with transaction(engine, "t") as conn:
+        states = await JobStore(conn).feed_states()
+    got = next(f for f in states if f.source_system_id == feed.source_system_id)
+    assert (got.recent_job_statuses, got.last_job_age_s) == ((), None)
+
+
+async def test_the_hold_off_probe_is_bounded_and_uses_the_feed_index(engine: AsyncEngine) -> None:
+    from cem.ingestion.jobs import _FEED_STATES, RECENT_JOBS
+
+    feed = await register_feed(engine)
+    for _ in range(RECENT_JOBS + 5):
+        await _terminal_job(engine, feed, "failed", "1 hour")
+    async with transaction(engine, "t") as conn:
+        got = next(
+            f
+            for f in await JobStore(conn).feed_states()
+            if f.source_system_id == feed.source_system_id
+        )
+        assert len(got.recent_job_statuses) == RECENT_JOBS  # bounded
+    # Which index the planner picks depends on table statistics (several indexes start with the
+    # source system); what must hold is that ingest_job_feed_idx SERVES the probe: with the other
+    # indexes that could answer it dropped (in a transaction that is rolled back), it is the one used
+    # and no Sort is needed for the ORDER BY.
+    with pytest.raises(_Rollback):
+        async with transaction(engine, "t") as conn:
+            for other in ("source", "status", "created", "kind"):
+                await conn.execute(text(f"DROP INDEX landing.ingest_job_{other}_idx"))
+            await conn.execute(text("SET LOCAL enable_seqscan = off"))
+            plan = "\n".join(r[0] for r in await conn.execute(text("EXPLAIN " + _FEED_STATES.text)))
+            assert "ingest_job_feed_idx" in plan, plan
+            assert "Sort Key: j.created_at" not in plan, plan
+            raise _Rollback
+
+
+async def test_a_merge_that_changes_the_job_is_logged_with_the_merging_actor(
+    engine: AsyncEngine,
+) -> None:
+    """Finding G4: who changed a queued job (kind, priority, start_watermark) is in the control log,
+    by field name only; requested_by stays the first requester."""
+    feed = await register_feed(engine)
+    job = (await _enqueue(engine, feed, "scheduled", priority=50, requested_by="scheduler")).job_id
+    structlog.contextvars.bind_contextvars(request_id="req-merge-1")
+    try:
+        merged = await _enqueue(
+            engine, feed, "manual", priority=100, start_watermark="wm-secret-9", requested_by="jane"
+        )
+    finally:
+        structlog.contextvars.clear_contextvars()
+    assert merged.job_id == job and merged.coalesced
+    assert set(merged.merged_fields) == {"kind", "priority", "start_watermark"}
+    async with transaction(engine, "t") as conn:
+        rows = (
+            (
+                await conn.execute(
+                    text("SELECT * FROM landing.ingest_job_control WHERE job_id = :j"), {"j": job}
+                )
+            )
+            .mappings()
+            .all()
+        )
+    (row,) = rows
+    assert (row["action"], row["outcome"], row["actor"], row["request_id"]) == (
+        "merge",
+        "applied",
+        "jane",
+        "req-merge-1",
+    )
+    assert sorted(row["changed_fields"]) == ["kind", "priority", "start_watermark"]
+    assert "wm-secret-9" not in str(dict(row))  # never a value
+    assert (await _row(engine, job))["requested_by"] == "scheduler"
+
+
+async def test_a_coalesce_that_changes_nothing_writes_no_control_row(engine: AsyncEngine) -> None:
+    feed = await register_feed(engine)
+    job = (await _enqueue(engine, feed, "scheduled", priority=100)).job_id
+    again = await _enqueue(engine, feed, "scheduled", priority=100, requested_by="scheduler")
+    assert (again.job_id, again.coalesced, again.merged_fields) == (job, True, ())
+    async with transaction(engine, "t") as conn:
+        n = (
+            await conn.execute(
+                text("SELECT count(*) FROM landing.ingest_job_control WHERE job_id = :j"),
+                {"j": job},
+            )
+        ).scalar_one()
+    assert n == 0
+
+
+async def test_a_merge_that_only_pulls_not_before_forward_is_logged(
+    engine: AsyncEngine, quiet_queue: None
+) -> None:
+    feed = await register_feed(engine)
+    job = (await _enqueue(engine, feed, "scheduled")).job_id
+    await _claim(engine, "w1")
+    async with transaction(engine, "w") as conn:
+        await JobStore(conn).requeue(job, "w1", 3600, "boom")  # queued, not_before in an hour
+    merged = await _enqueue(engine, feed, "scheduled", requested_by="jane")
+    assert merged.merged_fields == ("not_before",)
+
+
+async def test_the_control_log_checks_refuse_a_malformed_merge_row(engine: AsyncEngine) -> None:
+    feed = await register_feed(engine)
+    job = (await _enqueue(engine, feed)).job_id
+    for action, outcome, fields in (
+        ("merge", "applied", None),  # a merge names what it changed
+        ("pause", "applied", "{kind}"),  # only a merge does
+        ("merge", "applied", "{}"),
+        ("merge", "noop", "{kind}"),
+        ("merge", "applied", "{watermark_value}"),  # names, not arbitrary text
+    ):
+        with pytest.raises(DBAPIError):
+            async with transaction(engine, "t") as conn:
+                await conn.execute(
+                    text(
+                        "INSERT INTO landing.ingest_job_control (job_id, action, outcome, actor, "
+                        "changed_fields) VALUES (:j, :a, :o, 'x', CAST(:f AS text[]))"
+                    ),
+                    {"j": job, "a": action, "o": outcome, "f": fields},
+                )

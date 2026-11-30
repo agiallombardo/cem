@@ -52,7 +52,7 @@ _PARITY_SELECT = (
     "JOIN core.source_system rs ON rs.source_system_id = p.right_source_system_id "
 )
 _JOB_CONTROLS = (
-    "SELECT control_id, action, outcome, actor, error_code, request_id, at "
+    "SELECT control_id, action, outcome, actor, error_code, request_id, changed_fields, at "
     "FROM landing.ingest_job_control WHERE job_id = :job_id "
 )
 _GET_PARITY = text(_PARITY_SELECT + "WHERE p.parity_id = :parity_id")
@@ -79,7 +79,7 @@ async def get_job(
 async def list_job_controls(
     conn: AsyncConnection, job_id: int, *, limit: int = 100, cursor: str | None = None
 ) -> tuple[list[JobControlOut], str | None]:
-    """A job's pause / resume / cancel history, oldest first, keyset-paged on ``control_id``
+    """A job's pause / resume / cancel / merge history, oldest first, keyset-paged on ``control_id``
     (``ingest_job_control_job_idx`` serves the filter). ``control_id`` is the insert order: a row
     whose transaction commits after a later one can be missed by a reader that already paged past
     it (a read from the start shows it). Returns the page and the next cursor (None on the last

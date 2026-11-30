@@ -547,3 +547,47 @@ async def test_parity_left_must_be_the_jobs_feed(engine: AsyncEngine) -> None:
         parity=ParitySpec(SideSpec(shadow_job_id=shadow_a), SideSpec(c.code, c.entity)),
     )  # fmt: skip
     assert ok.created and await _parity_runs(engine, a) == 1
+
+
+async def test_start_job_that_merges_into_a_queued_job_audits_and_the_log_names_the_actor(
+    engine: AsyncEngine,
+) -> None:
+    """Finding G4: the merge appears in the control log (actor, field names) and as a job_control
+    audit event without the actor; the log API reads the new action."""
+    feed = await register_feed(engine)
+    _loader_for(feed)
+    async with transaction(engine, "test") as conn:
+        queued = await JobStore(conn).enqueue(
+            kind="scheduled",
+            source_system_id=feed.source_system_id,
+            entity=feed.entity,
+            requested_by="scheduler",
+            priority=10,
+        )
+    structlog.contextvars.bind_contextvars(request_id="req-merge-2")
+    try:
+        with capture_logs() as events:
+            started = await start_job(
+                engine,
+                "jane",
+                kind="manual",
+                source_system=feed.code,
+                entity=feed.entity,
+                start_watermark="wm-secret",
+            )
+    finally:
+        structlog.contextvars.clear_contextvars()
+    assert (started.job_id, started.coalesced) == (queued.job_id, True)
+    (audit,) = [e for e in events if e["event"] == "job_control"]
+    assert (audit["action"], audit["control_outcome"], audit["request_id"]) == (
+        "merge",
+        "applied",
+        "req-merge-2",
+    )
+    assert sorted(audit["changed_fields"]) == ["kind", "priority", "start_watermark"]
+    assert "jane" not in str(audit) and "wm-secret" not in str(audit)
+    async with transaction(engine, "test") as conn:
+        items, _ = await ingest.list_job_controls(conn, queued.job_id)
+    (item,) = items
+    assert (item.action, item.outcome, item.actor) == ("merge", "applied", "jane")
+    assert sorted(item.changed_fields or []) == ["kind", "priority", "start_watermark"]

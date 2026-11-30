@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -515,3 +515,90 @@ def test_job_controls_is_in_the_openapi_document(client: TestClient) -> None:
     assert "403" in op["responses"]  # operate scope
     spec_pause = spec["paths"]["/api/v1/ingest/jobs/{job_id}/pause"]["post"]
     assert "job_busy" in str(spec_pause["responses"]["409"])
+
+
+# ---- far-future pause and control characters (G11, G12) ----------------------------------------
+
+
+@pytest.mark.parametrize("until", ["9999-12-31T23:59:59-05:00", "2200-01-01T00:00:00Z"])
+def test_pause_until_far_in_the_future_is_422(
+    client: TestClient, fake_engine: FakeEngine, until: str
+) -> None:
+    r = client.post(
+        "/api/v1/feeds/sf/account/pause", json={"until": until}, headers=auth(actor="jane")
+    )
+    assert r.status_code == 422 and "body.until" in r.json()["error"]["fields"]
+    assert fake_engine.conn.calls == []
+
+
+def test_pause_until_within_ten_years_is_accepted(
+    client: TestClient, fake_engine: FakeEngine
+) -> None:
+    until = (datetime.now(UTC) + timedelta(days=3000)).isoformat()
+    r = client.post(
+        "/api/v1/feeds/sf/account/pause", json={"until": until}, headers=auth(actor="jane")
+    )
+    assert r.status_code != 422
+
+
+async def test_the_service_refuses_an_until_beyond_ten_years() -> None:
+    from cem.ingestion import service
+    from cem.ingestion.errors import InvalidJobRequestError
+
+    far = datetime.now(UTC) + timedelta(days=3700)
+    with pytest.raises(InvalidJobRequestError, match="within 10 years"):
+        await service.pause_feed(FakeEngine(), "cli/jane", "sf", "a", far)  # type: ignore[arg-type]
+    near = datetime.now(UTC) + timedelta(days=3600)
+    await service.pause_feed(FakeEngine(), "cli/jane", "sf", "a", near)  # type: ignore[arg-type]
+
+
+_CC = ["a\x00b", "a\x01b", "a\x7fb", "a\x85b"]
+
+
+@pytest.mark.parametrize("bad", _CC)
+def test_control_characters_are_422_never_500(
+    client: TestClient, fake_engine: FakeEngine, bad: str
+) -> None:
+    from urllib.parse import quote
+
+    h = auth(actor="jane")
+    enc = quote(bad, safe="")
+    cases = [
+        client.get("/api/v1/customers/lookup", params={"key": "x"}, headers=h),  # control: ok
+        client.get(f"/api/v1/customers/lookup?key={enc}", headers=h),
+        client.get(f"{JOBS}?source_system={enc}", headers=h),
+        client.get(f"{JOBS}?entity={enc}", headers=h),
+        client.get(f"{JOBS}?cursor={enc}", headers=h),
+        client.post(f"/api/v1/feeds/{enc}/account/pause", headers=h),
+        client.post(f"/api/v1/feeds/sf/{enc}/resume", headers=h),
+    ]
+    for body in (
+        {"kind": "manual", "source_system": bad, "entity": "items"},
+        {"kind": "manual", "source_system": "sf", "entity": bad},
+        {"kind": "manual", "source_system": "sf", "entity": "x", "start_watermark": bad},
+        {
+            "kind": "parity", "source_system": "sf", "entity": "x",
+            "parity": {"left": {"source_system": bad, "entity": "a"}, "right": {"entity": bad}},
+        },
+        {"kind": "parity", "source_system": "sf", "entity": "x",
+         "parity": {"left": {"shadow_job_id": 1}, "right": {"shadow_job_id": 2}, "key_map": bad}},
+    ):  # fmt: skip
+        cases.append(client.post(JOBS, json=body, headers=h))
+    assert cases[0].status_code != 422
+    for r in cases[1:]:
+        assert r.status_code == 422, (r.request.url, r.text)
+        assert r.json()["error"]["code"] == "validation_error" and r.json()["error"]["fields"]
+        assert bad not in r.text and "\\u0000" not in r.text
+
+
+def test_safe_text_also_refuses_a_lone_surrogate() -> None:
+    from pydantic import TypeAdapter, ValidationError
+
+    from cem.schemas.types import SafeText
+
+    ta = TypeAdapter(SafeText)
+    assert ta.validate_python("sf account") == "sf account"
+    for bad in ("a\x00b", "a\ud800b"):
+        with pytest.raises(ValidationError) as err:
+            ta.validate_python(bad)
+        assert "control characters" in str(err.value)

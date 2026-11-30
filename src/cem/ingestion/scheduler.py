@@ -206,7 +206,9 @@ async def tick(engine: AsyncEngine, settings: Settings, now: datetime | None = N
     async with transaction(engine, "scheduler") as conn:
         store = JobStore(conn)
         states = await store.feed_states()
-        for feed in due_feeds(states, now):
+        for feed in due_feeds(
+            states, now, settings.ingest_retry_base_s, settings.ingest_retry_max_s
+        ):
             if (feed.source_system, feed.entity) not in with_loader:
                 continue
             result = await store.enqueue(

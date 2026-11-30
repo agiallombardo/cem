@@ -20,6 +20,7 @@ from pydantic import (
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic_settings.exceptions import SettingsError
+from sqlalchemy.engine import make_url
 
 _KEY_NAME = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 MIN_SECRET_LENGTH = 16
@@ -27,6 +28,12 @@ Scope = Literal["read", "operate"]
 SCOPES: tuple[Scope, ...] = ("read", "operate")
 #: Placeholder secrets (``.env.example``) that must never run outside ``dev``.
 _PLACEHOLDER_MARKERS = ("change-me", "changeme")
+
+
+#: Built-in database URL (local development only: outside ``dev`` startup refuses it).
+DEFAULT_DATABASE_URL = "postgresql+psycopg://cem:cem@localhost:5432/cem"
+#: libpq sslmodes that verify the server certificate (``require`` and below do not).
+_VERIFYING_SSLMODES = ("verify-ca", "verify-full")
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,8 +115,9 @@ class Settings(BaseSettings):
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     log_json: bool = True
 
-    # Async psycopg URL. Behind the Azure transaction-mode pooler (see cem.db.engine).
-    database_url: SecretStr = SecretStr("postgresql+psycopg://cem:cem@localhost:5432/cem")
+    # Async psycopg URL. Behind the Azure transaction-mode pooler (see cem.db.engine). Outside
+    # CEM_ENVIRONMENT=dev it must carry sslmode=verify-ca or verify-full (see ``_check_database_tls``).
+    database_url: SecretStr = SecretStr(DEFAULT_DATABASE_URL)
     # A worker needs db_pool_size + db_max_overflow >= concurrency * (ingest_bundle_max + 1) + 1.
     db_pool_size: int = Field(10, ge=1)
     db_max_overflow: int = Field(10, ge=0)
@@ -182,6 +190,38 @@ class Settings(BaseSettings):
     @classmethod
     def _upper_level(cls, value: object) -> object:
         return value.strip().upper() if isinstance(value, str) else value
+
+    @field_validator("database_url", mode="after")
+    @classmethod
+    def _valid_database_url(cls, value: SecretStr) -> SecretStr:
+        # make_url quotes a fragment of the URL (it can hold the password) in its error: replace
+        # the message and drop the cause so neither reaches a traceback, a log or stderr.
+        try:
+            make_url(value.get_secret_value())
+        except Exception:
+            raise ValueError("CEM_DATABASE_URL is not a valid database URL") from None
+        return value
+
+    @model_validator(mode="after")
+    def _check_database_tls(self) -> Settings:
+        """Outside ``dev``: the database connection must verify the server certificate."""
+        if self.environment == "dev":
+            return self
+        raw = self.database_url.get_secret_value()
+        if raw == DEFAULT_DATABASE_URL:
+            raise ValueError(
+                "CEM_DATABASE_URL is the built-in development default; set a real URL outside "
+                "CEM_ENVIRONMENT=dev"
+            )
+        mode = make_url(raw).query.get("sslmode")
+        if isinstance(mode, tuple):  # repeated parameter: libpq uses the last
+            mode = mode[-1]
+        if mode not in _VERIFYING_SSLMODES:
+            raise ValueError(
+                "CEM_DATABASE_URL must set sslmode=verify-full (or verify-ca) outside "
+                "CEM_ENVIRONMENT=dev; add sslrootcert=<CA bundle path> for a private CA"
+            )
+        return self
 
     @model_validator(mode="after")
     def _check_heartbeat(self) -> Settings:

@@ -27,19 +27,67 @@ class FeedState:
     expected_interval: timedelta
     last_success_at: datetime | None
     has_active_job: bool  # a queued/running/paused scheduled or manual job exists
+    # The feed's newest ENDED delta jobs (scheduled and manual, never backfill/shadow/parity), newest
+    # first, at most a few: 'succeeded' | 'failed' | 'cancelled'. Empty = none yet.
+    recent_job_statuses: tuple[str, ...] = ()
+    # Seconds since the newest of them ended, on the DATABASE clock (None = none yet).
+    last_job_age_s: float | None = None
 
 
-def is_due(feed: FeedState, now: datetime) -> bool:
+def consecutive_failed_jobs(statuses: Sequence[str]) -> int:
+    """How many of the newest ended jobs failed in a row (a success or a cancel ends the streak)."""
+    n = 0
+    for status in statuses:
+        if status != "failed":
+            break
+        n += 1
+    return n
+
+
+def retry_hold_s(feed: FeedState, base_s: float, cap_s: float) -> float:
+    """How long after its last ended job a feed is held off from the scheduler (0 = not held).
+
+    After a FAILED job: ``min(expected_interval, backoff)``, the backoff being ``base_s`` doubled
+    per consecutive failed job (no jitter: due-ness stays deterministic) and capped at ``cap_s``.
+    After a CANCELLED job (an operator's choice): ``min(expected_interval, base_s)``. A success
+    resets it. Manual starts never ask."""
+    if not feed.recent_job_statuses:
+        return 0.0
+    last = feed.recent_job_statuses[0]
+    interval_s = feed.expected_interval.total_seconds()
+    if last == "failed":
+        n = consecutive_failed_jobs(feed.recent_job_statuses)
+        return min(interval_s, min(cap_s, base_s * 2.0 ** max(n - 1, 0)))
+    if last == "cancelled":
+        return min(interval_s, base_s)
+    return 0.0
+
+
+def is_due(
+    feed: FeedState, now: datetime, retry_base_s: float = 30.0, retry_max_s: float = 3600.0
+) -> bool:
+    """Due: switched on, not retired or paused, no active job, the last success older than
+    ``expected_interval`` (or none), and not inside the hold-off after a failed or cancelled job
+    (``retry_hold_s``, measured on the database clock: ``last_job_age_s``)."""
     if not feed.is_enabled or feed.retired_at is not None or feed.has_active_job:
         return False
     if feed.paused_until is not None and feed.paused_until > now:
         return False
-    return feed.last_success_at is None or feed.last_success_at + feed.expected_interval <= now
+    if feed.last_success_at is not None and feed.last_success_at + feed.expected_interval > now:
+        return False
+    if feed.last_job_age_s is not None:
+        return feed.last_job_age_s >= retry_hold_s(feed, retry_base_s, retry_max_s)
+    return True
 
 
-def due_feeds(feeds: Iterable[FeedState], now: datetime) -> list[FeedState]:
+def due_feeds(
+    feeds: Iterable[FeedState],
+    now: datetime,
+    retry_base_s: float = 30.0,
+    retry_max_s: float = 3600.0,
+) -> list[FeedState]:
     """Enabled, not paused/retired feeds with no active job whose next load time has come."""
-    return [f for f in feeds if is_due(f, now)]
+    return [f for f in feeds if is_due(f, now, retry_base_s, retry_max_s)]
 
 
 # ---- maintenance -------------------------------------------------------------------------------

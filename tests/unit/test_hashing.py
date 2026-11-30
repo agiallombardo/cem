@@ -107,3 +107,63 @@ def test_deeply_nested_payload_is_a_value_error_not_a_crash() -> None:
 def test_hash_from_built_json_equals_payload_hash() -> None:
     payload = {"b": 1, "a": [datetime(2026, 1, 1, tzinfo=UTC)]}
     assert hash_json(canonical_json(payload)) == payload_hash(payload)
+
+
+# ---- context-free Decimal text and out-of-range values (G9, G10) -------------------------------
+
+
+def _old_text(value: Decimal) -> str:
+    """The text the hash used before: normalize() under the default 28-digit context."""
+    return "0" if value == 0 else format(value.normalize(), "f")
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["1", "1.5", "1.50", "100", "1E+3", "1E+2", "-1.0", "0.1", "0.000001", "-12.3400", "5E-7",
+     "123456789012345678901234567.8", "9999999999999999999999999999", "0.0000000000000000000000000001",
+     "10", "1000000", "-0.5", "3.14159265358979323846264338"],
+)  # fmt: skip
+def test_decimal_text_keeps_the_bytes_of_every_value_the_old_form_handled(text: str) -> None:
+    value = Decimal(text)
+    assert canonical_json({"d": value}) == '{"d":"' + _old_text(value) + '"}'
+
+
+def test_decimals_that_differ_beyond_28_digits_hash_differently() -> None:
+    a = Decimal("1234567890123456789012345678.9")  # 29 digits
+    b = Decimal("1234567890123456789012345678.1")
+    assert payload_hash({"d": a}) != payload_hash({"d": b})
+    assert canonical_json({"d": a}) == '{"d":"1234567890123456789012345678.9"}'
+
+
+def test_decimal_text_does_not_depend_on_the_ambient_context() -> None:
+    import decimal
+
+    value = Decimal("1234567890123456789012345678.9")
+    expected = canonical_json({"d": value})
+    ctx = decimal.getcontext()
+    saved = ctx.prec
+    try:
+        ctx.prec = 5
+        assert canonical_json({"d": value}) == expected
+        ctx.prec = 100
+        assert canonical_json({"d": value}) == expected
+    finally:
+        ctx.prec = saved
+
+
+@pytest.mark.parametrize("text", ["1E+1000000", "1E-1000000", "-5E+1001", "2E+99999999"])
+def test_a_huge_decimal_exponent_is_a_value_error(text: str) -> None:
+    with pytest.raises(ValueError, match="out of range") as err:
+        canonical_json({"d": Decimal(text)})
+    assert text not in str(err.value)
+
+
+def test_the_decimal_exponent_bound_is_inclusive() -> None:
+    assert len(canonical_json({"d": Decimal("1E+1000")})) == 1001 + len('{"d":""}')
+    assert canonical_json({"d": Decimal("0E+1000000")}) == '{"d":"0"}'
+
+
+def test_a_datetime_that_overflows_in_utc_is_a_value_error() -> None:
+    sentinel = datetime(9999, 12, 31, 23, 59, 59, tzinfo=timezone(timedelta(hours=-5)))
+    with pytest.raises(ValueError, match="out of range"):
+        canonical_json({"t": sentinel})

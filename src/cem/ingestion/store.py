@@ -68,8 +68,8 @@ _FIND_FEED = text(
     "WHERE ss.code = :code AND f.entity = :entity"
 )
 # started_at and finished_at both come from the database clock (clock_timestamp(), never now() or a
-# Python timestamp): load_batch requires finished_at >= started_at, and a long transaction's now()
-# can precede a start another transaction set.
+# Python timestamp): load_batch_check1 (migration 0003) requires finished_at >= started_at, and a
+# long transaction's now() can precede a start another transaction set.
 _START_BATCH = text(
     "INSERT INTO landing.load_batch (source_system_id, entity, load_kind, status, started_at) "
     "VALUES (:ssid, :entity, :load_kind, 'running', clock_timestamp()) RETURNING load_batch_id"

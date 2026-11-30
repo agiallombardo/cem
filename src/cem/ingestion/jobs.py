@@ -40,19 +40,35 @@ _RETURNING = (
     "window_to, attempts, max_attempts, lease_owner, control_request"
 )
 
+#: How many of a feed's newest delta jobs the hold-off probe reads (``ingest_job_feed_idx``): enough
+#: for the backoff to reach ``ingest_retry_max_s`` with the default settings (30 s base, 3600 s cap).
+RECENT_JOBS = 16
 _FEED_STATES = text(
     "SELECT f.source_system_id, ss.code AS source_system, f.entity, f.is_enabled, f.retired_at, f.paused_until, "
     "f.expected_interval, ls.finished_at AS last_success_at, "
     "EXISTS (SELECT 1 FROM landing.ingest_job j WHERE j.source_system_id = f.source_system_id "
     "AND j.entity = f.entity AND j.lane = 'delta' "
-    "AND j.status IN ('queued','running','paused')) AS has_active_job "
+    "AND j.status IN ('queued','running','paused')) AS has_active_job, "
+    "rj.statuses AS recent_job_statuses, "
+    # The age of the newest ended job on the DATABASE clock (the scheduler's own clock may differ).
+    "EXTRACT(EPOCH FROM now() - rj.last_finished_at)::double precision AS last_job_age_s "
     "FROM landing.feed f JOIN core.source_system ss USING (source_system_id) "
-    # Same rule as landing.v_feed_health (0003): a backfill never makes a feed current, and a
-    # 'stopped' batch is not a success.
+    # Same rule as landing.v_feed_health (0003): a backfill never makes a feed current, a
+    # 'stopped' batch is not a success, and a row without finished_at never wins (NULLS LAST, which
+    # load_batch_last_success_idx serves).
     "LEFT JOIN LATERAL (SELECT b.finished_at FROM landing.load_batch b "
     "WHERE b.source_system_id = f.source_system_id AND b.entity = f.entity "
     "AND b.status = 'succeeded' AND b.load_kind <> 'backfill' "
-    "ORDER BY b.finished_at DESC LIMIT 1) ls ON true"
+    "ORDER BY b.finished_at DESC NULLS LAST LIMIT 1) ls ON true "
+    # The feed's newest delta jobs (scheduled and manual; never backfill, shadow or parity), newest
+    # first: the retry hold-off. ingest_job_feed_idx (source_system_id, entity, created_at DESC,
+    # job_id DESC) serves the inner LIMIT, so the probe reads at most RECENT_JOBS rows per feed.
+    "LEFT JOIN LATERAL (SELECT array_agg(r.status ORDER BY r.created_at DESC, r.job_id DESC) AS statuses, "
+    "(array_agg(r.finished_at ORDER BY r.created_at DESC, r.job_id DESC))[1] AS last_finished_at "
+    "FROM (SELECT j.status, j.finished_at, j.created_at, j.job_id FROM landing.ingest_job j "
+    "WHERE j.source_system_id = f.source_system_id AND j.entity = f.entity AND j.lane = 'delta' "
+    "ORDER BY j.created_at DESC, j.job_id DESC LIMIT " + str(RECENT_JOBS) + ") r "
+    "WHERE r.status IN ('succeeded','failed','cancelled')) rj ON true"
 )
 _INSERT_JOB = text(
     "INSERT INTO landing.ingest_job (kind, source_system_id, entity, priority, requested_by, "
@@ -76,14 +92,25 @@ _ACTIVE_IN_LANE = text(
     "(CASE WHEN CAST(:kind AS text) IN ('scheduled','manual') THEN 'delta' ELSE CAST(:kind AS text) END) "
     "AND status IN ('queued','running','paused') FOR NO KEY UPDATE"
 )
-# The original requester stays; only an equivalent request ever gets here (see plan_enqueue).
+# The original requester stays; only an equivalent request ever gets here (see plan_enqueue). The
+# row is already locked (_ACTIVE_IN_LANE), so ``old`` and the UPDATE see the same row. Returns the
+# NAMES of the fields the merge changed (never values: a watermark can be a source value); empty =
+# a pure no-op coalesce, which is not recorded.
 _MERGE = text(
-    "UPDATE landing.ingest_job SET "
+    "WITH old AS (SELECT job_id, kind, priority, start_watermark, not_before FROM landing.ingest_job "
+    "WHERE job_id = :job_id AND status = 'queued'), "
+    "upd AS (UPDATE landing.ingest_job SET "
     "kind = CASE WHEN lane = 'delta' AND (CAST(:kind AS text) = 'manual' "
     "OR CAST(:start_watermark AS text) IS NOT NULL) THEN 'manual' ELSE kind END, "
     "priority = GREATEST(priority, :priority), "
     "start_watermark = COALESCE(start_watermark, CAST(:start_watermark AS text)), "
-    "not_before = LEAST(not_before, now()) WHERE job_id = :job_id AND status = 'queued'"
+    "not_before = LEAST(not_before, now()) WHERE job_id = :job_id AND status = 'queued' "
+    "RETURNING job_id, kind, priority, start_watermark, not_before) "
+    "SELECT array_remove(ARRAY[CASE WHEN o.kind IS DISTINCT FROM u.kind THEN 'kind' END, "
+    "CASE WHEN o.priority IS DISTINCT FROM u.priority THEN 'priority' END, "
+    "CASE WHEN o.start_watermark IS DISTINCT FROM u.start_watermark THEN 'start_watermark' END, "
+    "CASE WHEN o.not_before IS DISTINCT FROM u.not_before THEN 'not_before' END], NULL) "
+    "AS changed FROM old o JOIN upd u USING (job_id)"
 )
 # Due, enabled, not retired and not paused feeds only: a job of a feed that is switched off waits
 # queued (no attempt, no cost). FOR UPDATE OF j: the feed row is never locked.
@@ -161,7 +188,7 @@ _RECLAIM = text(
 )
 _CLOSE_DEAD_BATCHES = text(
     # clock_timestamp(), never now(): this transaction can be older than a batch another one started,
-    # and load_batch requires finished_at >= started_at.
+    # and load_batch_check1 (migration 0003) requires finished_at >= started_at.
     "UPDATE landing.load_batch SET status = 'failed', finished_at = clock_timestamp(), "
     "error = 'worker lease expired' WHERE status = 'running' AND load_batch_id IN "
     "(SELECT jb.load_batch_id FROM landing.ingest_job_batch jb "
@@ -275,8 +302,9 @@ ControlOutcome = Literal["applied", "requested", "honoured", "noop", "refused", 
 MAX_REQUEST_ID_LENGTH = 128  # ingest_job_control CHECK
 
 _RECORD_CONTROL = text(
-    "INSERT INTO landing.ingest_job_control (job_id, action, outcome, actor, error_code, request_id) "
-    "VALUES (:job_id, :action, :outcome, :actor, :error_code, :request_id)"
+    "INSERT INTO landing.ingest_job_control (job_id, action, outcome, actor, error_code, request_id, "
+    "changed_fields) VALUES (:job_id, :action, :outcome, :actor, :error_code, :request_id, "
+    "CAST(:changed_fields AS text[]))"
 )
 _STEP_OUTCOME: dict[str, ControlOutcome] = {
     "noop": "noop",
@@ -294,12 +322,14 @@ async def record_control(
     *,
     error_code: str | None = None,
     request_id: str | None = None,
+    changed_fields: Sequence[str] | None = None,
 ) -> None:
     """Append one row to the job control log (``landing.ingest_job_control``) on ``conn``, in the
     caller's transaction. ``request_id`` defaults to the one bound in the structlog context (the API
     request). An empty actor is stored as ``unknown``. An actor over 200 characters or a request id
     over 128 (the table's CHECKs) is refused with ``ValueError``, never clipped: a clipped actor
-    would name somebody else. ``error_code`` is required exactly for ``refused``."""
+    would name somebody else. ``error_code`` is required exactly for ``refused``, and
+    ``changed_fields`` (field NAMES, never values) exactly for ``merge``."""
     if request_id is None:
         bound = structlog.contextvars.get_contextvars().get("request_id")
         request_id = str(bound) if bound else None
@@ -316,6 +346,7 @@ async def record_control(
             "actor": actor or "unknown",
             "error_code": error_code,
             "request_id": request_id,
+            "changed_fields": list(changed_fields) if changed_fields is not None else None,
         },
     )
 
@@ -378,6 +409,9 @@ class EnqueueResult:
     created: bool
     coalesced: bool
     status: str
+    #: Names of the queued job's fields a merge changed (kind, priority, start_watermark,
+    #: not_before); empty unless the request merged into a queued job and changed it. Never values.
+    merged_fields: tuple[str, ...] = ()
 
 
 class JobStore:
@@ -388,7 +422,13 @@ class JobStore:
 
     async def feed_states(self) -> list[FeedState]:
         rows = (await self.conn.execute(_FEED_STATES)).mappings().all()
-        return [FeedState(**r) for r in rows]
+        return [
+            FeedState(
+                **{k: v for k, v in r.items() if k != "recent_job_statuses"},
+                recent_job_statuses=tuple(r["recent_job_statuses"] or ()),
+            )
+            for r in rows
+        ]
 
     # ---- enqueue -----------------------------------------------------------------------------
 
@@ -409,7 +449,9 @@ class JobStore:
         """Create a job, or coalesce into the feed's active job in the same lane.
 
         Only an EQUIVALENT request coalesces (same watermark, backfill window, or parity ``params``);
-        another one raises ``ConflictingActiveJobError``. A merge keeps the original requester.
+        another one raises ``ConflictingActiveJobError``. A merge keeps the original requester, and when
+        it changes the job (``EnqueueResult.merged_fields``) it appends a 'merge' row to the control
+        log in the same transaction (actor = ``requested_by``).
         """
         body = params or {}
         sql_params: dict[str, Any] = {
@@ -454,8 +496,16 @@ class JobStore:
                     decision.reason or "conflicts with the active job", decision.job_id
                 )
             if decision.action == "merge":
-                await self.conn.execute(_MERGE, {**sql_params, "job_id": decision.job_id})
-                return EnqueueResult(decision.job_id, False, True, "queued")
+                row = (
+                    await self.conn.execute(_MERGE, {**sql_params, "job_id": decision.job_id})
+                ).first()
+                changed = tuple(row[0]) if row is not None and row[0] else ()
+                if changed:  # in the merge's transaction; a no-op coalesce writes nothing
+                    await record_control(
+                        self.conn, decision.job_id, "merge", "applied", requested_by,
+                        changed_fields=changed,
+                    )  # fmt: skip
+                return EnqueueResult(decision.job_id, False, True, "queued", changed)
             status = next(r["status"] for r in active if r["job_id"] == decision.job_id)
             return EnqueueResult(decision.job_id, False, True, str(status))
         raise IntegrityError("enqueue", {}, Exception("could not enqueue after retry"))

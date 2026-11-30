@@ -48,6 +48,20 @@ So:
   needs. `cem.db.engine.create_engine` sets it; use it rather than building an engine yourself.
 - Timestamps are `timestamptz` in UTC. Loaders must return timezone-aware datetimes; naive ones are rejected.
 
+### Transport security
+
+- **Database TLS.** When `CEM_ENVIRONMENT` is not `dev`, startup (the API, every `cem` command including
+  `cem db upgrade`, and the worker and scheduler) refuses a `CEM_DATABASE_URL` that does not carry
+  `sslmode=verify-full` (or `verify-ca`), and refuses the built-in default URL (`cem:cem@localhost`). libpq's
+  default `prefer` never verifies the server and may fall back to plaintext. Example:
+  `CEM_DATABASE_URL=postgresql+psycopg://cem:<password>@<host>:6432/cem?sslmode=verify-full&sslrootcert=/etc/ssl/certs/<ca-bundle>.pem`.
+  Add `sslrootcert` when the server certificate is signed by a CA that is not in the system trust store (for
+  example a private or cloud-provider CA). `dev` keeps the old behaviour (any URL, the default included).
+  The refusal names the setting and the rule, never the URL. A URL that cannot be parsed (for example a password
+  containing an unescaped `@` or `:`; percent-encode it) is refused with a fixed message that does not quote it.
+- **`cem serve` is plain HTTP** and sends Bearer API keys in the clear. Run it only behind a TLS-terminating
+  proxy or ingress (and bind it to loopback or a private interface); never expose it directly.
+
 ## Authentication
 
 Each calling app has a Bearer API key, configured in `CEM_API_KEYS` as comma-separated
@@ -101,7 +115,7 @@ Interactive OpenAPI docs (`/docs`, `/redoc`, schema at `/openapi.json`) are serv
 | GET | `/ingest/jobs` | List jobs, newest first (filter by status, kind, source system, entity); page `{items, next_cursor}` |
 | GET | `/ingest/jobs/{job_id}` | One job with its checkpoint progress |
 | GET | `/ingest/jobs/{job_id}/parity` | The parity run of a parity job (jobs also carry `parity_id`) |
-| GET | `/ingest/jobs/{job_id}/controls` | A job's pause / resume / cancel history, oldest first (needs `operate`); page `{job_id, items, next_cursor}` |
+| GET | `/ingest/jobs/{job_id}/controls` | A job's pause / resume / cancel / merge history, oldest first (needs `operate`); page `{job_id, items, next_cursor}` |
 | POST | `/ingest/jobs/{job_id}/pause` | Pause a job (pausing a paused job is a 200 no-op) |
 | POST | `/ingest/jobs/{job_id}/resume` | Resume a paused job from its checkpoint |
 | POST | `/ingest/jobs/{job_id}/cancel` | Cancel a job |
@@ -111,7 +125,10 @@ Interactive OpenAPI docs (`/docs`, `/redoc`, schema at `/openapi.json`) are serv
 
 POST routes need the `operate` scope and `X-CEM-Actor`. Feed pause and resume return the feed's current
 state (`is_enabled`, `paused_until`, `health`). Request bodies are strict: an unknown field (a typo such as
-`untill`) is 422 `validation_error`, never silently ignored; `until` on a feed pause must be in the future.
+`untill`) is 422 `validation_error`, never silently ignored; `until` on a feed pause must be in the future and
+at most 10 years ahead (the CLI `feed-pause --until` applies the same rule). Free-text query, path and body values
+(a source system, entity, lookup `key`, `cursor`, `start_watermark`, `key_map`) must not contain control characters
+(NUL, C0/C1 controls, lone surrogates): 422, never echoed back.
 `requested_by` (who started a job, `<app>/<person>`) is shown to `operate` keys only: in `GET /ingest/jobs` and
 `GET /ingest/jobs/{job_id}` it is `null` for a `read` key (the people who acted are not shown to read-only
 callers, as with the controls route). A backfill window must lie between 1970-01-01 and 366 days ahead.
@@ -149,6 +166,11 @@ backfill 10 (higher runs first).
 `scheduled` job for every feed that is enabled, not retired, not paused, has a registered loader, has no
 active delta job, and whose last successful `load_batch` is older than the feed's `expected_interval`
 (or that never loaded). A partial unique index makes a double enqueue impossible, even with two schedulers.
+After a delta job (scheduled or manual) ends `failed`, the feed is held off before the next scheduled
+job: `min(expected_interval, CEM_INGEST_RETRY_BASE_S doubled per consecutive failed job, capped at
+CEM_INGEST_RETRY_MAX_S)`, counted from that job's `finished_at` on the database clock; after a `cancelled`
+job `min(expected_interval, CEM_INGEST_RETRY_BASE_S)`. A success resets it, a manual start ignores it, and
+backfill, shadow and parity jobs never count.
 Once per UTC day the scheduler also runs the shadow purge and the scratch sweeps (see Retention).
 
 **Workers, leases and retries.** `cem ingest worker` claims due jobs with `FOR UPDATE SKIP LOCKED` and
@@ -355,6 +377,13 @@ Writing the loader: copy `src/cem/ingestion/sources/example_http.py` and subclas
   finding descriptions, comments, payloads, messages and customers' personal data never reach CEM. Project
   each record to an explicit allow-list of fields (see `ALLOWED_FIELDS` in the example); never a deny-list.
 - Record references to other systems' IDs in `identity_xref`, and leave steward-owned columns out of upserts.
+- Hashing is strict and exact: a `Decimal` hashes as its full plain-notation text (every digit, no rounding to the
+  ambient decimal context; an exponent beyond +/-1000 is refused), and a value that overflows (a datetime at year
+  9999 in a negative offset, an out-of-range `source_updated_at`) rejects that one row to `landing.rejected_row`,
+  never the page. In your loader, derive `source_key` only from a string or integer id (see `_safe_key` in the
+  example), convert dates inside the per-item `try`, keep the watermark at most a few minutes ahead of the fetch
+  time (`MAX_CLOCK_SKEW`), and merge the configured URL's query string instead of replacing it (the example does:
+  `?tenant=1` is kept, the loader's own `page` / `updated_*` parameters win on a clash).
 - Add unit tests with a fake session (see `tests/unit/test_example_http.py`).
 
 ## Logging
@@ -429,8 +458,10 @@ Deploy a migration before the worker and scheduler code that uses it. See "Deplo
 - **0003 deploy order.** Migrate 0003 first, then deploy the code that writes the `stopped` batch status.
   Every reader of `landing.v_feed_health.last_run_status` must accept `stopped`. Once a `stopped` row exists,
   only a forward fix goes back.
-- **0003 index step.** After its transaction commits, 0003 builds `load_batch_last_success_idx` with
-  `CREATE INDEX CONCURRENTLY` and validates a CHECK, in autocommit, on the server's default timeouts (no session-level
+- **0003 index step.** After its transaction commits, 0003 builds `load_batch_last_success_idx`,
+  `load_batch_running_idx` and `load_batch_failed_idx` with `CREATE INDEX CONCURRENTLY` and validates three
+  CHECKs (the widened status set, and `load_batch_check` / `load_batch_check1`: `finished_at` is NULL exactly
+  while running, and never before `started_at`; validation fails if an older row breaks them), in autocommit, on the server's default timeouts (no session-level
   `SET`, which a transaction-mode pooler does not keep). Neither blocks writers, but the index build waits for every
   transaction older than its snapshot, database-wide: run `cem db upgrade` in a quiet window. If it is interrupted, a
   re-run is safe (an invalid leftover index is dropped and rebuilt).

@@ -8,7 +8,7 @@ from typing import Annotated
 from fastapi import Depends, Request
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from cem.api.auth import Caller, read_caller, write_caller
+from cem.api.auth import Caller, read_caller
 from cem.config import Settings
 from cem.db.transaction import transaction
 
@@ -32,15 +32,8 @@ async def read_conn(
         yield conn
 
 
-async def write_conn(
-    caller: Annotated[Caller, Depends(write_caller)],
-    engine: Annotated[AsyncEngine, Depends(get_engine)],
-) -> AsyncIterator[AsyncConnection]:
-    """Same, for write requests: X-CEM-Actor is mandatory (enforced by ``write_caller``)."""
-    async with transaction(engine, caller.actor) as conn:
-        yield conn
-
-
-ReadConn = Annotated[AsyncConnection, Depends(read_conn)]
-WriteConn = Annotated[AsyncConnection, Depends(write_conn)]
+# scope="function": the transaction commits and the pooled connection is released when the route
+# function returns, BEFORE the response body is sent. A request-scoped dependency would hold the
+# connection (and a pooler backend) open while a slow client reads a large page.
+ReadConn = Annotated[AsyncConnection, Depends(read_conn, scope="function")]
 EngineDep = Annotated[AsyncEngine, Depends(get_engine)]

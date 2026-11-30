@@ -78,6 +78,20 @@ async def test_tick_enqueues_due_feeds_only(db: FakeJobDB) -> None:
     assert first["requested_by"] == "scheduler" and first["max_attempts"] == 7
 
 
+async def test_tick_holds_a_feed_off_after_a_failed_job_using_the_retry_settings(
+    db: FakeJobDB,
+) -> None:
+    """Finding G1: a feed whose last job failed is not enqueued again on the next tick; the hold
+    comes from CEM_INGEST_RETRY_BASE_S / _MAX_S."""
+    db.feeds = [
+        feed("account", recent_job_statuses=("failed",), last_job_age_s=40.0),
+        feed("deal", recent_job_statuses=("failed",), last_job_age_s=70.0),
+    ]
+    settings = cfg(ingest_retry_base_s=60.0, ingest_retry_max_s=600.0)
+    assert await scheduler.tick(None, settings, NOW) == 1  # type: ignore[arg-type]
+    assert [e["entity"] for e in db.enqueued] == ["deal"]
+
+
 async def test_two_ticks_do_not_double_enqueue(db: FakeJobDB) -> None:
     db.feeds = [feed("account"), feed("deal")]
     assert await scheduler.tick(None, cfg(), NOW) == 2  # type: ignore[arg-type]

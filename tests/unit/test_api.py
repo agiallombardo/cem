@@ -462,7 +462,12 @@ def test_docs_are_disabled_outside_dev() -> None:
     from cem.config import Settings
     from cem.main import create_app
 
-    s = Settings(_env_file=None, environment="prod", api_keys=f"a:operate:{'z' * 20}")  # type: ignore[call-arg]
+    s = Settings(  # type: ignore[call-arg]
+        _env_file=None,
+        environment="prod",
+        api_keys=f"a:operate:{'z' * 20}",
+        database_url="postgresql+psycopg://cem:pw@db.example.com/cem?sslmode=verify-full",
+    )
     with TestClient(create_app(s, configure_logs=False)) as c:
         for path in ("/docs", "/redoc", "/openapi.json"):
             assert c.get(path).status_code == 404, path
@@ -544,3 +549,69 @@ def test_openapi_declares_retry_after_on_the_control_routes_409(app: FastAPI) ->
         header = response["headers"]["Retry-After"]
         assert header["schema"]["type"] == "integer", action
         assert "content" in response  # still the shared error shape
+
+
+# ---- the read transaction closes before the response is sent (G2) ------------------------------
+
+
+async def test_read_transaction_closes_before_response_start(
+    app: FastAPI, fake_engine: FakeEngine
+) -> None:
+    """A slow client must not pin a pooled connection: the transaction ends before the headers."""
+    fake_engine.conn.rows = [ROW]
+    events: list[str] = []
+    real_aexit = type(fake_engine.begin()).__aexit__
+
+    async def aexit(self: object, *exc: object) -> None:
+        events.append("txn_closed")
+        return await real_aexit(self, *exc)  # type: ignore[arg-type]
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: dict[str, object]) -> None:
+        events.append(str(message["type"]))
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "path": LOOKUP,
+        "raw_path": LOOKUP.encode(),
+        "query_string": b"key=x",
+        "headers": [(b"authorization", f"Bearer {APP_KEY}".encode())],
+        "client": ("127.0.0.1", 1),
+        "server": ("test", 80),
+        "scheme": "http",
+        "root_path": "",
+        "app": app,
+    }
+    from unittest import mock
+
+    with mock.patch.object(type(fake_engine.begin()), "__aexit__", aexit):
+        await app(scope, receive, send)  # type: ignore[arg-type]
+    assert "txn_closed" in events and "http.response.start" in events, events
+    assert events.index("txn_closed") < events.index("http.response.start")
+
+
+# ---- startup failures never quote the database URL (G5) ----------------------------------------
+
+
+def test_a_startup_failure_is_logged_without_the_exception_message(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    canary = "CANARYpw9Zq"
+
+    def boom(_settings: object) -> None:
+        raise ValueError(f"invalid literal for int() with base 10: '{canary}@host:5432'")
+
+    monkeypatch.setattr("cem.main.create_engine", boom)
+    client = TestClient(app)
+    with structlog.testing.capture_logs() as events, pytest.raises(RuntimeError) as info:
+        client.__enter__()
+    assert canary not in str(info.value)
+    assert info.value.__suppress_context__
+    (failed,) = [e for e in events if e["event"] == "startup_failed"]
+    assert failed["log_level"] == "critical" and failed["error_type"] == "ValueError"
+    assert canary not in str(failed)

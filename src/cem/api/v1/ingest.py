@@ -24,13 +24,13 @@ from cem.schemas.ingest import (
     ParityRunOut,
 )
 from cem.schemas.pagination import MAX_CURSOR_LENGTH, InvalidCursorError
-from cem.schemas.types import MAX_NAME_LENGTH, DiffKind, JobKind, JobStatus
+from cem.schemas.types import MAX_NAME_LENGTH, DiffKind, JobKind, JobStatus, SafeText
 
 router = APIRouter()
 reads = [Depends(read_caller)]
 
 CursorQuery = Annotated[
-    str | None,
+    SafeText | None,
     Query(
         min_length=1,
         max_length=MAX_CURSOR_LENGTH,
@@ -152,8 +152,10 @@ async def list_jobs(
     caller: ReadCaller,
     status: JobStatus | None = None,
     kind: JobKind | None = None,
-    source_system: Annotated[str | None, Query(min_length=1, max_length=MAX_NAME_LENGTH)] = None,
-    entity: Annotated[str | None, Query(min_length=1, max_length=MAX_NAME_LENGTH)] = None,
+    source_system: Annotated[
+        SafeText | None, Query(min_length=1, max_length=MAX_NAME_LENGTH)
+    ] = None,
+    entity: Annotated[SafeText | None, Query(min_length=1, max_length=MAX_NAME_LENGTH)] = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 50,
     cursor: CursorQuery = None,
 ) -> JobPage:
@@ -206,7 +208,7 @@ async def get_job_parity(job_id: int, conn: ReadConn) -> ParityRunOut:
 
 @router.get(
     "/jobs/{job_id}/controls",
-    summary="A job's pause / resume / cancel history (operate scope)",
+    summary="A job's pause / resume / cancel / merge history (operate scope)",
     responses=errors(*AUTHED, 403, 404, 422, s404=_JOB_404),
 )
 async def get_job_controls(
@@ -220,7 +222,9 @@ async def get_job_controls(
 
     Every control call on the job, oldest first: who asked, what came of it (applied, requested,
     honoured by a worker, noop, refused with its error code, dropped when a request never took
-    effect) and the API request id. Kept forever. Keyset-paged on ``control_id``: pass
+    effect) and the API request id. A start request that coalesced into this queued job and
+    changed it shows as action ``merge`` (actor = the merging requester, ``changed_fields`` = the
+    names of the fields it changed, never values). Kept forever. Keyset-paged on ``control_id``: pass
     ``next_cursor`` back as ``cursor`` until it is null."""
     async with transaction(engine, caller.actor) as conn:
         if await repo.get_job(conn, job_id) is None:

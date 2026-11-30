@@ -274,7 +274,13 @@ def _with_engine[T](
         raise _db_failure(exc, daemon) from exc
     except Exception as exc:
         if daemon is None:
-            raise
+            # Value-free: a bare re-raise prints the exception message, which can quote part of
+            # the database URL (a password) or a source value.
+            typer.echo(f"error: unexpected_error: {type(exc).__name__}", err=True)
+            log.error(
+                "cli_failed", **error_fields(exc, error_code="unexpected_error"), exc_info=exc
+            )
+            raise typer.Exit(EXIT_FAILED) from exc
         log.critical(
             f"{daemon}_crashed", **error_fields(exc, error_code=f"{daemon}_crashed"), exc_info=exc
         )
@@ -651,8 +657,10 @@ def ingest_controls(
     cursor: str | None = typer.Option(None, help="next_cursor of the previous page."),
     as_json: JsonOpt = False,
 ) -> None:
-    """Show a job's pause / resume / cancel history, oldest first (keyset-paged; text mode prints
-    the next cursor as the last stdout line; --json prints the API's {job_id, items, next_cursor})."""
+    """Show a job's pause / resume / cancel / merge history, oldest first (keyset-paged; text mode
+    prints at, action, outcome, actor, error_code, request_id and the changed field names of a
+    merge, then the next cursor as the last stdout line; --json prints the API's {job_id, items,
+    next_cursor})."""
     from cem.db.transaction import transaction
     from cem.repositories import ingest as repo
     from cem.schemas.ingest import JobControlList
@@ -675,6 +683,7 @@ def ingest_controls(
             typer.echo(
                 f"{r.at:%Y-%m-%d %H:%M:%S}\t{r.action}\t{r.outcome}\t{r.actor}"
                 f"\t{r.error_code or '-'}\t{r.request_id or '-'}"
+                f"\t{','.join(r.changed_fields) if r.changed_fields else '-'}"
             )
         if next_cursor:
             typer.echo(f"next_cursor={next_cursor}")
@@ -793,3 +802,10 @@ def db_upgrade(revision: str = typer.Argument("head", help="Target revision.")) 
         # (RaiseException) or a lock_timeout (LockNotAvailable) is not wrapped by SQLAlchemy. Only
         # the class is printed: the server message can hold DETAIL / CONTEXT.
         raise _db_failure(exc) from exc
+    except Exception as exc:
+        # Anything else (for example a URL parse error raised inside alembic's env): class only.
+        typer.echo(f"error: unexpected_error: {type(exc).__name__}", err=True)
+        log.error(
+            "db_upgrade_failed", **error_fields(exc, error_code="unexpected_error"), exc_info=exc
+        )
+        raise typer.Exit(EXIT_FAILED) from exc

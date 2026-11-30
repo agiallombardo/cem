@@ -2,8 +2,8 @@
 
 Executes migrations/sql/0003_stopped_runs.sql as raw SQL. Widens one CHECK on landing.load_batch and
 replaces landing.v_feed_health with the same columns, then (autocommit, after that transaction
-committed) builds the partial index the view's last-success lookup uses CONCURRENTLY and validates
-the CHECK.
+committed) builds the partial indexes the view's lookups use CONCURRENTLY and validates the CHECKs
+(the widened status CHECK and the two finished_at CHECKs the baseline lacks).
 
 Revision ID: 0003
 Revises: 0002
@@ -32,24 +32,39 @@ FORWARD_FIX_ONLY = (
 
 # Run after the file's transaction committed (autocommit): VALIDATE takes SHARE UPDATE EXCLUSIVE
 # only, so its scan of load_batch never runs under the ACCESS EXCLUSIVE lock that DROP / ADD
-# CONSTRAINT took (loaders keep writing). Widening the allowed set cannot fail; until it runs, the
-# NOT VALID check already guards every new or updated row.
-_VALIDATE_SQL = "ALTER TABLE landing.load_batch VALIDATE CONSTRAINT load_batch_status_check"
+# CONSTRAINT took (loaders keep writing). Widening the allowed set cannot fail; the two finished_at
+# CHECKs (names as Postgres generates them for main's draft) FAIL here if an old row breaks them.
+# Until it runs, a NOT VALID check already guards every new or updated row.
+_VALIDATE_SQL = (
+    "ALTER TABLE landing.load_batch VALIDATE CONSTRAINT load_batch_status_check",
+    "ALTER TABLE landing.load_batch VALIDATE CONSTRAINT load_batch_check",
+    "ALTER TABLE landing.load_batch VALIDATE CONSTRAINT load_batch_check1",
+)
 
-# The feed's last success (v_feed_health): non-backfill succeeded runs, newest finished first. Built
-# CONCURRENTLY (no SHARE lock on load_batch, so loaders keep writing); that cannot run in a
-# transaction, hence here. A build interrupted earlier leaves an INVALID index of the same name,
-# which IF NOT EXISTS would skip: drop it first.
-_INDEX_NAME = "load_batch_last_success_idx"
-_INDEX_SQL = (
-    f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {_INDEX_NAME} "
-    "ON landing.load_batch (source_system_id, entity, finished_at DESC NULLS LAST) "
-    "WHERE status = 'succeeded' AND load_kind <> 'backfill'"
+# The partial indexes behind v_feed_health, all on landing.load_batch. Built CONCURRENTLY (no SHARE
+# lock, so loaders keep writing); that cannot run in a transaction, hence here. A build interrupted
+# earlier leaves an INVALID index of the same name, which IF NOT EXISTS would skip: drop it first.
+#   last success      : non-backfill succeeded runs, newest finished first
+#   running_since     : min(started_at) of the running runs, and
+#   last failure / count of failures since the last success: failed runs, newest started first
+_INDEXES: tuple[tuple[str, str], ...] = (
+    (
+        "load_batch_last_success_idx",
+        "(source_system_id, entity, finished_at DESC NULLS LAST) "
+        "WHERE status = 'succeeded' AND load_kind <> 'backfill'",
+    ),
+    (
+        "load_batch_running_idx",
+        "(source_system_id, entity, started_at DESC) WHERE status = 'running'",
+    ),
+    (
+        "load_batch_failed_idx",
+        "(source_system_id, entity, started_at DESC) WHERE status = 'failed'",
+    ),
 )
 _INVALID_INDEX_SQL = (
     "SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
-    "WHERE c.relname = 'load_batch_last_success_idx' "
-    "AND c.relnamespace = 'landing'::regnamespace AND NOT i.indisvalid"
+    "WHERE c.relname = :name AND c.relnamespace = 'landing'::regnamespace AND NOT i.indisvalid"
 )
 
 
@@ -62,12 +77,17 @@ def upgrade() -> None:
         # autocommit statements can land on different backends, so a SET could stick on a pooled
         # backend (and leak into worker / API / purge transactions) while a RESET missed it. Every
         # statement below runs on the server's defaults: CREATE INDEX CONCURRENTLY and VALIDATE take
-        # SHARE UPDATE EXCLUSIVE only and block no writer; the index step waits for transactions
+        # SHARE UPDATE EXCLUSIVE only and block no writer; the index steps wait for transactions
         # older than its snapshot (database-wide), so run it in a quiet window; a re-run is safe.
-        if op.get_bind().execute(sa.text(_INVALID_INDEX_SQL)).first() is not None:
-            op.execute(f"DROP INDEX CONCURRENTLY IF EXISTS landing.{_INDEX_NAME}")
-        op.execute(_INDEX_SQL)
-        op.execute(_VALIDATE_SQL)
+        for name, definition in _INDEXES:
+            invalid = op.get_bind().execute(sa.text(_INVALID_INDEX_SQL), {"name": name}).first()
+            if invalid is not None:
+                op.execute(f"DROP INDEX CONCURRENTLY IF EXISTS landing.{name}")
+            op.execute(
+                f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} ON landing.load_batch {definition}"
+            )
+        for statement in _VALIDATE_SQL:
+            op.execute(statement)
 
 
 def downgrade() -> None:

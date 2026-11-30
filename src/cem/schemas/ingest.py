@@ -6,6 +6,7 @@ from typing import Literal
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
 
 from cem.schemas.types import (
+    MAX_PAUSE_SPAN,
     CompareMode,
     ControlAction,
     ControlOutcome,
@@ -15,6 +16,7 @@ from cem.schemas.types import (
     JobStatus,
     ParityStatus,
     RequestableJobKind,
+    SafeText,
 )
 
 
@@ -84,7 +86,11 @@ class JobControlOut(BaseModel):
     """One entry of a job's control history (``landing.ingest_job_control``, append-only)."""
 
     control_id: int
-    action: ControlAction
+    action: ControlAction = Field(
+        description="pause, resume or cancel; or merge: a start request coalesced into this QUEUED "
+        "job and changed it (actor = the merging requester, outcome applied, changed_fields says "
+        "what). A coalesce that changes nothing is not recorded."
+    )
     outcome: ControlOutcome = Field(
         description="applied: took effect at once; requested: recorded on a running job, applied "
         "between pages; honoured: a worker applied an earlier request (actor = who asked); noop; "
@@ -93,6 +99,11 @@ class JobControlOut(BaseModel):
     )
     actor: str = Field(description="Audit actor, 'app/person', 'cli/person' or 'scheduler'.")
     error_code: str | None = Field(None, description="Set for refused, e.g. invalid_job_state.")
+    changed_fields: list[str] | None = Field(
+        None,
+        description="Set for merge only: the NAMES of the job fields the merge changed (kind, "
+        "priority, start_watermark, not_before), never their values.",
+    )
     request_id: str | None = Field(None, description="The API request that made the call, if any.")
     at: datetime
 
@@ -117,10 +128,10 @@ class SideIn(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    source_system: str | None = Field(
+    source_system: SafeText | None = Field(
         None, max_length=100, description="Current-state side: the feed's source system."
     )
-    entity: str | None = Field(
+    entity: SafeText | None = Field(
         None, max_length=100, description="Current-state side: the feed's entity."
     )
     shadow_job_id: int | None = Field(
@@ -137,7 +148,7 @@ class ParityIn(BaseModel):
         "payload_hash",
         description="projection_hash compares two shadow runs through each loader's projection.",
     )
-    key_map: str | None = Field(
+    key_map: SafeText | None = Field(
         None, max_length=100, description="Name of a registered key map translating left to right."
     )
 
@@ -146,19 +157,19 @@ class JobCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     kind: RequestableJobKind = Field(examples=["backfill"])
-    source_system: str = Field(
+    source_system: SafeText = Field(
         min_length=1,
         max_length=100,
         description="For a parity job, the LEFT feed's source system.",
         examples=["salesforce"],
     )
-    entity: str = Field(
+    entity: SafeText = Field(
         min_length=1,
         max_length=100,
         description="For a parity job, the LEFT feed's entity.",
         examples=["account"],
     )
-    start_watermark: str | None = Field(
+    start_watermark: SafeText | None = Field(
         None, max_length=500, description="Override the start point. manual and shadow only."
     )
     window_from: AwareDatetime | None = Field(
@@ -200,7 +211,8 @@ class FeedPause(BaseModel):
 
     until: AwareDatetime | None = Field(
         None,
-        description="Pause until this time (with a UTC offset, in the future). Omit to switch the "
+        description="Pause until this time (with a UTC offset, in the future, at most 10 years ahead). "
+        "Omit to switch the "
         "feed off until it is resumed.",
         examples=["2026-12-01T00:00:00Z"],
     )
@@ -208,8 +220,12 @@ class FeedPause(BaseModel):
     @field_validator("until")
     @classmethod
     def _in_the_future(cls, value: datetime | None) -> datetime | None:
-        if value is not None and value <= datetime.now(UTC):
-            raise ValueError("until must be in the future")
+        if value is not None:
+            now = datetime.now(UTC)
+            if value <= now:
+                raise ValueError("until must be in the future")
+            if value > now + MAX_PAUSE_SPAN:
+                raise ValueError("until must be within 10 years")
         return value
 
 

@@ -68,8 +68,8 @@ async def test_stopped_batch_status_is_accepted_and_unknown_is_refused(
         for status in ("stopped", "succeeded"):
             await conn.execute(
                 text(
-                    "INSERT INTO landing.load_batch (source_system_id, entity, load_kind, status) "
-                    "VALUES (:s, :e, 'delta', :st)"
+                    "INSERT INTO landing.load_batch (source_system_id, entity, load_kind, status, "
+                    "finished_at) VALUES (:s, :e, 'delta', :st, now())"
                 ),
                 {"s": feed.source_system_id, "e": feed.entity, "st": status},
             )
@@ -80,8 +80,8 @@ async def test_stopped_batch_status_is_accepted_and_unknown_is_refused(
         async with transaction(engine, "test") as conn:
             await conn.execute(
                 text(
-                    "INSERT INTO landing.load_batch (source_system_id, entity, load_kind, status) "
-                    "VALUES (:s, :e, 'delta', 'paused')"
+                    "INSERT INTO landing.load_batch (source_system_id, entity, load_kind, status, "
+                    "finished_at) VALUES (:s, :e, 'delta', 'paused', now())"
                 ),
                 {"s": feed.source_system_id, "e": feed.entity},
             )
@@ -329,3 +329,88 @@ async def test_the_last_success_index_was_built_concurrently_and_is_valid(
             )
         ).scalar_one_or_none()
     assert valid is True
+
+
+_LOAD_BATCH_INDEXES = (
+    "load_batch_last_success_idx",
+    "load_batch_running_idx",
+    "load_batch_failed_idx",
+)
+
+
+async def test_the_v_feed_health_indexes_exist_valid_and_partial(engine: AsyncEngine) -> None:
+    """Finding G3: 0003's wrapper builds the running and failed partial indexes too."""
+    async with transaction(engine, "test") as conn:
+        rows = (
+            await conn.execute(
+                text(
+                    "SELECT c.relname, i.indisvalid, pg_get_expr(i.indpred, i.indrelid) AS pred "
+                    "FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+                    "WHERE c.relname = ANY(:names) AND c.relnamespace = 'landing'::regnamespace"
+                ),
+                {"names": list(_LOAD_BATCH_INDEXES)},
+            )
+        ).all()
+    got = {r.relname: (r.indisvalid, r.pred) for r in rows}
+    assert set(got) == set(_LOAD_BATCH_INDEXES)
+    assert all(valid for valid, _ in got.values())
+    assert "'running'" in got["load_batch_running_idx"][1]
+    assert "'failed'" in got["load_batch_failed_idx"][1]
+
+
+async def test_v_feed_health_laterals_use_an_index_on_load_batch(engine: AsyncEngine) -> None:
+    """Finding G3: all five load_batch laterals of v_feed_health are index probes (seq scans are
+    switched off so the tiny test table cannot excuse a missing index)."""
+    await register_feed(engine)
+    async with transaction(engine, "test") as conn:
+        await conn.execute(text("SET LOCAL enable_seqscan = off"))
+        plan = "\n".join(
+            r[0] for r in await conn.execute(text("EXPLAIN SELECT * FROM landing.v_feed_health"))
+        )
+    assert "Seq Scan on load_batch" not in plan, plan
+    for index in ("load_batch_running_idx", "load_batch_failed_idx", "load_batch_last_success_idx"):
+        assert index in plan, (index, plan)
+
+
+async def test_load_batch_checks_have_the_names_postgres_gives_the_draft_and_are_validated(
+    engine: AsyncEngine,
+) -> None:
+    """Finding G8: 0003 adds main's draft CHECKs as load_batch_check / load_batch_check1 (the names
+    Postgres generates for the draft's table), NOT VALID in the file and VALIDATEd by the wrapper."""
+    async with transaction(engine, "test") as conn:
+        rows = (
+            await conn.execute(
+                text(
+                    "SELECT conname, convalidated FROM pg_constraint "
+                    "WHERE conrelid = 'landing.load_batch'::regclass AND contype = 'c'"
+                )
+            )
+        ).all()
+    got = {r.conname: r.convalidated for r in rows}
+    assert got["load_batch_check"] is True
+    assert got["load_batch_check1"] is True
+    assert got["load_batch_status_check"] is True
+
+
+@pytest.mark.parametrize(
+    ("status", "finished", "why"),
+    [
+        ("running", "0 seconds", "a running run with finished_at"),
+        ("succeeded", None, "a succeeded run without finished_at"),
+        ("stopped", None, "a stopped run without finished_at"),
+        ("failed", "1 hour", "finished before it started"),
+    ],
+)
+async def test_load_batch_refuses_an_inconsistent_finished_at(
+    engine: AsyncEngine, status: str, finished: str | None, why: str
+) -> None:
+    feed = await register_feed(engine)
+    with pytest.raises(DBAPIError):
+        async with transaction(engine, "test") as conn:
+            await conn.execute(
+                text(
+                    "INSERT INTO landing.load_batch (source_system_id, entity, load_kind, status, "
+                    "finished_at) VALUES (:s, :e, 'delta', :st, now() - CAST(:ago AS interval))"
+                ),
+                {"s": feed.source_system_id, "e": feed.entity, "st": status, "ago": finished},
+            )

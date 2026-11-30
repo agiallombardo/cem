@@ -264,7 +264,11 @@ def prepare_row(record: SourceRecord, projection: Projection | None = None) -> W
     if updated is not None:
         if updated.tzinfo is None or updated.utcoffset() is None:
             raise ValueError("source_updated_at is a naive datetime; convert to UTC in the loader")
-        record = replace(record, source_updated_at=updated.astimezone(UTC))
+        try:
+            utc_updated = updated.astimezone(UTC)
+        except OverflowError:  # e.g. 9999-12-31T23:59:59-05:00 is year 10000 in UTC
+            raise ValueError("source_updated_at is out of range") from None
+        record = replace(record, source_updated_at=utc_updated)
     payload_json = canonical_json(record.payload)  # TypeError / ValueError / NaiveDatetimeError
     proj_hash: bytes | None = None
     if projection is not None:

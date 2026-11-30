@@ -43,7 +43,7 @@ def test_0003_wrapper_issues_no_session_level_set_or_reset(monkeypatch: pytest.M
     class Bind:
         connection = SimpleNamespace(driver_connection=SimpleNamespace(cursor=Cursor))
 
-        def execute(self, clause: Any) -> Any:
+        def execute(self, clause: Any, params: Any = None) -> Any:
             statements.append(str(clause))
             return SimpleNamespace(first=lambda: None)
 
@@ -59,7 +59,17 @@ def test_0003_wrapper_issues_no_session_level_set_or_reset(monkeypatch: pytest.M
     )
     monkeypatch.setattr(mod, "op", fake_op)
     mod.upgrade()
-    assert any("CREATE INDEX CONCURRENTLY" in s for s in statements)
-    assert any("VALIDATE CONSTRAINT" in s for s in statements)
+    built = [s for s in statements if "CREATE INDEX CONCURRENTLY" in s]
+    assert sorted(re.search(r"EXISTS (\w+)", s).group(1) for s in built) == [  # type: ignore[union-attr]
+        "load_batch_failed_idx",
+        "load_batch_last_success_idx",
+        "load_batch_running_idx",
+    ]
+    validated = [s for s in statements if "VALIDATE CONSTRAINT" in s]
+    assert [s.rsplit(" ", 1)[1] for s in validated] == [
+        "load_batch_status_check",
+        "load_batch_check",
+        "load_batch_check1",
+    ]
     offending = [s for s in statements if _SESSION_STATE.search(s)]
     assert offending == []

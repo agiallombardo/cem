@@ -690,3 +690,70 @@ def test_a_writing_command_does_validate_a_bad_os_user(monkeypatch: pytest.Monke
     _use_engine(monkeypatch, _Engine())
     r = runner.invoke(cli.app, ["ingest", "pause", "3"])
     assert r.exit_code == 2 and "invalid_actor" in r.stderr
+
+
+# ---- a malformed database URL never reaches the output or the logs (G5) ------------------------
+
+_CANARY = "CANARYpw9Zq"
+_BAD_URL = f"postgresql+psycopg://cem:p@ss:{_CANARY}@host:5432/cem"
+
+
+@pytest.mark.parametrize("argv", [["db", "upgrade"], ["ingest", "status"], ["ingest", "worker"]])
+def test_a_malformed_database_url_exits_2_without_the_value(
+    monkeypatch: pytest.MonkeyPatch, argv: list[str]
+) -> None:
+    monkeypatch.setenv("CEM_DATABASE_URL", _BAD_URL)
+    get_settings.cache_clear()
+    with capture_logs() as events:
+        r = runner.invoke(cli.app, argv)
+    assert r.exit_code == 2
+    assert "CEM_DATABASE_URL" in r.output
+    assert _CANARY not in r.output + str(r.exception) + str(events)
+
+
+def test_an_unexpected_cli_error_prints_the_class_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(_settings: Any) -> None:
+        raise ValueError(f"invalid literal for int() with base 10: '{_CANARY}@host:5432'")
+
+    monkeypatch.setattr("cem.db.engine.create_engine", boom)
+    with capture_logs() as events:
+        r = runner.invoke(cli.app, ["ingest", "status"])
+    assert r.exit_code == 1
+    assert "ValueError" in r.output
+    assert _CANARY not in r.output
+    assert _CANARY not in str([{k: v for k, v in e.items() if k != "exc_info"} for e in events])
+
+
+def test_db_upgrade_unexpected_error_prints_the_class_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(cfg: Any, rev: str) -> None:
+        raise ValueError(f"invalid literal for int() with base 10: '{_CANARY}@host:5432'")
+
+    monkeypatch.setattr("alembic.command.upgrade", boom)
+    r = runner.invoke(cli.app, ["db", "upgrade"])
+    assert r.exit_code == 1
+    assert "unexpected_error: ValueError" in r.output
+    assert _CANARY not in r.output
+
+
+def test_feed_pause_refuses_an_until_beyond_ten_years(monkeypatch: pytest.MonkeyPatch) -> None:
+    _use_engine(monkeypatch, _Engine())
+    r = runner.invoke(
+        cli.app,
+        ["ingest", "feed-pause", "sf", "a", "--until", "9999-12-31T23:59:59-05:00", "--actor", "x"],
+    )
+    assert r.exit_code == 2  # EXIT_BAD_INPUT
+    assert "within 10 years" in r.output
+
+
+@pytest.mark.parametrize("argv", [["db", "upgrade"], ["ingest", "status"]])
+def test_non_dev_without_database_tls_exits_2_before_touching_anything(
+    monkeypatch: pytest.MonkeyPatch, argv: list[str]
+) -> None:
+    monkeypatch.setenv("CEM_ENVIRONMENT", "prod")
+    monkeypatch.setenv("CEM_DATABASE_URL", "postgresql+psycopg://cem:pw@db.example.com/cem")
+    get_settings.cache_clear()
+    called: list[str] = []
+    monkeypatch.setattr("alembic.command.upgrade", lambda cfg, rev: called.append(rev))
+    r = runner.invoke(cli.app, argv)
+    assert r.exit_code == 2 and "sslmode=verify-full" in r.output
+    assert "db.example.com" not in r.output and called == []

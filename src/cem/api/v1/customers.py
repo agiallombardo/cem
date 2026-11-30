@@ -9,6 +9,7 @@ from cem.api.deps import ReadConn
 from cem.repositories import customers as repo
 from cem.schemas.common import AUTHED, errors
 from cem.schemas.customers import CustomerLookupRow
+from cem.schemas.types import SafeText
 
 router = APIRouter(dependencies=[Depends(read_caller)])
 
@@ -21,7 +22,7 @@ router = APIRouter(dependencies=[Depends(read_caller)])
 async def lookup(
     conn: ReadConn,
     key: Annotated[
-        str,
+        SafeText,
         Query(
             min_length=1,
             max_length=200,

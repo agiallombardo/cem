@@ -29,6 +29,7 @@ from cem.ingestion.parity_store import ParityStore, Side
 from cem.ingestion.registry import UnknownLoaderError, get_loader
 from cem.ingestion.store import JobRow, LandingStore
 from cem.logging import audit_event, error_fields
+from cem.schemas.types import MAX_PAUSE_SPAN
 
 log = structlog.get_logger(__name__)
 
@@ -324,6 +325,11 @@ async def start_job(
         created=result.created,
         request_id=structlog.contextvars.get_contextvars().get("request_id"),
     )
+    if result.merged_fields:
+        # A merge that changed a queued job (the control log has the 'merge' row, with the actor).
+        _audit_control(
+            "merge", result.job_id, "applied", None, changed_fields=list(result.merged_fields)
+        )
     return StartResult(result.job_id, result.status, result.created, result.coalesced)
 
 
@@ -333,7 +339,7 @@ _AUDIT_OUTCOME = {"refused": "client_error"}
 
 
 def _audit_control(
-    action: ControlAction,
+    action: str,
     job_id: int,
     outcome: str,
     wide_event: MutableMapping[str, Any] | None,
@@ -404,13 +410,17 @@ async def pause_feed(
     engine: AsyncEngine, actor: str, source_system: str, entity: str, until: datetime | None
 ) -> None:
     """Without ``until``: switch the feed off (``is_enabled = false``). With it: ``paused_until``,
-    which must carry a UTC offset and lie in the future (the API's own rule, enforced here so the
+    which must carry a UTC offset and lie in the future, at most 10 years ahead (the API's own rule, enforced here so the
     CLI agrees with it: a past or naive time would silently pause nothing)."""
     if until is not None:
         if until.tzinfo is None or until.utcoffset() is None:
             raise InvalidJobRequestError("until must carry a UTC offset")
         if until <= datetime.now(UTC):
             raise InvalidJobRequestError("until must be in the future")
+        if until > datetime.now(UTC) + MAX_PAUSE_SPAN:
+            # Far-future instants (year 9999 and beyond in UTC) cannot be read back by the driver
+            # and would stall every scheduler pass.
+            raise InvalidJobRequestError("until must be within 10 years")
     async with transaction(engine, actor) as conn:
         result = await conn.execute(
             _PAUSE_FEED, {"code": source_system, "entity": entity, "until": until}

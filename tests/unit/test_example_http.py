@@ -202,3 +202,65 @@ async def test_the_token_goes_in_a_header_never_in_the_url() -> None:
     await ExampleHttpLoader(settings).fetch_page(_ctx(_session(PAGES, seen)))
     assert seen[0].headers["authorization"] == "Bearer tok-123"
     assert "tok-123" not in str(seen[0].url)
+
+
+# ---- keys, dates and the configured query string (G13, G14, G15) -------------------------------
+
+
+def _one_page(items: list) -> dict[int, dict]:
+    return {1: {"items": items, "next_page": None}}
+
+
+@pytest.mark.parametrize(
+    "bad_id", [None, True, False, {"x": "SECRET-CONTENT"}, [1], 1.5, "", "a\x00b", "k" * 513]
+)
+async def test_an_unsafe_id_is_rejected_never_stringified(bad_id: object) -> None:
+    loader = ExampleHttpLoader(_settings())
+    items = [{"id": bad_id, "name": "bad"}, {"id": 7, "name": "ok"}, {"id": "A"}]
+    page = await loader.fetch_page(_ctx(_session(_one_page(items), [])))
+    assert [r.source_key for r in page.records] == ["7", "A"]
+    assert len(page.rejects) == 1
+    assert "SECRET-CONTENT" not in repr(page.rejects)
+    assert page.rejects[0].source_key is None
+
+
+async def test_an_overflowing_updated_at_rejects_the_item_not_the_page() -> None:
+    loader = ExampleHttpLoader(_settings())
+    items = [
+        {"id": "late", "updated_at": "9999-12-31T23:59:59-05:00"},
+        {"id": "ok", "updated_at": "2026-11-27T10:00:00Z"},
+    ]
+    page = await loader.fetch_page(_ctx(_session(_one_page(items), [])))
+    assert [r.source_key for r in page.records] == ["ok"]
+    assert [r.source_key for r in page.rejects] == ["late"]
+    assert page.watermark == datetime(2026, 11, 27, 10, tzinfo=UTC).isoformat()
+
+
+async def test_a_far_future_item_does_not_push_the_watermark_past_fetch_time() -> None:
+    from datetime import timedelta
+
+    from cem.ingestion.sources.example_http import MAX_CLOCK_SKEW
+
+    loader = ExampleHttpLoader(_settings())
+    items = [{"id": "f", "updated_at": "2099-01-01T00:00:00Z"}]
+    before = datetime.now(UTC)
+    page = await loader.fetch_page(_ctx(_session(_one_page(items), [])))
+    after = datetime.now(UTC)
+    assert [r.source_key for r in page.records] == ["f"]  # still loaded
+    assert page.watermark is not None
+    mark = datetime.fromisoformat(page.watermark)
+    assert before + MAX_CLOCK_SKEW <= mark <= after + MAX_CLOCK_SKEW
+    assert mark < datetime.now(UTC) + timedelta(days=1)
+
+
+async def test_the_configured_query_string_is_kept_and_merged() -> None:
+    seen: list[httpx.Request] = []
+    loader = ExampleHttpLoader(_settings("https://source.test/items?tenant=1&page=99"))
+    await loader.fetch_page(
+        _ctx(_session(_one_page([]), seen), watermark="2026-11-01T00:00:00+00:00")
+    )
+    q = seen[0].url.params
+    assert q["tenant"] == "1"
+    assert q["page"] == "1"  # the loader's own parameter wins on a clash
+    assert q["updated_since"] == "2026-11-01T00:00:00+00:00"
+    assert len(q.multi_items()) == 3

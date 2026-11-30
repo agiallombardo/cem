@@ -4,7 +4,9 @@ This is not a real source. ``source_system`` 'example_http' must exist in ``core
 and a ``landing.feed`` row must register ('example_http', 'items') before it can run.
 
 Contract with the (imaginary) endpoint, ``GET <CEM_EXAMPLE_HTTP_URL>?page=N`` plus optional
-``updated_since=<iso>`` (live jobs) or ``updated_from`` / ``updated_until`` (backfill chunk)::
+``updated_since=<iso>`` (live jobs) or ``updated_from`` / ``updated_until`` (backfill chunk). A query
+string already in the configured URL (``?tenant=1``) is kept and merged: the loader's own parameters
+(``page`` and the ones above) win on a name clash::
 
     {
         "items": [
@@ -26,7 +28,9 @@ byte limit (``MAX_RESPONSE_BYTES``). An item that cannot be parsed is reported i
 (it lands in ``rejected_row``); it never fails the page.
 
 A loader is STATELESS between pages: the page number is the ``page_token`` and the cursor reached
-is returned in ``Page.watermark``, so a crashed job resumes at the last committed page.
+is returned in ``Page.watermark``, so a crashed job resumes at the last committed page. The
+watermark never passes the fetch time plus ``MAX_CLOCK_SKEW``: an item dated far in the future is
+loaded, but must not move the watermark past real later changes.
 
 PII / content rule (spec section 11): strip content and personal data BEFORE returning records.
 Do it with an allow-list (``ALLOWED_FIELDS``), never a deny-list: a new field upstream must not
@@ -36,9 +40,11 @@ start flowing into CEM by accident. Review the list per source.
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar
 from urllib.parse import parse_qsl, urlsplit
+
+import httpx
 
 from cem.config import Settings, get_settings
 from cem.ingestion.base import FetchContext, Loader, Page, SourceRecord, SourceReject
@@ -50,6 +56,13 @@ ALLOWED_FIELDS = ("name", "status", "updated_at")
 
 #: A response bigger than this fails the page (streamed with a byte limit, not read whole first).
 MAX_RESPONSE_BYTES = 20 * 1024 * 1024
+
+#: How far ahead of the fetch time an item's ``updated_at`` may move the watermark (clock skew
+#: between the source and CEM). Anything later is clamped to fetch time + this.
+MAX_CLOCK_SKEW = timedelta(minutes=5)
+
+#: Longest source key stored (matches the runner's limit).
+_MAX_KEY_LENGTH = 512
 
 #: Query parameters that look like credentials; the URL setting must not carry any.
 _SECRET_PARAMS = frozenset(
@@ -79,9 +92,11 @@ async def _get_json(
     session: SourceSession, url: str, params: dict[str, Any], headers: dict[str, str]
 ) -> dict[str, Any]:
     """GET under the session's concurrency cap and rate limit, reading at most MAX_RESPONSE_BYTES."""
+    # copy_merge_params keeps the configured URL's own query string (``params=`` would replace it).
+    target = httpx.URL(url).copy_merge_params(params)
     async with session.semaphore:
         await session.bucket.acquire()
-        async with session.client.stream("GET", url, params=params, headers=headers) as response:
+        async with session.client.stream("GET", target, headers=headers) as response:
             response.raise_for_status()
             declared = response.headers.get("content-length")
             if declared and declared.isdigit() and int(declared) > MAX_RESPONSE_BYTES:
@@ -145,21 +160,28 @@ class ExampleHttpLoader(Loader):
         elif ctx.watermark:
             params["updated_since"] = ctx.watermark
         body = await _get_json(ctx.session, url, params, headers)
+        watermark_cap = datetime.now(UTC) + MAX_CLOCK_SKEW
 
         watermark = ctx.progress_watermark
         records: list[SourceRecord] = []
         rejects: list[SourceReject] = []
         for item in body["items"]:
-            # One bad item rejects itself, not the page.
+            # One bad item rejects itself, not the page: everything that can fail on a value (the
+            # key, the date parse, the UTC conversion) happens inside this try.
             try:
                 record = self._to_record(item)
+                updated = record.source_updated_at
+                instant = None
+                if updated is not None and updated.tzinfo is not None:
+                    try:
+                        instant = min(updated.astimezone(UTC), watermark_cap)
+                    except OverflowError:  # 9999-12-31T23:59:59-05:00 is year 10000 in UTC
+                        raise ValueError("updated_at is out of range") from None
             except (ValueError, TypeError, KeyError, AttributeError) as exc:
                 rejects.append(SourceReject(self._safe_key(item), self._reason(exc)))
                 continue
             records.append(record)
-            updated = record.source_updated_at
-            if updated is not None and updated.tzinfo is not None:
-                watermark = _max_instant(watermark, updated.astimezone(UTC))
+            watermark = _max_instant(watermark, instant)
         next_page = body.get("next_page")
         return Page(
             records=records,
@@ -173,7 +195,7 @@ class ExampleHttpLoader(Loader):
         key = item.get("id") if isinstance(item, dict) else None
         if isinstance(key, str | int) and not isinstance(key, bool):
             text = str(key)
-            return text if 0 < len(text) <= 512 and "\x00" not in text else None
+            return text if 0 < len(text) <= _MAX_KEY_LENGTH and "\x00" not in text else None
         return None
 
     @staticmethod
@@ -187,9 +209,16 @@ class ExampleHttpLoader(Loader):
 
     @staticmethod
     def _to_record(item: dict[str, Any]) -> SourceRecord:
+        if not isinstance(item, dict):
+            raise AttributeError("item is not an object")
+        if "id" not in item:
+            raise KeyError("id")
+        key = ExampleHttpLoader._safe_key(item)
+        if key is None:  # null / bool / object / empty / overlong / NUL id: never stringified
+            raise ValueError("item has an invalid id")
         payload = {k: item[k] for k in ALLOWED_FIELDS if k in item}
         # Parsed as sent. A timestamp without an offset stays naive on purpose: the runner rejects
         # it to landing.rejected_row. A real loader that knows the source's zone converts it here.
         raw = item.get("updated_at")
         updated = datetime.fromisoformat(raw) if raw else None
-        return SourceRecord(source_key=str(item["id"]), payload=payload, source_updated_at=updated)
+        return SourceRecord(source_key=key, payload=payload, source_updated_at=updated)

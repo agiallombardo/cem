@@ -1,4 +1,4 @@
--- 0006 job control log — who paused, resumed or cancelled a job, kept forever.
+-- 0006 job control log — who paused, resumed, cancelled or merged into a job, kept forever.
 -- Designed with the database-architect skill (2026-11-29); design record:
 -- docs/superpowers/specs/2026-11-28-ingest-control-schema.md, section 11.
 --
@@ -14,6 +14,12 @@
 -- a worker later applies a pending request (actor = the operator who asked). Deleting or changing a
 -- row is refused, like the other job history tables.
 --
+-- Round 5 (finding G4): a start request that coalesces into a QUEUED job can change it (start
+-- watermark, priority, kind scheduled -> manual, not_before) while requested_by stays the first
+-- requester. Each merge that changes the job now appends a 'merge' row (outcome 'applied', actor =
+-- the merging requester, changed_fields = the NAMES of the changed fields, never their values: a
+-- watermark can be a source value). A merge that changes nothing writes no row.
+--
 -- New table only; no existing object is altered. Locks: the FK to landing.ingest_job takes SHARE ROW
 -- EXCLUSIVE on it, held until this migration's transaction commits (one transaction per migration,
 -- migrations/env.py): job writers (claims, gates, heartbeats) wait for the rest of this short file.
@@ -24,7 +30,7 @@ SET LOCAL lock_timeout = '5s';
 CREATE TABLE landing.ingest_job_control (
   control_id  bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   job_id      bigint NOT NULL REFERENCES landing.ingest_job,
-  action      text   NOT NULL CHECK (action IN ('pause','resume','cancel')),
+  action      text   NOT NULL CHECK (action IN ('pause','resume','cancel','merge')),
   -- applied   : took effect at once (e.g. cancel of a queued job)
   -- requested : recorded on a running job; the worker applies it between pages
   -- honoured  : a worker applied an earlier 'requested' row (actor = who requested it)
@@ -38,9 +44,15 @@ CREATE TABLE landing.ingest_job_control (
   request_id  text,                     -- the API request that made the call, when there was one
   at          timestamptz NOT NULL DEFAULT clock_timestamp(),  -- not now(): a transaction that began
                                                               -- earlier must not sort before its cause
+  -- merge only: names of the job fields the merge changed (kind, priority, start_watermark,
+  -- not_before); never values.
+  changed_fields text[],
   CHECK ((outcome = 'refused') = (error_code IS NOT NULL)),
   CHECK (length(actor) BETWEEN 1 AND 200),
-  CHECK (request_id IS NULL OR length(request_id) <= 128)
+  CHECK (request_id IS NULL OR length(request_id) <= 128),
+  CHECK ((action = 'merge') = (changed_fields IS NOT NULL)),
+  CHECK (action <> 'merge' OR (outcome = 'applied' AND cardinality(changed_fields) BETWEEN 1 AND 4
+         AND changed_fields <@ ARRAY['kind','priority','start_watermark','not_before']))
 );
 
 -- A job's control history in order (API job detail, audits).

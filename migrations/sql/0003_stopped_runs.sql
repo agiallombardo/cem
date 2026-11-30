@@ -11,7 +11,7 @@
 -- back is a forward fix only (README "Deploying migrations").
 --
 -- Changes two baseline (0001) objects, so that a paused or cancelled run, or a backfill, no longer
--- makes a feed look current:
+-- makes a feed look current (and adds what the baseline's draft had and 0001 lacks, see 3 and 4):
 --   1. landing.load_batch.status gains 'stopped': a run segment ended on purpose (pause or cancel)
 --      before it reached the end of its data. It is neither a success nor a failure.
 --   2. landing.v_feed_health counts only non-backfill 'succeeded' runs as the feed's last success,
@@ -20,14 +20,24 @@
 --      'stopped' runs already fall outside both the success and the failure lookups. A stopped run is
 --      still the feed's last run (last_run_status = 'stopped'), and still counts in the 24-hour row
 --      totals. landing.v_late_feed reads v_feed_health and needs no change (same columns).
+--   3. Two partial indexes (load_batch_running_idx, load_batch_failed_idx) serve the other three
+--      laterals of v_feed_health (running_since, last failure, consecutive failures), which scanned
+--      every run of the feed (load_batch is never purged). Built by the wrapper, see Locks.
+--   4. Two CHECKs of main's schema draft that 0001 lacks, under the names Postgres gives them when the
+--      draft builds the table (so a later draft-sync migration must not add them again):
+--      load_batch_check: (status = 'running') = (finished_at IS NULL), and
+--      load_batch_check1: finished_at IS NULL OR finished_at >= started_at.
 --
 -- Locks (live table): DROP/ADD of the CHECK takes ACCESS EXCLUSIVE on landing.load_batch, held
 -- until this file's transaction commits (one transaction per migration, migrations/env.py): loaders
 -- wait for the rest of this file. NOT VALID skips the scan, so that is the view replacement only.
--- The index is NOT built here: migrations/versions/0003_stopped_runs.py builds it CREATE INDEX
--- CONCURRENTLY IF NOT EXISTS, and VALIDATEs the CHECK, AFTER this transaction committed, in its
--- own (autocommit) step, under SHARE UPDATE EXCLUSIVE only, which does not block loaders (the
--- view works without the index; it only makes the last-success lookup an index probe). lock_timeout
+-- The three indexes are NOT built here: migrations/versions/0003_stopped_runs.py builds them CREATE
+-- INDEX CONCURRENTLY IF NOT EXISTS, and VALIDATEs the three CHECKs, AFTER this transaction
+-- committed, in its own (autocommit) step, under SHARE UPDATE EXCLUSIVE only, which does not block
+-- loaders (the view works without the indexes; they only make its lookups index probes). Validation
+-- of the two new CHECKs FAILS if a row of an earlier database breaks them (a succeeded or failed row
+-- without finished_at, a running row with one, or finished_at before started_at): fix or delete
+-- those rows and re-run. lock_timeout
 -- ('5s', SET LOCAL) bounds the waits of THIS file only; the autocommit step sets no session-level
 -- timeout (behind a transaction-mode pooler a SET / RESET can land on different backends), so the
 -- CONCURRENTLY build waits for older transactions database-wide: run it in a quiet window, a re-run
@@ -38,6 +48,8 @@
 -- Re-runnable: if this transaction committed but the wrapper's index / VALIDATE step failed, Alembic
 -- is still at 0002 and runs this file again; every statement is a no-op or a replacement the second
 -- time (DROP CONSTRAINT IF EXISTS, CREATE OR REPLACE VIEW).
+-- Deploy note: the loaders must set finished_at exactly when a run leaves 'running' (they do:
+-- store.py), since the NOT VALID CHECKs guard every new write from this file's commit on.
 
 SET LOCAL lock_timeout = '5s';
 
@@ -46,9 +58,17 @@ ALTER TABLE landing.load_batch DROP CONSTRAINT IF EXISTS load_batch_status_check
 ALTER TABLE landing.load_batch ADD CONSTRAINT load_batch_status_check
   CHECK (status IN ('running','succeeded','failed','stopped')) NOT VALID;
 
+ALTER TABLE landing.load_batch DROP CONSTRAINT IF EXISTS load_batch_check;
+ALTER TABLE landing.load_batch ADD CONSTRAINT load_batch_check
+  CHECK ((status = 'running') = (finished_at IS NULL)) NOT VALID;
+ALTER TABLE landing.load_batch DROP CONSTRAINT IF EXISTS load_batch_check1;
+ALTER TABLE landing.load_batch ADD CONSTRAINT load_batch_check1
+  CHECK (finished_at IS NULL OR finished_at >= started_at) NOT VALID;
+
 -- The feed's last success (v_feed_health below) is served by load_batch_last_success_idx, built
 -- CONCURRENTLY by the Alembic wrapper (see the header): non-backfill succeeded runs, newest
--- finished first.
+-- finished first. The running_since and last-failure laterals (and the failure count) are served by
+-- load_batch_running_idx and load_batch_failed_idx (started_at DESC, one per status), built there too.
 
 COMMENT ON COLUMN landing.load_batch.status IS
   'running | succeeded | failed | stopped (0003: ended by pause or cancel before the end of its data; neither success nor failure)';

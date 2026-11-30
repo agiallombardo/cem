@@ -8,12 +8,14 @@ from cem.ingestion.scheduling import (
     EnqueueRequest,
     FeedState,
     backoff_delay,
+    consecutive_failed_jobs,
     decide_retry,
     due_feeds,
     maintenance_due,
     next_window,
     plan_enqueue,
     plan_windows,
+    retry_hold_s,
 )
 
 NOW = datetime(2026, 11, 27, 12, tzinfo=UTC)
@@ -28,6 +30,60 @@ def feed(entity: str = "account", **kw) -> FeedState:
     )  # fmt: skip
     base.update(kw)
     return FeedState(**base)
+
+
+# ---- scheduler: hold-off after a failed or cancelled job (finding G1) -----------------------------
+
+
+def held(statuses: tuple[str, ...], age_s: float, **kw: Any) -> FeedState:
+    return feed(recent_job_statuses=statuses, last_job_age_s=age_s, **kw)
+
+
+def test_consecutive_failed_jobs_stops_at_the_first_non_failure() -> None:
+    assert consecutive_failed_jobs(()) == 0
+    assert consecutive_failed_jobs(("failed", "failed", "succeeded", "failed")) == 2
+    assert consecutive_failed_jobs(("cancelled", "failed")) == 0
+
+
+def test_a_failed_job_holds_the_feed_off_for_the_backoff_not_the_next_tick() -> None:
+    f = held(("failed",), 29.0)
+    assert due_feeds([f], NOW, 30.0, 3600.0) == []  # the next scheduler tick must not retry it
+    assert due_feeds([held(("failed",), 30.0)], NOW, 30.0, 3600.0) != []
+
+
+def test_the_hold_off_doubles_per_consecutive_failed_job_up_to_the_cap() -> None:
+    day = timedelta(days=1)
+    holds = [
+        retry_hold_s(held(("failed",) * n, 0, expected_interval=day), 30.0, 3600.0)
+        for n in (1, 2, 3, 4, 8, 9, 12)
+    ]
+    assert holds == [30, 60, 120, 240, 3600, 3600, 3600]
+
+
+def test_the_hold_off_never_exceeds_the_expected_interval() -> None:
+    f = held(("failed", "failed", "failed"), 0, expected_interval=timedelta(seconds=100))
+    assert retry_hold_s(f, 30.0, 3600.0) == 100
+
+
+def test_a_cancelled_job_holds_for_the_base_delay_only() -> None:
+    assert retry_hold_s(held(("cancelled", "failed", "failed"), 0), 30.0, 3600.0) == 30
+    assert due_feeds([held(("cancelled",), 10.0)], NOW, 30.0, 3600.0) == []
+    assert due_feeds([held(("cancelled",), 31.0)], NOW, 30.0, 3600.0) != []
+
+
+def test_a_success_resets_the_hold_off() -> None:
+    f = held(("succeeded", "failed", "failed"), 0.0)
+    assert retry_hold_s(f, 30.0, 3600.0) == 0
+    assert due_feeds([f], NOW, 30.0, 3600.0) != []
+
+
+def test_a_feed_that_never_succeeded_is_held_after_a_failed_job_too() -> None:
+    assert due_feeds([held(("failed",), 5.0, last_success_at=None)], NOW, 30.0, 3600.0) == []
+
+
+def test_the_hold_off_does_not_make_a_feed_due_that_is_not() -> None:
+    f = held(("failed",), 10_000.0, last_success_at=NOW - timedelta(minutes=5))
+    assert due_feeds([f], NOW, 30.0, 3600.0) == []
 
 
 # ---- scheduler: due feeds -----------------------------------------------------------------------

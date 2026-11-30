@@ -16,7 +16,13 @@ if context.is_offline_mode():
     raise RuntimeError("offline (--sql) migrations are not supported: files run as raw SQL")
 
 url = config.get_main_option("sqlalchemy.url") or get_settings().database_url.get_secret_value()
-connectable = create_engine(url, poolclass=pool.NullPool, connect_args={"prepare_threshold": None})
+try:
+    connectable = create_engine(
+        url, poolclass=pool.NullPool, connect_args={"prepare_threshold": None}
+    )
+except Exception:
+    # A URL parse error quotes part of the URL (a password): say only that it is invalid.
+    raise RuntimeError("the database URL is not valid") from None
 
 with connectable.connect() as connection:
     # One transaction per migration: a migration's locks are released when IT commits, not held to

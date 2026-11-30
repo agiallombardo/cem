@@ -3,6 +3,9 @@ from pydantic import ValidationError
 
 from cem.config import Settings, parse_api_keys
 
+#: A database URL that passes the non-dev TLS rule (the default URL and plain URLs do not).
+TLS_URL = "postgresql+psycopg://cem:pw@db.example.com:6432/cem?sslmode=verify-full"
+
 
 def test_parse_api_keys() -> None:
     keys = parse_api_keys(" dash:aaaaaaaaaaaaaaaa , form:bbbbbbbbbbbbbbbb:with:colons ,")
@@ -86,7 +89,7 @@ def test_placeholder_secrets_are_refused_outside_dev() -> None:
     Settings(_env_file=None, api_keys=raw)  # type: ignore[call-arg]  # dev: fine
     for env in ("prod", "staging", "test"):
         with pytest.raises(ValidationError) as info:
-            Settings(_env_file=None, api_keys=raw, environment=env)  # type: ignore[call-arg]
+            Settings(_env_file=None, api_keys=raw, environment=env, database_url=TLS_URL)  # type: ignore[call-arg]
         assert "change-me-dashboards-key" not in str(info.value)
         assert "dashboards" in str(info.value)  # the app name is fine to name
 
@@ -100,7 +103,7 @@ def test_env_example_placeholders_never_pass_in_prod() -> None:
     commented = next(ln for ln in text.splitlines() if ln.startswith("# CEM_API_KEYS="))
     value = commented.removeprefix("# CEM_API_KEYS=")
     with pytest.raises(ValidationError):
-        Settings(_env_file=None, api_keys=value, environment="prod")  # type: ignore[call-arg]
+        Settings(_env_file=None, api_keys=value, environment="prod", database_url=TLS_URL)  # type: ignore[call-arg]
 
 
 def test_validation_errors_never_print_input_values() -> None:
@@ -150,7 +153,10 @@ def test_environment_is_required_and_has_no_default(monkeypatch: pytest.MonkeyPa
     with pytest.raises(ValidationError) as info:
         Settings(_env_file=None)  # type: ignore[call-arg]
     assert describe_config_error(info.value) == ["CEM_ENVIRONMENT: Field required"]
-    assert Settings(_env_file=None, environment="staging").environment == "staging"  # type: ignore[call-arg]
+    assert (
+        Settings(_env_file=None, environment="staging", database_url=TLS_URL).environment
+        == "staging"
+    )  # type: ignore[call-arg]
 
 
 @pytest.mark.parametrize("blank", ["", "   ", "\t"])
@@ -163,7 +169,8 @@ def test_a_blank_environment_is_a_config_error(blank: str) -> None:
 
 
 def test_environment_is_stripped() -> None:
-    assert Settings(_env_file=None, environment="  prod \n").environment == "prod"  # type: ignore[call-arg]
+    s = Settings(_env_file=None, environment="  prod \n", database_url=TLS_URL)  # type: ignore[call-arg]
+    assert s.environment == "prod"
 
 
 def test_an_empty_environment_variable_is_exit_2(
@@ -204,3 +211,71 @@ def test_env_example_sets_the_environment() -> None:
     text = (Path(__file__).resolve().parents[2] / ".env.example").read_text()
     assert "CEM_ENVIRONMENT=dev" in text.splitlines()
     assert "no default" in text.lower()
+
+
+# ---- database URL: validity and TLS (G5, G6) ---------------------------------------------------
+
+CANARY = "CANARYpw9Zq"
+# Password "p@ss:<canary>" left unescaped: make_url fails quoting "<canary>@host:5432".
+MALFORMED_URL = f"postgresql+psycopg://cem:p@ss:{CANARY}@host:5432/cem"
+
+
+@pytest.mark.parametrize("env", ["dev", "prod"])
+def test_a_malformed_database_url_is_refused_without_quoting_it(env: str) -> None:
+    from cem.config import describe_config_error
+
+    with pytest.raises(ValidationError) as info:
+        Settings(_env_file=None, environment=env, database_url=MALFORMED_URL)  # type: ignore[call-arg]
+    assert CANARY not in str(info.value)
+    assert CANARY not in repr(info.value)
+    assert describe_config_error(info.value) == [
+        "CEM_DATABASE_URL: CEM_DATABASE_URL is not a valid database URL"
+    ]
+    assert info.value.__cause__ is None
+
+
+def test_a_malformed_database_url_is_exit_2_without_the_value(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from cem.config import get_settings, get_settings_or_exit
+
+    monkeypatch.setenv("CEM_DATABASE_URL", MALFORMED_URL)
+    get_settings.cache_clear()
+    try:
+        with pytest.raises(SystemExit) as info:
+            get_settings_or_exit()
+    finally:
+        get_settings.cache_clear()
+    out = capsys.readouterr()
+    assert info.value.code == 2
+    assert "CEM_DATABASE_URL" in out.err
+    assert CANARY not in out.err + out.out
+
+
+def test_dev_keeps_the_default_url_and_plain_urls() -> None:
+    assert Settings(_env_file=None, environment="dev").database_url  # type: ignore[call-arg]
+    plain = "postgresql+psycopg://cem:pw@db.example.com/cem"
+    assert Settings(_env_file=None, environment="dev", database_url=plain)  # type: ignore[call-arg]
+
+
+def test_non_dev_refuses_the_default_url() -> None:
+    with pytest.raises(ValidationError, match="built-in development default"):
+        Settings(_env_file=None, environment="prod")  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize(
+    "query",
+    ["", "?sslmode=prefer", "?sslmode=require", "?sslmode=disable", "?sslmode=verify-fullx"],
+)
+def test_non_dev_refuses_a_url_without_a_verifying_sslmode(query: str) -> None:
+    url = f"postgresql+psycopg://cem:pw@db.example.com:6432/cem{query}"
+    with pytest.raises(ValidationError, match="sslmode=verify-full") as info:
+        Settings(_env_file=None, environment="staging", database_url=url)  # type: ignore[call-arg]
+    assert "db.example.com" not in str(info.value)
+
+
+@pytest.mark.parametrize("mode", ["verify-full", "verify-ca"])
+def test_non_dev_accepts_verifying_sslmodes(mode: str) -> None:
+    url = f"postgresql+psycopg://cem:pw@db.example.com/cem?sslmode={mode}&sslrootcert=/etc/ca.pem"
+    s = Settings(_env_file=None, environment="prod", database_url=url)  # type: ignore[call-arg]
+    assert s.database_url.get_secret_value() == url

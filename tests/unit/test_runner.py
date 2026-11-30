@@ -1592,3 +1592,31 @@ async def test_shutdown_cancellation_is_logged_at_info_as_cancelled() -> None:
         await run(world, Cancelled([]), make_job())
     (ev,) = [e for e in events if e["event"] == "load_interrupted"]
     assert ev["log_level"] == "info" and ev["outcome"] == "cancelled"
+
+
+# ---- out-of-range values reject one row, never the page (G10) ----------------------------------
+
+
+async def test_an_overflowing_source_updated_at_rejects_that_row_only() -> None:
+    sentinel = datetime(9999, 12, 31, 23, 59, 59, tzinfo=timezone(timedelta(hours=-5)))
+    bad = SourceRecord("bad", {"v": 1}, source_updated_at=sentinel)
+    good = SourceRecord("good", {"v": 2})
+    valid, rejected = await runner_mod.prepare_rows([bad, good])
+    assert [w.record.source_key for w in valid] == ["good"]
+    assert [r.source_key for r, _ in rejected] == ["bad"]
+    assert isinstance(rejected[0][1], ValueError)
+
+
+async def test_overflowing_payload_values_reject_that_row_only() -> None:
+    from decimal import Decimal
+
+    huge = SourceRecord("huge", {"d": Decimal("1E+1000000")})
+    late = SourceRecord(
+        "late", {"t": datetime(9999, 12, 31, 23, 59, tzinfo=timezone(timedelta(hours=-5)))}
+    )
+    good = SourceRecord("good", {"v": 2})
+    valid, rejected = await runner_mod.prepare_rows([huge, late, good])
+    assert [w.record.source_key for w in valid] == ["good"]
+    assert [r.source_key for r, _ in rejected] == ["huge", "late"]
+    for r, _ in rejected:  # best-effort payload for the reject row must not raise either
+        runner_mod._reject_payload(r)

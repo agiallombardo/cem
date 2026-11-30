@@ -13,15 +13,17 @@ from cem.repositories import feeds as repo
 from cem.schemas.common import AUTHED, errors
 from cem.schemas.feeds import FeedHealthRow, FeedState, LateFeedRow
 from cem.schemas.ingest import FeedPause
-from cem.schemas.types import MAX_NAME_LENGTH
+from cem.schemas.types import MAX_NAME_LENGTH, SafeText
 
 router = APIRouter()
 reads = [Depends(read_caller)]
 
 SourceSystemPath = Annotated[
-    str, Path(min_length=1, max_length=MAX_NAME_LENGTH, description="Source system code")
+    SafeText, Path(min_length=1, max_length=MAX_NAME_LENGTH, description="Source system code")
 ]
-EntityPath = Annotated[str, Path(min_length=1, max_length=MAX_NAME_LENGTH, description="Entity")]
+EntityPath = Annotated[
+    SafeText, Path(min_length=1, max_length=MAX_NAME_LENGTH, description="Entity")
+]
 
 _FEED_WRITE_ERRORS = errors(
     *AUTHED, 403, 404, 422, s404="No feed is registered for this source system and entity"
