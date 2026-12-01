@@ -20,8 +20,11 @@
 -- run again (and the new code runs without it), at the price that dedupe is off and duplicates
 -- accumulate. `cem db upgrade` will NOT rebuild it (the database stays stamped 0007): to restore
 -- it, resolve the extras and build the index by running this file's SQL by hand
--- (psql -1 -f migrations/sql/0007_reject_dedupe.sql). A page that checked the index just before the
--- drop fails once (SQLSTATE 42P10) and is retried.
+-- (psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -1 -f migrations/sql/0007_reject_dedupe.sql: the exit
+-- code is non-zero if it fails). A page that checked the index just before the drop fails once
+-- (SQLSTATE 42P10) and is retried. An index of this name that is invalid or defined differently
+-- (for example left by a failed CREATE INDEX CONCURRENTLY) cannot be used by the code's ON CONFLICT:
+-- the page fails (RejectIndexUnusableError, or 42P10) until it is dropped.
 --
 -- What it does, in one transaction (migrations/env.py runs one transaction per migration; Alembic's
 -- own, so nothing here can half-apply: if the index cannot be built the UPDATE below rolls back too):
@@ -73,8 +76,12 @@
 -- one scan of the table for the UPDATE plus one build of the index over its open rows, and it grows
 -- with the table's size and with the number of duplicates (every resolved extra, and every kept row
 -- that takes a payload, is a new row version, so the table can more than double: run
--- VACUUM (ANALYZE) landing.rejected_row afterwards). The statement also needs temporary disk space
--- for its window sort (small: it carries no payloads). The wait for the lock is bounded by
+-- VACUUM (ANALYZE) landing.rejected_row afterwards). The statement and the index build also need
+-- temporary disk. Measured (PostgreSQL 17, tmpfs): 200,000 open rows without duplicates 0.6 s, 80 to
+-- 95 MB, 99 MB of temporary files; 400,000 rows with 200,000 extras 2.0 s, 166 to 278 MB, 232 MB
+-- temporary; 100,000 keys each with an old payload and a newest row without one 1.5 s, 52 to 156 MB,
+-- 86 MB temporary. An entity name too long for the index entry (see above) fails the build with
+-- ProgramLimitExceeded: not retryable, shorten the name. The wait for the lock is bounded by
 -- lock_timeout ('5s'): if a long transaction holds a conflicting lock the migration fails at once
 -- (the CLI prints `error: database_unavailable: LockNotAvailable`) and a re-run is safe. A loader
 -- that is blocked waits inside its page transaction, which on a running feed delays that page by the
@@ -132,7 +139,7 @@ JOIN landing.rejected_row o ON o.rejected_row_id = d.donor_id
 WHERE r.rejected_row_id = k.rejected_row_id AND k.newest_first = 1 AND NOT k.has_payload;
 
 -- At most one open row per key and reason. The code relies on the index (its upsert names these
--- columns and this predicate), and its lookups are index probes on it.
+-- columns and this predicate), and its prefilter (which rows are already open) is limited to the page's own keys.
 CREATE UNIQUE INDEX rejected_row_open_key_idx
   ON landing.rejected_row (source_system_id, entity, source_key, md5(reason))
   WHERE resolved_at IS NULL AND source_key ~ '[^\u0009-\u000d\u001c-\u001f\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]' AND octet_length(source_key) <= 2048;

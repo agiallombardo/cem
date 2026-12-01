@@ -264,7 +264,9 @@ _END_JOB = text(
 #                    (rejected_at stays the first-seen time); a NULL payload never overwrites. The
 #                    NOT EXISTS prefilter skips an open reject that already holds the payload, so an
 #                    unchanged repeat touches and locks nothing (a person resolving it does not block
-#                    the loader). The inferred target means a primary-key collision raises.
+#                    the loader). The prefilter is limited to the slice's own keys (ANY(:keys)), so with
+#                    no statistics the planner cannot join the slice with every open row of the feed.
+#                    The inferred target means a primary-key collision raises.
 #   _INSERT_REJECTS_KEEP  the same for a backfill, which only adds what is absent: an older version
 #                    never replaces the open reject's newer payload.
 # The payload is chosen in SQL: the last one if jsonb accepts it (pg_input_is_valid), else the latest
@@ -295,6 +297,7 @@ _INSERT_HEAD = (
 _OPEN_MATCH = (
     "SELECT 1 FROM landing.rejected_row r WHERE r.source_system_id = :ssid AND r.entity = :entity "  # noqa: S608
     "AND r.resolved_at IS NULL AND r.source_key = s.k AND "
+    "r.source_key = ANY(CAST(:keys AS text[])) AND "  # the plan may not scan the feed's open rows
     + OPEN_KEY_PREDICATE.replace("source_key", "r.source_key")
     + " AND md5(r.reason) = md5(s.r) AND r.reason = s.r"
 )
@@ -491,7 +494,13 @@ class Reject:
 MAX_INDEXED_KEY_BYTES = 2048
 #: Rows of one reject() call go to the database in slices of this many, in order.
 REJECT_SLICE = 1000
+#: ... or until their payload texts add up to this many characters (a message of 1 GB fails).
+REJECT_SLICE_BYTES = 64_000_000
 OPEN_KEY_INDEX = "rejected_row_open_key_idx"
+
+
+class RejectIndexUnusableError(RuntimeError):
+    """``rejected_row_open_key_idx`` exists but ON CONFLICT cannot use it: drop it and rebuild."""
 
 
 @dataclass(slots=True)
@@ -1020,6 +1029,14 @@ class LandingStore:
                 except IntegrityError as exc:
                     if not _is_open_key_violation(exc):
                         raise
+                    if not (await self.conn.execute(_INDEX_USABLE)).scalar_one():
+                        # the index exists and is enforced, but cannot be used by ON CONFLICT
+                        # (invalid but ready, e.g. left by a failed CREATE INDEX CONCURRENTLY)
+                        raise RejectIndexUnusableError(
+                            f"landing.{OPEN_KEY_INDEX} exists but is invalid or not unique: "
+                            f"DROP INDEX landing.{OPEN_KEY_INDEX}, then run "
+                            "migrations/sql/0007_reject_dedupe.sql by hand (README, 'Deploying migrations')"
+                        ) from exc
                     # 0007 committed between the check and the insert: same rows, indexed rules
                     await self._record_rejects(indexed, base, pending)
         if keyless:
@@ -1028,8 +1045,15 @@ class LandingStore:
     async def _record_rejects(
         self, statement: Any, base: Mapping[str, Any], items: Sequence[_Pending]
     ) -> None:
-        for i in range(0, len(items), REJECT_SLICE):
-            await self._record_slice(statement, base, items[i : i + REJECT_SLICE], payloads=True)
+        """Send ``items`` in order, REJECT_SLICE rows or REJECT_SLICE_BYTES of payload at a time."""
+        start = size = 0
+        for i, item in enumerate(items):
+            weight = len(item.payload or "") + len(item.earlier or "")
+            if i > start and (i - start == REJECT_SLICE or size + weight > REJECT_SLICE_BYTES):
+                await self._record_slice(statement, base, items[start:i])
+                start, size = i, 0
+            size += weight
+        await self._record_slice(statement, base, items[start:])
 
     async def _record_slice(
         self,
@@ -1037,11 +1061,12 @@ class LandingStore:
         base: Mapping[str, Any],
         items: Sequence[_Pending],
         *,
-        payloads: bool,
+        stage: int = 0,
     ) -> None:
         """One statement for ``items`` in one savepoint. Only an error raised for a payload value
-        splits them in halves (order kept) and goes on; a single row that still fails is stored
-        without its payload. Anything else (a collision, the UTC guard) raises."""
+        splits them in halves (order kept) and goes on; a single row that still fails is stored with
+        its earlier payload, then without any (``stage`` 1 and 2). Anything else (a collision, the
+        UTC guard) raises."""
         try:
             async with self.savepoint():
                 await self.conn.execute(
@@ -1050,19 +1075,24 @@ class LandingStore:
                         **base,
                         "keys": [i.key for i in items],
                         "reasons": [i.reason for i in items],
-                        "payloads": [i.payload if payloads else None for i in items],
-                        "earlier": [i.earlier if payloads else None for i in items],
+                        "payloads": [
+                            i.payload if stage == 0 else i.earlier if stage == 1 else None
+                            for i in items
+                        ],
+                        "earlier": [i.earlier if stage == 0 else None for i in items],
                     },
                 )
         except (DBAPIError, UnicodeEncodeError) as exc:
-            if not payloads or not _is_payload_error(exc):
+            if stage == 2 or not _is_payload_error(exc):
                 raise
             if len(items) == 1:
-                await self._record_slice(statement, base, items, payloads=False)
+                await self._record_slice(
+                    statement, base, items, stage=1 if stage == 0 and items[0].earlier else 2
+                )
                 return
             mid = len(items) // 2
-            await self._record_slice(statement, base, items[:mid], payloads=True)
-            await self._record_slice(statement, base, items[mid:], payloads=True)
+            await self._record_slice(statement, base, items[:mid], stage=stage)
+            await self._record_slice(statement, base, items[mid:], stage=stage)
 
 
 #: ``uow(actor)``: one transaction yielding a store. Contract: a gated lease (``LandingStore.job_gate``

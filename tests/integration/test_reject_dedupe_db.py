@@ -9,12 +9,14 @@ build their own.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import random
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -28,7 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from cem.db.transaction import apply_session_settings, transaction
 from cem.ingestion import store as store_module
 from cem.ingestion.base import Page, SourceRecord, SourceReject
-from cem.ingestion.runner import MAX_SOURCE_KEY_LENGTH, run_loader
+from cem.ingestion.runner import MAX_SOURCE_KEY_LENGTH, _clip_key, run_loader
 from cem.ingestion.store import LandingStore, Reject, sql_unit_of_work
 from tests.integration.conftest import (
     REPO_ROOT,
@@ -1345,16 +1347,25 @@ async def test_reasons_with_one_md5_collapse_into_one_reject(
 
 
 async def test_a_migration_committed_between_the_index_check_and_the_insert_keeps_the_newer_payload(
-    engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+    engine: AsyncEngine,
 ) -> None:
     feed = await register_feed(engine)
     await _reject(
         engine, feed, [Reject("k", "r", '{"v": "old"}'), Reject("b", "r", '{"v": "old"}')]
     )
-    monkeypatch.setattr(store_module, "_INDEX_USABLE", text("SELECT false"))  # the check saw none
+    pretend_absent = {"left": 1}  # the check of the next call "saw" no index (the re-check sees it)
+
+    @event.listens_for(engine.sync_engine, "before_cursor_execute", retval=True)
+    def _no_index_yet(conn: Any, cursor: Any, statement: str, params: Any, *rest: Any) -> Any:
+        if "FROM pg_index i" in statement and pretend_absent["left"]:
+            pretend_absent["left"] -= 1
+            return "SELECT false", params
+        return statement, params
+
     await _reject(
         engine, feed, [Reject("k", "r", '{"v": "new"}'), Reject("n", "r", '{"v": "new"}')]
     )
+    pretend_absent["left"] = 1
     await _reject(
         engine, feed, [Reject("b", "r", '{"v": "older"}'), Reject("m", "r", None)], backfill=True
     )
@@ -1377,7 +1388,8 @@ async def test_an_invalid_index_counts_as_absent(no_index_engine: AsyncEngine) -
                 "(source_system_id, entity, source_key, md5(reason)) WHERE resolved_at IS NULL"
             )
         )
-        # what a failed CREATE INDEX CONCURRENTLY leaves: not valid, not maintained
+        # one of the two things a failed CREATE INDEX CONCURRENTLY leaves: not valid, not maintained
+        # (the other, valid=false but ready, is test_an_invalid_but_enforced_index_is_reported)
         await conn.execute(
             text(
                 "UPDATE pg_index SET indisvalid = false, indisready = false "
@@ -1570,3 +1582,244 @@ async def _insert_with_batch(
         {"s": feed.source_system_id, "e": feed.entity, "k": key, "r": reason, "p": payload,
          "at": day + "T00:00:00Z", "b": batch},
     )  # fmt: skip
+
+
+# ---- the prefilter is bounded by the page, whatever the statistics ---------------------------------
+
+
+def _removed_rows(plan: dict[str, Any]) -> int:
+    """Rows thrown away by filters in a plan, all loops: what a quadratic join leaves behind."""
+    here = 0
+    for key in ("Rows Removed by Filter", "Rows Removed by Join Filter"):
+        here += int(plan.get(key, 0)) * int(plan.get("Actual Loops", 1))
+    return here + sum(_removed_rows(child) for child in plan.get("Plans", []))
+
+
+@pytest.mark.parametrize("backfill", [False, True])
+async def test_the_prefilter_never_compares_the_page_with_every_open_row_of_the_feed(
+    engine: AsyncEngine, backfill: bool
+) -> None:
+    """With no statistics for the feed (autovacuum off, never analyzed) the planner estimates one open
+    row. Without the page's keys in the prefilter it joined every new key with every open row of the
+    feed (rows removed = rows in the page x open rows): minutes for a page of tens of thousands."""
+    feed = await register_feed(engine)
+    open_rows, page = 20000, 1000
+    async with transaction(engine, "test") as conn:
+        await conn.execute(
+            text("ALTER TABLE landing.rejected_row SET (autovacuum_enabled = false)")
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO landing.rejected_row (source_system_id, entity, source_key, reason, "
+                "payload) SELECT :s, :e, 'open-' || g, 'r', jsonb_build_object('v', 1) "
+                "FROM generate_series(1, :n) g"
+            ),
+            {"s": feed.source_system_id, "e": feed.entity, "n": open_rows},
+        )
+        statement = store_module._INSERT_REJECTS_KEEP if backfill else store_module._UPSERT_REJECTS
+        params = {
+            "ssid": feed.source_system_id,
+            "entity": feed.entity,
+            "batch_id": None,
+            "now": datetime.now(UTC),
+            "keys": [f"new-{i}" for i in range(page)],
+            "reasons": ["r"] * page,
+            "payloads": ['{"v": 2}'] * page,
+            "earlier": [None] * page,
+        }
+        raw = (
+            await conn.execute(
+                text("EXPLAIN (ANALYZE, FORMAT JSON) " + str(statement)),  # the real statement
+                params,
+            )
+        ).scalar_one()
+    plan = (raw if isinstance(raw, list) else json.loads(raw))[0]["Plan"]
+    assert _removed_rows(plan) < 20 * (open_rows + page), _removed_rows(plan)
+
+
+# ---- what the prefilter and the bisect must keep -----------------------------------------------------
+
+
+@pytest.mark.parametrize("backfill", [False, True])
+@pytest.mark.parametrize("payload", ['{"v": 1}', None])
+async def test_a_second_reason_for_an_open_key_is_recorded_even_with_the_same_or_no_payload(
+    engine: AsyncEngine, backfill: bool, payload: str | None
+) -> None:
+    feed = await register_feed(engine)
+    await _reject(engine, feed, [Reject("k", "reason one", '{"v": 1}')])
+    await _reject(engine, feed, [Reject("k", "reason two", payload)], backfill=backfill)
+    rows = await _rows(engine, _REJECTS, s=feed.source_system_id)
+    assert sorted(r[1] for r in rows) == ["reason one", "reason two"]
+
+
+def _deep_json(depth: int = 50000) -> str:
+    return "[" * depth + "1" + "]" * depth  # jsonb refuses it with a stack-depth error (54001)
+
+
+async def test_payloads_the_database_refuses_by_error_are_isolated_inside_a_slice(
+    engine: AsyncEngine,
+) -> None:
+    feed = await register_feed(engine)
+    deep = {200, 201, 777}
+    rejects = [
+        Reject(f"k{i:04d}", "r", _deep_json() if i in deep else f'{{"v": {i}}}')
+        for i in range(1000)
+    ]
+    rejects.append(
+        Reject("k0300", "r", '{"v": "earlier"}')
+    )  # a deep last payload, a valid earlier one
+    rejects[300] = Reject("k0300", "r", '{"v": "earlier"}')
+    rejects.append(Reject("k0300", "r", _deep_json()))
+    await _reject(engine, feed, rejects)
+    rows = await _rows(engine, _REJECTS, s=feed.source_system_id)
+    by_key = {r[0]: r[2] for r in rows}
+    assert len(rows) == 1000 == len(by_key)  # every key once
+    assert [r[0] for r in rows] == sorted(by_key)  # in key order
+    assert all(by_key[f"k{i:04d}"] is None for i in deep)
+    assert by_key["k0300"] == {
+        "v": "earlier"
+    }  # the deep last payload falls back to the earlier one
+    assert all(by_key[f"k{i:04d}"] == {"v": i} for i in range(1000) if i not in deep | {300})
+
+
+async def test_a_first_payload_survives_two_equal_refused_ones(engine: AsyncEngine) -> None:
+    feed = await register_feed(engine)
+    refused = '{"v": "bad\\u0000value"}'
+    await _reject(
+        engine,
+        feed,
+        [Reject("k", "r", '{"v": 1}'), Reject("k", "r", refused), Reject("k", "r", refused)],
+    )
+    assert [r[2] for r in await _rows(engine, _REJECTS, s=feed.source_system_id)] == [{"v": 1}]
+
+
+async def test_slices_close_at_a_byte_limit_too(
+    engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(store_module, "REJECT_SLICE_BYTES", 100)
+    feed = await register_feed(engine)
+    statements = _count_statements(engine)
+    await _reject(
+        engine, feed, [Reject(f"k{i}", "r", '{"v": "' + "x" * 40 + '"}') for i in range(6)]
+    )
+    assert _inserts(statements) == 3  # two rows of 49 characters per slice
+    assert len(await _rows(engine, _REJECTS, s=feed.source_system_id)) == 6
+
+
+# ---- an index that exists but cannot be used ---------------------------------------------------------
+
+
+async def test_a_unique_looking_but_not_unique_index_of_the_name_counts_as_absent(
+    no_index_engine: AsyncEngine,
+) -> None:
+    engine = no_index_engine
+    feed = await register_feed(engine)
+    async with transaction(engine, "test") as conn:
+        await conn.execute(text(f"CREATE INDEX {INDEX} ON landing.rejected_row (source_key)"))
+    for _ in range(2):
+        await _reject(engine, feed, [Reject("k", "r", '{"v": 1}')])  # an upsert would raise 42P10
+    assert len(await _rows(engine, _REJECTS, s=feed.source_system_id)) == 2
+
+
+async def test_an_invalid_but_enforced_index_is_reported(no_index_engine: AsyncEngine) -> None:
+    """What a CREATE UNIQUE INDEX CONCURRENTLY that failed in its validation phase leaves: invalid,
+    still maintained. ON CONFLICT cannot use it, and the plain insert collides with it."""
+    engine = no_index_engine
+    feed = await register_feed(engine)
+    async with transaction(engine, "test") as conn:
+        await conn.execute(
+            text(
+                f"CREATE UNIQUE INDEX {INDEX} ON landing.rejected_row "
+                "(source_system_id, entity, source_key, md5(reason)) WHERE resolved_at IS NULL"
+            )
+        )
+        await conn.execute(
+            text(
+                "UPDATE pg_index SET indisvalid = false "
+                "WHERE indexrelid = 'landing.rejected_row_open_key_idx'::regclass"
+            )
+        )
+    await _reject(engine, feed, [Reject("k", "r", '{"v": 1}')])
+    with pytest.raises(store_module.RejectIndexUnusableError, match="DROP INDEX"):
+        await _reject(engine, feed, [Reject("k", "r", '{"v": 1}')])
+
+
+# ---- the migration: the kept row is the only one that takes a payload; the old-clip step ----------
+
+
+def test_the_migration_only_fills_the_kept_row_not_older_rows_without_a_payload() -> None:
+    async def seed(url: str) -> Feed:
+        engine = create_async_engine(url, connect_args={"prepare_threshold": None})
+        try:
+            feed = await register_feed(engine)
+            rows = [
+                ("k", "r", "2026-01-01T00:00:00Z", '{"n": 1}', None),
+                (
+                    "k",
+                    "r",
+                    "2026-01-02T00:00:00Z",
+                    None,
+                    None,
+                ),  # older than the kept one, no payload
+                ("k", "r", "2026-01-03T00:00:00Z", None, None),  # the kept one
+            ]
+            await _insert_old(engine, _seed_rows(feed, rows))
+            return feed
+        finally:
+            await engine.dispose()
+
+    with database("0006") as url:
+        feed = asyncio.run(seed(url))
+        command.upgrade(_config(url), "0007")
+        rows = _migrate_and_read(
+            url,
+            "SELECT payload, resolved_at IS NULL FROM landing.rejected_row "
+            "WHERE source_system_id = :s ORDER BY rejected_row_id",
+            s=feed.source_system_id,
+        )
+    assert rows == [({"n": 1}, False), (None, False), ({"n": 1}, True)]
+
+
+#: Step 6 of the README: old-form clipped keys (511 characters and an ellipsis) that a new-form row replaced.
+OLD_CLIP_RESOLVE = (
+    "UPDATE landing.rejected_row SET resolved_at = now() WHERE rejected_row_id IN ("
+    "SELECT o.rejected_row_id FROM landing.rejected_row o WHERE o.resolved_at IS NULL "
+    "AND char_length(o.source_key) = 512 AND right(o.source_key, 1) = '…' AND EXISTS ("
+    "SELECT 1 FROM landing.rejected_row n WHERE n.source_system_id = o.source_system_id "
+    "AND n.entity = o.entity AND n.reason = o.reason AND n.resolved_at IS NULL "
+    "AND char_length(n.source_key) = 512 AND left(n.source_key, 480) = left(o.source_key, 478) || '…#') "
+    'ORDER BY o.source_key COLLATE "C", o.reason COLLATE "C" LIMIT 1000 FOR UPDATE OF o)'
+)
+
+
+def test_the_readme_old_clip_step_resolves_only_replaced_old_form_rows() -> None:
+    readme = "".join((Path(REPO_ROOT) / "README.md").read_text(encoding="utf-8").split())
+    assert "".join(OLD_CLIP_RESOLVE.split()) in readme  # the statement the README shows
+
+    async def scenario(url: str) -> list[tuple[object, ...]]:
+        engine = create_async_engine(url, connect_args={"prepare_threshold": None})
+        try:
+            feed = await register_feed(engine)
+            long = "p" * 600
+            old_form = long[:511] + "…"
+            new_form = _clip_key(long)  # what the runner stores now
+            unreplaced_old = "q" * 511 + "…"
+            for key in (old_form, unreplaced_old, "Loading…", "Acme holdings…", new_form):
+                await _reject(engine, feed, [Reject(key, "r", None)])
+            async with transaction(engine, "test") as conn:
+                await conn.execute(text("SET timezone = 'UTC'"))
+                result = await conn.execute(text(OLD_CLIP_RESOLVE))
+                assert result.rowcount == 1
+            return await _rows(
+                engine,
+                "SELECT left(source_key, 8), char_length(source_key), resolved_at IS NULL "
+                "FROM landing.rejected_row WHERE source_system_id = :s ORDER BY rejected_row_id",
+                s=feed.source_system_id,
+            )
+        finally:
+            await engine.dispose()
+
+    with database("0007") as url:
+        rows = asyncio.run(scenario(url))
+    # old form replaced: resolved; never re-rejected old form, ordinary keys and the new form: open
+    assert [r[2] for r in rows] == [False, True, True, True, True]
