@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import re
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -40,6 +41,7 @@ from tests.integration.grant_writers import (
 )
 from tests.integration.test_upgrade_rev10_db import (
     README,
+    _readme_index_query,
     connect,
     seed_0006,
     upgrade,
@@ -56,6 +58,19 @@ EXCLUDED: list[tuple[str, tuple[str, ...], str]] = [
         ("core.alert",),
         "the partition's trigger names core.alert only as the literal 'core.alert'::regclass, to list its columns; "
         "nothing reads the parent (writer alert_partition passes without any right on it)",
+    ),
+    (
+        "core.alert",
+        ("core.alert",),
+        "core.queue_alert_rebuild names core.alert only as the literal 'core.alert'::regclass (core.row_compare_sql lists "
+        "its columns from pg_attribute) and reads the transition tables, not the table (writers alert_col and "
+        "alert_partition_col, with column-level rights and no SELECT on the columns they change, pass)",
+    ),
+    (
+        "core.ticket_sla_result",
+        ("core.ticket_sla_result",),
+        "core.queue_ticket_sla_rebuild names core.ticket_sla_result only as the literal 'core.ticket_sla_result'::regclass "
+        "and reads the transition tables (writer ticket_sla_result_col, with column-level rights, passes)",
     ),
     (
         "core.*",
@@ -82,16 +97,6 @@ EXCLUDED: list[tuple[str, tuple[str, ...], str]] = [
         "pass with the 0006 rights)",
     ),
     (
-        "core.identity_allocation",
-        ("schema summary", "summary.rebuild_queue", "core.source_cutover"),
-        "core.queue_rebuild from the allocation trigger, the same function as for core.deal: unchanged need",
-    ),
-    (
-        "core.sku_offering_map",
-        ("schema summary", "summary.rebuild_queue", "core.source_cutover"),
-        "core.queue_rebuild from the map trigger, the same function as for core.sku: unchanged need",
-    ),
-    (
         "core.cutover_refresh_request",
         ("*",),
         "nobody writes it but the triggers of the cut-over writers: everything its triggers reach is in their groups",
@@ -110,9 +115,12 @@ EXCLUDED: list[tuple[str, tuple[str, ...], str]] = [
 ]
 
 
-def _documented(w: Writer) -> set[str]:
+def _documented(w: Writer, table: str) -> set[str]:
+    """The names a writer holds or the README gives it. A writer's own table counts only when a README group names it: a
+    table-level right on the table it writes (an ALL4 base) must not hide a read that 0006 did not make (the update
+    trigger of core.ticket reads core.ticket), because a role with column-level rights holds no such right."""
     groups = readme_groups()
-    names = body_names(w.base)
+    names = body_names(w.base) - {table}
     for group in (*w.before, *w.after):
         names |= names_of(groups[group])
     if w.step2:
@@ -120,34 +128,43 @@ def _documented(w: Writer) -> set[str]:
     return names
 
 
-def _writer_tables(ws: list[Writer]) -> dict[str, list[Writer]]:
+ALERT_PARTITION = re.compile(r"core\.alert_\d{4}")
+
+
+def _writer_tables(ws: list[Writer], catalog: Catalog) -> dict[str, list[Writer]]:
     by_table: dict[str, list[Writer]] = {}
     for w in ws:
         for table in w.tables:
             by_table.setdefault(table, []).append(w)
-    # the partitions of core.alert other than the one the statements write are written like it
-    for year in (2025, 2027, 2028):
-        by_table[f"core.alert_{year}"] = by_table["core.alert_2026"]
+    # every partition of core.alert, as the catalog has it (0001 makes them up to the current UTC year plus 2: the
+    # years change with the clock), is written like the one the statements write
+    for table in catalog.base_tables():
+        if ALERT_PARTITION.fullmatch(table):
+            by_table[table] = by_table["core.alert_2026"]
     return by_table
 
 
 def test_every_new_need_of_a_writer_is_a_documented_privilege_or_an_explained_exclusion() -> None:
     ws = writers(dict.fromkeys(ID_KEYS, 1))
-    by_table = _writer_tables(ws)
     with throwaway_database() as url:
         upgrade(url, "0006")
         with connect(url) as conn:
+            # a partition that the clock will make (utc year + 2 at 0006 is not enough on the next 1 January)
+            conn.execute("SELECT core.ensure_year_partitions('core.alert', 2029, 1)")  # type: ignore[arg-type]
+            conn.commit()
             old = Catalog.read(conn)
         upgrade(url)
         with connect(url) as conn:
             head = Catalog.read(conn)
+    assert "core.alert_2029" in head.base_tables()
+    by_table = _writer_tables(ws, head)
     new = new_needs(old, head)
     used: set[tuple[str, tuple[str, ...]]] = set()
     missing: list[str] = []
     for table, names in sorted(new.items()):
         documented: set[str] = set()
         for w in by_table.get(table, []):
-            documented |= _documented(w)
+            documented |= _documented(w, table)
         left = set(names) - documented
         for pattern, excluded, _reason in EXCLUDED:
             if fnmatch.fnmatch(table, pattern):
@@ -398,7 +415,7 @@ def test_the_readme_groups_are_exactly_the_ones_the_writers_use() -> None:
 
 Q_OPTIONS = (
     "SELECT oid::regclass, reloptions FROM pg_class WHERE relkind = 'v' AND reloptions IS NOT NULL "
-    "AND relnamespace::regnamespace::text IN ('core', 'fin', 'landing', 'summary');"
+    "AND relnamespace IN (SELECT oid FROM pg_namespace WHERE nspname IN ('core', 'fin', 'landing', 'summary'));"
 )
 Q_ACLS = (
     "SELECT oid::regclass::text AS object, relacl::text AS acl FROM pg_class WHERE oid IN (SELECT to_regclass(n) "
@@ -427,10 +444,76 @@ Q_VIEW_META = (
 )
 Q_TRIGGERS = (
     "SELECT tgrelid::regclass, tgname, tgenabled FROM pg_trigger WHERE NOT tgisinternal AND tgenabled <> 'O' "
-    "AND tgrelid IN (SELECT c.oid FROM pg_class c WHERE c.relnamespace::regnamespace::text IN "
-    "('core', 'fin', 'landing', 'summary')) ORDER BY 1, 2;"
+    "AND tgrelid IN (SELECT c.oid FROM pg_class c WHERE c.relnamespace IN (SELECT oid FROM pg_namespace "
+    "WHERE nspname IN ('core', 'fin', 'landing', 'summary'))) ORDER BY 1, 2;"
+)
+README_DEPENDENTS = re.compile(
+    r"`(SET search_path = pg_catalog, pg_temp; SET quote_all_identifiers = off; WITH dropped_rel.*?;)`"
 )
 DEAL_QUANTITY_6 = "core.deal_quantity(text,numeric,numeric,numeric,numeric,numeric)"
+
+
+def test_the_step_4_queries_list_the_same_rows_with_quote_all_identifiers_on() -> None:
+    """A database or role default of quote_all_identifiers = on quotes every name the catalog prints: a query that compares
+    a printed schema name with 'core' finds nothing. The four queries compare oids, so they list the same rows (only the
+    names are printed quoted)."""
+    with throwaway_database() as url:
+        seed_0006(url)
+        with connect(url) as c:
+            for sql in (
+                "ALTER VIEW core.v_ticket_live SET (security_barrier = true)",
+                "ALTER VIEW core.v_deal_review SET (security_invoker = true)",
+                "ALTER TABLE core.ticket DISABLE TRIGGER ticket_rebuild_ins",
+                "ALTER TABLE core.identity_link ENABLE REPLICA TRIGGER identity_link_rebuild",
+                "GRANT SELECT ON core.v_deal_offering TO PUBLIC",
+                "COMMENT ON VIEW core.v_deal_review IS 'the review'",
+            ):
+                c.execute(sql)  # type: ignore[arg-type]
+            c.commit()
+
+            def run(quote: str) -> dict[str, list[tuple[str, ...]]]:
+                c.execute(f"SET quote_all_identifiers = {quote}")  # type: ignore[arg-type]
+                got = {
+                    name: [
+                        tuple(str(v).replace('"', "") for v in r) for r in c.execute(q).fetchall()
+                    ]  # type: ignore[arg-type]
+                    for name, q in (
+                        ("options", Q_OPTIONS),
+                        ("acls", Q_ACLS),
+                        ("meta", Q_VIEW_META),
+                        ("triggers", Q_TRIGGERS),
+                    )
+                }
+                c.rollback()
+                return got
+
+            off = run("off")
+            on = run("on")
+            # the pre-flight query as the README prints it (it pins search_path and quoting itself) finds nothing at 0006
+            # under a database default of on, and so does the one for the seven indexes at head (it compares raw names)
+            c.execute("SET quote_all_identifiers = on")  # type: ignore[arg-type]
+            dependents = README_DEPENDENTS.search(README.read_text(encoding="utf-8"))
+            assert dependents is not None
+            cur = c.execute(dependents.group(1))  # type: ignore[arg-type]
+            while cur.nextset():  # the two SETs come first, the query last
+                pass
+            assert cur.fetchall() == []
+            c.rollback()
+        upgrade(url)
+        with connect(url) as c:
+            seven = {}
+            for quote in ("off", "on"):
+                c.execute(f"SET quote_all_identifiers = {quote}")  # type: ignore[arg-type]
+                seven[quote] = c.execute(_readme_index_query()).fetchall()  # type: ignore[arg-type]
+            assert len(seven["off"]) == 7
+            assert seven["on"] == seven["off"]
+    assert sorted(r[0] for r in off["options"]) == ["core.v_deal_review", "core.v_ticket_live"]
+    assert sorted(r[:2] for r in off["triggers"]) == [
+        ("core.identity_link", "identity_link_rebuild"),
+        ("core.ticket", "ticket_rebuild_ins"),
+    ]
+    assert off["acls"] and off["meta"]
+    assert on == off
 
 
 def test_the_runbook_queries_list_what_the_upgrade_resets_and_the_documented_statements_restore_it() -> (

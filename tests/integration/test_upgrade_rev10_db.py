@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
+import os
+import subprocess
 import threading
 import time
 from collections.abc import Iterator
@@ -18,7 +20,7 @@ from alembic import command
 from alembic.util import CommandError
 from sqlalchemy import make_url
 
-from tests.integration.conftest import alembic_config, throwaway_database
+from tests.integration.conftest import REPO_ROOT, alembic_config, throwaway_database
 from tests.integration.rev10_catalog import compare, libpq_url, snapshot
 
 pytestmark = pytest.mark.integration
@@ -1100,6 +1102,52 @@ _OPERATOR_OBJECTS = {
         "view public.op_base",
         "DROP VIEW public.op_obj; DROP VIEW public.op_base",
     ),
+    # A rule on a view the file drops dies with that view, unless it names ANOTHER object the file drops, one that the
+    # file drops first (README "Pre-flight"): then the DROP stops with 2BP01 on every attempt. The fix is the README's:
+    # DROP RULE <name> ON <view>.
+    "rule on v_deal_offering that reads v_deal_review": (
+        "CREATE TABLE public.op_tbl (id bigint); "
+        "CREATE RULE op_rule AS ON INSERT TO core.v_deal_offering DO ALSO "
+        "INSERT INTO public.op_tbl SELECT deal_id FROM core.v_deal_review",
+        "rule op_rule on view core.v_deal_offering",
+        "DROP RULE op_rule ON core.v_deal_offering; DROP TABLE public.op_tbl",
+    ),
+    "rule on v_cutover_identity that reads v_deal_review": (
+        "CREATE TABLE public.op_tbl (id bigint); "
+        "CREATE RULE op_rule AS ON INSERT TO core.v_cutover_identity DO ALSO "
+        "INSERT INTO public.op_tbl SELECT deal_id FROM core.v_deal_review",
+        "rule op_rule on view core.v_cutover_identity",
+        "DROP RULE op_rule ON core.v_cutover_identity; DROP TABLE public.op_tbl",
+    ),
+    "rule on v_cutover_identity that reads v_rebuild_pending": (
+        "CREATE TABLE public.op_tbl (id bigint); "
+        "CREATE RULE op_rule AS ON INSERT TO core.v_cutover_identity DO ALSO "
+        "INSERT INTO public.op_tbl SELECT count(*) FROM summary.v_rebuild_pending",
+        "rule op_rule on view core.v_cutover_identity",
+        "DROP RULE op_rule ON core.v_cutover_identity; DROP TABLE public.op_tbl",
+    ),
+    "rule on v_cutover_identity that calls the four-argument deal_quantity": (
+        "CREATE TABLE public.op_tbl (id bigint); "
+        "CREATE RULE op_rule AS ON INSERT TO core.v_cutover_identity DO ALSO "
+        "INSERT INTO public.op_tbl SELECT core.deal_quantity('x', 1, 1, 1)::bigint",
+        "rule op_rule on view core.v_cutover_identity",
+        "DROP RULE op_rule ON core.v_cutover_identity; DROP TABLE public.op_tbl",
+    ),
+    "rule on v_rebuild_pending that reads v_deal_review": (
+        "CREATE TABLE public.op_tbl (id bigint); "
+        "CREATE RULE op_rule AS ON INSERT TO summary.v_rebuild_pending DO ALSO "
+        "INSERT INTO public.op_tbl SELECT deal_id FROM core.v_deal_review",
+        "rule op_rule on view summary.v_rebuild_pending",
+        "DROP RULE op_rule ON summary.v_rebuild_pending; DROP TABLE public.op_tbl",
+    ),
+    "rule on v_rebuild_pending that reads itself and v_deal_review": (
+        "CREATE TABLE public.op_tbl (id bigint); "
+        "CREATE RULE op_rule AS ON INSERT TO summary.v_rebuild_pending DO ALSO "
+        "INSERT INTO public.op_tbl SELECT count(*) FROM summary.v_rebuild_pending "
+        "UNION ALL SELECT deal_id FROM core.v_deal_review",
+        "rule op_rule on view summary.v_rebuild_pending",
+        "DROP RULE op_rule ON summary.v_rebuild_pending; DROP TABLE public.op_tbl",
+    ),
 }
 
 
@@ -1136,8 +1184,24 @@ def test_a_rule_on_a_dropped_view_dies_with_it_and_blocks_nothing() -> None:
                 "CREATE RULE op_rule AS ON INSERT TO summary.v_rebuild_pending DO INSTEAD "
                 "INSERT INTO public.op_tbl SELECT scope FROM summary.v_rebuild_pending"
             )
+            # a rule that names only the ROW TYPE of its own view, and one on another dropped view
+            conn.execute(
+                "CREATE RULE op_type_rule AS ON INSERT TO core.v_deal_review DO ALSO "
+                "INSERT INTO public.op_tbl SELECT (NULL::core.v_deal_review)::text"
+            )
+            conn.execute(
+                "CREATE RULE op_self_rule AS ON INSERT TO core.v_cutover_identity DO ALSO "
+                "INSERT INTO public.op_tbl SELECT source_cutover_id::text FROM core.v_cutover_identity"
+            )
             conn.commit()
             conn.execute("SET search_path = pg_catalog, pg_temp")
+            # the type rule does depend on the row type (so that the query's type branch is what skips it)
+            assert rows(
+                conn,
+                "SELECT d.refclassid::regclass::text FROM pg_depend d JOIN pg_rewrite r ON r.oid = d.objid "
+                "AND d.classid = 'pg_rewrite'::regclass WHERE r.rulename = 'op_type_rule' AND d.deptype = 'n' "
+                "AND d.refclassid = 'pg_type'::regclass",
+            ) == [("pg_type",)]
             assert rows(conn, _wrapper().DEPENDENTS_SQL) == []
             conn.rollback()
         upgrade(url)
@@ -1228,7 +1292,8 @@ def test_the_readme_query_for_the_seven_indexes_returns_seven_valid_rows(
     )
     with connect(clean_head_url) as conn:
         got = rows(conn, query)
-    assert got == [(name, True) for name in sorted(_SEVEN_INDEXES)]
+    unique = "core.identity_link_open_proposal_uq"
+    assert got == [(name, True, name == unique) for name in sorted(_SEVEN_INDEXES)]
     assert {*_SEVEN_INDEXES} == {
         f"{s.schema}.{s.name}" for s in (_wrapper().UNIQUE_INDEX, *_wrapper()._INDEXES)
     }
@@ -1281,3 +1346,251 @@ def test_the_preflight_of_a_rerun_at_head_names_an_object_over_a_recreated_view(
         command.stamp(alembic_config(url), "0006")
         with pytest.raises(CommandError, match=r"drops: view public\.op_obj; see README"):
             upgrade(url)
+
+
+README_SAVE_RULE = "SELECT definition FROM pg_rules WHERE schemaname = '<schema>' AND tablename = '<view>' AND rulename = '<rule>';"
+README_DROP_RULE = "DROP RULE <rule> ON <schema>.<view>;"
+
+
+def test_the_readme_saves_and_drops_a_rule_on_a_dropped_view_that_the_preflight_reports() -> None:
+    text_ = README.read_text(encoding="utf-8")
+    assert README_SAVE_RULE in text_
+    assert README_DROP_RULE in text_
+
+    def fill(statement: str) -> str:
+        return (
+            statement.replace("<schema>", "core")
+            .replace("<view>", "v_deal_offering")
+            .replace("<rule>", "op_rule")
+        )
+
+    with seeded_0006() as url:
+        with connect(url) as conn:
+            conn.execute("CREATE TABLE public.op_tbl (id bigint)")
+            conn.execute(
+                "CREATE RULE op_rule AS ON INSERT TO core.v_deal_offering DO ALSO "
+                "INSERT INTO public.op_tbl SELECT deal_id FROM core.v_deal_review"
+            )
+            conn.commit()
+        with pytest.raises(
+            CommandError, match=r"drops: rule op_rule on view core\.v_deal_offering;"
+        ):
+            upgrade(url)
+        with connect(url) as conn:
+            saved = rows(conn, fill(README_SAVE_RULE))
+            assert len(saved) == 1
+            assert str(saved[0][0]).startswith("CREATE RULE op_rule AS")
+            conn.execute(fill(README_DROP_RULE))  # type: ignore[arg-type]
+            conn.commit()
+        upgrade(url)
+        assert revision_of(url) == "0007"
+
+
+def _readme_index_statements() -> list[str]:
+    return [
+        line.strip()
+        for line in README.read_text(encoding="utf-8").splitlines()
+        if line.strip().startswith(
+            ("CREATE UNIQUE INDEX CONCURRENTLY ", "CREATE INDEX CONCURRENTLY ")
+        )
+    ]
+
+
+def _readme_index_query() -> str:
+    return next(
+        line.strip().strip("`")
+        for line in README.read_text(encoding="utf-8").splitlines()
+        if "'core.identity_link_open_proposal_uq'" in line and line.strip().startswith("`SELECT")
+    )
+
+
+def _index_facts(conn: psycopg.Connection[Any]) -> dict[str, tuple[str, bool, bool]]:
+    conn.execute("SET search_path = pg_catalog, pg_temp")
+    out = {
+        r[0]: (r[1], r[2], r[3])
+        for r in rows(
+            conn,
+            "SELECT n.nspname || '.' || c.relname, pg_get_indexdef(i.indexrelid), i.indisvalid, i.indisunique "  # noqa: S608
+            "FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_namespace n ON n.oid = c.relnamespace "
+            f"WHERE n.nspname || '.' || c.relname IN ({', '.join(repr(i) for i in _SEVEN_INDEXES)})",
+        )
+    }
+    conn.execute("RESET search_path")
+    return out
+
+
+def test_the_readme_statements_rebuild_the_seven_indexes_as_the_migration_built_them() -> None:
+    """The recovery recipe of "Failure states": drop each index, run its README statement. The result is the migration's
+    own index (same definition, valid, unique only for the unique one). A non-unique rebuild is shown by the check query
+    and really breaks core.merge_customer, and a re-run at 0007 does not repair it."""
+    statements = _readme_index_statements()
+    assert len(statements) == 7
+    with seeded_0006() as url:
+        upgrade(url)
+        with connect(url) as conn:
+            want = _index_facts(conn)
+            conn.rollback()
+        assert sorted(want) == sorted(_SEVEN_INDEXES)
+        with psycopg.connect(libpq_url(url), autocommit=True) as conn:
+            for name in _SEVEN_INDEXES:
+                conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {name}")  # type: ignore[arg-type]
+            for statement in statements:
+                conn.execute(statement)  # type: ignore[arg-type]
+            assert _index_facts(conn) == want
+            # the check query: seven rows, valid, unique only for core.identity_link_open_proposal_uq
+            assert rows(conn, _readme_index_query()) == [
+                (name, True, name == "core.identity_link_open_proposal_uq")
+                for name in sorted(_SEVEN_INDEXES)
+            ]
+            # the old recipe built the unique index as a plain one: the query now shows it (a row that is not as listed)
+            conn.execute("DROP INDEX CONCURRENTLY core.identity_link_open_proposal_uq")
+            conn.execute(
+                "CREATE INDEX CONCURRENTLY identity_link_open_proposal_uq ON core.identity_link "
+                "(source_identity_id, customer_id) WHERE link_status = 'proposed' AND valid_to IS NULL"
+            )
+            assert (
+                "core.identity_link_open_proposal_uq",
+                True,
+                False,
+            ) in rows(conn, _readme_index_query())
+        with connect(url) as conn:
+            begin(conn)
+            conn.execute(
+                "INSERT INTO core.customer (display_name) VALUES ('Merge from'), ('Merge into')"
+            )
+            conn.execute(
+                "INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, confidence, "
+                "link_status) SELECT i.source_identity_id, c.customer_id, 'name_suggested', 0.4, 'proposed' "
+                "FROM core.source_identity i JOIN core.source_system s USING (source_system_id), core.customer c "
+                "WHERE s.code = 's_crm' AND i.source_key = 'A1' AND c.display_name IN ('Merge from', 'Merge into')"
+            )
+            with pytest.raises(psycopg.Error, match="no unique or exclusion constraint matching"):
+                conn.execute(
+                    "SELECT core.merge_customer((SELECT customer_id FROM core.customer WHERE display_name = 'Merge from'), "
+                    "(SELECT customer_id FROM core.customer WHERE display_name = 'Merge into'), 'test')"
+                )
+            conn.rollback()
+        upgrade(url)  # stamped 0007 already: nothing runs, nothing repairs it
+        with connect(url) as conn:
+            assert _index_facts(conn)["core.identity_link_open_proposal_uq"][2] is False
+            conn.rollback()
+        with psycopg.connect(libpq_url(url), autocommit=True) as conn:
+            conn.execute("DROP INDEX CONCURRENTLY core.identity_link_open_proposal_uq")
+            conn.execute(statements[0])  # type: ignore[arg-type]
+            assert _index_facts(conn) == want
+
+
+# ---- a version table that is not 0006 or 0007 in the middle of a run -----------------------------------------------
+
+README_RESTORE_VERSION = "uv run alembic stamp --purge 0006"
+
+
+def _break_version(url: str, how: str) -> None:
+    with connect(url) as conn:
+        if how == "empty":
+            conn.execute("DELETE FROM alembic_version")
+        elif how == "two rows":
+            conn.execute("INSERT INTO alembic_version (version_num) VALUES ('0007')")
+        else:
+            conn.execute("UPDATE alembic_version SET version_num = '0005'")
+        conn.commit()
+
+
+def _tamper_with_the_version(
+    monkeypatch: pytest.MonkeyPatch, step: str, url: str, how: str
+) -> None:
+    """Change the version table in the middle of the run: after the unique index of half state A, or right before the final
+    check of half state B (the file has committed then)."""
+    original = alembic.util.load_python_file
+
+    def load(dir_: str, filename: str) -> Any:
+        module = original(dir_, filename)
+        if filename.startswith("0007_"):
+            if step == "A":
+                real_build = module._build_index
+
+                def build(spec: Any) -> None:
+                    real_build(spec)
+                    if spec is module.UNIQUE_INDEX:
+                        _break_version(url, how)
+
+                module._build_index = build
+            else:
+                real_verify = module._verify
+
+                def verify() -> None:
+                    _break_version(url, how)
+                    real_verify()
+
+                module._verify = verify
+        return module
+
+    monkeypatch.setattr(alembic.util, "load_python_file", load)
+
+
+def _cli(url: str, command_line: str) -> subprocess.CompletedProcess[str]:
+    """A command of the README, as printed (``uv run ...``), against ``url``."""
+    env = {**os.environ, "CEM_DATABASE_URL": url, "CEM_ENVIRONMENT": "dev"}
+    return subprocess.run(  # noqa: S603
+        command_line.split(),
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=240,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize("step", ["A", "B"])
+@pytest.mark.parametrize(
+    ("how", "found"),
+    [
+        ("empty", "found: no version row"),
+        ("two rows", "found: 0006, 0007"),
+        ("wrong version", "found: 0005"),
+    ],
+)
+def test_a_version_table_changed_during_the_run_is_restored_as_the_readme_says(
+    monkeypatch: pytest.MonkeyPatch, clean_head_url: str, step: str, how: str, found: str
+) -> None:
+    """The run started because Alembic read 0006, so the schema is at least 0006 whatever the table holds afterwards:
+    "alembic stamp 0001" (the psql-baseline recipe) is wrong here. The README's own commands repair it."""
+    text_ = README.read_text(encoding="utf-8")
+    row = next(
+        line
+        for line in text_.splitlines()
+        if line.startswith(
+            "| `error: migration_error: 0007: the version is no longer 0006 (found: 0005)"
+        )
+    )
+    assert README_RESTORE_VERSION in row
+    assert "Do not stamp `0001`" in row
+    assert "A hub whose baseline was loaded with psql" not in row
+    with seeded_0006() as url:
+        _tamper_with_the_version(monkeypatch, step, url, how)
+        tail = "nothing was changed by this run" if step == "A" else "this run stamps nothing"
+        with pytest.raises(CommandError) as caught:
+            upgrade(url)
+        assert str(caught.value) == f"0007: the version is no longer 0006 ({found}); {tail}"
+        monkeypatch.undo()
+        with connect(url) as conn:
+            file_committed = one(
+                conn, "SELECT to_regclass('core.cutover_identity_window') IS NOT NULL"
+            )
+        assert file_committed is (step == "B")
+        # the psql-baseline recipe fails on a schema that is at 0006 or later
+        wrong = _cli(url, "uv run alembic stamp --purge 0001")
+        assert wrong.returncode == 0, wrong.stderr
+        failed = _cli(url, "uv run cem db upgrade")
+        assert failed.returncode != 0
+        assert "DuplicateTable" in failed.stderr, failed.stderr
+        assert revision_of(url) == "0001"
+        # what the README says: restore the single row, run again
+        restored = _cli(url, README_RESTORE_VERSION)
+        assert restored.returncode == 0, restored.stderr
+        assert revision_of(url) == "0006"
+        rerun = _cli(url, "uv run cem db upgrade")
+        assert rerun.returncode == 0, rerun.stderr
+        assert revision_of(url) == "0007"
+        _equals_a_clean_head(url, clean_head_url)

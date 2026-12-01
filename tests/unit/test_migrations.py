@@ -802,3 +802,59 @@ def test_0007_an_index_left_behind_is_not_dropped_once_the_version_moved(
     assert statements.index(read) < next(
         i for i, s in enumerate(statements) if s.startswith("DROP INDEX")
     )
+
+
+def test_0007_readme_prints_the_seven_index_statements_the_wrapper_builds() -> None:
+    """The recovery statements are the wrapper's: schema-qualified table, UNIQUE for the unique index only."""
+    mod = _load_0007()
+    readme = (REPO / "README.md").read_text(encoding="utf-8")
+    printed = [
+        line.strip()
+        for line in readme.splitlines()
+        if line.strip().startswith(
+            ("CREATE UNIQUE INDEX CONCURRENTLY ", "CREATE INDEX CONCURRENTLY ")
+        )
+    ]
+    expected = [
+        f"CREATE {'UNIQUE ' if s.unique else ''}INDEX CONCURRENTLY {s.name} ON {s.schema}.{s.table} {s.definition};"
+        for s in (mod.UNIQUE_INDEX, *mod._INDEXES)
+    ]
+    assert printed == expected
+    assert [s.unique for s in (mod.UNIQUE_INDEX, *mod._INDEXES)] == [True] + [False] * 6
+
+
+def test_0007_the_grant_groups_are_named_alike_in_the_readme_runbook_and_the_sql_header() -> None:
+    """One reader must not miss a group: every README group is in the SQL header, every group made before the upgrade is in
+    runbook step 3, and ticket_read is stated where a ticket updater looks (step 3, the table, the header)."""
+    import re
+
+    readme = (REPO / "README.md").read_text(encoding="utf-8")
+    header = (REPO / "migrations" / "sql" / "0007_schema_rev10.sql").read_text(encoding="utf-8")
+    header = header.split("SET TRANSACTION ISOLATION LEVEL READ COMMITTED;")[0]
+    groups = re.findall(r"(?m)^-- group (\w+):", readme)
+    assert groups, "no README groups found"
+    after = {"cutover_new", "job_refresh", "job_purge", "job_claim"}
+    step3 = readme.split("\n3. Make the grants that already work at 0006")[1].split("\n4. ")[0]
+    for group in groups:
+        assert re.search(rf"\b{group}\b", header), f"{group} is not in the SQL header"
+        if group not in after:
+            assert f"`{group}`" in step3, f"{group} is not in runbook step 3"
+    assert "Every role that updates `core.ticket` needs `SELECT` on `core.ticket`" in step3
+    assert "| `core.ticket`: updates of any other column" in readme
+    assert (
+        "`ticket_read`"
+        in readme.split("| `core.ticket`: updates of any other column")[1].split("\n")[0]
+    )
+    assert (
+        "ticket_read = SELECT ON core.ticket, table level, for EVERY role that updates core.ticket"
+        in header
+    )
+    # core.source_cutover writers: cutover_read before the upgrade (they held the queue rights at 0006), cutover_new after it
+    assert "| `core.source_cutover` | `cutover_read` | `cutover_new` |" in readme
+    assert (
+        "a core.source_cutover writer held both at 0006 already and needs only cutover_read"
+        in header
+    )
+    # the tests derive the list from the catalog, the README and the header say so
+    assert "the integration tests\n-- derive the list from the catalog" in header
+    assert "The integration tests derive the list from the catalog" in readme

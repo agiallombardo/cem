@@ -139,20 +139,28 @@
 -- index is invalid).
 --
 -- Grants. Every trigger below, and every function it calls, runs with the caller's rights, so a least-privilege writer
--- needs more than at 0006: USAGE on schemas and rights on the relations the new triggers touch (the README derives the
--- list from the catalog; the integration tests run the statements). Groups (a holder keeps what it holds): queue =
--- USAGE on schema summary + SELECT, INSERT on summary.rebuild_queue (writers of core.ticket: insert, delete, update of a
--- column that counts; core.alert and its partitions; core.ticket_sla_result; core.identity_link, core.customer;
--- core.source_cutover); sla_result = SELECT on core.ticket (SLA-result writers); cutover_read = SELECT on core.customer,
+-- needs more than at 0006: USAGE on schemas and rights on the relations the new triggers touch (the integration tests
+-- derive the list from the catalog and run the README's statements; the README does not derive anything). Groups (a
+-- holder keeps what it holds): queue = USAGE on schema summary + SELECT, INSERT on summary.rebuild_queue (writers of
+-- core.ticket: insert, delete, update of a column that counts; core.alert and its partitions; core.ticket_sla_result;
+-- core.identity_link, core.customer; a core.source_cutover writer held both at 0006 already and needs only cutover_read);
+-- ticket_read = SELECT ON core.ticket, table level, for EVERY role that updates core.ticket, whichever column
+-- (source_url and the other bookkeeping columns included) and whatever it holds: the update branch of
+-- core.queue_ticket_rebuild reads core.ticket, which 0006's trigger did not, so a role with UPDATE and no SELECT, or
+-- with column-level SELECT only, fails with 42501 from the file's commit on; sla_result = SELECT on core.ticket
+-- (SLA-result writers); cutover_read = SELECT on core.customer,
 -- core.identity_link, core.source_cutover, core.ticket and summary.day_state (link, customer and cut-over writers);
 -- audit_core = INSERT on core.audit_log (writers of core.assignee, sku, measure_definition, shared_key_rule,
--- sla_policy, unit_conversion, identity_xref); audit_fin = INSERT on fin.audit_log (fin.fx_rate, fin.sold_line_price).
+-- sla_policy, unit_conversion, identity_xref); audit_fin = INSERT on fin.audit_log (fin.fx_rate, fin.sold_line_price);
+-- cost_entry_read = SELECT (is_superseded, supersedes_entry_id) on fin.cost_entry (a role that inserts superseding cost
+-- entries and holds column-level SELECT only, e.g. SELECT (cost_entry_id) as at 0006: fin.cost_entry_mark_superseded()
+-- and the guard now read both columns; a role with table-level SELECT needs nothing).
 -- These objects exist at 0006: make the grants before the upgrade. After it (the objects are new): cutover_new = SELECT,
 -- INSERT, DELETE on core.cutover_refresh_request and cutover_refresh_xact, SELECT, INSERT, UPDATE, DELETE on
 -- core.cutover_identity_window and SELECT on core.v_cutover_pair and v_cutover_window_expected (link, customer and
 -- cut-over writers); job_refresh, job_purge and job_claim for the roles that call core.refresh_cutover_windows(),
--- summary.purge_rebuild_queue() and summary.claim_rebuild(). fin.cost_entry, core.deal and core.sold_line writers need
--- nothing new. Ready statements and what a holder of each group can forge: README "Grants" (never UPDATE or DELETE on
+-- summary.purge_rebuild_queue() and summary.claim_rebuild(). core.deal and core.sold_line writers, and fin.cost_entry
+-- writers with table-level SELECT, need nothing new. Ready statements and what a holder of each group can forge: README "Grants" (never UPDATE or DELETE on
 -- summary.rebuild_queue for a writer, never on the audit logs; grant only to trusted roles). The new views, and
 -- core.v_deal_review, v_deal_offering and summary.v_rebuild_pending (dropped and created again), have no grant; every
 -- other relation keeps its grants. The new functions, and the six-argument core.deal_quantity, carry PostgreSQL's

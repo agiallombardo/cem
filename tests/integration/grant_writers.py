@@ -141,6 +141,17 @@ def helper_rows(url: str) -> dict[str, int]:
             "SELECT d.deal_id, d.source_system_id, 'L-G2', k.sku_id, 1, 'endpoint' FROM core.deal d, core.sku k "
             "WHERE d.source_key = 'D-1' AND k.sku_code = 'SKU-1'"
         )
+        # an allocation and a sku -> offering map row for the column-level writers below to change and delete
+        c.execute(
+            "INSERT INTO core.identity_allocation (source_identity_id, customer_id, share, valid_from, decided_by) "
+            "SELECT i.source_identity_id, c.customer_id, 0.4, '2026-01-01', 'g' "
+            "FROM core.source_identity i, core.customer c WHERE i.source_key = 'A1' AND c.display_name = 'Child Co'"
+        )
+        c.execute(
+            "INSERT INTO core.sku_offering_map (sku_id, offering_id, quantity_rule, decided_by) "
+            "SELECT k.sku_id, min(o.offering_id), 'inherit', 'g' FROM core.sku k, core.offering o "
+            "WHERE k.sku_code = 'SKU-1' GROUP BY k.sku_id"
+        )
         # cut-over rows to change, for everyone and for one customer (Child Co), on pairs the seed does not use:
         # (s_crm -> s_new) rows to re-point and delete, (s_old -> s_new) a ticket row of one customer
         c.execute(
@@ -213,6 +224,9 @@ def helper_rows(url: str) -> dict[str, int]:
             "sl2": q("SELECT sold_line_id FROM core.sold_line WHERE source_key = 'L-G2'"),
             "deal": q("SELECT deal_id FROM core.deal WHERE source_key = 'D-1'"),
             "sku": q("SELECT sku_id FROM core.sku WHERE sku_code = 'SKU-1'"),
+            "alloc": q("SELECT min(identity_allocation_id) FROM core.identity_allocation"),
+            "map": q("SELECT min(sku_offering_map_id) FROM core.sku_offering_map"),
+            "offering": q("SELECT min(offering_id) FROM core.offering"),
             "ce2": q(
                 "SELECT cost_entry_id FROM fin.cost_entry WHERE submission_id = '00000000-0000-0000-0000-000000000002'"
             ),
@@ -266,6 +280,9 @@ ID_KEYS = [
     "sl2",
     "deal",
     "sku",
+    "alloc",
+    "map",
+    "offering",
     "ce2",
 ]
 
@@ -304,6 +321,56 @@ def writers(i: dict[str, int]) -> list[Writer]:
             ],
             [CORE, f"{ALL4} ON core.ticket"],
             ["queue"],
+        ),
+        # Roles that update tickets with COLUMN-level rights. The update branch of core.queue_ticket_rebuild reads
+        # core.ticket itself (for every update, bookkeeping columns included), which 0006's trigger did not: such a role
+        # needs table-level SELECT on core.ticket (group ticket_read), whatever it holds already.
+        Writer(  # SELECT (ticket_id) only, to find the row
+            "ticket_col_status",
+            ("core.ticket",),
+            [
+                Stmt(
+                    f"UPDATE core.ticket SET resolved_at = '2026-05-10' WHERE ticket_id = {i['t300']}"
+                )
+            ],
+            [CORE, "SELECT (ticket_id) ON core.ticket", "UPDATE (resolved_at) ON core.ticket"],
+            ["queue", "ticket_read"],
+        ),
+        Writer(  # UPDATE without any SELECT: no WHERE clause, nothing is read at 0006
+            "ticket_col_nosel",
+            ("core.ticket",),
+            [Stmt("UPDATE core.ticket SET source_url = 'https://new.example/g2'")],
+            [CORE, "UPDATE (source_url) ON core.ticket"],
+            ["ticket_read"],
+        ),
+        Writer(  # an upsert: INSERT, SELECT of the conflict key only, UPDATE of one column
+            "ticket_upsert",
+            ("core.ticket",),
+            [
+                Stmt(
+                    "INSERT INTO core.ticket (source_system_id, source_key, opened_at) "
+                    f"VALUES ({i['sid_new']}, 'T-300', '2026-05-05') "
+                    "ON CONFLICT (source_system_id, source_key) DO UPDATE SET resolved_at = '2026-05-10'"
+                )
+            ],
+            [
+                CORE,
+                "INSERT ON core.ticket",
+                "SELECT (source_system_id, source_key) ON core.ticket",
+                "UPDATE (resolved_at) ON core.ticket",
+            ],
+            ["queue", "ticket_read"],
+        ),
+        Writer(  # a bookkeeping column only: no queue rows, but the trigger still reads core.ticket
+            "ticket_col_url",
+            ("core.ticket",),
+            [
+                Stmt(
+                    f"UPDATE core.ticket SET source_url = 'https://new.example/g3' WHERE ticket_id = {i['t300']}"
+                )
+            ],
+            [CORE, "SELECT (ticket_id) ON core.ticket", "UPDATE (source_url) ON core.ticket"],
+            ["ticket_read"],
         ),
         Writer(  # a ticket that continues a migration chain queued its rebuild at 0006 already: nothing new
             "ticket_chain",
@@ -617,6 +684,325 @@ def writers(i: dict[str, int]) -> list[Writer]:
                 "UPDATE (is_superseded) ON fin.cost_entry",
                 "INSERT ON fin.audit_log",
             ],
+        ),
+        Writer(  # inserts and deletes of tickets need the queue only: no read of core.ticket
+            "ticket_col_dml",
+            ("core.ticket",),
+            [
+                ins(
+                    "core.ticket",
+                    "source_system_id, source_key, source_identity_id, opened_at",
+                    f"{i['sid_new']}, 'G-3', {i['ident']}, '2026-05-06'",
+                ),
+                Stmt(f"DELETE FROM core.ticket WHERE ticket_id = {i['tdel']}"),
+            ],
+            [
+                CORE,
+                "INSERT (source_system_id, source_key, source_identity_id, opened_at) ON core.ticket",
+                "DELETE ON core.ticket",
+                "SELECT (ticket_id) ON core.ticket",
+            ],
+            ["queue"],
+        ),
+        # The same shapes with column-level rights for the other writers: none of them reads its own table in a way 0006
+        # did not, so each passes with the groups the README names for it (and the exclusions of the derived-needs test
+        # rest on these roles passing).
+        Writer(
+            "alert_col",
+            ("core.alert",),
+            [
+                ins(
+                    "core.alert",
+                    "received_at, source_system_id, source_key, source_identity_id",
+                    f"'2026-06-02', {i['sid_new']}, 'G-ALC', {i['ident']}",
+                ),
+                Stmt(
+                    f"UPDATE core.alert SET closed_at = now() WHERE alert_id = {i['al1']} "
+                    f"AND received_at = '2026-06-01 10:00'"
+                ),
+                Stmt("UPDATE core.alert SET source_url = 'https://new.example/ac'", new=False),
+                Stmt(
+                    f"DELETE FROM core.alert WHERE alert_id = {i['aldel']} AND received_at = '2026-06-03'"
+                ),
+            ],
+            [
+                CORE,
+                "INSERT (received_at, source_system_id, source_key, source_identity_id) ON core.alert",
+                "SELECT (alert_id, received_at) ON core.alert",
+                "UPDATE (closed_at, source_url) ON core.alert",
+                "DELETE ON core.alert",
+            ],
+            ["queue"],
+        ),
+        Writer(
+            "alert_partition_col",
+            ("core.alert_2026",),
+            [
+                ins(
+                    "core.alert_2026",
+                    "received_at, source_system_id, source_key, source_identity_id",
+                    f"'2026-06-02', {i['sid_new']}, 'G-ALP', {i['ident']}",
+                ),
+                Stmt(
+                    f"UPDATE core.alert_2026 SET closed_at = now() WHERE alert_id = {i['al1']} "
+                    f"AND received_at = '2026-06-01 10:00'"
+                ),
+                Stmt("UPDATE core.alert_2026 SET source_url = 'https://new.example/ap'", new=False),
+                Stmt(
+                    f"DELETE FROM core.alert_2026 WHERE alert_id = {i['aldel2']} AND received_at = '2026-06-04'"
+                ),
+            ],
+            [
+                CORE,
+                "INSERT (received_at, source_system_id, source_key, source_identity_id) ON core.alert_2026",
+                "SELECT (alert_id, received_at) ON core.alert_2026",
+                "UPDATE (closed_at, source_url) ON core.alert_2026",
+                "DELETE ON core.alert_2026",
+            ],
+            ["queue"],
+        ),
+        Writer(
+            "ticket_sla_result_col",
+            ("core.ticket_sla_result",),
+            [
+                ins(
+                    "core.ticket_sla_result",
+                    "ticket_id, sla_policy_id, elapsed_seconds, met",
+                    f"{i['t100']}, {i['pol']}, 5, false",
+                ),
+                Stmt(
+                    f"UPDATE core.ticket_sla_result SET met = NOT met WHERE ticket_id = {i['t300']} "
+                    f"AND sla_policy_id = {i['pol']}"
+                ),
+                Stmt(
+                    f"DELETE FROM core.ticket_sla_result WHERE ticket_id = {i['t300']} AND sla_policy_id = {i['pol']}"
+                ),
+            ],
+            [
+                CORE,
+                "INSERT (ticket_id, sla_policy_id, elapsed_seconds, met) ON core.ticket_sla_result",
+                "SELECT (ticket_id, sla_policy_id, met) ON core.ticket_sla_result",
+                "UPDATE (met) ON core.ticket_sla_result",
+                "DELETE ON core.ticket_sla_result",
+            ],
+            ["queue", "sla_result"],
+        ),
+        Writer(
+            "identity_link_col",
+            ("core.identity_link",),
+            [
+                ins(
+                    "core.identity_link",
+                    "source_identity_id, customer_id, match_method, confidence, link_status, decided_by, valid_from",
+                    f"{i['ident3']}, {i['child']}, 'manual', 1, 'confirmed', 'g', '2025-01-01'",
+                ),
+                Stmt(
+                    f"UPDATE core.identity_link SET link_status = 'confirmed', decided_by = 'g', decided_at = now() "
+                    f"WHERE identity_link_id = {i['prop']}"
+                ),
+                Stmt(
+                    f"UPDATE core.identity_link SET valid_to = '2026-05-01' WHERE identity_link_id = {i['linkend']}"
+                ),
+            ],
+            [
+                CORE,
+                SUMMARY,
+                "INSERT ON core.audit_log",
+                "INSERT ON summary.rebuild_queue",
+                "SELECT ON core.customer",
+                "INSERT (source_identity_id, customer_id, match_method, confidence, link_status, decided_by, valid_from) "
+                "ON core.identity_link",
+                "SELECT (identity_link_id) ON core.identity_link",
+                "UPDATE (link_status, decided_by, decided_at, valid_to) ON core.identity_link",
+            ],
+            ["queue", "cutover_read"],
+            ["cutover_new"],
+            step2=True,
+        ),
+        Writer(
+            "customer_col",
+            ("core.customer",),
+            [
+                Stmt(
+                    f"UPDATE core.customer SET source_parent_customer_id = {i['child']} WHERE customer_id = {i['other']}"
+                ),
+                Stmt(
+                    f"UPDATE core.customer SET display_name = 'G B renamed' WHERE customer_id = {i['lpB']}",
+                    new=False,
+                ),
+            ],
+            [
+                CORE,
+                SUMMARY,
+                "INSERT ON core.audit_log",
+                "INSERT ON summary.rebuild_queue",
+                "SELECT (customer_id, merged_into_customer_id, parent_customer_id) ON core.customer",
+                "UPDATE (source_parent_customer_id, display_name) ON core.customer",
+            ],
+            ["queue", "cutover_read"],
+            ["cutover_new"],
+        ),
+        Writer(
+            "source_cutover_col",
+            ("core.source_cutover",),
+            [
+                ins(
+                    "core.source_cutover",
+                    cutover_cols,
+                    f"{i['sid_old']}, {i['sid_crm']}, 'alert', NULL, '2026-05-01', 'g'",
+                ),
+                ins(
+                    "core.source_cutover",
+                    cutover_cols,
+                    f"{i['sid_old']}, {i['sid_crm']}, 'ticket', {i['child']}, '2026-05-02', 'g'",
+                ),
+                Stmt(
+                    f"UPDATE core.source_cutover SET cutover_at = '2026-03-02' WHERE source_cutover_id = {i['cut_t']}"
+                ),
+                Stmt(
+                    f"UPDATE core.source_cutover SET cutover_at = '2026-03-12' WHERE source_cutover_id = {i['cut_t1']}"
+                ),
+                Stmt(
+                    f"UPDATE core.source_cutover SET entity = 'ticket' WHERE source_cutover_id = {i['cut_x']}"
+                ),
+                Stmt(
+                    f"UPDATE core.source_cutover SET entity = 'ticket' WHERE source_cutover_id = {i['cut_x1']}"
+                ),
+                Stmt(f"DELETE FROM core.source_cutover WHERE source_cutover_id = {i['cut_d']}"),
+                Stmt(f"DELETE FROM core.source_cutover WHERE source_cutover_id = {i['cut_d1']}"),
+            ],
+            [
+                CORE,
+                SUMMARY,
+                "INSERT ON core.audit_log",
+                Q,
+                "SELECT ON summary.day_state",
+                f"INSERT ({cutover_cols}) ON core.source_cutover",
+                "SELECT (source_cutover_id) ON core.source_cutover",
+                "UPDATE (cutover_at, entity) ON core.source_cutover",
+                "DELETE ON core.source_cutover",
+            ],
+            ["cutover_read"],
+            ["cutover_new"],
+        ),
+        Writer(
+            "allocation_col",
+            ("core.identity_allocation",),
+            [
+                ins(
+                    "core.identity_allocation",
+                    "source_identity_id, customer_id, share, valid_from, decided_by",
+                    f"{i['ident3']}, {i['child']}, 0.5, '2026-02-01', 'g'",
+                    new=False,
+                ),
+                Stmt(
+                    f"UPDATE core.identity_allocation SET note = 'n' WHERE identity_allocation_id = {i['alloc']}",
+                    new=False,
+                ),
+                Stmt(
+                    f"DELETE FROM core.identity_allocation WHERE identity_allocation_id = {i['alloc']}",
+                    new=False,
+                ),
+            ],
+            [
+                CORE,
+                SUMMARY,
+                "INSERT ON core.audit_log",
+                Q,
+                "INSERT (source_identity_id, customer_id, share, valid_from, decided_by) ON core.identity_allocation",
+                "SELECT (identity_allocation_id, source_identity_id, share, valid_from, valid_to) "
+                "ON core.identity_allocation",
+                "UPDATE (note) ON core.identity_allocation",
+                "DELETE ON core.identity_allocation",
+            ],
+        ),
+        Writer(
+            "sku_offering_map_col",
+            ("core.sku_offering_map",),
+            [
+                ins(
+                    "core.sku_offering_map",
+                    "sku_id, offering_id, quantity_rule, decided_by, valid_from, valid_to",
+                    f"{i['sku']}, {i['offering']}, 'inherit', 'g', '1800-01-01', '1850-01-01'",
+                    new=False,
+                ),
+                Stmt(
+                    f"UPDATE core.sku_offering_map SET note = 'n' WHERE sku_offering_map_id = {i['map']}",
+                    new=False,
+                ),
+                Stmt(
+                    f"DELETE FROM core.sku_offering_map WHERE sku_offering_map_id = {i['map']}",
+                    new=False,
+                ),
+            ],
+            [
+                CORE,
+                SUMMARY,
+                "INSERT ON core.audit_log",
+                Q,
+                "INSERT (sku_id, offering_id, quantity_rule, decided_by, valid_from, valid_to) "
+                "ON core.sku_offering_map",
+                "SELECT (sku_offering_map_id) ON core.sku_offering_map",
+                "UPDATE (note) ON core.sku_offering_map",
+                "DELETE ON core.sku_offering_map",
+            ],
+        ),
+        Writer(
+            "deal_col",
+            ("core.deal",),
+            [
+                Stmt(
+                    f"UPDATE core.deal SET norm_stage = 'lost' WHERE deal_id = {i['deal']}",
+                    new=False,
+                )
+            ],
+            [
+                CORE,
+                SUMMARY,
+                Q,
+                "SELECT (deal_id) ON core.deal",
+                "UPDATE (norm_stage) ON core.deal",
+            ],
+        ),
+        Writer(
+            "sold_line_col",
+            ("core.sold_line",),
+            [
+                ins(
+                    "core.sold_line",
+                    "deal_id, source_system_id, source_key, sku_id, quantity, unit_code",
+                    f"{i['deal']}, {i['sid_crm']}, 'L-G4', {i['sku']}, 1, 'endpoint'",
+                    new=False,
+                )
+            ],
+            [
+                CORE,
+                SUMMARY,
+                "INSERT (deal_id, source_system_id, source_key, sku_id, quantity, unit_code) ON core.sold_line",
+                "SELECT ON core.deal",
+                Q,
+            ],
+        ),
+        Writer(  # column-level SELECT: the superseding insert also reads the flag and the link (mark_superseded, guard)
+            "cost_entry_col",
+            ("fin.cost_entry",),
+            [
+                ins(
+                    "fin.cost_entry",
+                    "submission_id, cost_category, period_start, period_end, amount, currency, entered_by, "
+                    "supersedes_entry_id",
+                    f"'00000000-0000-0000-0000-000000000003', 'analyst_labor', '2026-01-01', '2026-01-31', 1300, "
+                    f"'USD', 'g', {i['ce2']}",
+                )
+            ],
+            [
+                FIN,
+                "INSERT ON fin.cost_entry",
+                "SELECT (cost_entry_id) ON fin.cost_entry",
+                "UPDATE (is_superseded) ON fin.cost_entry",
+                "INSERT ON fin.audit_log",
+            ],
+            ["cost_entry_read"],
         ),
         Writer(  # nothing new: deal changes that count queued their rebuild at 0006 already
             "deal",

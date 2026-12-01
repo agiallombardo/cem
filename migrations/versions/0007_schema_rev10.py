@@ -134,9 +134,14 @@ def _array(names: tuple[str, ...]) -> str:
 
 # What depends (pg_depend, normal dependencies) on the dropped views, on their row and array types and on the dropped
 # functions: a view or materialized view through its `_RETURN` rule (named by its relation, and left out when it is one
-# of the file's own views), a rule of another kind (named by pg_describe_object; a rule on a dropped view dies with it and
-# is skipped), a function (a SQL-standard BEGIN ATOMIC body or a signature that names the row type), a constraint, a
-# column default, a policy, a trigger, an index, a column of that type (a column of a view counts as the view).
+# of the file's own views), a rule of another kind (named by pg_describe_object, `rule <name> on view <view>`), a function
+# (a SQL-standard BEGIN ATOMIC body or a signature that names the row type), a constraint, a column default, a policy, a
+# trigger, an index, a column of that type (a column of a view counts as the view). A rule on a dropped view dies with
+# the view, so two of its dependencies are left out: its `_RETURN` rule, and a rule's reference to its OWN view (the
+# view's relation or its row or array type). Every other reference of such a rule is reported: a rule that reads or calls
+# another object the file drops can stop that DROP with 2BP01 when the file drops that object first (the order is
+# v_deal_review, v_deal_offering, v_rebuild_pending, deal_quantity, cutover_window, v_cutover_identity, ...). The query
+# is conservative: it also reports a rule that names an object the file drops only after the rule's view.
 # Not covered: the text of a plpgsql or SQL-string function body (PostgreSQL records no dependency for it).
 # Run with search_path = pg_catalog, pg_temp and quote_all_identifiers = off, so that every name is schema-qualified.
 _VIEW_LABEL = (
@@ -166,7 +171,11 @@ DEPENDENTS_SQL = (
     "ELSE pg_describe_object(d.classid, d.objid, d.objsubid) END AS dependent "
     "FROM pg_depend d JOIN target t ON t.classid = d.refclassid AND t.objid = d.refobjid "
     "WHERE d.deptype = 'n' AND NOT (d.classid = 'pg_rewrite'::regclass AND EXISTS "
-    "(SELECT 1 FROM pg_rewrite r WHERE r.oid = d.objid AND r.ev_class IN (SELECT oid FROM dropped_rel)))) x "
+    "(SELECT 1 FROM pg_rewrite r WHERE r.oid = d.objid AND r.ev_class IN (SELECT oid FROM dropped_rel) "
+    "AND (r.rulename = '_RETURN' "
+    "OR (d.refclassid = 'pg_class'::regclass AND d.refobjid = r.ev_class) "
+    "OR (d.refclassid = 'pg_type'::regclass AND EXISTS (SELECT 1 FROM pg_type t WHERE t.typrelid = r.ev_class "
+    "AND d.refobjid IN (t.oid, t.typarray))))))) x "
     f"WHERE dependent <> ALL ({_array(FILE_DEPENDENTS)}) ORDER BY dependent"
 )
 SHOWN_DEPENDENTS = 10
