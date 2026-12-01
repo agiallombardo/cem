@@ -39,11 +39,11 @@ NAMEMAPS = {"properties", "patternProperties", "$defs", "definitions", "response
 PROPS = {"properties", "patternProperties", "$defs", "definitions", "schemas"}  # name maps whose values are schemas: a `$ref` key is a name there
 VERSION_KEYS = {"version", "etag", "revision", "row_version"}
 SCHEME_NEEDS = {"apiKey": ("in", "name"), "http": ("scheme",), "oauth2": ("flows",), "openIdConnect": ("openIdConnectUrl",), "mutualTLS": ()}
-ANNOTATIONS = {"title", "description", "example", "examples", "default", "deprecated", "$comment", "nullable", "readOnly", "writeOnly", "externalDocs", "xml"}
+ANNOTATIONS = {"title", "description", "example", "examples", "default", "deprecated", "$comment", "nullable", "readOnly", "writeOnly", "externalDocs", "xml", "$anchor", "$id", "$schema", "$defs", "definitions"}
 COMPOSE = ("allOf", "anyOf", "oneOf")
 UNSAFE = re.compile("[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
 MISSING = object()
-ROOT, ANCHORS, USED, RES, ARR, V31 = None, {}, set(), {}, {}, False
+ROOT, ANCHORS, USED, RES, ARR, STATE, V31 = None, {}, set(), {}, {}, {}, False
 
 d = lambda x: x if isinstance(x, dict) else {}  # noqa: E731
 lst = lambda x: x if isinstance(x, list) else []  # noqa: E731
@@ -79,8 +79,8 @@ def reach(s):  # s and every schema reachable through $ref/allOf/anyOf/oneOf, on
             pure = "$ref" in x and not V31  # in 3.0 the siblings of a $ref are ignored
             if not pure: yield x  # noqa: E701
             todo += ([lookup(x["$ref"])] if isinstance(x.get("$ref"), str) else []) + ([] if pure else [b for k in COMPOSE for b in lst(x.get(k))])
-def is_array(s):  # cached per schema; a pure $ref is its target
-    t = res(s) if isinstance(s, dict) and "$ref" in s and (not V31 or len(s) == 1) else s
+def is_array(s):  # cached per schema; a lone $ref (any $ref in 3.0) is its target: one hop, so the siblings of later hops still count
+    t = lookup(s["$ref"]) if isinstance(s, dict) and "$ref" in s and (not V31 or len(s) == 1) else s
     if id(t) not in ARR: ARR[id(t)] = t is not MISSING and any(x.get("type") == "array" or (isinstance(x.get("type"), list) and "array" in x["type"]) for x in reach(t))  # noqa: E701
     return ARR[id(t)]
 def dangling(r, ctx, n):  # Report a $ref that does not resolve, once per node (the point of use and `scan` may both see it).
@@ -96,22 +96,23 @@ def media_schemas(resp, r, ctx):  # The schema of each JSON media type (None whe
             if x is MISSING: dangling(r, ctx, m)  # noqa: E701
             else: yield x.get("schema") if isinstance(x, dict) else False  # noqa: E701
 
-def schema_state(raw):  # 'bad' (false, a string...), 'empty' (nothing constrains it), 'skip' (dangling ref) or 'ok'.
+def schema_state(raw):  # 'bad' (false, a string...), 'ok' (something constrains it), 'skip' (dangling ref) or 'empty'; only the top, $ref hops and allOf can be bad.
     if raw is None: return "empty"  # noqa: E701
-    seen, todo = set(), [raw]
-    while todo:  # every schema reached over $ref/allOf/anyOf/oneOf must hold only annotations, $ref and composition (3.0: a $ref hides its siblings)
-        x = todo.pop()
-        if x is True: continue  # noqa: E701
-        if not isinstance(x, dict): return "bad"  # noqa: E701
-        if id(x) in seen: continue  # noqa: E701
-        seen.add(id(x))
-        if "$ref" in x:
-            if res(x) is MISSING: return "skip"  # noqa: E701
-            todo.append(lookup(x["$ref"]))
-        if "$ref" in x and not V31: continue  # noqa: E701
-        if not all(k in ANNOTATIONS or k == "$ref" or str(k).startswith("x-") or (k in COMPOSE and isinstance(x[k], list)) for k in x): return "ok"  # noqa: E701
-        todo += [b for k in COMPOSE for b in lst(x.get(k))]
-    return "empty"
+    top = lookup(raw["$ref"]) if isinstance(raw, dict) and "$ref" in raw and (not V31 or len(raw) == 1) else raw  # a lone $ref is its target
+    if id(top) not in STATE:
+        seen, todo, flags = set(), [(top, 1)], set()  # (schema, strict: reached over $ref/allOf only)
+        while todo:  # every schema reached over $ref/allOf/anyOf/oneOf must hold only annotations, $ref and composition (3.0: a $ref hides its siblings)
+            x, strict = todo.pop()
+            if x is MISSING: flags.add("skip")  # noqa: E701
+            elif not isinstance(x, dict) and x is not True: flags.add("bad" if strict else "")  # noqa: E701
+            elif isinstance(x, dict) and (id(x), strict) not in seen:
+                seen.add((id(x), strict))
+                if "$ref" in x: todo.append((lookup(x["$ref"]), strict)); flags.add("skip") if res(x) is MISSING else 0  # noqa: E701,E702
+                if "$ref" in x and not V31: continue  # noqa: E701
+                if not all(k in ANNOTATIONS or k == "$ref" or str(k).startswith("x-") or (k in COMPOSE and isinstance(x[k], list)) for k in x): flags.add("ok")  # noqa: E701
+                todo += [(b, strict and k == "allOf") for k in COMPOSE for b in lst(x.get(k))]
+        STATE[id(top)] = next((f for f in ("bad", "ok", "skip") if f in flags), "empty")
+    return STATE[id(top)]
 def reason(node, rule):  # The x-lint-ignore object of node when it validly ignores rule, else None.
     ig = d(node).get("x-lint-ignore")
     return ig if isinstance(d(ig).get(rule), str) and d(ig)[rule].strip() else None
@@ -157,12 +158,12 @@ def check_security(sec, schemes, r, ctx, add):
         for name, scopes in d(req).items():
             name = str(name)
             if not isinstance(scopes, list): add(E, "bad-security", "security requirement %r: scopes must be a list, not %s" % (name, tn(scopes)))  # noqa: E701
-            sc = getobj(schemes[name], r, ctx, "security scheme %r" % name) if name in schemes else None
+            sc = getobj(schemes[name], r, "components/securitySchemes/" + name, "security scheme %r" % name) if name in schemes else None
             bad = scheme_problem(sc) if sc is not None else None
             if name not in schemes: add(E, "unknown-security", "security scheme %r is not in components.securitySchemes" % name)  # noqa: E701
-            elif bad: add(E, "bad-security", "security scheme %r is invalid: %s" % (name, bad), sc)  # noqa: E701
+            elif bad: add(E, "bad-security", "security scheme %r is invalid: %s" % (name, bad), sc, schemes[name])  # noqa: E701
             elif bad is not None and sc["type"] == "apiKey" and sc["in"] == "query":
-                add(W, "key-in-query", "API key scheme %r travels in the URL (logged, cached); use a header" % name, sc)
+                add(W, "key-in-query", "API key scheme %r travels in the URL (logged, cached); use a header" % name, sc, schemes[name])
 
 def check_op(method, path, item, op, doc, r):
     ctx = "%s %s" % (method.upper(), path)
@@ -237,7 +238,7 @@ def scan(doc, r):
             k = str(k)
             sub = k if ctx == "document" else k.upper() + ctx[3:] if ctx[:4] == "ANY " and k in METHODS else ctx  # keeps the method
             if names is None:
-                if k.startswith("x-") or k in DATA or k in ("webhooks", "callbacks") or (k == "parameters" and isinstance(v, dict)):  # a Link's are data
+                if k.startswith("x-") or k in DATA or k in ("webhooks", "callbacks") or (k == "parameters" and isinstance(v, dict) and ("operationId" in n or "operationRef" in n)):  # a Link's are data
                     continue
                 if k == "examples":  # a map of Example Objects (their `value` is data); in 3.1 schemas a list of data
                     todo += [(ctx, {a: b for a, b in e.items() if a not in ("value", "externalValue")}, None) for e in d(v).values() if isinstance(e, dict)]
@@ -246,10 +247,10 @@ def scan(doc, r):
                 continue
             if names not in PROPS and k == "$ref" and isinstance(v, str):
                 r.add(E, "unresolved-ref", ctx, "a $ref string directly inside the %s map: it is a name there, so nothing behind it was checked" % names)
-            ext = names in ("paths", "components") or (names == "responses" and not ctx.startswith("components/"))  # where x-* is an extension
+            ext = names in ("paths", "components") or (names == "responses" and ctx != "components/responses")  # where x-* is an extension
             if names not in PROPS and (ext and k.startswith("x-") or k == "$ref") or (names == "components" and k == "callbacks"):
                 continue
-            if names == "examples" and isinstance(v, dict): v = {a: b for a, b in v.items() if a not in ("value", "externalValue")}  # noqa: E701
+            if names in ("examples", "links") and isinstance(v, dict): v = {a: b for a, b in v.items() if a not in (("value", "externalValue") if names == "examples" else ("parameters",))}  # a Link's are data  # noqa: E701
             sub = "ANY " + k if names == "paths" else "components/" + k if names == "components" else ctx + "/" + k
             todo.append((sub, v, k if names == "components" and isinstance(v, dict) else None))
     return found
@@ -265,14 +266,15 @@ def check_ignores(found, r):
 
 def lint(doc):
     """(findings, suppressed count, operations); a finding is (level, rule, context, message, extra)."""
-    global ROOT, ANCHORS, USED, RES, ARR, V31
-    ROOT, USED, ANCHORS, RES, ARR = doc, set(), {}, {}, {}
+    global ROOT, ANCHORS, USED, RES, ARR, STATE, V31
+    ROOT, USED, ANCHORS, RES, ARR, STATE = doc, set(), {}, {}, {}, {}
     V31 = str(d(doc).get("openapi", "")).startswith("3.1")
-    todo = [doc] if V31 else []
-    while todo:  # document order, first anchor wins; example and other data are not schemas
-        n = todo.pop()
-        if isinstance(n, dict) and isinstance(n.get("$anchor"), str): ANCHORS.setdefault(n["$anchor"], n)  # noqa: E701
-        todo += reversed([v for k, v in n.items() if k not in DATA and k != "examples"] if isinstance(n, dict) else n if isinstance(n, list) else [])
+    todo = [(doc, None)] if V31 else []  # (node, name of the map whose keys are names, as in `scan`)
+    while todo:  # document order, first anchor wins; data and extensions are not schemas
+        n, names = todo.pop()
+        if isinstance(n, dict) and names is None and isinstance(n.get("$anchor"), str): ANCHORS.setdefault(n["$anchor"], n)  # noqa: E701
+        todo += reversed([(v, k if (names is None and k in NAMEMAPS or names == "components") and isinstance(v, dict) else None) for k, v in d(n).items()
+                          if not (names is None and (k in DATA or k == "examples") or names == "components" and k == "examples" or names in (None, "paths", "components") and str(k).startswith("x-"))] + [(v, None) for v in lst(n)])
     r, nops = Run(), 0
     for path, raw in d(doc.get("paths")).items():
         path, c = str(path), "ANY " + str(path)
