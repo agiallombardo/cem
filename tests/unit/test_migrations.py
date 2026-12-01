@@ -14,7 +14,8 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 # A session-level SET / RESET (not SET LOCAL, which ends with its transaction).
-_SESSION_STATE = re.compile(r"(?im)^\s*(?:RESET\b|SET\s+(?!LOCAL\b))")
+# SET TRANSACTION (the isolation level) ends with its transaction like SET LOCAL.
+_SESSION_STATE = re.compile(r"(?im)^\s*(?:RESET\b|SET\s+(?!LOCAL\b|TRANSACTION\b))")
 
 
 def test_0003_wrapper_issues_no_session_level_set_or_reset(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -92,17 +93,24 @@ def _fake_0007_op(
     count: int = 0,
     index_state: tuple[bool, str, bool] | None = None,
     verify_problems: bool = False,
+    versions: tuple[str, ...] = ("0006",),
+    dependents: tuple[str, ...] = (),
 ) -> SimpleNamespace:
     """An `op` that records what the wrapper sends, in order. `count` is what every pre-flight
     query returns; `index_state` is the (valid, definition, being built) of an index that already
-    exists. Unless `verify_problems`, the final check finds every index and constraint in order."""
+    exists. Unless `verify_problems`, the final check finds every index and constraint in order. `versions` are the
+    rows of alembic_version, `dependents` what the pre-flight finds that depends on the objects the file drops."""
 
     mod = _load_0007()
     expected = {s.name: s.indexdef for s in (mod.UNIQUE_INDEX, *mod._INDEXES)}
 
     class Result:
-        def __init__(self, row: Any = None) -> None:
+        def __init__(self, row: Any = None, many: list[Any] | None = None) -> None:
             self.row = row
+            self.many = many or []
+
+        def fetchall(self) -> list[Any]:
+            return self.many
 
         def scalar_one(self) -> Any:
             return count if self.row is None else self.row
@@ -145,6 +153,10 @@ def _fake_0007_op(
         def execute(self, clause: Any, params: Any = None) -> Result:
             sql = str(clause)
             statements.append(sql)
+            if "alembic_version" in sql:
+                return Result(many=[(v,) for v in versions])
+            if "FROM pg_depend" in sql:
+                return Result(many=[(d,) for d in dependents])
             if "pg_stat_progress_create_index" in sql:  # the state of an index
                 if in_verify["on"] and not verify_problems:
                     return Result((True, expected[params["name"]], False))
@@ -339,7 +351,12 @@ def _file_views(code: str) -> set[str]:
 
 
 def _view_locks(code: str) -> list[str]:
-    return re.findall(r"(?m)^ALTER VIEW IF EXISTS ([\w.]+) ALTER COLUMN \w+ DROP DEFAULT;$", code)
+    # SET SCHEMA to the view's own schema: no option, default, grant or comment is touched (see the file's header)
+    found = re.findall(r"(?m)^ALTER VIEW IF EXISTS (([\w]+)\.[\w]+) SET SCHEMA (\w+);$", code)
+    assert all(schema == target for _view, schema, target in found), (
+        "SET SCHEMA must name the view's own schema"
+    )
+    return [view for view, _schema, _target in found]
 
 
 def test_0007_every_view_the_file_creates_replaces_or_drops_is_locked_first_and_once() -> None:
@@ -352,6 +369,9 @@ def test_0007_every_view_the_file_creates_replaces_or_drops_is_locked_first_and_
     assert (
         "RESET (security_barrier)" not in code
     )  # it would clear an operator's option on an unchanged view
+    assert (
+        "DROP DEFAULT" not in code
+    )  # it would clear an operator's column default on an unchanged view
     # all view locks come before the first table lock
     assert code.index("ALTER VIEW IF EXISTS") < code.index("LOCK TABLE")
     last_view_lock = code.rindex("ALTER VIEW IF EXISTS")
@@ -571,3 +591,123 @@ def test_env_py_reports_a_bad_database_url_as_a_command_error(
     assert "CEM_DATABASE_URL" in str(caught.value)
     assert "PWCANARY" not in str(caught.value)
     assert "PWCANARY" not in repr(caught.value.__cause__)
+
+
+# ---- 0007: the version lock (M1) and the dependents of the dropped objects (H2) -------------------------------------
+
+_LOCK = (
+    "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+    "SET LOCAL lock_timeout = '5s'",
+    "SELECT version_num FROM alembic_version FOR UPDATE",
+)
+
+
+def test_0007_the_file_and_the_final_check_start_by_locking_the_version_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """READ COMMITTED first (a SET TRANSACTION is refused once a query ran and in a subtransaction), the lock
+    wait limit, then the row lock: before the file and before the final check's savepoint and checks."""
+    mod = _load_0007()
+    statements: list[str] = []
+    monkeypatch.setattr(mod, "op", _fake_0007_op(statements))
+    mod.upgrade()
+    file_at = next(i for i, s in enumerate(statements) if s.startswith("FILE "))
+    assert tuple(statements[file_at - 3 : file_at]) == _LOCK
+    assert statements[file_at - 4] == "-- autocommit ends"
+    savepoint_at = statements.index("-- savepoint")
+    assert tuple(statements[savepoint_at - 3 : savepoint_at]) == _LOCK
+
+
+@pytest.mark.parametrize("versions", [("0007",), ("0005",), (), ("0006", "0007")])
+def test_0007_the_file_does_not_run_when_the_version_is_no_longer_0006(
+    monkeypatch: pytest.MonkeyPatch, versions: tuple[str, ...]
+) -> None:
+    from alembic.util import CommandError
+
+    mod = _load_0007()
+    statements: list[str] = []
+    monkeypatch.setattr(mod, "op", _fake_0007_op(statements, versions=versions))
+    with pytest.raises(CommandError) as caught:
+        mod.upgrade()
+    assert str(caught.value) == (
+        "0007: the version is no longer 0006 (another upgrade finished); "
+        "nothing was changed by this run"
+    )
+    assert not any(s.startswith(("FILE ", "DROP", "ALTER TABLE")) for s in statements)
+    # the unique index step ran before (it is idempotent), the file did not
+    assert any("CREATE UNIQUE INDEX CONCURRENTLY" in s for s in statements)
+
+
+def test_0007_the_final_check_stops_before_its_checks_when_the_version_moved(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from alembic.util import CommandError
+
+    mod = _load_0007()
+    statements: list[str] = []
+    monkeypatch.setattr(mod, "op", _fake_0007_op(statements))
+    mod.upgrade()  # fill `statements` up to the final check, then repeat the check alone with another version
+    statements.clear()
+    monkeypatch.setattr(mod, "op", _fake_0007_op(statements, versions=("0007",)))
+    with pytest.raises(CommandError, match="the version is no longer 0006") as caught:
+        mod._verify()
+    assert str(caught.value).endswith("this run stamps nothing")
+    assert statements == list(_LOCK)  # no savepoint, no check ran
+
+
+def test_0007_preflight_reports_the_dependents_with_a_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    from alembic.util import CommandError
+
+    mod = _load_0007()
+    names = tuple(f"view public.v_{i:02d}" for i in range(12))
+    monkeypatch.setattr(mod, "op", _fake_0007_op([], dependents=names))
+    with pytest.raises(CommandError) as caught:
+        mod.upgrade()
+    assert (
+        "0007 pre-flight: 12 object(s) depend on objects 0007 drops: "
+        + ", ".join(names[:10])
+        + " and 2 more; see README 'Deploying migrations'"
+    ) == str(caught.value)
+    monkeypatch.setattr(mod, "op", _fake_0007_op([], dependents=names[:2]))
+    with pytest.raises(CommandError) as caught:
+        mod.upgrade()
+    assert (
+        "2 object(s) depend on objects 0007 drops: view public.v_00, view public.v_01; see README"
+        in str(caught.value)
+    )
+
+
+def test_0007_the_expected_dependents_are_the_files_own_views_and_the_dropped_objects_are_dropped_by_it() -> (
+    None
+):
+    mod = _load_0007()
+    code = _sql_code()
+    file_views = _file_views(code)
+    assert [
+        d.removeprefix("view ") for d in mod.FILE_DEPENDENTS if d.startswith("view ")
+    ] == sorted(d.removeprefix("view ") for d in mod.FILE_DEPENDENTS)
+    for label in mod.FILE_DEPENDENTS:
+        assert label.startswith("view ")
+        assert label.removeprefix("view ") in file_views, f"{label} is not a view the file touches"
+    for view in mod.DROPPED_VIEWS:
+        assert f"DROP VIEW IF EXISTS {view};" in code
+    for function in mod.DROPPED_FUNCTIONS:
+        name, args = function.removesuffix(")").split("(")
+        assert f"DROP FUNCTION IF EXISTS {name}({args.replace(',', ', ')});" in code
+
+
+def test_0007_readme_carries_the_wrappers_own_query_and_messages() -> None:
+    mod = _load_0007()
+    readme = (REPO / "README.md").read_text(encoding="utf-8")
+    assert f"`SET search_path = pg_catalog, pg_temp; {mod.DEPENDENTS_SQL};`" in readme
+    for message in (
+        "0007: the version is no longer 0006 (another upgrade finished); nothing was changed by this run",
+        "0007: the version is no longer 0006 (another upgrade finished); this run stamps nothing",
+        "N object(s) depend on objects 0007 drops: <names>",
+        "DependentObjectsStillExist [2BP01]",
+        "database_unavailable: QueryCanceled",
+        "database_unavailable: OperationalError",
+    ):
+        assert message in readme, message
+    for name in (*mod.DROPPED_VIEWS, *(f.split("(")[0] for f in mod.DROPPED_FUNCTIONS)):
+        assert name.split(".")[1] in readme

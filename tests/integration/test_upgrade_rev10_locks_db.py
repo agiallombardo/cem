@@ -37,8 +37,8 @@ pytestmark = pytest.mark.integration
 
 SQL = Path(REPO_ROOT) / "migrations" / "sql" / "0007_schema_rev10.sql"
 VERSION_FILE = Path(REPO_ROOT) / "migrations" / "versions" / "0007_schema_rev10.py"
-# A lock on a view that changes nothing and touches only that view: no option is reset, no recursion.
-VIEW_LOCK = re.compile(r"(?m)^ALTER VIEW IF EXISTS ([\w.]+) ALTER COLUMN (\w+) DROP DEFAULT;$")
+# A lock on a view that changes nothing and touches only that view: no option or default is reset, no recursion.
+VIEW_LOCK = re.compile(r"(?m)^ALTER VIEW IF EXISTS (([\w]+)\.[\w]+) SET SCHEMA \2;$")
 # Where the file stops taking locks and starts changing objects.
 SQL_FILE_MARKER = "-- ---- summary.rebuild_queue: queued_xid"
 # The views a reader of the API polls: replaced or dropped by the file, or reading what it locks.
@@ -69,7 +69,7 @@ def _code() -> str:
 
 
 def view_locks() -> list[str]:
-    return [view for view, _column in VIEW_LOCK.findall(SQL.read_text(encoding="utf-8"))]
+    return [view for view, _schema in VIEW_LOCK.findall(SQL.read_text(encoding="utf-8"))]
 
 
 def file_views() -> set[str]:
@@ -179,16 +179,13 @@ def required_views(reach: dict[str, set[str]]) -> set[str]:
 def _check_order(url: str) -> tuple[set[str], int]:
     """The lock list holds every required view of the database, and in it every view comes before every view
     it can reach. Returns the required set and the number of such pairs."""
-    reach, columns = view_closure(url)
+    reach, _columns = view_closure(url)
     order = view_locks()
     required = required_views(reach)
     assert required <= set(order)
     pairs = {(v, w) for v in required for w in reach[v] if w in set(order) and w != v}
     wrong = sorted((a, b) for a, b in pairs if order.index(a) > order.index(b))
     assert wrong == [], "readers must be locked before the views they read"
-    for view, column in VIEW_LOCK.findall(SQL.read_text(encoding="utf-8")):
-        if view in columns:
-            assert column in columns[view], f"{view} has no column {column} here"
     return required, len(pairs)
 
 
@@ -209,24 +206,56 @@ def test_the_view_lock_list_is_every_hub_view_reaching_a_file_view_or_a_locked_t
     assert {"landing.v_ingest_status", "core.v_customer_tree"}.isdisjoint(required_0006)
 
 
+_VIEW_FACTS = """
+SELECT c.oid::regclass::text, c.oid::int, c.relowner::regrole::text, c.reloptions::text, c.relacl::text,
+       obj_description(c.oid, 'pg_class'),
+       (SELECT string_agg(a.attname || '=' || coalesce(col_description(c.oid, a.attnum), '-'), ',' ORDER BY a.attnum)
+        FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped),
+       (SELECT string_agg(a.attname || '=' || pg_get_expr(d.adbin, d.adrelid), ',' ORDER BY a.attnum)
+        FROM pg_attrdef d JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum WHERE d.adrelid = c.oid),
+       pg_get_viewdef(c.oid),
+       (SELECT string_agg(d.classid::regclass::text || ':' || d.objid || '>' || d.refclassid::regclass::text || ':'
+                          || d.refobjid || ':' || d.refobjsubid || ':' || d.deptype::text, ',' ORDER BY d.objid, d.refobjid, d.refobjsubid)
+        FROM pg_depend d WHERE d.objid IN (SELECT r.oid FROM pg_rewrite r WHERE r.ev_class = c.oid) OR d.refobjid = c.oid),
+       c.ctid::text, c.xmin::text
+FROM pg_class c WHERE c.relkind = 'v' AND c.relnamespace::regnamespace::text IN ('core', 'fin', 'landing', 'summary')
+ORDER BY 1
+"""
+
+
 @pytest.mark.parametrize("at", ["0006", "head"])
-def test_the_view_lock_statements_lock_the_listed_views_and_nothing_else(
-    at: str, clean_head_url: str, url_0006: str
-) -> None:
+def test_the_view_lock_statements_lock_the_listed_views_and_change_nothing(at: str) -> None:
     """ACCESS EXCLUSIVE on the views only (no table, no recursion into what a view reads); at head, where
     v_cutover_identity is gone, and at 0006, where the new views are not there yet, the statements still run
-    (IF EXISTS); a view option is not touched."""
+    (IF EXISTS). They change nothing: options, column defaults, grants, comments, owner, dependencies, definition
+    and even the catalog row (ctid, xmin) of every hub view stay, with such settings present on the views."""
     statements = [
-        f"ALTER VIEW IF EXISTS {v} ALTER COLUMN {c} DROP DEFAULT"
-        for v, c in VIEW_LOCK.findall(SQL.read_text(encoding="utf-8"))
+        f"ALTER VIEW IF EXISTS {v} SET SCHEMA {s}"
+        for v, s in VIEW_LOCK.findall(SQL.read_text(encoding="utf-8"))
     ]
+    role = f"rev10_viewreader_{uuid.uuid4().hex[:8]}"
+    # a database of its own: the settings below leave a trace (a grant materialises the ACL) in what they touch
+    with throwaway_database() as url:
+        command.upgrade(alembic_config(url), "0006" if at == "0006" else "head")
+        _view_settings_then_locks(url, role, statements)
 
-    def run(url: str) -> tuple[set[str], set[str], list[tuple[Any, ...]]]:
-        with connect(url) as conn:
-            options = rows(
-                conn,
-                "SELECT oid::regclass::text, reloptions::text FROM pg_class WHERE relkind = 'v'",
-            )
+
+def _view_settings_then_locks(url: str, role: str, statements: list[str]) -> None:
+    with connect(url) as conn:
+        try:
+            conn.execute(f'CREATE ROLE "{role}"')  # type: ignore[arg-type]
+            existing = {r[0] for r in rows(conn, _VIEW_FACTS)}
+            # settings an operator may have put on views the file does not replace
+            conn.execute("ALTER VIEW core.v_ticket_live SET (security_barrier = true)")
+            conn.execute("ALTER VIEW core.v_identity_edge SET (security_invoker = true)")
+            conn.execute("ALTER VIEW core.v_ticket_live ALTER COLUMN ticket_id SET DEFAULT 42")
+            conn.execute("ALTER VIEW core.v_identity_edge ALTER COLUMN a SET DEFAULT 7")
+            conn.execute("COMMENT ON VIEW core.v_ticket_live IS 'operator note'")
+            conn.execute("COMMENT ON COLUMN core.v_ticket_live.ticket_id IS 'operator column note'")
+            conn.execute(f'GRANT USAGE ON SCHEMA core TO "{role}"')  # type: ignore[arg-type]
+            conn.execute(f'GRANT SELECT ON core.v_ticket_live, core.v_identity_edge TO "{role}"')  # type: ignore[arg-type]
+            conn.commit()
+            before = rows(conn, _VIEW_FACTS)
             for statement in statements:
                 conn.execute(statement)  # type: ignore[arg-type]
             held = rows(
@@ -234,25 +263,27 @@ def test_the_view_lock_statements_lock_the_listed_views_and_nothing_else(
                 "SELECT c.oid::regclass::text, c.relkind::text FROM pg_locks l JOIN pg_class c ON c.oid = l.relation "
                 "WHERE l.pid = pg_backend_pid() AND l.mode = 'AccessExclusiveLock'",
             )
+            after = rows(conn, _VIEW_FACTS)
             conn.rollback()
-            existing = {
-                r[0]
-                for r in rows(
-                    conn,
-                    "SELECT n.nspname || '.' || c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
-                    "WHERE c.relkind = 'v'",
-                )
-            }
-            assert options == rows(
-                conn,
-                "SELECT oid::regclass::text, reloptions::text FROM pg_class WHERE relkind = 'v'",
-            )
-        assert {kind for _name, kind in held} == {"v"}
-        return {name for name, _kind in held}, existing, options
-
-    held, existing, _options = run(clean_head_url if at == "head" else url_0006)
-    assert held == set(view_locks()) & existing
+            current = {r[0] for r in before}
+            assert current == existing
+            by_view = {r[0]: r for r in before}
+            # the premise: the settings are really there
+            assert "security_barrier=true" in str(by_view["core.v_ticket_live"][3])
+            assert "ticket_id=42" in str(by_view["core.v_ticket_live"][7])
+            assert role in str(by_view["core.v_ticket_live"][4])
+            assert by_view["core.v_ticket_live"][5] == "operator note"
+            assert "operator column note" in str(by_view["core.v_ticket_live"][6])
+        finally:
+            conn.rollback()
+            if rows(conn, f"SELECT 1 FROM pg_roles WHERE rolname = '{role}'"):  # type: ignore[arg-type]  # noqa: S608
+                conn.execute(f'DROP OWNED BY "{role}"')  # type: ignore[arg-type]
+                conn.execute(f'DROP ROLE "{role}"')  # type: ignore[arg-type]
+            conn.commit()
+    assert {kind for _name, kind in held} == {"v"}
+    assert {name for name, _kind in held} == set(view_locks()) & current
     assert len(held) >= 40
+    assert after == before
 
 
 def _wait_until(condition: Callable[[], bool], what: str, timeout: float = 15.0) -> None:
@@ -575,14 +606,21 @@ def test_an_index_another_login_role_is_building_is_left_alone_too() -> None:
     """A role that is not a member of the builder's role sees the build with index_relid NULL
     (pg_stat_progress_create_index hides it): the invalid index plus such a row in this database is a build."""
     role = f"rev10_owner_{uuid.uuid4().hex[:8]}"
+    password = (
+        uuid.uuid4().hex
+    )  # the role logs in with its own password: the server may demand one (md5 / scram)
     with seeded_0006() as url:
-        with connect(url) as conn:
-            conn.execute(f'CREATE ROLE "{role}" LOGIN')  # type: ignore[arg-type]
-            conn.execute(f'ALTER TABLE summary.rebuild_queue OWNER TO "{role}"')  # type: ignore[arg-type]
-            conn.execute(f'GRANT USAGE ON SCHEMA summary, core TO "{role}"')  # type: ignore[arg-type]
-            conn.commit()
-        role_url = make_url(url).set(username=role).render_as_string(hide_password=False)
         try:
+            with connect(url) as conn:
+                conn.execute(f"CREATE ROLE \"{role}\" LOGIN PASSWORD '{password}'")  # type: ignore[arg-type]
+                conn.execute(f'ALTER TABLE summary.rebuild_queue OWNER TO "{role}"')  # type: ignore[arg-type]
+                conn.execute(f'GRANT USAGE ON SCHEMA summary, core TO "{role}"')  # type: ignore[arg-type]
+                conn.commit()
+            role_url = (
+                make_url(url)
+                .set(username=role, password=password)
+                .render_as_string(hide_password=False)
+            )
             with _foreign_build(url):
                 with connect(role_url) as as_role:
                     # the premise: this role sees the other role's build, but not its index
@@ -598,9 +636,10 @@ def test_an_index_another_login_role_is_building_is_left_alone_too() -> None:
                     _call_build_index(role_url, "rebuild_queue_done_idx")
         finally:
             with connect(url) as conn:
-                conn.execute(f'REASSIGN OWNED BY "{role}" TO CURRENT_USER')  # type: ignore[arg-type]
-                conn.execute(f'DROP OWNED BY "{role}"')  # type: ignore[arg-type]
-                conn.execute(f'DROP ROLE "{role}"')  # type: ignore[arg-type]
+                if rows(conn, f"SELECT 1 FROM pg_roles WHERE rolname = '{role}'"):  # type: ignore[arg-type]  # noqa: S608
+                    conn.execute(f'REASSIGN OWNED BY "{role}" TO CURRENT_USER')  # type: ignore[arg-type]
+                    conn.execute(f'DROP OWNED BY "{role}"')  # type: ignore[arg-type]
+                    conn.execute(f'DROP ROLE "{role}"')  # type: ignore[arg-type]
                 conn.commit()
 
 
@@ -730,6 +769,213 @@ def test_the_final_check_keeps_the_version_at_0006_and_a_rerun_repairs(
         assert revision_of(url) == "0007"
         assert indexes_complete(url) == []
         assert compare(snapshot(libpq_url(clean_head_url)), snapshot(libpq_url(url))) == []
+
+
+# ---- a second upgrade that overlaps the first (the version row lock) --------------------------------------------
+
+
+class _KillInValidate:
+    """The wrapper's `op`, except that the first VALIDATE statement dies (a killed session)."""
+
+    def __init__(self, real: Any) -> None:
+        self._real = real
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+    def execute(self, sql: Any) -> Any:
+        if "VALIDATE CONSTRAINT" in str(sql):
+            raise RuntimeError("killed in VALIDATE")
+        return self._real.execute(sql)
+
+
+def _kill_in_validate(module: Any) -> None:
+    module.op = _KillInValidate(module.op)
+
+
+def _upgrade_b(url: str, hook: Callable[[Any], None] | None = None) -> None:
+    """A second upgrade of the same database, run through the wrapper's own `upgrade()` on a connection of its own,
+    in the migration's transaction mode (Alembic keeps one global environment per process, so a second real
+    `command.upgrade` cannot run beside the first in one process). It does not stamp: a second upgrade that
+    gets that far is not what these tests are about."""
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from sqlalchemy import create_engine, pool
+
+    module = load_0007()
+    engine = create_engine(url, poolclass=pool.NullPool, connect_args={"prepare_threshold": None})
+    try:
+        with engine.connect() as conn:
+            context = MigrationContext.configure(conn, opts={"transaction_per_migration": True})
+            module.op = Operations(context)
+            if hook is not None:
+                hook(module)
+            with context.begin_transaction(_per_migration=True):
+                module.upgrade()
+    finally:
+        engine.dispose()
+
+
+def _in_thread(
+    name: str, errors: dict[str, BaseException], target: Callable[[], None]
+) -> threading.Thread:
+    def run() -> None:
+        try:
+            target()
+        except BaseException as exc:
+            errors[name] = exc
+
+    thread = threading.Thread(target=run, name=name)
+    thread.start()
+    return thread
+
+
+B_STOPPED = (
+    "0007: the version is no longer 0006 (another upgrade finished); "
+    "nothing was changed by this run"
+)
+
+
+def test_a_second_upgrade_that_wakes_up_after_the_first_stamped_0007_changes_nothing(
+    clean_head_url: str,
+) -> None:
+    """B passes the unique index step and stops (a slow session); A runs the whole upgrade and stamps 0007; B goes on.
+    Without the version lock B ran the file again (its checks are NOT VALID again) and was killed in VALIDATE: a
+    database stamped 0007 with unvalidated checks. Now B stops before the file."""
+    at_index = threading.Event()
+    resume = threading.Event()
+    errors: dict[str, BaseException] = {}
+
+    def slow_and_killable(module: Any) -> None:
+        _kill_in_validate(module)
+        real_build = module._build_index
+
+        def build(spec: Any) -> None:
+            real_build(spec)
+            if spec is module.UNIQUE_INDEX:
+                at_index.set()
+                assert resume.wait(120)
+
+        module._build_index = build
+
+    with seeded_0006() as url:
+        b = _in_thread("B", errors, lambda: _upgrade_b(url, slow_and_killable))
+        try:
+            assert at_index.wait(120), errors
+            upgrade(url)  # A
+            assert revision_of(url) == "0007"
+        finally:
+            resume.set()
+            b.join(120)
+        assert isinstance(errors.get("B"), CommandError), errors
+        assert str(errors["B"]) == B_STOPPED
+        assert revision_of(url) == "0007"
+        assert indexes_complete(url) == []  # no unvalidated check at a stamped version
+        assert compare(snapshot(libpq_url(clean_head_url)), snapshot(libpq_url(url))) == []
+
+
+def test_a_second_upgrade_whose_file_committed_before_the_final_check_makes_the_first_one_raise(
+    monkeypatch: pytest.MonkeyPatch, clean_head_url: str
+) -> None:
+    """B's file commits between A's last VALIDATE and A's final check, and B dies in VALIDATE: A sees B's NOT VALID
+    checks, raises and stays at 0006; a re-run ends right."""
+    original = alembic.util.load_python_file
+    errors: dict[str, BaseException] = {}
+    ran_b: list[str] = []
+
+    with seeded_0006() as url:
+
+        def load(dir_: str, filename: str) -> Any:
+            module = original(dir_, filename)
+            if filename.startswith("0007_"):
+                real = module._verify
+
+                def verify() -> None:
+                    b = _in_thread("B", errors, lambda: _upgrade_b(url, _kill_in_validate))
+                    b.join(120)
+                    ran_b.append("B")
+                    real()
+
+                module._verify = verify
+            return module
+
+        monkeypatch.setattr(alembic.util, "load_python_file", load)
+        with pytest.raises(CommandError, match="0007 is not complete") as caught:
+            upgrade(url)  # A
+        monkeypatch.undo()
+        assert ran_b == ["B"]
+        assert "is not validated" in str(caught.value)
+        assert str(errors["B"]) == "killed in VALIDATE"
+        assert revision_of(url) == "0006"
+        upgrade(url)
+        assert revision_of(url) == "0007"
+        assert indexes_complete(url) == []
+        assert compare(snapshot(libpq_url(clean_head_url)), snapshot(libpq_url(url))) == []
+
+
+@pytest.mark.parametrize("default_isolation", ["read committed", "repeatable read", "serializable"])
+def test_a_second_upgrade_waits_for_the_stamp_and_then_stops_whatever_the_default_isolation(
+    default_isolation: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A holds the version row lock in the transaction that stamps; B arrives at its file and waits for the row; A
+    stamps and commits; B re-reads the row (READ COMMITTED, set by the wrapper whatever the database default is) and
+    stops. Alembic's own stamp UPDATE still works under the lock."""
+    original = alembic.util.load_python_file
+    a_holds = threading.Event()
+    b_waits = threading.Event()
+    errors: dict[str, BaseException] = {}
+
+    with seeded_0006() as url:
+        with connect(url) as admin:
+            admin.autocommit = True
+            admin.execute(
+                f'ALTER DATABASE "{one(admin, "SELECT current_database()")}" '  # type: ignore[arg-type]
+                f"SET default_transaction_isolation = '{default_isolation}'"
+            )
+
+        def load(dir_: str, filename: str) -> Any:
+            module = original(dir_, filename)
+            if filename.startswith("0007_"):
+                real = module._verify
+
+                def verify() -> None:
+                    real()  # the version row stays locked from here to the commit that stamps 0007
+                    a_holds.set()
+                    assert b_waits.wait(120)
+
+                module._verify = verify
+            return module
+
+        monkeypatch.setattr(alembic.util, "load_python_file", load)
+        a = _in_thread("A", errors, lambda: upgrade(url))
+        b: threading.Thread | None = None
+        try:
+            assert a_holds.wait(120), errors
+            b = _in_thread("B", errors, lambda: _upgrade_b(url))
+            with connect(url) as probe:
+                probe.autocommit = True
+                _wait_until(
+                    lambda: (
+                        one(
+                            probe,
+                            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
+                            "AND datname = current_database() AND query LIKE '%alembic_version FOR UPDATE%'",
+                        )
+                        == 1
+                    ),
+                    "the second upgrade to wait for the version row",
+                    timeout=60,
+                )
+        finally:
+            b_waits.set()
+            a.join(120)
+            if b is not None:
+                b.join(120)
+        monkeypatch.undo()
+        assert "A" not in errors, errors
+        assert str(errors["B"]) == B_STOPPED
+        assert revision_of(url) == "0007"
+        assert indexes_complete(url) == []
 
 
 # ---- grants ---------------------------------------------------------------------------------------

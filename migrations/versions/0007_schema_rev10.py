@@ -5,7 +5,9 @@ unique index the new core.merge_customer infers with ON CONFLICT (CONCURRENTLY, 
 (3) the file, (4) the remaining indexes (CONCURRENTLY) and one VALIDATE per table, all in autocommit after the
 file's transaction committed, (5) in the transaction that stamps the version: every index and constraint is
 checked, and a missing one raises, so that Alembic stays at 0006 and a re-run repairs it. Run ONE upgrade at a
-time. See the header of the SQL file for what changes, the locks and the re-run rules.
+time: the file's transaction and the final check lock the alembic_version row first and refuse to go on when the version
+is no longer 0006 (another upgrade finished). See the header of the SQL file for what changes, the locks and the re-run
+rules.
 
 Revision ID: 0007
 Revises: 0006
@@ -15,6 +17,7 @@ from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import sqlalchemy as sa
 from alembic import op
@@ -84,6 +87,66 @@ CUSTOMER_LOOP_SQL = (
 )
 # The pre-flight and the checks below must not depend on the caller's search_path (transaction-local).
 PIN_SEARCH_PATH = "SET LOCAL search_path = pg_catalog, pg_temp"
+
+# Objects the file drops (the views without CASCADE, so that a dependent of the operator's blocks the DROP with 2BP01 and,
+# before this check, left half state A on every attempt). A name that does not exist (a re-run, or head) is ignored.
+DROPPED_VIEWS: tuple[str, ...] = (
+    "core.v_deal_offering",
+    "core.v_deal_review",
+    "summary.v_rebuild_pending",
+    "core.v_cutover_identity",
+)
+DROPPED_FUNCTIONS: tuple[str, ...] = (
+    "core.cutover_window(text)",
+    "core.ticket_chain_head(bigint)",
+    "core.ticket_effective_parent(bigint)",
+    "core.deal_quantity(text,numeric,numeric,numeric)",
+)
+# The dependents the file itself drops or replaces before it drops the objects above (each is one of the file's own
+# views, spelled as the query below spells it). The integration test compares this list with the catalog at 0006 and at
+# head, so that it can only ever name the file's own objects and never hides an operator's.
+FILE_DEPENDENTS: tuple[str, ...] = (
+    "view core.v_after_cutover_record",
+    "view core.v_alert_effective",
+    "view core.v_cutover_window",
+    "view core.v_deal_offering",
+    "view core.v_deal_review",
+    "view core.v_health_finding_effective",
+    "view core.v_ticket_audit_mode",
+    "view core.v_ticket_effective",
+    "view core.v_ticket_live",
+)
+
+
+def _array(names: tuple[str, ...]) -> str:
+    return "ARRAY[" + ", ".join(f"'{n}'" for n in names) + "]"
+
+
+# What depends (pg_depend, normal dependencies) on the dropped views, on their row and array types and on the dropped
+# functions: a view or materialized view through its rewrite rule, a function (a SQL-standard BEGIN ATOMIC body or a
+# signature that names the row type), a constraint, a column default, a policy, a trigger, an index, a column of that type.
+# Not covered: the text of a plpgsql or SQL-string function body (PostgreSQL records no dependency for it).
+# Run with search_path = pg_catalog, pg_temp, so that every name is schema-qualified.
+DEPENDENTS_SQL = (
+    "WITH dropped_rel AS ("  # noqa: S608
+    f"SELECT to_regclass(n)::oid AS oid FROM unnest({_array(DROPPED_VIEWS)}) n WHERE to_regclass(n) IS NOT NULL), "
+    "target(classid, objid) AS ("
+    "SELECT 'pg_class'::regclass::oid, oid FROM dropped_rel "
+    "UNION ALL SELECT 'pg_type'::regclass::oid, t.oid FROM pg_type t JOIN dropped_rel r ON t.typrelid = r.oid "
+    "UNION ALL SELECT 'pg_type'::regclass::oid, t.typarray FROM pg_type t JOIN dropped_rel r ON t.typrelid = r.oid "
+    "WHERE t.typarray <> 0 "
+    f"UNION ALL SELECT 'pg_proc'::regclass::oid, to_regprocedure(n)::oid FROM unnest({_array(DROPPED_FUNCTIONS)}) n "
+    "WHERE to_regprocedure(n) IS NOT NULL) "
+    "SELECT dependent FROM ("
+    "SELECT DISTINCT CASE WHEN d.classid = 'pg_rewrite'::regclass "
+    "THEN (SELECT CASE c.relkind WHEN 'm' THEN 'materialized view ' ELSE 'view ' END || c.oid::regclass::text "
+    "FROM pg_rewrite r JOIN pg_class c ON c.oid = r.ev_class WHERE r.oid = d.objid) "
+    "ELSE pg_describe_object(d.classid, d.objid, d.objsubid) END AS dependent "
+    "FROM pg_depend d JOIN target t ON t.classid = d.refclassid AND t.objid = d.refobjid "
+    "WHERE d.deptype = 'n') x "
+    f"WHERE dependent <> ALL ({_array(FILE_DEPENDENTS)}) ORDER BY dependent"
+)
+SHOWN_DEPENDENTS = 10
 
 
 # ---- indexes, built CONCURRENTLY (no SHARE lock, loaders keep writing; cannot run in a transaction) ----
@@ -177,6 +240,7 @@ _INDEX_STATE_SQL = (
     "WHERE c.relname = :name AND c.relnamespace = CAST(:schema AS regnamespace)"
 )
 _OLD_INDEX_EXISTS_SQL = "SELECT to_regclass(:name) IS NOT NULL"
+VERSION_LOCK_SQL = "SELECT version_num FROM alembic_version FOR UPDATE"
 _CONSTRAINT_STATE_SQL = (
     "SELECT convalidated FROM pg_constraint "
     "WHERE conrelid = CAST(:table AS regclass) AND conname = :name"
@@ -223,9 +287,31 @@ def _preflight() -> None:
         problems.append(
             f"core.customer: {n} customer(s) on a loop of merged_into_customer_id / parent_customer_id"
         )
+    dependents = [row[0] for row in bind.execute(sa.text(DEPENDENTS_SQL)).fetchall()]
+    if dependents:
+        shown = ", ".join(dependents[:SHOWN_DEPENDENTS])
+        more = len(dependents) - SHOWN_DEPENDENTS
+        problems.append(
+            f"{len(dependents)} object(s) depend on objects 0007 drops: {shown}"
+            + (f" and {more} more" if more > 0 else "")
+        )
     if problems:
         raise CommandError(
             "0007 pre-flight: " + "; ".join(problems) + "; see README 'Deploying migrations'"
+        )
+
+
+def _lock_version(bind: Any, tail: str) -> None:
+    """First statements of a transaction that goes on only while the version is 0006: READ COMMITTED (the lock wait must
+    end in a re-read of the row, whatever the database's default isolation is), then the row lock on alembic_version
+    (the caller's search_path finds the table, as Alembic itself does; a lock wait ends after 5 s). A second upgrade that
+    began earlier waits here for the first one's file or stamp and then sees the version it left."""
+    bind.execute(sa.text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
+    bind.execute(sa.text("SET LOCAL lock_timeout = '5s'"))
+    versions = [r[0] for r in bind.execute(sa.text(VERSION_LOCK_SQL)).fetchall()]
+    if versions != ["0006"]:
+        raise CommandError(
+            "0007: the version is no longer 0006 (another upgrade finished); " + tail
         )
 
 
@@ -279,6 +365,9 @@ def _verify() -> None:
     every index exists, is valid and has the draft's definition, the old index is gone and every new check is
     validated. The savepoint keeps the pinned search_path out of the version stamp's own statements."""
     bind = op.get_bind()
+    # before the checks, and before the savepoint (SET TRANSACTION is refused in a subtransaction): a second upgrade's
+    # file either committed already (the checks below see its NOT VALID constraints and raise) or waits for the stamp
+    _lock_version(bind, "this run stamps nothing")
     problems: list[str] = []
     with bind.begin_nested() as savepoint:
         bind.execute(sa.text(PIN_SEARCH_PATH))
@@ -324,6 +413,10 @@ def upgrade() -> None:
     raw = op.get_bind().connection.driver_connection
     if raw.autocommit:  # type: ignore[union-attr]
         raise CommandError("0007: the SQL file would run outside a transaction")
+    # The file's transaction starts here: lock the version row first. A second upgrade that passed the steps above while
+    # the first one stamped 0007 stops here, before the file re-adds NOT VALID checks to a stamped database. The file's
+    # own SET TRANSACTION ISOLATION LEVEL READ COMMITTED repeats the level set here, which PostgreSQL allows.
+    _lock_version(op.get_bind(), "nothing was changed by this run")
     with raw.cursor() as cur:  # type: ignore[union-attr]
         cur.execute(SQL_FILE.read_text(encoding="utf-8"))
     with op.get_context().autocommit_block():

@@ -530,9 +530,12 @@ def test_a_lock_held_by_another_session_stops_the_file_before_it_changes_anythin
         _equals_a_clean_head(url, clean_head_url)
 
 
-def test_a_failure_inside_the_file_rolls_the_whole_file_back(clean_head_url: str) -> None:
+def test_a_failure_inside_the_file_rolls_the_whole_file_back(
+    clean_head_url: str, no_preflight: None
+) -> None:
     """The file runs in the migration's one transaction: a dependent view that blocks DROP VIEW (no
-    CASCADE) stops it halfway, and the column added at its start is gone again."""
+    CASCADE) stops it halfway, and the column added at its start is gone again. (The pre-flight names such a view
+    first, see below: it is replaced here by a no-op, as when the object appears after the pre-flight.)"""
     with seeded_0006() as url:
         with connect(url) as conn:
             conn.execute("CREATE VIEW public.blocker AS SELECT * FROM core.v_deal_offering")
@@ -996,3 +999,142 @@ def test_a_database_default_isolation_does_not_hide_the_rows_of_the_writers_the_
         with connect(url) as conn:
             assert rows(conn, "SELECT * FROM core.v_cutover_window_drift") == []
         _equals_a_clean_head(url, clean_head_url)
+
+
+# ---- objects of the operator that depend on what the file drops ---------------------------------------------------
+
+
+def _dependents_unfiltered() -> str:
+    """The wrapper's query without the exclusion of the file's own dependents."""
+    return str(_wrapper().DEPENDENTS_SQL).split(" WHERE dependent <> ALL")[0]
+
+
+def test_the_files_own_dependents_are_exactly_the_expected_list_at_0006_and_at_head(
+    clean_head_url: str,
+) -> None:
+    """The exclusion list names the file's own views and nothing else: at 0006 the dependents of the dropped objects
+    are exactly that list (so the list cannot hide an object of the operator's), at head they are a subset of it."""
+    expected = set(_wrapper().FILE_DEPENDENTS)
+    with seeded_0006() as url, connect(url) as conn:
+        conn.execute("SET search_path = pg_catalog, pg_temp")
+        assert {r[0] for r in rows(conn, _dependents_unfiltered())} == expected
+        assert rows(conn, _wrapper().DEPENDENTS_SQL) == []
+    with connect(clean_head_url) as conn:
+        conn.execute("SET search_path = pg_catalog, pg_temp")
+        assert {r[0] for r in rows(conn, _dependents_unfiltered())} <= expected
+        assert rows(conn, _wrapper().DEPENDENTS_SQL) == []
+
+
+# (statements that create the operator's object, the name the message must show, statements that drop it)
+_OPERATOR_OBJECTS = {
+    "view": (
+        "CREATE VIEW public.op_obj AS SELECT deal_id FROM core.v_deal_offering",
+        "view public.op_obj",
+        "DROP VIEW public.op_obj",
+    ),
+    "materialized view": (
+        "CREATE MATERIALIZED VIEW public.op_obj AS SELECT deal_id FROM core.v_deal_review",
+        "materialized view public.op_obj",
+        "DROP MATERIALIZED VIEW public.op_obj",
+    ),
+    "function with a BEGIN ATOMIC body": (
+        "CREATE FUNCTION public.op_obj() RETURNS bigint LANGUAGE sql "
+        "BEGIN ATOMIC SELECT count(*) FROM summary.v_rebuild_pending; END",
+        "function public.op_obj()",
+        "DROP FUNCTION public.op_obj()",
+    ),
+    "function returning the row type of a dropped view": (
+        "CREATE FUNCTION public.op_obj() RETURNS SETOF core.v_deal_review LANGUAGE sql "
+        "AS 'SELECT * FROM core.v_deal_review'",
+        "function public.op_obj()",
+        "DROP FUNCTION public.op_obj()",
+    ),
+    "view in a hub schema": (
+        "CREATE VIEW summary.op_obj AS SELECT scope FROM summary.v_rebuild_pending",
+        "view summary.op_obj",
+        "DROP VIEW summary.op_obj",
+    ),
+    "view that calls a dropped function": (
+        "CREATE VIEW public.op_obj AS SELECT core.ticket_chain_head(1) AS head",
+        "view public.op_obj",
+        "DROP VIEW public.op_obj",
+    ),
+    "view over a view": (
+        "CREATE VIEW public.op_base AS SELECT source_cutover_id FROM core.v_cutover_identity; "
+        "CREATE VIEW public.op_obj AS SELECT source_cutover_id FROM public.op_base",
+        "view public.op_base",
+        "DROP VIEW public.op_obj; DROP VIEW public.op_base",
+    ),
+}
+
+
+@pytest.mark.parametrize("kind", list(_OPERATOR_OBJECTS))
+def test_an_object_that_depends_on_what_the_file_drops_stops_the_preflight_and_names_it(
+    kind: str,
+) -> None:
+    create, label, drop = _OPERATOR_OBJECTS[kind]
+    with seeded_0006() as url:
+        with connect(url) as conn:
+            conn.execute(create)  # type: ignore[arg-type]
+            conn.commit()
+        with pytest.raises(CommandError) as caught:
+            upgrade(url)
+        message = str(caught.value)
+        assert message.startswith("0007 pre-flight: 1 object(s) depend on objects 0007 drops: ")
+        assert f"drops: {label}; see README" in message
+        assert revision_of(url) == "0006"
+        assert _no_0007_object(url)  # nothing, not even the unique index, was built
+        with connect(url) as conn:
+            conn.execute(drop)  # type: ignore[arg-type]
+            conn.commit()
+        upgrade(url)
+        assert revision_of(url) == "0007"
+
+
+def test_the_preflight_caps_the_names_at_ten() -> None:
+    with seeded_0006() as url:
+        with connect(url) as conn:
+            for i in range(12):
+                conn.execute(  # type: ignore[call-overload]
+                    f"CREATE VIEW public.op_{i:02d} AS SELECT deal_id FROM core.v_deal_offering"  # noqa: S608
+                )
+            conn.commit()
+        with pytest.raises(CommandError) as caught:
+            upgrade(url)
+        names = ", ".join(f"view public.op_{i:02d}" for i in range(10))
+        assert f"12 object(s) depend on objects 0007 drops: {names} and 2 more;" in str(
+            caught.value
+        )
+
+
+def test_views_on_objects_the_file_only_replaces_do_not_block_and_a_rerun_reports_nothing(
+    clean_head_url: str,
+) -> None:
+    """A view over core.v_ticket_live (replaced, not dropped) is no dependent in the sense of the pre-flight. A re-run
+    of a finished upgrade (the dropped objects are gone, three views were created again) finds nothing either."""
+    with seeded_0006() as url:
+        with connect(url) as conn:
+            conn.execute("CREATE VIEW public.op_live AS SELECT ticket_id FROM core.v_ticket_live")
+            conn.commit()
+        upgrade(url)
+        assert revision_of(url) == "0007"
+        with connect(url) as conn:
+            assert one(conn, "SELECT to_regclass('public.op_live') IS NOT NULL") is True
+            conn.execute("DROP VIEW public.op_live")
+            conn.commit()
+        command.stamp(alembic_config(url), "0006")
+        upgrade(url)  # the pre-flight runs again at head: nothing to report
+        assert revision_of(url) == "0007"
+        _equals_a_clean_head(url, clean_head_url)
+
+
+def test_the_preflight_of_a_rerun_at_head_names_an_object_over_a_recreated_view() -> None:
+    """At head the file drops core.v_deal_offering and creates it again on a re-run: an object over it blocks too."""
+    with seeded_0006() as url:
+        upgrade(url)
+        with connect(url) as conn:
+            conn.execute("CREATE VIEW public.op_obj AS SELECT deal_id FROM core.v_deal_offering")
+            conn.commit()
+        command.stamp(alembic_config(url), "0006")
+        with pytest.raises(CommandError, match=r"drops: view public\.op_obj; see README"):
+            upgrade(url)
