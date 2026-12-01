@@ -2,7 +2,7 @@
 
 Verified on fastapi 0.165.0, starlette 1.10.0, pydantic 2.14.4, httpx 0.29.0 (TestClient). Re-check after upgrades.
 
-A complete example is in [fastapi_example.py](fastapi_example.py): one `code` per status on every path, an `APIKeyHeader` scheme with a scope check (403), response models listing only the errors each route returns, string-only `Money`, a required `Idempotency-Key` with 201 + `Location` replay, other tenant 404, canonical ids, an opaque `next_cursor` bound to tenant, sort and `currency` (bad cursor: 400), a 413 body cap, and authentication before validation of a parseable body. Serve `asgi`; `app` stays the FastAPI object. Its spec passes `openapi_lint.py --strict`.
+A complete example is in [fastapi_example.py](fastapi_example.py): one `code` per status on every path, an `APIKeyHeader` scheme with a scope check (403), response models listing only the errors each route returns, string-only `Money`, a required `Idempotency-Key` with 201 + `Location` replay, other tenant 404, canonical ids, an opaque `next_cursor` bound to tenant, list, sort and `currency` (bad cursor: 400), a 413 body cap, and authentication before validation of a parseable body. Serve `asgi`; `app` stays the FastAPI object. Its spec passes `openapi_lint.py --strict`.
 
 ## Spec completeness
 

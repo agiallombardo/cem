@@ -55,7 +55,7 @@ Signalling (does not replace steps 1-5):
 
 **200 to 4xx / new required field.** Accept as optional, measure who omits it, warn in logs and a response header, enforce only on the new version.
 
-**403 to 404 (security fix).** Ship to everyone: a leak outweighs compatibility. Check mobile apps and SDKs. Same body as a missing resource, similar timing. Announce.
+**403 to 404 (security fix).** Ship to everyone: a leak outweighs compatibility. Same body as a missing resource, similar timing. Check mobile apps and SDKs. Announce.
 
 **Refunds gain an idempotency key.** Accept the key now; require it in a later version. Until then, keyless protection is a *balance cap under a row lock* plus an optional unique business reference, not a time-window dedupe. Call the provider with a derived key outside the lock; a pending refund row reserves the balance.
 
@@ -71,7 +71,7 @@ On style or strictness alone these are never exceptions, even under "money" or "
 - Dual-write both fields, or derive one from the other on read. Backfill before exposing it. When a request sends both: on create (nothing stored) disagreeing values are rejected for callers that opted in; on update compare each with the stored value, the changed field wins and both changed and disagreeing is rejected for them. For legacy callers the old field wins and the sibling is ignored (a legacy GET-modify-PUT echoes both). Write down read precedence.
 - Put behaviour behind flags. A flag cannot undo rows already in the new state: name the point of no return (the DB contract step comes last; after it, forward-fix only) and what rollback does with those rows ([zero-downtime-migrations.md](../../database-architect/references/zero-downtime-migrations.md)).
 - Contract tests: replay recorded legacy requests on the new build.
-- Diff the spec: `oasdiff breaking old.json new.json`, plus a test calling every secured operation without credentials (401) and with the lowest scope (403); `oasdiff changelog` lists security changes at INFO, which `breaking` omits. Record legacy lint findings as `x-lint-ignore`, with a reason.
+- Diff the spec: `oasdiff breaking old.json new.json`. For every operation secured in **old.json or new.json** (if the old spec declares none, the protected routes from the code), except ones removed on purpose, announced as public, or whose security in old.json (new.json for a new operation) already includes `{}`; an operation whose security gained `{}` or became `[]` is a failure unless announced: no credential gives 401; for each scope required in old.json (or the old code): a credential holding every scope except that one, and except any that implies it or satisfies another alternative, gives 403 (scopes from the code or contract table when the spec has none). Run `oasdiff changelog old.json new.json` and treat any `api-security-*`/`api-global-security-*` entry as a failure unless deliberately announced. Record legacy lint findings as `x-lint-ignore`, with a reason.
 
 ## Plan output (one per item)
 
