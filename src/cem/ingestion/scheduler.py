@@ -2,7 +2,7 @@
 
 Selection is the pure :func:`cem.ingestion.scheduling.is_due`. The database enforces one active
 live job per feed (unique partial index), so two schedulers (or a manual start racing a tick)
-cannot double-enqueue. Only feeds with a registered loader are scheduled.
+cannot double-enqueue (a tick waits for another's uncommitted insert, then skips that feed). Only feeds with a registered loader are scheduled.
 """
 
 from __future__ import annotations
@@ -247,7 +247,7 @@ async def tick(
                     requested_by="scheduler",
                     priority=PRIORITY["scheduled"],
                     max_attempts=settings.ingest_max_attempts,
-                    tries=1,  # a busy feed costs one 500 ms try: the next tick retries it
+                    lock_tries=1,  # a locked feed costs one 500 ms try: the next tick retries it
                 )
             except JobBusyError:
                 # Its queued row is locked (a claim, another start); the next tick retries. The

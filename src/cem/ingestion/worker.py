@@ -992,10 +992,10 @@ class Worker:
         if delay_s is not None and retry_after_s is not None:
             # The source asked for a wait: honour it (up to 25% more, jittered, so that every job and
             # process of a source that said 429 does not resume at the same instant), never beyond
-            # our own cap.
+            # our own cap. A wait the cap can honour (up to and including it) is never shortened.
             cap = s.ingest_retry_max_s
-            if retry_after_s >= cap:
-                lo, hi = cap * (1 - RETRY_AFTER_JITTER), cap  # at the cap: spread below it
+            if retry_after_s > cap:
+                lo, hi = cap * (1 - RETRY_AFTER_JITTER), cap  # beyond the cap: spread below it
             else:
                 lo, hi = retry_after_s, min(cap, retry_after_s * (1 + RETRY_AFTER_JITTER))
             delay_s = max(delay_s, lo + _RNG() * (hi - lo))

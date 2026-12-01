@@ -152,7 +152,8 @@ async def start_job(
     (200) and a conflict (409) come from a plain read and never wait behind a worker; merging into a
     *queued* job waits for its row lock about 2 seconds in all, and if it stays held the call is
     refused with 409 ``job_busy`` (retry after ``Retry-After``). Creating a job is not bounded: it
-    may wait behind another start's or a scheduler tick's uncommitted insert, then coalesce.
+    may wait behind another start's or a scheduler tick's uncommitted insert, then answers as for
+    any active job (coalesce, 409 conflict, or 201 if the other rolled back).
     """
     parity = None
     if body.parity is not None:

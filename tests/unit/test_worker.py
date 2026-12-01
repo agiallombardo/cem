@@ -2949,8 +2949,17 @@ async def test_retry_after_is_jittered_and_still_capped(monkeypatch: pytest.Monk
     db = await _failed_with(monkeypatch, retry_after_s=95.0)  # 95 * 1.25 > the 100 s cap
     assert (db.jobs[1].not_before - t0).total_seconds() == pytest.approx(100, abs=1)  # type: ignore[operator]
     monkeypatch.setattr(worker_mod, "_RNG", lambda: 0.0)
-    db = await _failed_with(monkeypatch, retry_after_s=5000.0)  # at the cap: spread below it
+    db = await _failed_with(monkeypatch, retry_after_s=5000.0)  # beyond the cap: spread below it
     assert (db.jobs[1].not_before - t0).total_seconds() == pytest.approx(75, abs=1)  # type: ignore[operator]
+
+
+async def test_a_retry_after_equal_to_the_cap_is_waited_in_full(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(worker_mod, "_RNG", lambda: 0.0)  # the worst case for a spread
+    t0 = datetime.now(UTC)
+    db = await _failed_with(monkeypatch, retry_after_s=100.0)  # the cap is 100 s
+    assert (db.jobs[1].not_before - t0).total_seconds() == pytest.approx(100, abs=1)  # type: ignore[operator]
 
 
 async def test_the_setup_failure_code_reaches_the_retry_events(
