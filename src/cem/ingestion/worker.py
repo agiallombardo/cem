@@ -609,10 +609,15 @@ class Worker:
         if guard is not None:
             guard.cancel()  # its timers must not run next to this loop's
         outer = False
+        loop = asyncio.get_running_loop()
+        lease = self.settings.ingest_lease_s
+        quiet_since = loop.time()  # the first cancel pass, then the last warned pass
 
         def cancel_pending(pending: set[asyncio.Task[None]], warn: bool) -> None:
             names = {t: i for i, t in tasks.items()}
             for task in pending:
+                if task.done():
+                    continue  # kept in ``pending`` so the next wait retrieves it; not cancelled
                 job_id = names.get(task, 0)
                 if self._left_to_beat(job_id, active, beat):
                     continue
@@ -625,16 +630,20 @@ class Worker:
             cancel_pending(pending, warn=False)
             while pending:
                 try:
-                    done, pending = await asyncio.wait(
-                        pending, timeout=self.settings.ingest_lease_s
-                    )
+                    done, pending = await asyncio.wait(pending, timeout=lease)
                 except asyncio.CancelledError:
                     outer = True
-                    cancel_pending(pending, warn=False)
+                    # Forwarded at once, warned like any pass. _run_slots re-cancels on the same
+                    # period a moment earlier than this timer: half a lease of tolerance is for that.
+                    warn = loop.time() - quiet_since >= lease / 2
+                    if warn:
+                        quiet_since = loop.time()
+                    cancel_pending(pending, warn=warn)
                     continue
                 for task in done:
                     if not task.cancelled():
                         task.exception()  # retrieved: _run_one already logged it
+                quiet_since = loop.time()
                 cancel_pending(pending, warn=True)
         finally:
             helpers = {"heartbeat": beat, "shutdown_guard": guard}
@@ -865,14 +874,17 @@ class Worker:
         failure the lease expires and the next claim reclaims the job from its checkpoint."""
         task = asyncio.create_task(self._release_quietly(owner, job))
         every = self.settings.ingest_lease_s
+        loop = asyncio.get_running_loop()
+        # An absolute deadline that a cancel of this waiter never moves: re-cancels of the job on
+        # the same period (guard, wind-down, slot loop) would otherwise restart the wait for ever.
+        next_cancel = loop.time() + every
         try:
             while not task.done():
-                try:
-                    done, _ = await asyncio.wait({task}, timeout=every)
-                except asyncio.CancelledError:
-                    continue  # a second cancel never abandons the release
-                if not done:
+                with suppress(asyncio.CancelledError):  # never abandons the release
+                    await asyncio.wait({task}, timeout=max(0.0, next_cancel - loop.time()))
+                if not task.done() and loop.time() >= next_cancel:
                     task.cancel()  # far past its own bound (half a lease): it swallowed the cancel
+                    next_cancel = loop.time() + every
         finally:
             if task.done() and not task.cancelled():
                 task.exception()  # retrieved: _release_quietly logged it

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import re
 import time
 from dataclasses import replace
@@ -3023,3 +3024,228 @@ async def test_a_run_whose_failed_end_was_refused_is_logged_as_lost(
         await w.run_bundle("w:0", await w.claim_bundle("w:0"))
     assert named(events, "job_write_lost") and not named(events, "job_failed")
     assert completed(events)["result"] == "lost"
+
+
+# ---- fix round 3: the release's deadline and the wind-down's warnings survive re-cancels ------
+
+
+def _stubborn_release(monkeypatch: pytest.MonkeyPatch, swallow: int) -> tuple[list[int], Any]:
+    """``release_after_cancel`` that swallows its first ``swallow`` cancels (its own half-lease
+    timeout's first) and ends on the next. Bounded: ``bail`` ends it, so a red run cannot hang."""
+    from tests.unit import fakes_orchestration
+
+    cancels = [0]
+    bail = asyncio.Event()
+
+    async def stubborn(self: Any, *a: Any, **kw: Any) -> None:
+        while not bail.is_set():
+            try:
+                await asyncio.wait_for(bail.wait(), 30)
+            except asyncio.CancelledError:
+                cancels[0] += 1
+                if cancels[0] > swallow:
+                    raise
+
+    monkeypatch.setattr(fakes_orchestration.FakeJobStore, "release_after_cancel", stubborn)
+    return cancels, bail
+
+
+async def _job_closing_normally(monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
+    started = asyncio.Event()
+
+    async def fn(job: JobRow) -> RunResult:
+        started.set()
+        await asyncio.sleep(30)
+        return ok()
+
+    stub_execute(monkeypatch, fn)
+    return started
+
+
+@pytest.mark.parametrize("swallow", [1, 2])
+@pytest.mark.parametrize("how", ["stop", "cancel"])
+async def test_a_release_that_swallows_its_timeouts_cancel_ends_through_run(
+    monkeypatch: pytest.MonkeyPatch, how: str, swallow: int
+) -> None:
+    """The guard / wind-down / slot loop re-cancel the job on the lease period; those cancels land
+    on the release's waiter and must not restart its own re-cancel deadline."""
+    db = FakeJobDB()
+    db.add(1)
+    started = await _job_closing_normally(monkeypatch)
+    cancels, bail = _stubborn_release(monkeypatch, swallow)
+    w = make_worker(db, settings=lease_settings(ingest_bundle_max=1))
+    stop = asyncio.Event()
+    with captured() as events:
+        run = asyncio.create_task(w.run(stop=stop))
+        try:
+            await started.wait()
+            if how == "stop":
+                stop.set()
+            else:
+                run.cancel()
+            done, _ = await asyncio.wait({run}, timeout=4)
+        finally:
+            bail.set()  # a red run ends here instead of hanging
+            if not run.done():
+                run.cancel()
+                await asyncio.wait({run}, timeout=2)
+    assert done, "run never ended: the release was never cancelled again"
+    assert cancels[0] == swallow + 1  # its timeout's cancel, then one per lease past it
+    assert len(named(events, "job_release_failed")) == 1
+    assert _other_tasks() == []
+
+
+def _cancel_log(monkeypatch: pytest.MonkeyPatch, swallow: int) -> tuple[asyncio.Event, list[float]]:
+    """A job that swallows ``swallow`` cancels and ends on the next; the times it saw them."""
+    started = asyncio.Event()
+    seen: list[float] = []
+
+    async def fn(job: JobRow) -> RunResult:
+        started.set()
+        while True:
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                seen.append(asyncio.get_running_loop().time())
+                if len(seen) > swallow:
+                    raise
+
+    stub_execute(monkeypatch, fn)
+    return started, seen
+
+
+@pytest.mark.parametrize("concurrency", [1, 2])
+async def test_a_cancelled_run_warns_for_each_recancel_of_a_swallowing_job(
+    monkeypatch: pytest.MonkeyPatch, concurrency: int
+) -> None:
+    db = FakeJobDB()
+    db.add(1)
+    started, seen = _cancel_log(monkeypatch, 2)
+    w = _slot_worker(db, _TrackPool(db))
+    with captured() as events:
+        run = asyncio.create_task(w.run(concurrency=concurrency))
+        await started.wait()
+        run.cancel()
+        done, _ = await asyncio.wait({run}, timeout=4)
+    assert done and len(seen) == 3
+    assert [e["job_id"] for e in named(events, "shutdown_job_recancelled")] == [1, 1]  # before: 0
+
+
+async def test_a_failing_sibling_slot_warns_for_each_recancel_and_the_pool_closes_after(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.unit import fakes_orchestration
+
+    db = FakeJobDB()
+    db.add(1)
+    started, seen = _cancel_log(monkeypatch, 2)
+    real_claim = fakes_orchestration.FakeJobStore.claim
+
+    async def claim(self: Any, owner: str, *a: Any, **kw: Any) -> Any:
+        if owner == "w:1":
+            await started.wait()
+            raise ConnectionError("db down")
+        return await real_claim(self, owner, *a, **kw)
+
+    monkeypatch.setattr(fakes_orchestration.FakeJobStore, "claim", claim)
+    ended = asyncio.Event()
+    pool = _TrackPool(db, ended)
+    w = _slot_worker(db, pool)
+    with captured() as events:
+        run = asyncio.create_task(w.run(concurrency=2, once=True))
+        done, _ = await asyncio.wait({run}, timeout=4)
+        if not done:
+            run.cancel()
+    assert done and isinstance(run.exception(), ConnectionError)
+    assert len(seen) == 3
+    assert len(named(events, "shutdown_job_recancelled")) == 2  # before: 0
+    assert pool.closed_with is not None and pool.closed_with[0] == "queued"
+    assert _other_tasks() == []
+
+
+async def test_two_quick_cancels_of_run_warn_nothing_and_cut_a_close_by_no_more_than_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = FakeJobDB()
+    db.add(1)
+    started = asyncio.Event()
+    seen = [0]
+
+    async def fn(job: JobRow) -> RunResult:
+        started.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            seen[0] += 1
+            try:
+                await asyncio.sleep(0.2)  # the close
+            except asyncio.CancelledError:
+                seen[0] += 1
+            raise
+        return ok()
+
+    stub_execute(monkeypatch, fn)
+    w = _slot_worker(db, _TrackPool(db))
+    with captured() as events:
+        run = asyncio.create_task(w.run(concurrency=1))
+        await started.wait()
+        run.cancel()
+        await asyncio.sleep(0.02)
+        run.cancel()
+        done, _ = await asyncio.wait({run}, timeout=4)
+        await asyncio.sleep(0.05)  # an extra cancel microseconds later would show here
+    assert done
+    assert seen[0] == 2  # the job saw exactly the two cancels sent
+    assert not named(events, "shutdown_job_recancelled")
+
+
+async def test_a_cancelled_run_cancels_a_swallowing_job_once_per_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_run_slots re-cancels on the lease period a moment before the wind-down's own timer: the job
+    must see one cancel per lease, not that one and the wind-down's own microseconds later."""
+    db = FakeJobDB()
+    db.add(1)
+    started, seen = _cancel_log(monkeypatch, 2)
+    w = _slot_worker(db, _TrackPool(db))
+    run = asyncio.create_task(w.run(concurrency=1))
+    await started.wait()
+    run.cancel()
+    done, _ = await asyncio.wait({run}, timeout=4)
+    assert done and len(seen) == 3
+    assert all(b - a > 0.2 for a, b in itertools.pairwise(seen)), seen
+
+
+async def test_a_cancelled_run_never_warns_for_a_job_that_already_ended(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One bundle, two jobs: job 1 ends on the first cancel, job 2 swallows two. Every re-cancel
+    warning names job 2 (a finished job stays in the wind-down's wait set, not to be cancelled)."""
+    db = FakeJobDB()
+    db.add(1)
+    db.add(2)
+    started = {1: asyncio.Event(), 2: asyncio.Event()}
+    swallowed = [0]
+
+    async def fn(job: JobRow) -> RunResult:
+        started[job.job_id].set()
+        while True:
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                if job.job_id == 1:
+                    raise
+                swallowed[0] += 1
+                if swallowed[0] > 2:
+                    raise
+
+    stub_execute(monkeypatch, fn)
+    w = _slot_worker(db, _TrackPool(db))
+    w.settings = w.settings.model_copy(update={"ingest_bundle_max": 2})
+    with captured() as events:
+        run = asyncio.create_task(w.run(concurrency=1))
+        await asyncio.wait_for(asyncio.gather(*(e.wait() for e in started.values())), 3)
+        run.cancel()
+        done, _ = await asyncio.wait({run}, timeout=4)
+    assert done and swallowed[0] == 3
+    assert [e["job_id"] for e in named(events, "shutdown_job_recancelled")] == [2, 2]
