@@ -118,7 +118,7 @@ Generate the reference from the spec.
 
 ## 7. Verify (run it, don't read it)
 
-Per mode: **server** lint, then the probes. **Connector, webhooks, GraphQL**: the Tests list in [connectors.md](references/connectors.md) (`httpx.MockTransport`), [webhooks.md](references/webhooks.md), [graphql.md](references/graphql.md). **Live API** also `oasdiff breaking old.json new.json`; for every operation secured in **old.json or new.json** (if the old spec declares none, the protected routes from the code), except ones removed on purpose or whose security includes `{}`: no credential gives 401; a credential holding every scope except a required one gives 403 (scopes from the code or contract table when the spec has none). Run `oasdiff changelog old.json new.json` and treat any `api-security-*`/`api-global-security-*` entry as a failure unless deliberately announced.
+Per mode: **server** lint, then the probes. **Connector, webhooks, GraphQL**: the Tests list in [connectors.md](references/connectors.md) (`httpx.MockTransport`), [webhooks.md](references/webhooks.md), [graphql.md](references/graphql.md). **Live API** also `oasdiff breaking old.json new.json`; for every operation secured in **old.json or new.json** (if the old spec declares none, the protected routes from the code), except ones removed on purpose, announced as public, or whose security in old.json (new.json for a new operation) already includes `{}`; an operation whose security gained `{}` or became `[]` is a failure unless announced: no credential gives 401; a credential holding every scope except those that would satisfy any of its alternatives gives 403 (scopes from the code or contract table when the spec has none). Run `oasdiff changelog old.json new.json` and treat any `api-security-*`/`api-global-security-*` entry as a failure unless deliberately announced.
 
 Lint the generated spec (`<skill-dir>` holds this SKILL.md):
 
@@ -134,7 +134,7 @@ python3 -I <skill-dir>/scripts/openapi_lint.py openapi.json --strict
 
 Input: 3.0 or 3.1 JSON (YAML without aliases if PyYAML is installed). FastAPI dump (`<app>` is the FastAPI object, not an ASGI wrapper): `python -c "import json, <module>; print(json.dumps(<module>.<app>.openapi()))" > openapi.json`.
 
-Turn this list into tests. Authorization, tenant, concurrency/money-effect and crash (500) probes apply to every endpoint, live included: a failure is a hole (evolution.md, Security and safety fixes). Strictness and shape probes (JSON numbers, naive time, unknown field, content type, caps, error shape, required key) assert legacy behaviour on a live endpoint:
+Turn this list into tests. Authorization, tenant, concurrency (with the same key)/money-effect and crash (500) probes apply to every endpoint, live included: a failure is a hole (evolution.md, Security and safety fixes). Strictness and shape probes (JSON numbers, fractional minor-unit amounts, naive time, unknown field, content type, caps, cursor strictness, error shape, required key) and any other probe assert legacy behaviour on a live endpoint:
 - Two tenants x every route; viewer role x every write; no credential x every secured route: 401.
 - Same key twice; same key, different body; 8 concurrent identical requests; concurrent state changes (overpay, double-ship).
 - Page through with equal sort keys and inserts mid-walk; tampered, empty and foreign cursors; every list capped and paginated.

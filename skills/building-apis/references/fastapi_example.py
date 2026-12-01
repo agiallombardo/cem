@@ -95,9 +95,12 @@ async def raw_body(request: Request) -> bytes:
 def request_digest(raw: bytes) -> str:
     """sha256 of the body as sent, canonical JSON (sorted keys, no whitespace), computed after validation. Key order and whitespace do not matter;
     "5" and "5.00" are different requests (a retry resends the same bytes); a new model default never changes it; every field type works.
-    Secrets in the body are hashed too: use a keyed HMAC if it holds any. JSON bodies only: a form or binary route hashes its own bytes or fields."""
+    Secrets in the body are hashed too: use a keyed HMAC if it holds any. JSON bodies only: binary hashes its bytes; multipart/form hashes sorted parts (name, filename, content type, value or file sha256), never the random boundary."""
     num = lambda s: {"\u0000num": s}  # numbers stay text, tagged so 1 and "1" differ: no precision loss, no exponent expansion
-    sent = json.loads(raw, parse_float=num, parse_int=num) if raw.strip() else None  # no body hashes as null
+    try:
+        sent = json.loads(raw, parse_float=num, parse_int=num) if raw.strip() else None  # no body hashes as null
+    except (ValueError, RecursionError):  # a body-less route validated nothing
+        raise HTTPException(400, "invalid request") from None
     return hashlib.sha256(json.dumps(sent, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 @app.post("/payments", status_code=201, response_model=PaymentOut, responses=errors(400, 401, 403, 413, 422))
@@ -122,7 +125,7 @@ def read(payment_id: Annotated[str, Path(pattern=r"^[1-9][0-9]{0,18}$")], t: Ann
     if found is None:
         raise HTTPException(404, "not found")  # other tenant's id looks the same
     return found
-def digest_of(scope: list) -> str:  # the cursor carries a short hash of tenant + sort + filters, never the raw scope
+def digest_of(scope: list) -> str:  # the cursor carries a short hash of tenant + list + sort + filters, never the raw scope
     return hashlib.sha256(json.dumps(scope).encode()).hexdigest()[:16]
 def decode(cursor: str, scope: list) -> int:
     try:

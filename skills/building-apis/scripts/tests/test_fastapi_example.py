@@ -420,6 +420,7 @@ def test_a_number_differs_from_its_text_and_no_body_hashes_as_null(c):
         return {"digest": X.request_digest(raw)}
     try:
         assert c.post("/capture").json() == {"digest": X.request_digest(b"null")} and c.post("/capture", content=b" \n").status_code == 200
+        assert all(c.post("/capture", content=b).status_code == 400 for b in (b"{", b"\xff"))
     finally:
         del X.app.router.routes[n:]
 
