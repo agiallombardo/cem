@@ -1689,3 +1689,63 @@ def test_seen_keys_still_use_the_unclipped_key() -> None:
     limit = runner_mod.MAX_SOURCE_KEY_LENGTH
     page = Page([rec("k" * limit), rec("k" * (limit + 1))])
     assert runner_mod._seen_keys(page) == ["k" * limit]  # too long for the seen table: skipped
+
+
+# ---- M1: permanent failures are not retried; M3: a longer token loop is caught --------------------
+
+
+def _http_error(status: int) -> httpx.HTTPStatusError:
+    request = httpx.Request("GET", "https://api.example.com/items")
+    return httpx.HTTPStatusError(
+        "x", request=request, response=httpx.Response(status, request=request)
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "retryable"),
+    [(301, False), (302, False), (400, False), (401, False), (403, False), (404, False),
+     (408, True), (425, True), (429, True), (500, True), (503, True)],
+)  # fmt: skip
+async def test_http_status_decides_whether_the_failure_is_retried(
+    status: int, retryable: bool
+) -> None:
+    class Failing(PagedLoader):
+        async def fetch_page(self, ctx: Any) -> Any:
+            raise _http_error(status)
+
+    result = await run(World(), Failing([]), make_job())
+    assert result.status == "failed" and result.retryable is retryable
+
+
+async def test_a_transport_error_stays_retryable() -> None:
+    class Failing(PagedLoader):
+        async def fetch_page(self, ctx: Any) -> Any:
+            raise httpx.ConnectError("down", request=httpx.Request("GET", "https://x.test/"))
+
+    assert (await run(World(), Failing([]), make_job())).retryable is True
+
+
+async def test_a_loader_config_error_is_not_retried() -> None:
+    from cem.ingestion.errors import LoaderConfigError
+
+    class Failing(PagedLoader):
+        async def fetch_page(self, ctx: Any) -> Any:
+            raise LoaderConfigError("CEM_X_URL is not set")
+
+    result = await run(World(), Failing([]), make_job())
+    assert result.status == "failed" and result.retryable is False
+    assert "CEM_X_URL is not set" in str(result.error)
+
+
+async def test_a_token_cycle_longer_than_one_step_is_a_paging_loop() -> None:
+    class Cycle(PagedLoader):
+        async def fetch_page(self, ctx: Any) -> Any:
+            self.seen.append(ctx)
+            nxt = {None: "A", "A": "B", "B": "A"}[ctx.page_token]
+            return Page([], next_page_token=nxt)
+
+    loader = Cycle([])
+    result = await run_job(loader, make_job(), World().uow(), SESSION, max_pages=1000)
+    assert result.status == "failed" and not result.retryable
+    assert "paging loop" in str(result.error)
+    assert len(loader.seen) == 3  # None, A, B: B answered A again, which was already called with

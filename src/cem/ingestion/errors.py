@@ -70,3 +70,11 @@ class ShadowPurgedError(IngestError):
 class InvalidJobRequestError(IngestError):
     status_code = 422
     code = "invalid_job_request"
+
+
+class LoaderConfigError(RuntimeError):
+    """A loader cannot run because its configuration is missing or unsafe (no URL, credentials in the
+    URL, a token over plain http). Retrying cannot fix it: the runner fails the job at once."""
+
+    safe_to_store = True  # our own message, no source values
+    retryable = False

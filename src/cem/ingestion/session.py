@@ -28,6 +28,12 @@ if TYPE_CHECKING:
     from cem.ingestion.base import Loader
 
 
+class ResponseError(RuntimeError):
+    """The endpoint answered with something a loader cannot use (too big, too slow, bad shape)."""
+
+    safe_to_store = True  # messages name limits and shapes, never content
+
+
 class TokenBucket:
     """Reservation-style token bucket. ``reserve`` is pure given ``now`` (testable without sleeping)."""
 
@@ -63,14 +69,93 @@ class TokenBucket:
 
 @dataclass(slots=True)
 class SourceSession:
+    """One source system's gate (concurrency cap, rate limit) and shared client.
+
+    Every exchange runs under ``total_timeout_s``, started AFTER the wait for the permit and the
+    rate-limit token: the client's own timeout is per read, so a server dripping a byte at a time
+    never trips it and would hold the permit for ever. Pause and cancel act only between pages.
+    """
+
     client: httpx.AsyncClient
     bucket: TokenBucket
     semaphore: asyncio.Semaphore
+    total_timeout_s: float = 300.0
 
-    async def request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+    async def request(
+        self, method: str, url: str | httpx.URL, *, max_bytes: int | None = None, **kwargs: Any
+    ) -> httpx.Response:
+        """Send one request and return the whole response (the status is not checked).
+
+        ``max_bytes`` streams the body through a limit and raises ``ResponseError`` past it; the
+        returned response is a plain one holding the decoded body."""
         async with self.semaphore:
             await self.bucket.acquire()
-            return await self.client.request(method, url, **kwargs)
+            try:
+                async with asyncio.timeout(self.total_timeout_s):
+                    if max_bytes is None:
+                        return await self.client.request(method, url, **kwargs)
+                    response, body = await self._stream(
+                        method, url, max_bytes, raise_status=False, **kwargs
+                    )
+            except TimeoutError:
+                raise self._too_slow() from None
+        headers = [
+            (k, v)
+            for k, v in response.headers.multi_items()
+            if k.lower() not in ("content-encoding", "content-length", "transfer-encoding")
+        ]
+        return httpx.Response(
+            response.status_code, headers=headers, content=body, request=response.request
+        )
+
+    async def read_bounded(
+        self, method: str, url: str | httpx.URL, *, max_bytes: int, **kwargs: Any
+    ) -> bytes:
+        """The decoded body of a successful response, read through a byte limit.
+
+        Raises ``httpx.HTTPStatusError`` for a 4xx/5xx before reading the body, and
+        ``ResponseError`` past ``max_bytes`` (a declared Content-Length over it is refused before
+        the body is read) or past the total deadline."""
+        async with self.semaphore:
+            await self.bucket.acquire()
+            try:
+                async with asyncio.timeout(self.total_timeout_s):
+                    _, body = await self._stream(
+                        method, url, max_bytes, raise_status=True, **kwargs
+                    )
+            except TimeoutError:
+                raise self._too_slow() from None
+        return body
+
+    def _too_slow(self) -> ResponseError:
+        return ResponseError(
+            f"the exchange exceeded the total time limit of {self.total_timeout_s:g} s"
+        )
+
+    async def _stream(
+        self,
+        method: str,
+        url: str | httpx.URL,
+        max_bytes: int,
+        *,
+        raise_status: bool,
+        **kwargs: Any,
+    ) -> tuple[httpx.Response, bytes]:
+        too_big = ResponseError(f"response is larger than {max_bytes} bytes")
+        async with self.client.stream(method, url, **kwargs) as response:
+            if raise_status:
+                response.raise_for_status()
+            declared = response.headers.get("content-length")
+            if declared and declared.isdigit() and int(declared) > max_bytes:
+                raise too_big
+            chunks: list[bytes] = []
+            size = 0
+            async for chunk in response.aiter_bytes():
+                size += len(chunk)
+                if size > max_bytes:
+                    raise too_big
+                chunks.append(chunk)
+        return response, b"".join(chunks)
 
 
 def default_client(settings: Settings) -> httpx.AsyncClient:
@@ -102,7 +187,9 @@ class SessionPool:
             make = self._factory or (lambda cls, s: cls.make_client(s))
             self._clients[ckey] = make(loader_cls, self._settings)
         bucket, sem = self._gates[ss]
-        return SourceSession(self._clients[ckey], bucket, sem)
+        return SourceSession(
+            self._clients[ckey], bucket, sem, self._settings.ingest_http_total_timeout_s
+        )
 
     async def aclose(self) -> None:
         clients, self._clients = list(self._clients.values()), {}

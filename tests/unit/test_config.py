@@ -524,3 +524,16 @@ def test_a_legacy_secret_with_a_long_first_segment_stays_valid() -> None:
     from cem.config import parse_api_key_entries
 
     assert parse_api_key_entries("a:aaaaaaaaaaaaaaaa:rest")["a"].legacy
+
+
+def test_ingest_max_attempts_fits_its_smallint_column() -> None:
+    Settings(_env_file=None, ingest_max_attempts=32767)  # type: ignore[call-arg]
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, ingest_max_attempts=40000)  # type: ignore[call-arg]
+
+
+def test_the_total_http_deadline_must_exceed_the_read_timeout() -> None:
+    Settings(_env_file=None, ingest_http_timeout_s=30, ingest_http_total_timeout_s=31)  # type: ignore[call-arg]
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, ingest_http_timeout_s=30, ingest_http_total_timeout_s=30)  # type: ignore[call-arg]
+    assert Settings(_env_file=None).ingest_http_total_timeout_s > 30  # type: ignore[call-arg]

@@ -485,11 +485,25 @@ Writing the loader: copy `src/cem/ingestion/sources/example_http.py` and subclas
   ambient decimal context; an exponent beyond +/-1000, or more than 1000 fractional digits, trailing zeros included, is refused), and a value that overflows (a datetime at year
   9999 in a negative offset, an out-of-range `source_updated_at`) rejects that one row to `landing.rejected_row`,
   never the page. In your loader, derive `source_key` only from a string or integer id (see `_safe_key` in the
-  example), convert dates inside the per-item `try`, do not let an item dated later than the clock taken before the request
-  plus `MAX_CLOCK_SKEW` move the watermark (the example loads it and ignores it for the cursor; it never clamps the value,
-  because a clamped value matches every later `updated_since` and loses changes on every run; an item 0 to 5 minutes
-  ahead can still move the cursor past changes stamped in that gap, up to 5 minutes per such item), and merge the configured URL's query string instead of replacing it (the example does:
+  example), convert dates inside the per-item `try`, cap the cursor at the clock read before the pass's first request and carry that clock to every page in the page token
+  (the example uses `"<page>|<iso>"`), so a change made between two pages cannot push the cursor past an item already read.
+  An item dated after it is loaded and ignored for the cursor (never clamped: a clamped value matches every later
+  `updated_since` and loses changes on every run). Subtract ONE fixed overlap (`QUERY_OVERLAP`) from the cursor when the query
+  value is built, never when it is stored, so the cursor stays a true high-water mark; hash dedupe makes the re-read free.
+  Treat a response without `next_page` (or with anything but null or a greater integer) as an error, not as the end of
+  the data. Merge the configured URL's query string instead of replacing it (the example does:
   `?tenant=1` is kept, the loader's own `page` / `updated_*` parameters win on a clash).
+- **Do not use offset / page-number paging for a delta load of a set that is being updated.** When the source orders by a field
+  that changes (`updated_at`), an item updated between two pages jumps to the front and pushes another item over the page
+  boundary, so that item is missed in the pass and can stay missed run after run; the overlap does not help. Use a keyset
+  cursor (the last `updated_at` plus id) or a snapshot cursor the source holds still for the pass. The example pages by
+  number only because its endpoint is imaginary.
+- Read through `ctx.session`: `read_bounded(...)` returns the decoded body of a successful response through a byte limit, and
+  `request(..., max_bytes=...)` does the same for a response you want to inspect. Every exchange runs under
+  `CEM_INGEST_HTTP_TOTAL_TIMEOUT_S` (default 300 s, must exceed `CEM_INGEST_HTTP_TIMEOUT_S`), counted after the wait for the
+  concurrency permit and the rate limit, so a source that drips bytes cannot hold a permit for ever.
+- A `LoaderConfigError` (`cem.ingestion.errors`) or an HTTP 3xx/4xx other than 408/425/429 fails the job at once and is not
+  retried; 5xx and transport errors are. A token is sent only over https outside `CEM_ENVIRONMENT=dev`.
 - Add unit tests with a fake session (see `tests/unit/test_example_http.py`).
 
 ## Logging
