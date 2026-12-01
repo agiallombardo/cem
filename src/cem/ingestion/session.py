@@ -145,8 +145,10 @@ class SourceSession:
         async with self.client.stream(method, url, **kwargs) as response:
             if raise_status:
                 response.raise_for_status()
-            declared = response.headers.get("content-length")
-            if declared and declared.isdigit() and int(declared) > max_bytes:
+            declared = response.headers.get("content-length", "")
+            # HEAD, 204 and 304 declare a length but carry no body: nothing to refuse.
+            has_body = method.upper() != "HEAD" and response.status_code not in (204, 304)
+            if has_body and _declares_more_than(declared, max_bytes):
                 raise too_big
             chunks: list[bytes] = []
             size = 0
@@ -156,6 +158,15 @@ class SourceSession:
                     raise too_big
                 chunks.append(chunk)
         return response, b"".join(chunks)
+
+
+def _declares_more_than(declared: str, limit: int) -> bool:
+    """Whether a ``Content-Length`` value is all digits and over ``limit`` (no ``int`` of a value
+    longer than the limit's own digits: Python refuses a string of over 4300 digits)."""
+    if not (declared.isascii() and declared.isdigit()):
+        return False
+    digits = declared.lstrip("0")
+    return len(digits) > len(str(limit)) or int(digits or "0") > limit
 
 
 def default_client(settings: Settings) -> httpx.AsyncClient:
@@ -187,9 +198,7 @@ class SessionPool:
             make = self._factory or (lambda cls, s: cls.make_client(s))
             self._clients[ckey] = make(loader_cls, self._settings)
         bucket, sem = self._gates[ss]
-        return SourceSession(
-            self._clients[ckey], bucket, sem, self._settings.ingest_http_total_timeout_s
-        )
+        return SourceSession(self._clients[ckey], bucket, sem, self._settings.http_total_timeout_s)
 
     async def aclose(self) -> None:
         clients, self._clients = list(self._clients.values()), {}

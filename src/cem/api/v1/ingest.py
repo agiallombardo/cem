@@ -105,6 +105,9 @@ _START_ERRORS = errors(
     "the body carries `active_job_id`), invalid_job_state, feed_disabled, shadow_purged "
     "or shadow_not_ready; or job_busy (the feed's queued job stayed locked for about 2 "
     "seconds: try again after the Retry-After header)",
+    s503="The database is unavailable (database_unavailable). Do not just resend: if the commit "
+    "was lost in flight the job may exist, so read GET /ingest/jobs first (see x-idempotent); "
+    "wait for the Retry-After header either way",
 )
 _START_ERRORS[409]["headers"] = _RETRY_AFTER_409
 
@@ -145,9 +148,10 @@ async def start_job(
     If the feed already has an active job in the same lane and the request is *equivalent* to it,
     the request is merged into it (``coalesced = true``, HTTP 200) instead of creating a second
     one. A different request (another backfill window, other parity sides or mode, another start
-    watermark) is refused with 409 ``conflicting_active_job``. Both answers come from a plain read
-    and never wait behind a worker; only merging into a *queued* job takes its row lock, and if that
-    stays locked the call is refused with 409 ``job_busy`` (retry after ``Retry-After``).
+    watermark) is refused with 409 ``conflicting_active_job``. A running or paused equivalent job
+    (200) and a conflict (409) come from a plain read and never wait behind a worker; creating a job
+    and merging into a *queued* one wait for a lock, each at most about 2 seconds, and if it stays
+    held the call is refused with 409 ``job_busy`` (retry after ``Retry-After``).
     """
     parity = None
     if body.parity is not None:
@@ -291,6 +295,7 @@ _CONTROL_ERRORS = errors(
     403,
     404,
     409,
+    413,
     422,
     s404=_JOB_404,
     s409="The job's state does not allow this (invalid_job_state), or a worker holds the job's "

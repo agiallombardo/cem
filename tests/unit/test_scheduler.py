@@ -1052,3 +1052,20 @@ async def test_a_hung_tick_is_cut_off_and_the_next_one_runs(
     assert calls == 2 and h.ticks == 1
     (failed,) = [e for e in events if e["event"] == "scheduler_tick_failed"]
     assert failed["error_type"] == "TimeoutError"
+
+
+async def test_one_busy_feed_does_not_stop_the_others_in_the_tick(db: FakeJobDB) -> None:
+    from cem.ingestion.errors import JobBusyError
+
+    db.feeds = [feed("account"), feed("deal")]
+    db.fail_ops["enqueue"] = JobBusyError("busy")  # raised once: the first feed's enqueue
+    with capture_logs() as events:
+        n = await scheduler.tick(None, cfg(), NOW)  # type: ignore[arg-type]
+    assert n == 1 and [e["entity"] for e in db.enqueued] == ["deal"]
+    (busy,) = [e for e in events if e["event"] == "feed_enqueue_busy"]
+    assert busy["entity"] == "account" and busy["log_level"] == "warning"
+
+
+def test_the_tick_bound_is_a_lease_but_at_least_a_minute() -> None:
+    assert scheduler._tick_bound_s(cfg(ingest_lease_s=5, ingest_heartbeat_s=1)) == 60
+    assert scheduler._tick_bound_s(cfg(ingest_lease_s=300)) == 300

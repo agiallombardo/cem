@@ -233,3 +233,33 @@ async def test_a_lost_insert_race_falls_back_to_the_unique_index_and_reprobes(
     again = await _enqueue(engine, feed)
     assert (again.job_id, again.created, again.coalesced) == (first.job_id, False, True)
     assert calls >= 2
+
+
+async def test_an_insert_behind_another_transactions_uncommitted_row_is_job_busy_in_a_bound(
+    engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A scheduler tick keeps each feed's insert uncommitted until it ends: a start in the same
+    lane must not wait for it without limit (the insert is under the same lock_timeout)."""
+    monkeypatch.setattr(jobs, "ENQUEUE_LOCK_TIMEOUT", "100ms")
+    feed = await register_feed(engine)
+    inserted, release = asyncio.Event(), asyncio.Event()
+
+    async def hold() -> None:
+        async with transaction(engine, "scheduler") as conn:
+            await JobStore(conn).enqueue(
+                kind="scheduled", source_system_id=feed.source_system_id,
+                entity=feed.entity, requested_by="scheduler",
+            )  # fmt: skip
+            inserted.set()
+            await release.wait()
+
+    holder = asyncio.create_task(hold())
+    try:
+        await asyncio.wait_for(inserted.wait(), timeout=10)
+        started = time.monotonic()
+        with pytest.raises(JobBusyError):
+            await asyncio.wait_for(_enqueue(engine, feed), timeout=10)
+        assert time.monotonic() - started < 3
+    finally:
+        release.set()
+        await holder

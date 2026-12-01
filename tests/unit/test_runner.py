@@ -1190,6 +1190,19 @@ async def test_a_non_retryable_failure_ends_the_job_as_failed() -> None:
     assert world.ended == [] and world.failed_jobs == [(1, "w1", result.error)]
 
 
+async def test_a_non_retryable_failure_the_fence_refused_is_a_lost_run() -> None:
+    world = World()
+    world.fail_refused = True
+
+    class Looping(PagedLoader):
+        async def fetch_page(self, ctx: Any) -> Any:
+            return Page([rec("k")], next_page_token="same", watermark="w")
+
+    result = await run(world, Looping([]), make_job())
+    assert result.status == "lost" and result.write_lost and not result.retryable
+    assert world.failed_jobs == []
+
+
 # ---- full_compare cold-review fixes (A1-A11), job control log and logging events (B) -----------------
 
 
@@ -1797,3 +1810,16 @@ async def test_a_429_run_result_carries_retry_after() -> None:
 
     result = await run(World(), Limited([]), make_job())
     assert result.status == "failed" and result.retryable and result.retry_after_s == 1800.0
+
+
+async def test_a_long_token_cycle_is_caught_and_only_digests_are_kept() -> None:
+    big = "x" * 2048
+
+    class Cycle(PagedLoader):
+        async def fetch_page(self, ctx: Any) -> Any:
+            n = int((ctx.page_token or f"{big}0")[len(big) :])
+            return Page([], next_page_token=f"{big}{(n + 1) % 50}")
+
+    result = await run_job(Cycle([]), make_job(), World().uow(), SESSION, max_pages=1000)
+    assert result.status == "failed" and "paging loop" in str(result.error)
+    assert len(runner_mod._token_digest(big)) == 16

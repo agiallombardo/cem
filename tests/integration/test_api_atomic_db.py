@@ -5,6 +5,7 @@ job); with the read inside the transaction, a failing read rolls the change back
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -231,10 +232,74 @@ async def test_a_readiness_timeout_discards_its_connection_instead_of_pooling_it
             r = await client.get("/api/v1/health/ready")
         assert r.status_code == 503 and r.json()["error"]["code"] == "not_ready"
         assert r.headers["Retry-After"]
+        await asyncio.wait({app.state.ready_task}, timeout=30)  # the background drain
         # the cancelled connection was invalidated (its socket closed), not returned to the pool
         assert discarded == ["invalidate"]
         assert eng.pool.checkedout() == 0  # type: ignore[attr-defined]
         async with eng.connect() as conn:  # and the pool still serves a fresh connection
             assert (await conn.execute(text("SELECT 1"))).scalar_one() == 1
     finally:
+        await eng.dispose()
+
+
+async def test_readiness_answers_at_its_bound_when_the_database_goes_silent(
+    migrated_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A black-holing proxy in front of PostgreSQL, frozen after one good probe (a warm pool, the
+    failover case): the 503 comes at the bound, not after the driver's cancel and drain (about
+    15 s in all), and no second connection is taken while the first drains."""
+    import time
+
+    from sqlalchemy import make_url
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from cem.api.v1 import health
+
+    target = make_url(migrated_url)
+    frozen = False
+
+    async def pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            while data := await reader.read(65536):
+                if not frozen:
+                    writer.write(data)
+                    await writer.drain()
+        except (ConnectionError, asyncio.CancelledError):
+            pass
+        finally:
+            writer.close()
+
+    async def handle(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        ur, uw = await asyncio.open_connection(target.host, target.port)
+        await asyncio.gather(pipe(r, uw), pipe(ur, w))
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    eng = create_async_engine(
+        target.set(host="127.0.0.1", port=port),
+        pool_size=1, max_overflow=0, pool_pre_ping=True,
+        connect_args={"prepare_threshold": None},
+    )  # fmt: skip
+    try:
+        monkeypatch.setattr(health, "READY_TIMEOUT_S", 1.0)
+        app: FastAPI = create_app(
+            Settings(_env_file=None, api_keys=f"dashboards:operate:{APP_KEY}"),  # type: ignore[call-arg]
+            configure_logs=False,
+        )
+        app.dependency_overrides[get_engine] = lambda: eng
+        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            assert (await client.get("/api/v1/health/ready")).status_code == 200
+            frozen = True
+            started = time.monotonic()
+            r = await client.get("/api/v1/health/ready")
+            assert r.status_code == 503 and time.monotonic() - started < 3
+            started = time.monotonic()
+            r = await client.get("/api/v1/health/ready")  # still draining: no second connection
+            assert r.status_code == 503 and time.monotonic() - started < 0.5
+            assert eng.pool.checkedout() <= 1  # type: ignore[attr-defined]
+            done, _ = await asyncio.wait({app.state.ready_task}, timeout=40)
+            assert done
+    finally:
+        server.close()
         await eng.dispose()

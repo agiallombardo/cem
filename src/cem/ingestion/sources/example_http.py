@@ -28,19 +28,23 @@ byte limit (``MAX_RESPONSE_BYTES``). An item that cannot be parsed is reported i
 (it lands in ``rejected_row``); it never fails the page.
 
 A loader is STATELESS between pages: the ``page_token`` is ``"<page>|<iso>"`` (a bare ``"<page>"``
-is still accepted) and the cursor reached is returned in ``Page.watermark``, so a crashed job resumes
-at the last committed page. The ``<iso>`` is the clock read BEFORE the pass's first request; it
+is still accepted by this version; the change is FORWARD-ONLY: an older worker cannot read a
+``"<page>|<iso>"`` token, so drain or replace every worker before a paged job continues) and the
+cursor reached is returned in ``Page.watermark``, so a crashed job resumes at the last committed page. The ``<iso>`` is the clock read BEFORE the pass's first request; it
 travels in the token, so every page of the pass is capped by the same instant. An item dated after it
 is still loaded but never advances the cursor (never clamped: a clamped value would match every
 later ``updated_since`` and push the cursor past real changes on every run). Without this a change
 made between page 1 and page 3 could move the cursor past a change page 1 had already read.
 
-The cursor stored is the true high-water mark. ONE fixed overlap (``QUERY_OVERLAP``) is subtracted
-when the ``updated_since`` query value is built, never when the cursor is stored, so a late-committed
-item (stamped a little before the cursor) and an item stamped exactly at the cursor against an
-exclusive ``updated_since`` are both asked for again. Replays are free: the hash dedupe skips an
-unchanged row, so the overlap costs reads, not writes. An item that lands later than the overlap
-after its own timestamp can still be missed.
+The cursor stored is the true high-water mark: a live job never stores less than the cursor it
+started from. ONE overlap (``ExampleHttpLoader.query_overlap``, 5 minutes by default, ``timedelta(0)``
+turns it off) is subtracted when the ``updated_since`` query value is built, never when the cursor is
+stored, so a late-committed item (stamped a little before the cursor) and an item stamped exactly at
+the cursor against an exclusive ``updated_since`` are both asked for again. It has a cost: the hash
+dedupe skips an unchanged row's new version, but the window is re-read and its unchanged rows are
+locked and logged by the upsert on every run, and a rejected item inside it is rejected again on
+every run while the cursor stands still. An item that lands later than the overlap after its own
+timestamp can still be missed.
 
 DO NOT USE OFFSET / PAGE-NUMBER PAGING FOR A DELTA LOAD OF A SET THAT IS BEING UPDATED. This template
 pages by number only because its imaginary endpoint is simple. When the source sorts by
@@ -78,9 +82,7 @@ ALLOWED_FIELDS = ("name", "status", "updated_at")
 #: A response bigger than this fails the page (streamed with a byte limit, not read whole first).
 MAX_RESPONSE_BYTES = 20 * 1024 * 1024
 
-#: Subtracted ONCE from the cursor when ``updated_since`` is built (never from the stored cursor).
-#: Covers a late-committed item and an exclusive ``updated_since``; the hash dedupe makes the
-#: re-read free, so a generous value only costs reads.
+#: Default of ``ExampleHttpLoader.query_overlap`` (see there for what it costs).
 QUERY_OVERLAP = timedelta(minutes=5)
 
 #: Longest source key stored (matches the runner's limit).
@@ -120,12 +122,17 @@ def _parse_int(text: str) -> int | _Overlong:
 
 
 def _holds_overlong(value: object) -> bool:
-    if isinstance(value, _Overlong):
-        return True
-    if isinstance(value, dict):
-        return any(_holds_overlong(v) for v in value.values())
-    if isinstance(value, list):
-        return any(_holds_overlong(v) for v in value)
+    """Whether the value holds an ``_Overlong`` anywhere. Iterative (an explicit stack): the JSON
+    parser accepts nesting far deeper than Python's recursion limit."""
+    stack = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, _Overlong):
+            return True
+        if isinstance(current, dict):
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
     return False
 
 
@@ -147,7 +154,7 @@ async def _get_json(
     raw = await session.read_bounded("GET", target, max_bytes=MAX_RESPONSE_BYTES, headers=headers)
     try:
         body = json.loads(raw, parse_int=_parse_int)
-    except ValueError:
+    except (ValueError, RecursionError):  # RecursionError: nested deeper than the parser can go
         raise ResponseError("response is not valid JSON") from None
     if not isinstance(body, dict) or not isinstance(body.get("items"), list):
         raise ResponseError("response has no 'items' list")
@@ -169,13 +176,25 @@ def _split_token(token: str | None) -> tuple[int, datetime | None]:
     return page, started
 
 
-def _since(watermark: str) -> str:
-    """The ``updated_since`` value: the cursor minus the fixed overlap (an unparsable cursor is
-    sent as it is)."""
+def _since(watermark: str, overlap: timedelta) -> str:
+    """The ``updated_since`` value: the cursor minus the overlap (an unparsable cursor is sent as it
+    is)."""
     try:
-        return (datetime.fromisoformat(watermark) - QUERY_OVERLAP).isoformat()
+        return (datetime.fromisoformat(watermark) - overlap).isoformat()
     except (ValueError, OverflowError):
         return watermark
+
+
+def _aware(text: str | None) -> datetime | None:
+    """``text`` as an aware instant, or None (absent, not ISO, or without an offset: an operator's
+    ``start_watermark`` can be any of these, and a naive value cannot be compared)."""
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
 
 
 @register
@@ -184,6 +203,13 @@ class ExampleHttpLoader(Loader):
     entity: ClassVar[str] = "items"
     load_kind: ClassVar[str] = "delta"
     # bundle_key = "example" would let sibling entities of this source share one HTTP client.
+
+    #: Subtracted ONCE from the cursor when ``updated_since`` is built (never from the stored
+    #: cursor). Covers a late-committed item and an exclusive ``updated_since``. It is NOT free:
+    #: every run re-reads this window and re-writes (locks) its unchanged rows, and an item in it
+    #: that is rejected is rejected again on every run while the cursor stands still. A loader whose
+    #: source has an inclusive ``updated_since`` and commits in order sets it to ``timedelta(0)``.
+    query_overlap: ClassVar[timedelta] = QUERY_OVERLAP
 
     def __init__(self, settings: Settings | None = None) -> None:
         self._settings = settings or get_settings()
@@ -225,7 +251,7 @@ class ExampleHttpLoader(Loader):
             params["updated_from"] = ctx.window_from.isoformat()
             params["updated_until"] = ctx.window_to.isoformat()
         elif ctx.watermark:
-            params["updated_since"] = _since(ctx.watermark)
+            params["updated_since"] = _since(ctx.watermark, self.query_overlap)
         # The pass-start clock: read BEFORE the pass's first request (so before any rate-limit
         # wait) and carried in the page token to every later page. An item stamped after it cannot
         # have been seen as a real change by this pass.
@@ -233,6 +259,10 @@ class ExampleHttpLoader(Loader):
         body = await _get_json(ctx.session, url, params, headers)
 
         watermark = ctx.progress_watermark
+        # A live job: the overlapped query returns items older than the cursor, which must never
+        # pull the cursor back below where it stands (a naive or non-ISO value: no comparison).
+        live = ctx.window_from is None and ctx.window_to is None
+        floor = _aware(ctx.watermark) if live else None
         records: list[SourceRecord] = []
         rejects: list[SourceReject] = []
         for item in body["items"]:
@@ -249,7 +279,9 @@ class ExampleHttpLoader(Loader):
                         raise ValueError("updated_at is out of range") from None
                     if instant > pass_start:
                         instant = None  # loaded, but it must not move the cursor
-            except (ValueError, TypeError, KeyError, AttributeError) as exc:
+                    elif floor is not None and instant < floor:
+                        instant = None  # inside the overlap: the cursor does not go back
+            except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
                 rejects.append(SourceReject(self._safe_key(item), self._reason(exc)))
                 continue
             records.append(record)

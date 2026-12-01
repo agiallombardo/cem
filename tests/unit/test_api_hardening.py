@@ -242,3 +242,72 @@ def test_the_spec_marks_public_health_retryable_posts_and_live_bare_arrays(
     assert "job" in paths["/api/v1/ingest/jobs"]["post"]["x-idempotent"].lower()
     for path in ("/api/v1/customers/lookup", "/api/v1/feeds/health", "/api/v1/feeds/late"):
         assert paths[path]["get"]["x-lint-ignore"]["bare-array"], path
+
+
+@pytest.mark.parametrize("digits", ["9" * 30, "9" * 5000, "0" * 5000 + "2000000"])
+def test_a_huge_declared_length_is_413_not_a_500(
+    app: FastAPI, fake_engine: FakeEngine, digits: str
+) -> None:
+    with TestClient(app):
+        pass
+    headers = [(b"content-type", b"application/json"), (b"content-length", digits.encode())]
+    sent = asyncio.run(_call(app, headers, [b"{}"]))
+    assert [m["status"] for m in sent if m["type"] == "http.response.start"] == [413]
+
+
+def test_a_declared_length_at_the_cap_is_not_refused_and_zeros_do_not_count() -> None:
+    from cem.api.body_limit import _declares_more_than
+
+    assert not _declares_more_than(str(MAX_BODY_BYTES), MAX_BODY_BYTES)
+    assert _declares_more_than(str(MAX_BODY_BYTES + 1), MAX_BODY_BYTES)
+    assert not _declares_more_than("000" + str(MAX_BODY_BYTES), MAX_BODY_BYTES)
+    assert not _declares_more_than("", MAX_BODY_BYTES) and not _declares_more_than("-1", 5)
+
+
+class _StubbornConnect:
+    """A connection that swallows the cancel for ``hold_s`` (the driver's cancel and drain of a
+    silent socket), as a black-holed database does."""
+
+    calls = 0
+    hold_s = 1.0
+
+    async def __aenter__(self) -> Any:
+        type(self).calls += 1
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            await asyncio.sleep(self.hold_s)
+            raise
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+
+class _StubbornEngine(FakeEngine):
+    def connect(self) -> Any:  # type: ignore[override]
+        return _StubbornConnect()
+
+
+def test_readiness_answers_at_the_bound_while_the_cancel_is_swallowed_and_takes_one_connection(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    from cem.api.deps import get_engine
+    from cem.api.v1 import health
+
+    _StubbornConnect.calls = 0
+    monkeypatch.setattr(health, "READY_TIMEOUT_S", 0.1)
+    app.dependency_overrides[get_engine] = lambda: _StubbornEngine()
+    with TestClient(app, raise_server_exceptions=False) as c:
+        started = time.monotonic()
+        r = c.get("/api/v1/health/ready")
+        assert r.status_code == 503 and time.monotonic() - started < 0.6  # not 0.1 + 1.0
+        started = time.monotonic()
+        r = c.get("/api/v1/health/ready")  # the first check is still draining
+        assert r.status_code == 503 and time.monotonic() - started < 0.3
+        assert r.json()["error"]["code"] == "not_ready" and "Retry-After" in r.headers
+        assert _StubbornConnect.calls == 1  # no second connection while one is stuck
+        time.sleep(1.2)  # the drain ended: the next probe checks again
+        assert c.get("/api/v1/health/ready").status_code == 503
+        assert _StubbornConnect.calls == 2

@@ -60,6 +60,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
 import re
@@ -138,6 +139,9 @@ class RunResult:
     #: ``MAX_RETRY_AFTER_S``; ``None`` when absent or unusable. The worker waits at least this long
     #: (capped by ``ingest_retry_max_s``); no attempt accounting changes.
     retry_after_s: float | None = None
+    #: Only with ``status == 'lost'``: the run's own write that ends the job (a non-retryable
+    #: failure) matched nothing because the lease was reclaimed first (the worker logs it).
+    write_lost: bool = False
 
 
 class RunAbortedError(Exception):
@@ -181,6 +185,10 @@ _DELTA_SECONDS = re.compile(r"\d{1,12}(\.\d{1,6})?")
 
 #: Largest ``Retry-After`` read from a source (a day); the worker caps it again by its own setting.
 MAX_RETRY_AFTER_S = 86_400.0
+
+
+def _token_digest(token: str) -> bytes:
+    return hashlib.blake2b(token.encode("utf-8", "surrogatepass"), digest_size=16).digest()
 
 
 def retry_after_s(exc: BaseException) -> float | None:
@@ -857,7 +865,9 @@ async def run_job(
 
     counts = _Counts()
     pages_run = 0
-    tokens_seen: set[str] = set()  # cleared with pages_run: per backfill chunk and per pass
+    tokens_seen: set[bytes] = (
+        set()
+    )  # 16-byte digests, not the tokens; cleared with pages_run: per backfill chunk and per pass
     tail_done = not fc or fc_phase == "done"  # the full_compare sweep has nothing left to do
     try:
         if kind == "shadow" and job is not None and verdict == "continue" and not done:
@@ -946,8 +956,11 @@ async def run_job(
             page = await loader.fetch_page(ctx)
             pages_run += 1
             last_page = page.next_page_token is None
+            next_digest = (
+                None if page.next_page_token is None else _token_digest(page.next_page_token)
+            )
             if not last_page and (
-                page.next_page_token == ctx.page_token or page.next_page_token in tokens_seen
+                page.next_page_token == ctx.page_token or next_digest in tokens_seen
             ):
                 raise RunAbortedError(
                     "the source returned the same next_page_token it was called with, or an earlier "
@@ -955,10 +968,11 @@ async def run_job(
                     retryable=False,
                     code="paging_loop",
                 )
-            if page.next_page_token is not None:
-                # A bounded set (the page cap bounds it) of this chunk's or pass's tokens: it
-                # catches a cycle of any length, not only a token that repeats at once.
-                tokens_seen.add(page.next_page_token)
+            if next_digest is not None:
+                # A bounded set (the page cap bounds it) of digests of this chunk's or pass's
+                # tokens: it catches a cycle of any length, not only a token that repeats at once,
+                # and 100,000 opaque 2 KB tokens cost megabytes, not hundreds.
+                tokens_seen.add(next_digest)
             n_rows = len(page.records) + len(page.rejects)
             new_cp = Checkpoint(
                 page_token=page.next_page_token,
@@ -1149,7 +1163,11 @@ async def run_job(
             # counts the attempt), instead of waiting for its lease to expire and being reclaimed
             # into the same failure.
             async with uow(actor) as store:
-                await store.fail_job(job.job_id, owner, error)
+                ended = await store.fail_job(job.job_id, owner, error)
+            if not ended:
+                # The lease was reclaimed first: the job is another worker's now.
+                return RunResult(batch_id, "lost", counts.received, counts.changed,
+                                 counts.rejected, None, None, False, write_lost=True)  # fmt: skip
         return RunResult(
             batch_id, "failed", counts.received, counts.changed, counts.rejected, None, error,
             retryable=retryable, deferred=deferred, retry_after_s=retry_after_s(exc),

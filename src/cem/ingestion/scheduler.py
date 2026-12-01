@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from cem.config import Settings
 from cem.db.transaction import transaction
 from cem.ingestion.cancelling import cancel_and_wait
+from cem.ingestion.errors import JobBusyError
 from cem.ingestion.jobs import JobStore
 from cem.ingestion.registry import all_loaders
 from cem.ingestion.scheduling import (
@@ -238,14 +239,22 @@ async def tick(
                 if is_due_ignoring_hold(feed, now) and held_off_s(feed, base, cap) > 0.0:
                     now_held[key] = feed
                 continue
-            result = await store.enqueue(
-                kind="scheduled",
-                source_system_id=feed.source_system_id,
-                entity=feed.entity,
-                requested_by="scheduler",
-                priority=PRIORITY["scheduled"],
-                max_attempts=settings.ingest_max_attempts,
-            )
+            try:
+                result = await store.enqueue(
+                    kind="scheduled",
+                    source_system_id=feed.source_system_id,
+                    entity=feed.entity,
+                    requested_by="scheduler",
+                    priority=PRIORITY["scheduled"],
+                    max_attempts=settings.ingest_max_attempts,
+                )
+            except JobBusyError:
+                # The feed's queued row is locked (a claim, another start): it is already queued,
+                # so skip it. The savepoint inside enqueue keeps the tick's transaction usable.
+                log.warning(
+                    "feed_enqueue_busy", source_system=feed.source_system, entity=feed.entity
+                )
+                continue
             created += int(result.created)
     previous = held if held is not None else set()
     for key, feed in now_held.items():
@@ -366,8 +375,10 @@ async def _run_until_stop[T](
 
 
 def _tick_bound_s(settings: Settings) -> float:
-    """A tick is a few short statements: one lease bounds it (a hung one is a failed tick)."""
-    return float(settings.ingest_lease_s)
+    """A tick is two round trips per due feed (more behind a slow pooler): a lease, but at least a
+    minute, bounds it (a hung one is a failed tick). The driver's own cancel and drain (about 10 s
+    on a dead connection) come on top."""
+    return float(max(60, settings.ingest_lease_s))
 
 
 async def _bounded_tick(

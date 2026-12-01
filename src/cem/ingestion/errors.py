@@ -33,8 +33,10 @@ class InvalidJobStateError(IngestError):
 
 
 class JobBusyError(IngestError):
-    """A control call could not take the job's row: a worker's page transaction holds it (or the
-    control log was locked). Transient: the caller may retry after ``retry_after_s``."""
+    """A call could not take a row's lock: a pause, resume or cancel found the job's row held by a
+    worker's page transaction (or the control log locked), or a start found the feed's queued job,
+    or the lane's insert, held by another transaction for about 2 seconds. Transient: the caller may
+    retry after ``retry_after_s``."""
 
     status_code = 409
     code = "job_busy"

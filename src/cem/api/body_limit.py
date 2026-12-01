@@ -39,6 +39,15 @@ def _too_large(scope: Scope) -> JSONResponse:
     )
 
 
+def _declares_more_than(declared: str, limit: int) -> bool:
+    """Whether a ``Content-Length`` value is all digits and over ``limit``. Never calls ``int`` on a
+    value longer than the limit's own digits (Python refuses a string of over 4300 digits)."""
+    if not (declared.isascii() and declared.isdigit()):
+        return False
+    digits = declared.lstrip("0")
+    return len(digits) > len(str(limit)) or int(digits or "0") > limit
+
+
 class BodyLimitMiddleware:
     def __init__(self, app: ASGIApp, max_bytes: int = MAX_BODY_BYTES) -> None:
         self.app = app
@@ -49,7 +58,7 @@ class BodyLimitMiddleware:
             await self.app(scope, receive, send)
             return
         declared = Headers(scope=scope).get("content-length", "")
-        if declared.isascii() and declared.isdigit() and int(declared) > self.max_bytes:
+        if _declares_more_than(declared, self.max_bytes):
             await _too_large(scope)(scope, receive, send)
             return
 

@@ -474,3 +474,62 @@ async def test_an_overlong_integer_rejects_its_item_not_the_page() -> None:
         ("3", "item has an invalid value"),
         ("4", "item has an invalid value"),
     ]
+
+
+# ---- review round: deep nesting, the cursor floor, the overlap switch --------------------------------
+
+
+def _nested(depth: int) -> list:
+    value: list = []
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+async def test_a_deeply_nested_item_does_not_fail_the_page() -> None:
+    items = [{"id": "ok", "name": "x"}, {"id": "bad", "name": _nested(900)}]
+    page = await ExampleHttpLoader(_settings()).fetch_page(_ctx(_session(_one_page(items), [])))
+    # the walk is iterative: nesting is the runner's to judge (canonical_json), not a page failure
+    assert [r.source_key for r in page.records] == ["ok", "bad"] and page.rejects == []
+
+
+async def test_json_nested_beyond_the_parser_is_a_response_error() -> None:
+    from cem.ingestion.session import ResponseError
+
+    body = b'{"items":' + b"[" * 200_000 + b"]" * 200_000 + b',"next_page":null}'
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, content=body))
+    )
+    session = SourceSession(client, TokenBucket(0), asyncio.Semaphore(2))
+    with pytest.raises(ResponseError):
+        await ExampleHttpLoader(_settings()).fetch_page(_ctx(session))
+
+
+async def test_an_item_inside_the_overlap_never_pulls_the_cursor_back() -> None:
+    wm = "2026-11-01T12:00:00+00:00"
+    items = [{"id": "old", "updated_at": "2026-11-01T11:57:00+00:00"}]
+    page = await ExampleHttpLoader(_settings()).fetch_page(
+        _ctx(_session(_one_page(items), []), watermark=wm)
+    )
+    assert [r.source_key for r in page.records] == ["old"]  # still loaded
+    assert page.watermark is None  # the runner keeps the cursor it has
+
+
+@pytest.mark.parametrize("operator_value", ["2026-11-01T12:00:00", "yesterday"])
+async def test_a_naive_or_non_iso_start_watermark_is_not_compared(operator_value: str) -> None:
+    items = [{"id": "a", "updated_at": "2026-11-01T11:57:00+00:00"}]
+    page = await ExampleHttpLoader(_settings()).fetch_page(
+        _ctx(_session(_one_page(items), []), watermark=operator_value)
+    )
+    assert page.watermark == "2026-11-01T11:57:00+00:00"
+
+
+async def test_a_loader_can_switch_the_overlap_off() -> None:
+    class Exact(ExampleHttpLoader):
+        query_overlap = timedelta(0)
+
+    seen: list[httpx.Request] = []
+    await Exact(_settings()).fetch_page(
+        _ctx(_session(_one_page([]), seen), watermark="2026-11-01T00:00:00+00:00")
+    )
+    assert seen[0].url.params["updated_since"] == "2026-11-01T00:00:00+00:00"

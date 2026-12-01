@@ -101,7 +101,7 @@ from cem.ingestion.jobs import JobStore
 from cem.ingestion.parity_store import run_parity
 from cem.ingestion.registry import UnknownLoaderError, get_loader
 from cem.ingestion.runner import RunResult, _is_retryable, describe_error, run_job
-from cem.ingestion.scheduling import backoff_delay, decide_retry
+from cem.ingestion.scheduling import _RNG, backoff_delay, decide_retry
 from cem.ingestion.session import SessionPool
 from cem.ingestion.store import LEASE_RENEWED, JobRow, UnitOfWork, sql_unit_of_work
 from cem.logging import error_fields
@@ -123,6 +123,8 @@ ERR_LEASE_NOT_RENEWED = "lease_not_renewed"
 DEFER_ALERT_S = 3600.0
 #: A refill claim that keeps failing is logged at ERROR (with a traceback) again after this long.
 REFILL_ALERT_S = 900.0
+#: A ``Retry-After`` wait is stretched by up to this fraction, at random.
+RETRY_AFTER_JITTER = 0.25
 #: Deferrals beyond this many only repeat the capped delay (keeps ``2 ** n`` small).
 MAX_DEFER_STEP = 20
 
@@ -801,9 +803,10 @@ class Worker:
             )
             error = describe_error(cause)
             if _is_retryable(cause):
-                await self._retry_or_fail(owner, job, error, out)
+                await self._retry_or_fail(owner, job, error, out, error_code=ERR_SETUP_FAILED)
             elif await self._fail(owner, job, error, out):
                 out.outcome, out.error_code = "failed", ERR_SETUP_FAILED
+                log.warning("job_failed", error_code=ERR_SETUP_FAILED, outcome="failure")
         except FeedDisabledError:
             # switched off after the claim: wait queued, no cost
             await self._release(owner, job, "feed_disabled", out)
@@ -820,6 +823,8 @@ class Worker:
                 # succeeded / paused / cancelled / lost were recorded by the runner (a lost lease
                 # needs nothing: we no longer own the row)
                 out.outcome = result.status
+                if result.write_lost:
+                    self._log_write_lost(out, "fail")
 
     async def _execute(self, job: JobRow) -> RunResult:
         if job.kind == "parity":
@@ -830,6 +835,13 @@ class Worker:
             # attempt, not a job left running until its lease expires.
             session = self.pool.session_for(loader_cls)
             loader = loader_cls()
+        except (
+            FeedNotRegisteredError,
+            UnknownLoaderError,
+            InvalidJobRequestError,
+            FeedDisabledError,
+        ):
+            raise  # classified by ``_handle`` itself (fail at once / release), keeping their code
         except Exception as exc:
             _raise_if_cancelling()
             raise _SetupError from exc
@@ -955,6 +967,7 @@ class Worker:
         error: str | None,
         out: _JobOutcome,
         retry_after_s: float | None = None,
+        error_code: str = ERR_RUN_FAILED,
     ) -> None:
         s = self.settings
         now = datetime.now(UTC)
@@ -965,8 +978,11 @@ class Worker:
         )
         delay_s = decision.delay_s
         if delay_s is not None and retry_after_s is not None:
-            # The source asked for a wait: honour it, but never beyond our own cap.
-            delay_s = max(delay_s, min(retry_after_s, s.ingest_retry_max_s))
+            # The source asked for a wait: honour it (up to 25% more, jittered, so that every job and
+            # process of a source that said 429 does not resume at the same instant), never beyond
+            # our own cap.
+            asked = min(retry_after_s * (1 + RETRY_AFTER_JITTER * _RNG()), s.ingest_retry_max_s)
+            delay_s = max(delay_s, asked)
         async with self._jobs(owner) as store:
             if decision.requeue and delay_s is not None:
                 matched = await store.requeue(job.job_id, owner, delay_s, error)
@@ -975,14 +991,14 @@ class Worker:
         if not matched:
             self._log_write_lost(out, "requeue" if decision.requeue else "fail")
         elif decision.requeue:
-            out.outcome, out.error_code = "retry", ERR_RUN_FAILED
+            out.outcome, out.error_code = "retry", error_code
             log.warning("job_retry", attempt=failed, max_attempts=job.max_attempts,
                         delay_s=delay_s, retry_after_s=retry_after_s,
                         not_before=now + timedelta(seconds=delay_s or 0))  # fmt: skip
         else:
-            out.outcome, out.error_code = "failed", ERR_RUN_FAILED
+            out.outcome, out.error_code = "failed", error_code
             log.warning("job_failed", attempt=failed, max_attempts=job.max_attempts,
-                        error_code=ERR_RUN_FAILED, outcome="failure")  # fmt: skip
+                        error_code=error_code, outcome="failure")  # fmt: skip
 
     async def _fail(self, owner: str, job: JobRow, error: str, out: _JobOutcome) -> bool:
         """End the job 'failed' now. False (and the outcome 'lost') when the fence matched nothing."""

@@ -184,3 +184,24 @@ async def test_the_pool_passes_the_configured_total_deadline() -> None:
     session = pool.session_for(_loader("sf", "account", None))
     assert session.total_timeout_s == 77
     await pool.aclose()
+
+
+async def test_a_head_204_or_304_declared_length_is_not_refused_and_huge_ones_are() -> None:
+    import pytest
+
+    from cem.ingestion.session import ResponseError
+
+    head = _session_over(
+        lambda r: httpx.Response(200, content=b"", headers={"content-length": "999999"})
+    )
+    assert (await head.request("HEAD", "https://s.test/x", max_bytes=10)).status_code == 200
+    for status in (204, 304):
+        quiet = _session_over(
+            lambda r, status=status: httpx.Response(status, headers={"content-length": "999999"})
+        )
+        assert (await quiet.request("GET", "https://s.test/x", max_bytes=10)).status_code == status
+    huge = _session_over(
+        lambda r: httpx.Response(200, content=b"", headers={"content-length": "9" * 5000})
+    )
+    with pytest.raises(ResponseError, match="larger than 10 bytes"):
+        await huge.read_bounded("GET", "https://s.test/x", max_bytes=10)

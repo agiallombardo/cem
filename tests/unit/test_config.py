@@ -537,3 +537,11 @@ def test_the_total_http_deadline_must_exceed_the_read_timeout() -> None:
     with pytest.raises(ValidationError):
         Settings(_env_file=None, ingest_http_timeout_s=30, ingest_http_total_timeout_s=30)  # type: ignore[call-arg]
     assert Settings(_env_file=None).ingest_http_total_timeout_s > 30  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize("timeout", [300, 600])
+def test_a_long_http_timeout_alone_still_starts(timeout: float) -> None:
+    """An environment that set only CEM_INGEST_HTTP_TIMEOUT_S before the total deadline existed
+    must still load: the total follows it (twice, at least 300 s)."""
+    s = Settings(_env_file=None, ingest_http_timeout_s=timeout)  # type: ignore[call-arg]
+    assert s.http_total_timeout_s == max(300, 2 * timeout) > timeout
