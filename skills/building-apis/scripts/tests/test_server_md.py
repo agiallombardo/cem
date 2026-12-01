@@ -32,7 +32,7 @@ def row(conn, **kw):
 
 
 def test_sql_blocks_are_all_present():
-    assert set(SQL) == {"schema", "open", "claim", "read", "takeover", "finish", "forget", "resolve", "keyset_index", "keyset"}
+    assert set(SQL) == {"schema", "open", "claim", "read", "takeover", "finish", "forget", "resolve", "keyset_index", "keyset", "keyset_low"}
 
 
 def test_paused_owner_cannot_overwrite_or_delete_after_takeover():
@@ -139,15 +139,29 @@ def plan(c, sql, **kw):
     return " ".join(r[3] for r in c.execute("EXPLAIN QUERY PLAN " + sql, {**P, **kw}))
 
 
-def test_open_rows_index_serves_recovery_and_alerts():
+RECOVERY = " AND state IN ('in_progress', 'unknown') AND lease_until < :now"
+
+
+def test_open_rows_index_serves_alerts_and_recovery_which_drives_takeover_for_a_principal():
     c = db()
     for state in ("in_progress", "unknown", "parked"):
-        run(c, "claim", me="A", now=100, k=state)
+        run(c, "claim", me="A", now=100, k=state, p="user-7")
         c.execute("UPDATE idempotency SET state=? WHERE key=?", (state, state))
     assert "idem_open" in plan(c, SQL["open"])
-    assert "idem_open" in plan(c, SQL["open"].rstrip(";") + " AND lease_until < :now", now=500)
     assert len(c.execute(SQL["open"]).fetchall()) == 3
+    recovery = c.execute(SQL["open"].rstrip(";") + RECOVERY, {"now": 500}).fetchall()
+    assert sorted(r["state"] for r in recovery) == ["in_progress", "unknown"]  # parked rows wait for a human
+    assert all(r["principal"] == "user-7" for r in recovery)
+    for r in recovery:  # the open row alone carries everything takeover needs
+        assert run(c, "takeover", me="B", now=500, t=r["tenant_id"], p=r["principal"], op=r["operation"], k=r["key"]) == 1
     assert "idem_expiry" in plan(c, "SELECT key FROM idempotency WHERE state IN ('done', 'failed') AND expires_at < :now", now=1)
+
+
+def test_a_fenced_out_executor_with_no_row_is_409_not_a_new_claim():
+    c = db()
+    assert run(c, "claim", me="A", now=100) == 1 and run(c, "takeover", me="B", now=500) == 1
+    c.execute("DELETE FROM idempotency")  # purged or forgotten between B's takeover and A's late write
+    assert run(c, "finish", me="A", s=200, h="{}", b="x") == 0 and row(c) is None  # A is fenced out and finds no row: 409, A never re-claims
 
 
 def test_keyset_with_mixed_directions_seeks_on_the_sort_column():
@@ -236,3 +250,19 @@ def test_python_block_runs_with_eight_threads(tmp_path):
     conn.row_factory = sqlite3.Row
     assert ns["create_payment"](conn, "ten", "user-2", "k", "h1", "ok").kind == "new" and count() == 2
     assert got[-1] == ("ten", "user-2") and ("ten", "") in got  # do_effect gets tenant and principal
+
+
+def test_low_cardinality_sort_two_seek_form_walks_every_row_once():
+    c = sqlite3.connect(":memory:")
+    c.execute("CREATE TABLE items (tenant_id TEXT NOT NULL, id INT NOT NULL, sort INT NOT NULL, PRIMARY KEY (tenant_id, id))")
+    c.executescript(SQL["keyset_index"])
+    rows = [("t", i, i % 3) for i in range(1, 200)] + [("other", i + 1000, 1) for i in range(20)]
+    c.executemany("INSERT INTO items VALUES (?, ?, ?)", rows)
+    walked, after = [], {"s": -1, "id": 10**9}
+    while True:
+        page = c.execute(SQL["keyset_low"].replace("LIMIT 50", "LIMIT 20"), {"t": "t", **after}).fetchall()
+        if not page:
+            break
+        walked += [r[0] for r in page]
+        after = {"s": page[-1][1], "id": page[-1][0]}
+    assert walked == [r[1] for r in sorted((r for r in rows if r[0] == "t"), key=lambda r: (r[2], -r[1]))]

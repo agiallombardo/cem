@@ -71,7 +71,7 @@ On style or strictness alone these are never exceptions, even under "money" or "
 - Dual-write both fields, or derive one from the other on read. Backfill before exposing it. When a request sends both: on create (nothing stored) disagreeing values are rejected for callers that opted in; on update compare each with the stored value, the changed field wins and both changed and disagreeing is rejected for them. For legacy callers the old field wins and the sibling is ignored (a legacy GET-modify-PUT echoes both). Write down read precedence.
 - Put behaviour behind flags. A flag cannot undo rows already in the new state: name the point of no return (the DB contract step comes last; after it, forward-fix only) and what rollback does with those rows ([zero-downtime-migrations.md](../../database-architect/references/zero-downtime-migrations.md)).
 - Contract tests: replay recorded legacy requests on the new build.
-- Diff the spec: `oasdiff breaking old.json new.json`; `openapi_lint.py --baseline old.json` hides findings the old spec already had (same rule, path and detail).
+- Diff the spec: `oasdiff breaking old.json new.json`; check security changes in the diff. Record legacy lint findings as `x-lint-ignore`, with a reason.
 
 ## Plan output (one per item)
 

@@ -53,13 +53,10 @@ class ListQuery(BaseModel):
     limit: Annotated[int, Field(ge=1, le=100), BeforeValidator(digits)] = 50
     cursor: str | None = Field(None, max_length=256)
     currency: Currency | None = None
-
 def errors(*codes):
     return {c: {"model": Problem} for c in (*codes, 500)}  # only what the route can return
-
 app = FastAPI()
 api_key = APIKeyHeader(name="X-API-Key", auto_error=False)
-
 def openapi():  # FastAPI adds its default 422 to every route with parameters; only key reuse is 422, so drop the default
     spec = app.openapi_schema or FastAPI.openapi(app)
     for item in spec["paths"].values():
@@ -68,14 +65,11 @@ def openapi():  # FastAPI adds its default 422 to every route with parameters; o
             if r.get("$ref", "").endswith("/HTTPValidationError"):
                 del op["responses"]["422"]
     return spec
-
 app.openapi = openapi
-
 def problem(scope, status, message, headers=None):
     rid = scope.setdefault("state", {}).setdefault("request_id", str(uuid.uuid4()))  # one id per request, shared with outer ASGI layers
     body = Problem(code=CODES.get(status, "error"), message=message, request_id=rid).model_dump()
     return JSONResponse(body, status, {**(headers or {}), "X-Request-Id": rid})
-
 def authenticate(key, scope="payments:read"):
     for k, (tenant, scopes) in KEYS.items():  # real: indexed lookup by key hash, then one compare_digest
         if key and hmac.compare_digest(k.encode(), key.encode()):
@@ -83,22 +77,7 @@ def authenticate(key, scope="payments:read"):
                 raise HTTPException(403, "missing scope")
             return tenant
     raise HTTPException(401, "invalid api key", headers={"WWW-Authenticate": "ApiKey"})
-
-PARSE_ERROR = "There was an error parsing the body"  # the HTTPException(400) FastAPI raises for bad JSON, bad UTF-8, too deep
-
-def route_scope(request):  # the scope the matched route's own `require(...)` enforces; None: a public route
-    for dep in getattr(getattr(request.scope.get("route"), "dependant", None), "dependencies", []):
-        if hasattr(dep.call, "required_scope"):
-            return dep.call.required_scope
-
-def fail(request, exc):  # `def`: Starlette runs it in the threadpool, so a real (blocking) key lookup is safe here
-    parse_failure = isinstance(exc, RequestValidationError) or (isinstance(exc, HTTPException) and exc.detail == PARSE_ERROR)
-    needed = route_scope(request) if parse_failure and not hasattr(request.state, "tenant") else None
-    if needed:  # body parsing runs before dependencies: only then, and only on a protected route, authenticate here
-        try:
-            authenticate(request.headers.get("X-API-Key"), needed)
-        except HTTPException as e:
-            exc = e
+def fail(request, exc):  # maps errors to the one shape; authentication is a dependency, not done here
     if isinstance(exc, RequestValidationError):
         return problem(request.scope, 400, "invalid request")  # never echo input
     if isinstance(exc, HTTPException):  # keeps Allow, WWW-Authenticate; a route's own 400 stays 400
@@ -107,21 +86,20 @@ def fail(request, exc):  # `def`: Starlette runs it in the threadpool, so a real
 
 for cls in (RequestValidationError, HTTPException, Exception):
     app.add_exception_handler(cls, fail)
-
 def require(scope):
-    def dep(request: Request, key: Annotated[str | None, Security(api_key)]) -> str:
-        request.state.tenant = authenticate(key, scope)  # one lookup per request: `fail` skips it when this ran
-        return request.state.tenant
-    dep.required_scope = scope
+    def dep(key: Annotated[str | None, Security(api_key)]) -> str:
+        return authenticate(key, scope)
     return dep
+def request_digest(body: BaseModel) -> str:
+    """Canonical request: only what the caller sent (a newly added default must not change it), JSON-safe types, amount quantised ("5" == "5.00")."""
+    canon = {**body.model_dump(mode="json", exclude_unset=True, exclude={"amount"}), "amount": f"{body.amount:.2f}"}
+    return hashlib.sha256(json.dumps(canon, sort_keys=True).encode()).hexdigest()
 
 @app.post("/payments", status_code=201, response_model=PaymentOut, responses=errors(400, 401, 403, 413, 422))
 def create(request: Request, body: PaymentIn, response: Response,
            t: Annotated[str, Depends(require("payments:write"))],
            key: Annotated[str, Header(alias="Idempotency-Key", max_length=128, pattern=r"^[\x21-\x7e]+$")]):
-    # slot: tenant (+ principal if ownership is per user) + logical operation (not the URL) + key; digest of the canonical values
-    canon = json.dumps({**body.model_dump(exclude={"amount"}), "amount": f"{body.amount:.2f}"}, sort_keys=True)  # "5" and "5.00" are one request
-    slot, digest = (t, "payments.create", key), hashlib.sha256(canon.encode()).hexdigest()
+    slot, digest = (t, "payments.create", key), request_digest(body)  # slot: tenant (+ principal if per user) + logical operation (not the URL) + key
     with LOCK:  # real: INSERT ... ON CONFLICT in the effect's transaction (never hold a lock across a provider call)
         if slot in IDEM and IDEM[slot][0] != digest:
             return problem(request.scope, 422, "key used with a different request")
@@ -138,10 +116,8 @@ def read(payment_id: Annotated[str, Path(pattern=r"^[1-9][0-9]{0,18}$")], t: Ann
     if found is None:
         raise HTTPException(404, "not found")  # other tenant's id looks the same
     return found
-
 def digest_of(scope: list) -> str:  # the cursor carries a short hash of tenant + sort + filters, never the raw scope
     return hashlib.sha256(json.dumps(scope).encode()).hexdigest()[:16]
-
 def decode(cursor: str, scope: list) -> int:
     try:
         after, bound = json.loads(base64.b64decode(cursor.encode("ascii"), altchars=b"-_", validate=True))

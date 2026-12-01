@@ -79,17 +79,25 @@ def test_idempotency_key_is_required_nonblank_and_bounded(c, key):
     assert post(c, key=key).status_code == 400
 
 
-BODIES = [b"{", b"\xff", b"[" * 60000, b"1" * 5000, b'{"amount": 1e999}', b""]  # framework parse failures: 400 HTTPException or 422
+BODIES = [b"{", b"\xff", b"[" * 60000, b"1" * 5000]  # framework parse failures: Starlette's HTTPException(400)
 
 
 @pytest.mark.parametrize("body", BODIES)
-def test_auth_comes_before_validation_for_every_body_parse_failure(c, body):
+def test_an_unparseable_body_gets_400_before_authentication(c, body):
+    """FastAPI parses the JSON body before dependencies run: documented, discloses nothing, bounded by the body cap."""
     h = {"Content-Type": "application/json", "Idempotency-Key": "k"}
-    assert c.post("/payments", content=body, headers=h).status_code == 401  # no key
+    for extra in ({}, {"X-API-Key": "nope"}, RO, A):
+        r = c.post("/payments", content=body, headers={**h, **extra})
+        assert r.status_code == 400 and r.json()["code"] == "invalid_request"
+
+
+@pytest.mark.parametrize("body", [b"{}", b'{"amount": 1e999, "currency": "USD", "reference": "r"}', b'{"amount": "x"}', b'{"a": 1}', b"", b'{"amount": 1e999}'])
+def test_every_parseable_body_gets_authentication_first(c, body):
+    h = {"Content-Type": "application/json", "Idempotency-Key": "k"}
+    assert c.post("/payments", content=body, headers=h).status_code == 401
     assert c.post("/payments", content=body, headers={**h, "X-API-Key": "nope"}).status_code == 401
-    assert c.post("/payments", content=body, headers={**h, **RO}).status_code == 403  # read-only key, route needs write
-    r = c.post("/payments", content=body, headers={**h, **A})
-    assert r.status_code == 400 and r.json()["code"] == "invalid_request" and r.json()["message"] in ("invalid request", "There was an error parsing the body")
+    assert c.post("/payments", content=body, headers={**h, **RO}).status_code == 403
+    assert c.post("/payments", content=body, headers={**h, **A}).status_code == 400
 
 
 def test_auth_comes_before_validation_for_parameters(c):
@@ -213,7 +221,7 @@ def test_spec_declares_only_returnable_errors_and_lints_clean(tmp_path):
     out = tmp_path / "openapi.json"
     out.write_text(json.dumps(spec))
     r = subprocess.run(["/usr/bin/env", "python3", "-I", str(SCRIPT), str(out), "--strict"], capture_output=True, text=True)
-    assert r.returncode == 0 and r.stdout.strip() == "0 errors, 0 warnings, 0 suppressed, 0 baseline; 3 operations checked", r.stdout
+    assert r.returncode == 0 and r.stdout.strip() == "0 errors, 0 warnings, 0 suppressed; 3 operations checked", r.stdout
 
 
 def asgi_call(app, headers, body_chunks, path="/x"):
@@ -322,34 +330,6 @@ def test_a_routes_own_400_stays_400_with_its_headers(extra, path):
         assert extra.post(path, json={}).status_code == 400  # anonymous caller of a public route: still 400, never 401
 
 
-def test_parse_failures_use_the_matched_routes_own_scope(extra):
-    h = {"Content-Type": "application/json"}
-    assert extra.post("/search", content=b"{", headers={**h, **RO}).status_code == 400  # read key, read route: the scope is the route's, not POST's
-    assert extra.post("/search", content=b"{", headers=h).status_code == 401
-    assert extra.post("/search", content=b"{", headers={**h, "X-API-Key": "nope"}).status_code == 401
-    assert extra.post("/payments", content=b"{", headers={**h, **RO}).status_code == 403  # write route, read key
-    assert extra.post("/hook", content=b"{", headers=h).status_code == 400  # public route: nothing to authenticate
-    assert extra.post("/hook", content=b"[" * 60000, headers=h).status_code == 400
-    assert extra.post("/search", content=b'{"a":"\xff"}', headers={**h, **A}).status_code == 400
-
-
-def test_a_route_raising_400_before_its_own_auth_dependency_stays_400(c):
-    from fastapi import Depends, HTTPException as FH
-    n = len(X.app.router.routes)
-
-    def precheck():
-        raise FH(400, "pre-auth check")
-
-    @X.app.post("/odd", dependencies=[Depends(precheck)])
-    def odd(body: dict, t=Depends(X.require("payments:write"))):
-        return {}
-    try:
-        r = c.post("/odd", json={}, headers=RO)  # a read-only key on a write route: the route's own 400 is not replaced by a 403
-        assert r.status_code == 400 and r.json()["message"] == "pre-auth check"
-    finally:
-        del X.app.router.routes[n:]
-
-
 def test_the_digest_slot_is_claimed_under_a_lock(c, monkeypatch):
     import time
     real = X.PaymentOut
@@ -366,17 +346,33 @@ def test_the_digest_slot_is_claimed_under_a_lock(c, monkeypatch):
     assert set(codes) == {201} and len(X.PAYMENTS) == 1
 
 
-def test_one_key_lookup_per_request(c, monkeypatch):
+def test_one_key_lookup_per_request_and_none_for_an_unparseable_body(c, monkeypatch):
     calls = []
     real = X.authenticate
     monkeypatch.setattr(X, "authenticate", lambda *a, **k: calls.append(a) or real(*a, **k))
-    for call in (lambda: c.get("/payments?cursor=bad", headers=A), lambda: c.post("/payments", json=OK, headers={**A, "Idempotency-Key": " "}),
-                 lambda: c.post("/payments", content=b"{", headers={**A, "Idempotency-Key": "k", "Content-Type": "application/json"}),
-                 lambda: c.get("/payments/abc", headers=A), lambda: c.get("/payments", headers=A), lambda: c.get("/payments", headers={"X-API-Key": "nope"}),
-                 lambda: c.post("/payments", content=b"{", headers={"Content-Type": "application/json"})):
+    cases = [(lambda: c.get("/payments?cursor=bad", headers=A), 1), (lambda: c.post("/payments", json=OK, headers={**A, "Idempotency-Key": " "}), 1),
+             (lambda: c.post("/payments", content=b"{", headers={**A, "Idempotency-Key": "k", "Content-Type": "application/json"}), 0),
+             (lambda: c.get("/payments/abc", headers=A), 1), (lambda: c.get("/payments", headers=A), 1),
+             (lambda: c.get("/payments", headers={"X-API-Key": "nope"}), 1),
+             (lambda: c.post("/payments", content=b"{", headers={"Content-Type": "application/json"}), 0)]
+    for call, n in cases:
         calls.clear()
         call()
-        assert len(calls) == 1, calls
+        assert len(calls) == n, calls
+
+
+def test_a_newly_added_default_keeps_the_digest_and_a_date_field_works():
+    import datetime
+
+    class Newer(X.PaymentIn):  # the next deploy: a new optional field with a default, and a date
+        memo: str | None = None
+        due: datetime.date | None = None
+    old, new = X.request_digest(X.PaymentIn(**OK)), X.request_digest(Newer(**OK))
+    assert old == new  # an in-flight retry still replays
+    dated = X.request_digest(Newer(**OK, due="2030-01-02"))  # not a TypeError: JSON-safe types
+    assert dated != new and dated != X.request_digest(Newer(**OK, due="2030-01-03"))
+    assert X.request_digest(Newer(**{**OK, "memo": "x"})) != new  # a value the caller did send counts
+    assert X.request_digest(X.PaymentIn(**{**OK, "amount": "5.00"})) == old
 
 
 def test_reqid_snippet_gives_one_header_equal_to_the_body_id(c):

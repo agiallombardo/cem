@@ -9,7 +9,7 @@ description: Use when designing, building, reviewing, documenting or changing an
 
 An API is a promise to callers you cannot redeploy. Every observable behaviour becomes contract, including the accidents.
 
-Principle: **decide the contract explicitly, make unsafe retries impossible, never change what a live caller sees without their opt-in.**
+Principle: **decide the contract explicitly, make unsafe retries impossible, never change what a live caller sees without opt-in.**
 
 ## 1. Pick the mode, then read the reference
 
@@ -22,13 +22,13 @@ Principle: **decide the contract explicitly, make unsafe retries impossible, nev
 | GraphQL | [graphql.md](references/graphql.md) |
 | Document an API | §6 below |
 
-Modes combine (a bug fix on a live endpoint is server + evolution). Read the reference before writing code.
+Modes combine (a live-endpoint bug fix is server + evolution). Read the reference before writing code.
 
 ## 2. Before writing (all modes)
 
-- Read at least two existing endpoints or connectors in the repo, newest pattern first. Copy layout, error body, pagination, auth, test style and registration. A file not wired in (registry, config schema, docs, tests) is not done.
-- House convention beats this skill on style (casing, envelope, error body, path prefix). This skill beats house convention on safety (authz, idempotency, data loss, secrets). On a safety conflict, flag it; do not silently diverge.
-- Ask about scale, callers and retry behaviour; write down any assumption.
+- Read two existing endpoints or connectors in the repo, newest pattern first. Copy layout, error body, pagination, auth, test style and registration. A file not wired in (registry, config schema, docs, tests) is not done.
+- House convention beats this skill on style (casing, envelope, error body, path prefix); this skill beats it on safety (authz, idempotency, data loss, secrets). On a safety conflict, flag it; never silently diverge.
+- Ask about scale, callers and retry behaviour; write down assumptions.
 
 ## 3. Contract table (required before implementation)
 
@@ -38,7 +38,7 @@ One row per endpoint. Columns, each forcing an answer: who may call (role plus t
 |---|---|---|---|---|---|---|---|
 | POST /payments | `payments:write`, tenant from key, order must be the caller's | `Idempotency-Key` required (400 if missing), same key replays | order row locked to reserve balance, committed before the charge | body 64 KB | 201, `Payment`, `Location` | 400, 401, 403, 404, 409 (order not payable), 413, 422 (key reused), 429, 500 | card charge after commit, `payment.created` event |
 
-Connector equivalent (for clients): call | idempotent? | retry on | give up after | what "unknown" does | size/time bounds | fields kept.
+Connector equivalent: call | idempotent? | retry on | give up after | what "unknown" does | size/time bounds | fields kept.
 
 ## 4. Rules
 
@@ -46,7 +46,7 @@ Rules apply by predicate:
 
 | If | Then |
 |---|---|
-| Single tenant | Tenant rules n/a; the per-resource permission check still applies |
+| Single tenant | Tenant rules n/a; per-resource permission checks still apply |
 | Route guarded by state (pause, cancel, void: `UPDATE ... WHERE status=...`, a repeat is a 200 no-op) | No `If-Match`, no `Idempotency-Key`; record `x-idempotent: <reason>` on the POST, or `x-concurrency: <reason>` on a PUT/PATCH (§7) |
 | Read-only API | No idempotency |
 | Internal tool, under ~5 known callers | Rate limit may sit at the gateway |
@@ -77,27 +77,27 @@ Rules tagged ★ are the ones most often missed.
 
 **Input ★.**
 - Reject unknown fields on writes, and whitespace-only required strings.
-- Cap body size, string length and array length.
-- Reject NUL, NaN, Infinity and lone surrogates (`"\ud800"` is a legal JSON escape that crashes the DB driver or encoder: 500).
+- Cap body, string and array sizes.
+- Reject NUL, NaN, Infinity and lone surrogates (`"\ud800"` is legal JSON but crashes the DB driver or encoder: 500).
 - PATCH distinguishes null from absent.
 
 **Errors ★.**
 - One shape on *every* path, including framework 404/405/413/422/500: same members, declared `required`, everywhere; optional extension members (e.g. `errors[]`) allowed.
 - Invalid input gets the repo's existing code. Greenfield: 400 for anything wrong with the request (malformed, invalid, bad cursor); 422 only for idempotency key reuse. If the house uses 422 for validation (FastAPI default, cursor included), then everything invalid is 422.
-- Keep headers framework errors carry: `Allow` on 405, `WWW-Authenticate` on 401.
+- Keep framework error headers: `Allow` on 405, `WWW-Authenticate` on 401.
 - Stable machine `code` and a `request_id`. Never echo input or exception text.
 - Never map a whole exception class to "503, safe to retry" (sqlite `OperationalError` is a missing column as often as a lock): match the specific transient condition; log the rest, return 500.
 
 **OpenAPI is contract ★.** The generated spec declares security, response models and every error. A spec with empty response schemas and no security scheme fails review. Run the lint (§7).
 
-**Live API ★.** Additive or opt-in only (the §4 exception aside). Never truncate, default-cap, re-map or null a field existing callers read. A timing-out bare-array list is fixed by making it work or adding an opt-in, not by silently capping (a Link header goes unread): a caller that mirrors the list reads the missing rows as deleted.
+**Live API ★.** Additive or opt-in only (the §4 exception aside). Never truncate, default-cap, re-map or null a field existing callers read. A timing-out bare-array list is fixed by making it work or adding an opt-in, not by silently capping (a Link header goes unread): a mirroring caller reads the missing rows as deleted.
 
 **Upstream data is untrusted ★.**
 - Validate shape. A *missing* `next_cursor` is not an *explicit null*; treating it as end-of-data is a silent partial sync.
 - Bound size. Never put response bodies or tokens in exception text.
 - Encode path segments and reject `.` and `..`: `quote()` leaves dots, and URL normalisation climbs the path.
 
-Assumed known (do them): plural nouns, status codes, keyset pagination, integer minor units, retry only idempotent GETs, no retry on 401.
+Assumed known (do them): plural nouns, status codes, keyset pagination, integer minor units, retry only idempotent GETs, never 401.
 
 ## 5. Common mistakes
 
@@ -108,17 +108,17 @@ Assumed known (do them): plural nouns, status codes, keyset pagination, integer 
 | "One writer / SQLite, so no lost update" | Two requests interleave at the application layer regardless. |
 | "Dedupe identical requests within 60 s" | Two legitimate equal refunds collapse into one. Use a key or business identifier. Coalescing into an existing *active* job by business identity is fine; a retry after it finishes needs the key. |
 | "A Sunset header means we can remove it" | The date is a notice, not permission. Remove at zero traffic or a contracted date. |
-| "The vendor will never send that" | Missing keys, nulls, new enum values and 200-with-error-body happen. |
+| "The vendor will never send that" | Missing keys, nulls, new enum values, 200-with-error-body happen. |
 
 ## 6. Documentation
 
-For client developers. Include: auth (get and rotate a key, header name); one runnable `curl` per endpoint with its response; every error code and whether to retry it; the pagination loop; the retry and idempotency recipe; limits (rate, size, page); and a **compatibility promise**: clients must ignore unknown fields and tolerate new enum values; what counts as breaking; the notice period.
+For client developers. Include: auth (get and rotate a key, header name); a runnable `curl` per endpoint with its response; every error code and whether to retry it; the pagination loop; the retry and idempotency recipe; limits (rate, size, page); and a **compatibility promise**: clients must ignore unknown fields and tolerate new enum values; what counts as breaking; the notice period.
 
 Generate the reference from the spec.
 
 ## 7. Verify (run it, don't read it)
 
-Per mode: **server** lint, then the probes below. **Connector, webhooks, GraphQL** the Tests list in [connectors.md](references/connectors.md) (`httpx.MockTransport`), [webhooks.md](references/webhooks.md), [graphql.md](references/graphql.md). **Live API** also the baseline lint and `oasdiff breaking old.json new.json`.
+Per mode: **server** lint, then the probes. **Connector, webhooks, GraphQL**: the Tests list in [connectors.md](references/connectors.md) (`httpx.MockTransport`), [webhooks.md](references/webhooks.md), [graphql.md](references/graphql.md). **Live API** also `oasdiff breaking old.json new.json`, and check security changes in its diff: no operation may lose its `security`.
 
 Lint the generated spec. `<skill-dir>` is the directory holding this SKILL.md:
 
@@ -127,16 +127,18 @@ python3 -I <skill-dir>/scripts/openapi_lint.py openapi.json --strict
 ```
 
 - New API: zero findings, or an `x-lint-ignore` with a reason.
-- Live API: never change the wire format to turn the lint green. `--baseline <spec of the released build>` skips a finding that spec already has (same rule, path and detail: a renamed model looks new; unresolved refs, bad methods and bad security are never skipped; a secured operation made public is an ERROR). Record accepted findings as `x-lint-ignore: {"<rule>": "<reason>"}`.
-- `x-lint-ignore` goes on the node the finding is reported at: operation, path item, property, component schema or document root (`--help` lists what each honours); one that suppresses nothing is a warning. A repeat-safe POST carries `x-idempotent: "<reason>"`; a PUT/PATCH guarded by state or deliberately last-write-wins carries `x-concurrency: "<reason>"`.
-- FastAPI spellings: `@app.post(..., openapi_extra={"x-idempotent": "...", "x-lint-ignore": {...}})`; property `Field(json_schema_extra={"x-lint-ignore": {...}})`; model `ConfigDict(json_schema_extra=...)`; document root: set the key on the `app.openapi()` dict.
+- Live API: never change the wire format to turn the lint green; record each legacy finding as `x-lint-ignore: {"<rule>": "<reason>"}`.
+- `x-lint-ignore` goes on the node the finding is reported at: operation, path item, the response or security scheme concerned, or the document root (`--help` lists them); one that suppresses nothing is a warning. A repeat-safe POST carries `x-idempotent: "<reason>"`; a PUT/PATCH guarded by state or deliberately last-write-wins carries `x-concurrency: "<reason>"`.
+- FastAPI spellings: `@app.post(..., openapi_extra={"x-idempotent": "...", "x-lint-ignore": {...}})`; document root: set the key on the `app.openapi()` dict.
+- The lint checks structure only (security, responses, bare arrays, refs, retry and precondition declarations, operationIds; not `webhooks` or `callbacks`). It does **not** check money types, list bounds, cursors, error-shape uniformity or aware times: a clean lint proves none of that; the probes below must.
 
 Input: 3.0 or 3.1 JSON (YAML without aliases if PyYAML is installed). FastAPI dump (`<app>` is the FastAPI object, not an ASGI wrapper): `python -c "import json, <module>; print(json.dumps(<module>.<app>.openapi()))" > openapi.json`.
 
 Then turn this probe list into tests:
 - Two tenants x every route; viewer role x every write.
-- Same key twice; same key with a different body; 8 concurrent identical requests; concurrent state changes (overpay, double-ship).
-- Page through with equal sort keys and inserts mid-walk; tampered, empty and foreign cursors.
+- Same key twice; same key, different body; 8 concurrent identical requests; concurrent state changes (overpay, double-ship).
+- Page through with equal sort keys and inserts mid-walk; tampered, empty and foreign cursors; every list capped and paginated.
+- A JSON-number money amount is rejected; a naive time (no offset) is rejected.
 - `NaN`, `1e400`, a 400-digit number, NUL, `"\ud800"`, a 1 MB string, an unknown field, wrong content type.
 - Non-ASCII API key header (`hmac.compare_digest` on `str` raises `TypeError`; compare bytes).
-- Every error status returns the same shape; a timeout on an outbound write calls the provider once.
+- Every error status returns the same required members, framework 404/405/413/422/500 included; a timeout on an outbound write calls the provider once.

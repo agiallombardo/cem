@@ -2,7 +2,7 @@
 
 Verified on fastapi 0.165.0, starlette 1.10.0, pydantic 2.14.4, httpx 0.29.0 (TestClient). Re-check after upgrades.
 
-A complete example is in [fastapi_example.py](fastapi_example.py): one `code` per status on every path, an `APIKeyHeader` scheme with a scope check (403), response models listing only the errors each route returns, string-only `Money`, a required `Idempotency-Key` with 201 + `Location` replay, other tenant 404, canonical ids, an opaque `next_cursor` bound to tenant, sort and `currency` (bad cursor: 400), a 413 body cap, and auth before validation. Serve `asgi`; `app` stays the FastAPI object. Its spec passes `openapi_lint.py --strict`.
+A complete example is in [fastapi_example.py](fastapi_example.py): one `code` per status on every path, an `APIKeyHeader` scheme with a scope check (403), response models listing only the errors each route returns, string-only `Money`, a required `Idempotency-Key` with 201 + `Location` replay, other tenant 404, canonical ids, an opaque `next_cursor` bound to tenant, sort and `currency` (bad cursor: 400), a 413 body cap, and authentication before validation of a parseable body. Serve `asgi`; `app` stays the FastAPI object. Its spec passes `openapi_lint.py --strict`.
 
 ## Spec completeness
 
@@ -36,7 +36,7 @@ A complete example is in [fastapi_example.py](fastapi_example.py): one `code` pe
 
 ## Input
 
-- **Order of evaluation:** body parsing runs before dependencies, so any parse failure (malformed JSON, bad UTF-8, a deeply nested body: a `RequestValidationError` or Starlette's own `HTTPException(400)`) reaches your handler before the key check, and a caller without a key gets 400, not 401 (verified for `{`, `\xff`, 60,000 `[` and a 5,000-digit integer). Fix: in the handler for both, authenticate with the matched route's own scope (`route_scope` in the example), only if its `require` dependency has not run (it sets `request.state.tenant`: one lookup) and only for these 400s; public routes and a route's own 400 stay 400 with their headers. Declare it `def`: Starlette runs it in the threadpool, where a blocking lookup does not stall the loop.
+- **Order of evaluation:** FastAPI parses the JSON body before dependencies run. An unparseable body (malformed JSON, bad UTF-8, a deeply nested body: Starlette's `HTTPException(400)`) therefore gets 400 before 401, with or without a key (verified for `{`, `\xff`, 60,000 `[` and a 5,000-digit integer). It discloses nothing, and the body cap bounds its cost. If policy demands 401 first, authenticate in ASGI middleware. Everything parseable, valid or not, gets authentication first, because the key dependency runs before the validation errors are returned.
 - **Decimal accepts JSON numbers** (`1.5`) and echoes `1E+5` for `Decimal("1E+5")`. Use `Money` from the example: a `BeforeValidator` that `re.fullmatch`es ASCII `[0-9]` digits (never `\d`, which matches Arabic-Indic digits), `WithJsonSchema` so the input schema is a string, and a quantizing serializer.
 - **Surrogates:** `"\ud800"` passes `str` validation and fails later when encoding (response or DB): a 500. Call `s.encode("utf-8")` in an `AfterValidator`; its `ValueError` gives a 400. NUL passes validation too; check for it.
 - `ConfigDict(extra="forbid")` on every write model. Unknown query params are ignored unless a Pydantic model with `extra="forbid"` is used as `Annotated[Q, Query()]`.
