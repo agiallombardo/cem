@@ -784,12 +784,16 @@ cut-over, who curates and load order. Those answers are in 5.1. Five are still o
    that day.** That is right when a wrong match is corrected, but a divestiture would also move all past
    history to the new owner. Should the two cases be told apart?
 5. **What makes a rejected row unique?** *Answered by the owner on 2026-12-01.* An open rejected row (not yet
-   resolved, with a source key) is the same when it has the same source system, entity, source key and reason; the
-   batch does not matter. A repeat adds no row: with a different payload the open row takes the newest payload and
-   batch (its `rejected_at` stays the first-seen time), with the same payload nothing is written. A reject without a
-   key is always recorded. The counters (`rows_rejected`, `reject_ratio_24h`) still count every refused row.
-   Enforced by migration 0007 (partial unique index `rejected_row_open_key_idx`, with `md5(reason)` because
-   reasons are unbounded) and by the loader code, which also works before the migration runs.
+   resolved, with a usable source key) is the same when it has the same source system, entity, source key and
+   reason; the batch does not matter. A repeat adds no row: with a different, non-NULL payload the open row takes
+   the newest payload and batch (its `rejected_at` stays the first-seen time; a NULL payload never replaces a
+   stored one; a backfill only adds a reject that is absent), with the same payload no row version is written. A
+   reject without a usable key (NULL, blank, or longer than 2048 bytes) is always recorded. The counters
+   (`rows_rejected`, `reject_ratio_24h`) still count every refused row. Enforced by migration 0007 (partial unique
+   index `rejected_row_open_key_idx`, with `md5(reason)` because reasons are unbounded) and by the loader code,
+   which asks whether the index exists and so also works before the migration runs. The migration resolves the
+   older open rows of each group (it keeps the newest, deletes nothing); for a migrated group `rejected_at` is the
+   kept row's own time, and a kept row without a payload takes the newest payload of its group.
 6. **Should the audit logs be locked down?** Rows in `core.audit_log` and `fin.audit_log` can be edited or
    deleted one at a time by a role that owns them; only TRUNCATE is refused. Should the schema refuse that, or
    should infrastructure withhold the grants (section 11)?
@@ -1017,7 +1021,7 @@ No new tables are needed unless the source brings a new *kind* of thing.
 | Has this source record changed | `landing.source_record_current` primary key (one probe) |
 | Version history of a source record | `source_record_key_idx` |
 | Loader rejects awaiting attention | `rejected_row_open_idx` |
-| Is this reject already open (one open reject per source key and reason) | `rejected_row_open_key_idx` (unique, partial: open rows with a key; migration 0007) |
+| Is this reject already open (one open reject per source key and reason) | `rejected_row_open_key_idx` (unique, partial: open rows with a non-blank key of at most 2048 bytes; migration 0007) |
 | Last success of a feed (feed health) | `load_batch_success_idx` |
 | Rebuild work waiting | `rebuild_queue_open_idx` |
 | Processed queue rows to purge, oldest first | `rebuild_queue_done_idx` |
@@ -1073,7 +1077,7 @@ Three notes for whoever writes the queries:
 | Access to money is restricted | Infrastructure, outside this scope. If table rights are restricted by role, the audit and cost triggers run as the caller and need insert rights on the audit tables |
 | A source URL is safe to show | Every URL column accepts only NULL or an address starting `http://` or `https://`. Loaders store NULL for any other scheme. The app URL-encodes `source_key` when it fills `source_system.record_url_template` |
 | A function cannot be hijacked through the search path | Every plpgsql and trigger function sets `search_path = pg_catalog, pg_temp` and qualifies its names; inlineable SQL functions have no SET clause and use no operator or call that needs an implicit cast (typed literals or `OPERATOR(pg_catalog.x)`), which holds when `pg_catalog` is searched first (the default); `core.deal_quantity` holds whatever the path, because every operator in it is schema-qualified. `core.sf_id18` is unpinned because it is an index expression and needs no cast. Infrastructure must not give write roles CREATE on any schema |
-| A retried load, or a re-read bad item, does not record an open rejected row twice | One open row per source system, entity, source key and reason (the owner's answer to open question 5, 2026-12-01): the unique index `rejected_row_open_key_idx` (migration 0007) and the loader's own check. A reject without a key is always recorded. The counters still count every refused row |
+| A retried load, or a re-read bad item, does not record an open rejected row twice | One open row per source system, entity, source key and reason (the owner's answer to open question 5, 2026-12-01): the unique index `rejected_row_open_key_idx` (migration 0007) and the loader's upsert on it. A reject without a usable key is always recorded. The counters still count every refused row. The loader needs `SELECT`, `INSERT` and `UPDATE (payload, load_batch_id)` on `landing.rejected_row` |
 
 ### 11.1 Operations: scheduled jobs and connection settings
 

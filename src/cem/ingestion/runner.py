@@ -370,7 +370,7 @@ def _reject_payload(record: SourceRecord) -> str | None:
 
 
 #: A clipped key ends with an ellipsis and this many hex digits of the SHA-256 of the FULL key.
-CLIPPED_KEY_DIGEST_LENGTH = 16
+CLIPPED_KEY_DIGEST_LENGTH = 32
 
 
 def _clip_key(key: str | None) -> str | None:
@@ -447,8 +447,9 @@ async def _process_chunk(
     chunk: Sequence[SourceRecord],
     *,
     backfill: bool,
-) -> tuple[int, int]:
-    """Validate, write, reject. Returns (changed, rejected)."""
+) -> tuple[int, list[Reject]]:
+    """Validate and write one chunk. Returns (changed, rejects): the caller records a page's rejects
+    in ONE ``store.reject`` call (the lock order that keeps two jobs from deadlocking)."""
     valid, bad = await prepare_rows(chunk)
     rejects = [Reject(_key_of(r), _row_reason(e), _reject_payload(r)) for r, e in bad]
     now = datetime.now(UTC)
@@ -479,9 +480,7 @@ async def _process_chunk(
                 code="systemic_write_error",
             )
     rejects.extend(row_rejects)
-    if rejects:
-        await store.reject(feed, batch_id, rejects)
-    return changed, len(rejects)
+    return changed, rejects
 
 
 async def _write_page(
@@ -501,19 +500,18 @@ async def _write_page(
         # shadow writes nothing but keys and hashes; rejects are only counted
         return await store.write_shadow(job.job_id, valid), len(bad) + len(page.rejects)
     assert batch_id is not None  # noqa: S101
-    changed = rejected = 0
+    changed = 0
+    rejects: list[Reject] = []
     for i in range(0, len(records), batch_size):
         c, r = await _process_chunk(
             store, loader, feed, batch_id, records[i : i + batch_size], backfill=kind == "backfill"
         )
         changed += c
-        rejected += r
-    if page.rejects:
-        await store.reject(
-            feed, batch_id, [Reject(_clip_key(r.source_key), r.reason, None) for r in page.rejects]
-        )
-        rejected += len(page.rejects)
-    return changed, rejected
+        rejects.extend(r)
+    rejects.extend(Reject(_clip_key(r.source_key), r.reason, None) for r in page.rejects)
+    if rejects:  # one call for the whole page, after every chunk (same transaction)
+        await store.reject(feed, batch_id, rejects, backfill=kind == "backfill")
+    return changed, len(rejects)
 
 
 # ---- control -----------------------------------------------------------------------------------

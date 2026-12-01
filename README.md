@@ -358,9 +358,19 @@ page (possibly in another process). Records are hashed (sha256 of canonical JSON
 only when its hash differs from `landing.source_record_current`. Bad rows (naive timestamp, a
 key with a NUL or a lone surrogate, a payload string the database refuses, a constraint) go to
 `landing.rejected_row` (a key that cannot be stored is stored as NULL). **One open reject per item:** while a reject of
-the same source system, entity, key and reason is still unresolved, a repeat adds no row (a different payload refreshes the open
-row's payload and batch; the same payload writes nothing; a reject without a key is always recorded; resolve it and a
-repeat opens a new one). The counters still count every refused row (`rows_rejected`, `reject_ratio_24h`, job progress).
+the same source system, entity, key and reason is still unresolved (`resolved_at IS NULL`), a repeat adds no row. Its `rejected_at`
+stays the time it was first seen; a repeat with a different payload refreshes `payload` and `load_batch_id` (so `load_batch_id` is the
+batch in which the payload last changed, not the last time the item was seen: a person resolving the row cannot tell from it whether the item still
+recurs); the same payload writes no new row version; a missing payload never replaces a stored one; a backfill adds a reject that is absent
+but never overwrites an open one. A reject without a usable key (no key, a blank one, a NUL or lone surrogate, or longer than
+2048 bytes) is never merged: each one is a row of its own. Resolve a reject and a repeat opens a new row; setting
+`resolved_at` back to NULL while another row of that key and reason is open fails on `rejected_row_open_key_idx`. A page's rejects are
+recorded in one call at the end of the page write, in (key, reason) order, so the delta and backfill lanes of one feed
+cannot deadlock on each other. The counters still count every refused row (`rows_rejected`, `reject_ratio_24h`, job progress).
+The code needs `SELECT`, `INSERT` and `UPDATE (payload, load_batch_id)` on `landing.rejected_row` (column-level `UPDATE` is
+enough; checked with a role holding only these), no longer `INSERT` alone. It also needs `md5()`, which a PostgreSQL in FIPS mode refuses.
+Rejects keep a clipped overlong key as its first 478 characters, `…#` and 32 hex digits of the whole key's SHA-256 (512 characters); an open
+row written before this change under the old clip (511 characters and `…`) does not match it: resolve open rows whose key ends in `…`.
 Errors are classified by SQLSTATE: a
 data exception (class 22) is always the row's own, even when every row of a small chunk has it; a missing
 partition, or every row of a chunk failing with one other SQLSTATE, is systemic and fails the run
@@ -631,7 +641,7 @@ every migration to it and drop it at the end. `make test-integration` sets it to
 
 **Migrations.** `uv run cem db upgrade [REVISION]` (default `head`) runs Alembic against `CEM_DATABASE_URL`, using the
 `alembic.ini` next to the package (never one in the current directory).
-Deploy a migration before the worker and scheduler code that uses it. See "Deploying migrations".
+Deploy a migration before the worker and scheduler code that uses it (0007 is the exception: code first). See "Deploying migrations".
 
 ### Deploying migrations
 
@@ -658,23 +668,35 @@ Deploy a migration before the worker and scheduler code that uses it. See "Deplo
     Fix the rows that query returns, then re-run `cem db upgrade`: that is safe.
   - Until then Alembic stays at 0002, and the new checks are already enforced on every new or updated row.
   - Every writer of `load_batch` must satisfy both checks once the file has committed.
-- **0007 deploy order (reject dedupe).** Deploy the new code and replace EVERY worker and scheduler FIRST, then run
-  `cem db upgrade`. The new code works with and without the unique index; code from before this change on a migrated
+- **0007 deploy order (reject dedupe): code first.** Deploy the new code and replace EVERY worker and scheduler FIRST, then run
+  `cem db upgrade`. The new code works with and without the unique index (it asks whether the index exists on every call; without it,
+  it inserts as before: no lookup, one row per repeat, nothing overwritten); code from before this change on a migrated
   database fails the page on its plain `INSERT` of a duplicate open reject (in the batch and again row by row).
-  - What it does, in one transaction (it cannot half-apply): resolves (`resolved_at = now()`) every open reject of a
-    source system, entity, key and reason except the newest one (by `rejected_at`, then `rejected_row_id`), deletes nothing,
-    then builds the partial unique index `rejected_row_open_key_idx` on open rejects that have a key.
-    `rejected_row_open_idx` stays. `landing.v_feed_health.open_rejected_rows` drops once, by the number of resolved extras.
-  - Locks: `SET LOCAL lock_timeout = '5s'` first, then `LOCK TABLE landing.rejected_row IN SHARE ROW EXCLUSIVE MODE`.
-    Writers of `rejected_row` (a loader recording a reject, a person or job resolving one) wait until the migration commits;
-    readers (the API, the feed health view) do not. The wait for the lock fails after 5 s, and a re-run is safe.
-    The lock lasts for one scan of the table plus the index build: about 0.8 s for 200,000 open rejects on a developer machine.
+  - A hub below 0006 (0002 to 0006 are not deployed anywhere yet, and the new code needs their tables): `uv run cem db upgrade 0006`,
+    deploy and replace every worker and scheduler, then `uv run cem db upgrade`. A hub with no running worker may go straight to head.
+  - While the code runs without the index, every run of a bad item still adds a row, as before, and the migration has more extras to resolve: keep the window short.
+  - What 0007 does, in one transaction (it cannot half-apply): `SET LOCAL` lock_timeout, timezone UTC and datestyle ISO (the table's UTC guard
+    refuses a write from any other session, even one that changes no row), then it resolves (`resolved_at = now()`) every open reject of a
+    source system, entity, key and reason except the newest one (by `rejected_at`, then `rejected_row_id`), deletes nothing, then builds the partial unique index
+    `rejected_row_open_key_idx (source_system_id, entity, source_key, md5(reason)) WHERE resolved_at IS NULL AND source_key ~ '[^[:space:]]' AND octet_length(source_key) <= 2048`.
+    Rows with a blank or oversized key are neither resolved nor indexed. The extras keep their payload, `load_batch_id` and
+    `rejected_at`, and share one `resolved_at` (the migration's transaction time), which is the only mark of them. If the kept row has no
+    payload and an older one of its group has, the newest such payload and its `load_batch_id` are copied onto the kept row (its `rejected_at` stays its own, so for a migrated group
+    `rejected_at` is the newest row's time, not the first sighting). `rejected_row_open_idx` stays.
+    `landing.v_feed_health.open_rejected_rows` drops once, by the number of resolved extras.
+  - Locks: `LOCK TABLE landing.rejected_row IN SHARE ROW EXCLUSIVE MODE` right after the `SET LOCAL`s. Writers of `rejected_row` (a loader recording a reject, a person
+    or job resolving one) and VACUUM wait until the migration commits; readers (the API, the feed health view) do not. A lock wait that is not over after 5 s
+    fails the migration, and the CLI prints `error: database_unavailable: LockNotAvailable` (exit code 3). It is not an outage: nothing was applied; re-run it in a quiet window.
+    The lock lasts for one scan of the table plus the index build: about 1.6 s for 300,000 rows (200,000 open, 100,000 extras of 100 keys) on a developer machine, where
+    the table grew from 120 MB to 183 MB (every resolved extra is a new row version): run `VACUUM (ANALYZE) landing.rejected_row` afterwards. With no duplicates about 0.8 s per 200,000 open rows.
     It is not `CREATE INDEX CONCURRENTLY`: a concurrent unique build fails on a duplicate that arrives while it runs, and
     old code keeps inserting duplicates until its last worker is gone.
-  - Pre-flight, on the database before you upgrade (the duplicates it lists are the extras that will be resolved):
-    `SELECT source_system_id, entity, source_key, reason, count(*) AS open_rows FROM landing.rejected_row WHERE resolved_at IS NULL AND source_key IS NOT NULL GROUP BY 1, 2, 3, 4 HAVING count(*) > 1;`
-  - A clipped overlong key now ends with `…#` and 16 hex digits of the whole key's SHA-256 (it used to end with `…`), so two
-    overlong keys with one prefix stay two rejects.
+  - Pre-flight, on the database before you upgrade (informational, it never blocks the upgrade): each group it lists keeps one row open, and `open_rows - 1` of them are resolved:
+    `SELECT source_system_id, entity, source_key, reason, count(*) AS open_rows FROM landing.rejected_row WHERE resolved_at IS NULL AND source_key ~ '[^[:space:]]' AND octet_length(source_key) <= 2048 GROUP BY 1, 2, 3, 4 HAVING count(*) > 1;`
+    An entity name longer than about 600 bytes would overflow the index entry (a few bytes is normal); not checked.
+  - No code rollback after 0007: a version from before this change fails the page on every duplicate open reject, and the migration has no downgrade.
+    Forward fix: `DROP INDEX landing.rejected_row_open_key_idx;` (the new code runs without it).
+  - Cost without the index and a mass of duplicates: nothing extra (the insert is the old one). With the index: a call of 1, 50 or 500 rejects against 200,000 open rows takes 1.1, 2 and 11 ms when they change a payload or are new (1.2, 1.5, 5 ms when nothing changes).
 - **A hub whose baseline was loaded with psql** (not through Alembic) has no `alembic_version` row: mark it
   with `uv run alembic stamp 0001` once (from the repository root, `CEM_DATABASE_URL` set; a bad one prints `FAILED: invalid configuration: ...`), then `cem db upgrade` applies 0002 onwards.
 

@@ -2,47 +2,66 @@
 -- landing.rejected_row, not one per run. Owner decisions 2026-12-01; the schema design's open
 -- question 5 (docs/superpowers/specs/2026-11-27-cem-schema-design.md) is answered by this file.
 --
--- Same open reject = same source_system_id, entity, source_key and reason (key not NULL, not yet
--- resolved). A reject without a key (NULL) is never merged: it is always recorded. Counters are
--- unchanged: load_batch.rows_rejected, v_feed_health.reject_ratio_24h and job progress still count
--- every refused row of every run; only the rows that wait for a person to resolve them are merged.
+-- Same open reject = same source_system_id, entity, source_key and reason (a usable key, not yet
+-- resolved). A reject without a usable key (NULL, blank, or longer than 2048 bytes) is never merged:
+-- it is always recorded. Counters are unchanged: load_batch.rows_rejected,
+-- v_feed_health.reject_ratio_24h and job progress still count every refused row of every run; only
+-- the rows that wait for a person to resolve them are merged.
 --
--- Deploy order: deploy the new code and replace EVERY worker first, then migrate. The new code
--- works with and without the index (it checks for an open row itself and inserts with a bare
--- ON CONFLICT DO NOTHING). Code from before this change on a migrated database would hit the unique
--- index on its plain INSERT and fail the page, in the batch insert and again in the row-by-row retry.
+-- Deploy order: deploy the new code and replace EVERY worker and scheduler first, then migrate. The
+-- new code asks whether the index exists and works either way (without it, it inserts as before).
+-- Code from before this change on a migrated database would hit the unique index on its plain
+-- INSERT and fail the page, in the batch insert and again in the row-by-row retry. After this
+-- migration the code cannot go back to a version before this change; the forward fix is
+-- DROP INDEX landing.rejected_row_open_key_idx.
 --
 -- What it does, in one transaction (migrations/env.py runs one transaction per migration; Alembic's
 -- own, so nothing here can half-apply: if the index cannot be built the UPDATE below rolls back too):
---   1. SET LOCAL lock_timeout, then LOCK TABLE landing.rejected_row IN SHARE ROW EXCLUSIVE MODE.
---   2. Every open duplicate group keeps its NEWEST row, ordered by (rejected_at, rejected_row_id);
---      the other open rows get resolved_at = now(). Nothing is deleted: the extras stay in the
---      table as resolved history, with their payload and load_batch_id.
---   3. CREATE UNIQUE INDEX rejected_row_open_key_idx, partial: open rows with a key only.
+--   1. SET LOCAL lock_timeout, timezone and datestyle, then
+--      LOCK TABLE landing.rejected_row IN SHARE ROW EXCLUSIVE MODE. The timezone and datestyle are
+--      what the table's UTC guard trigger (utc_guard) demands of every write, even one that changes
+--      no row; the session of `cem db upgrade` is not set to UTC by anything else.
+--   2. Every open group of the same source system, entity, key and reason keeps its NEWEST row,
+--      ordered by (rejected_at, rejected_row_id); the other open rows get resolved_at = now() (all
+--      of them the same value: the migration's transaction time). Nothing is deleted: the extras
+--      stay in the table, resolved, with their own payload, load_batch_id and rejected_at. If the
+--      kept row has no payload and an older row of the group has one, the newest such payload and
+--      its load_batch_id are copied onto the kept row (a NULL payload never replaces a stored one,
+--      here as in the code); its rejected_at stays its own.
+--   3. CREATE UNIQUE INDEX rejected_row_open_key_idx, partial (see the predicate below).
 -- rejected_row_open_idx stays: the open count (v_feed_health) and the age order use it.
+--
+-- Index predicate: resolved_at IS NULL AND source_key ~ '[^[:space:]]' AND octet_length(source_key)
+-- <= 2048. Rows outside it are neither resolved by step 2 nor indexed, so they cannot fail the
+-- build: a blank key (nothing but whitespace) is no identity, and distinct blank-key rejects stay
+-- open as they are; a key over 2048 bytes (rows of older code or written by hand; the runner clips
+-- keys to 512 characters, 2048 bytes in UTF-8, today) cannot go into a btree entry. The code applies
+-- the same rule. [[:space:]] follows the database's locale.
 --
 -- Index key: (source_system_id, entity, source_key, md5(reason)). Loader reasons are unbounded text
 -- (a database error text can be long), so the reason enters the index as its md5, which makes a
 -- distinct-reason collision astronomically unlikely, not impossible: such a pair would fail this
--- build (rolling it back) and, afterwards, the second reject would be dropped as a duplicate by the
--- code. The key is stored as is: a source key is at most 512 characters (MAX_SOURCE_KEY_LENGTH in
--- runner.py, enforced for every key the code writes), 2048 bytes in UTF-8 at most. With the md5 and
--- the entity that stays below the btree's 2704-byte entry limit as long as the entity (a feed's name,
--- a few bytes; landing.feed.entity has no length limit) is shorter than about 600 bytes: measured on
--- PostgreSQL 17 with incompressible keys of 512 four-byte characters, a 600-byte entity fits and a
--- 650-byte one does not ("index row size exceeds btree version 4 maximum"). The key is not hashed
--- too, so that two keys can never be taken for one (md5 collisions are cheap to make).
+-- build (rolling it back) and, afterwards, the code would drop the second reject as a duplicate.
+-- md5() needs a PostgreSQL whose OpenSSL is not in FIPS mode (there it raises an error, here and in
+-- the code). With the key at most 2048 bytes and the md5, the entry stays below the btree's 2704-byte
+-- limit as long as the entity (a feed's name, a few bytes; landing.feed.entity has no length limit,
+-- and neither is checked here) is shorter than about 600 bytes: measured on PostgreSQL 17 with
+-- incompressible keys of 512 four-byte characters, a 600-byte entity fits and a 650-byte one does
+-- not ("index row size exceeds btree version 4 maximum"). The key is not hashed too, so that two
+-- keys can never be taken for one (md5 collisions are cheap to make).
 -- tests/integration/test_reject_dedupe_db.py builds the largest key and an index entry at the limit.
 --
 -- Locks and how long: LOCK TABLE ... SHARE ROW EXCLUSIVE conflicts with every writer of the table
 -- (INSERT, UPDATE, DELETE take ROW EXCLUSIVE) and with VACUUM; it does NOT block readers (SELECT, the
 -- feed health view, the API). So, from this point until the transaction commits, rejects' writers (a
 -- loader recording a reject; a person or job resolving one) WAIT; no reader waits. The duration is
--- one scan of the table for the UPDATE plus one build of the index over its open rows (both grow
--- with the table's size), and the wait for the lock is bounded by lock_timeout ('5s'): if a long
--- transaction holds a conflicting lock the migration fails at once and a re-run is safe. A loader
--- that is blocked waits inside its page transaction, which on a running feed delays that page by the
--- duration; run the upgrade in a quiet window anyway.
+-- one scan of the table for the UPDATE plus one build of the index over its open rows, and it grows
+-- with the table's size and with the number of duplicates (every resolved extra is a new row
+-- version, so the table can double: run VACUUM (ANALYZE) landing.rejected_row afterwards). The wait
+-- for the lock is bounded by lock_timeout ('5s'): if a long transaction holds a conflicting lock the
+-- migration fails at once (the CLI prints `error: database_unavailable: LockNotAvailable`) and a
+-- re-run is safe. A loader that is blocked waits inside its page transaction, which on a running
+-- feed delays that page by the duration; run the upgrade in a quiet window anyway.
 --
 -- Why not CREATE UNIQUE INDEX CONCURRENTLY (0003 builds its indexes that way)? A concurrent build
 -- of a UNIQUE index fails, and leaves an INVALID index behind, when a duplicate is inserted while
@@ -56,28 +75,47 @@
 -- No BEGIN/COMMIT: migrations/versions/0007_reject_dedupe.py runs this inside Alembic's transaction.
 
 SET LOCAL lock_timeout = '5s';
+SET LOCAL timezone = 'UTC';
+SET LOCAL datestyle = 'ISO, MDY';
 
 LOCK TABLE landing.rejected_row IN SHARE ROW EXCLUSIVE MODE;
 
--- The newest open row of each (source system, entity, key, reason) stays open; the older ones are
--- resolved. Grouped by the reason itself, which is finer than the index key's md5(reason).
-UPDATE landing.rejected_row r SET resolved_at = now()
-FROM (
-  SELECT rejected_row_id,
+-- One statement, two parts that touch different rows: the older open rows of each group are resolved,
+-- and a kept row without a payload takes the newest payload of its group (and that row's batch).
+-- Grouped by the reason itself, which is finer than the index key's md5(reason).
+WITH ranked AS (
+  SELECT rejected_row_id, source_system_id, entity, source_key, reason, payload, load_batch_id,
          row_number() OVER (
            PARTITION BY source_system_id, entity, source_key, reason
            ORDER BY rejected_at DESC, rejected_row_id DESC
          ) AS newest_first
   FROM landing.rejected_row
-  WHERE resolved_at IS NULL AND source_key IS NOT NULL
-) d
-WHERE r.rejected_row_id = d.rejected_row_id AND d.newest_first > 1;
+  WHERE resolved_at IS NULL AND source_key ~ '[^[:space:]]' AND octet_length(source_key) <= 2048
+),
+donor AS (
+  SELECT DISTINCT ON (source_system_id, entity, source_key, reason)
+         source_system_id, entity, source_key, reason, payload, load_batch_id
+  FROM ranked
+  WHERE payload IS NOT NULL
+  ORDER BY source_system_id, entity, source_key, reason, newest_first
+),
+resolved AS (
+  UPDATE landing.rejected_row r SET resolved_at = now()
+  FROM ranked k
+  WHERE r.rejected_row_id = k.rejected_row_id AND k.newest_first > 1
+  RETURNING r.rejected_row_id
+)
+UPDATE landing.rejected_row r SET payload = d.payload, load_batch_id = d.load_batch_id
+FROM ranked k
+JOIN donor d ON d.source_system_id = k.source_system_id AND d.entity = k.entity
+            AND d.source_key = k.source_key AND d.reason = k.reason
+WHERE r.rejected_row_id = k.rejected_row_id AND k.newest_first = 1 AND k.payload IS NULL;
 
--- At most one open row per key and reason. The code relies on the index only as a backstop (it
--- checks first and inserts with a bare ON CONFLICT DO NOTHING), and its lookups are index probes on it.
+-- At most one open row per key and reason. The code relies on the index (its upsert names these
+-- columns and this predicate), and its lookups are index probes on it.
 CREATE UNIQUE INDEX rejected_row_open_key_idx
   ON landing.rejected_row (source_system_id, entity, source_key, md5(reason))
-  WHERE resolved_at IS NULL AND source_key IS NOT NULL;
+  WHERE resolved_at IS NULL AND source_key ~ '[^[:space:]]' AND octet_length(source_key) <= 2048;
 
 COMMENT ON INDEX landing.rejected_row_open_key_idx IS
   '0007: one open rejected row per source key and reason (md5 of the reason: reasons are unbounded)';

@@ -1661,7 +1661,7 @@ async def test_an_overlong_rejected_key_is_clipped_to_the_limit_with_an_ellipsis
     (stored,) = [r.source_key for r in world.rejects]
     assert stored is not None and len(stored) == limit
     assert stored == runner_mod._clip_key(long_key)
-    assert stored.startswith("k" * (limit - 18) + "…#")  # the cut prefix, an ellipsis, the digest
+    assert stored.startswith("k" * (limit - 34) + "…#")  # the cut prefix, an ellipsis, the digest
 
 
 async def test_an_overlong_key_in_a_loader_reject_is_clipped_too() -> None:
@@ -1734,6 +1734,42 @@ def test_seen_keys_still_use_the_unclipped_key() -> None:
     limit = runner_mod.MAX_SOURCE_KEY_LENGTH
     page = Page([rec("k" * limit), rec("k" * (limit + 1))])
     assert runner_mod._seen_keys(page) == ["k" * limit]  # too long for the seen table: skipped
+
+
+# ---- a page's rejects are recorded in ONE call, in the page's transaction -------------------------
+
+
+async def test_a_pages_chunk_rejects_and_page_rejects_are_recorded_in_one_call() -> None:
+    world = World()
+    bad = SourceRecord("n", {"v": 1}, source_updated_at=datetime(2026, 1, 1))  # naive: rejected
+
+    class Rejecting(PagedLoader):
+        async def fetch_page(self, ctx: Any) -> Any:
+            return Page(
+                [
+                    rec("a"),
+                    bad,
+                    rec("b"),
+                    SourceRecord("m", {"v": 1}, source_updated_at=datetime(2026, 1, 1)),
+                ],
+                rejects=[SourceReject("p", "bad item")],
+            )
+
+    result = await run(world, Rejecting([]), batch_size=2)  # two chunks, each with a reject
+    assert (result.rows_changed, result.rows_rejected) == (2, 3)
+    assert world.reject_calls == [False]  # one call for both chunks and the page rejects
+    assert [r.source_key for r in world.rejects] == ["n", "m", "p"]
+
+
+async def test_a_backfill_page_records_its_rejects_as_a_backfill() -> None:
+    world = World()
+
+    class Rejecting(PagedLoader):
+        async def fetch_page(self, ctx: Any) -> Any:
+            return Page([rec("a")], rejects=[SourceReject("p", "bad item")])
+
+    await run(world, Rejecting([]), _backfill_job(1))
+    assert world.reject_calls and all(world.reject_calls)
 
 
 # ---- M1: permanent failures are not retried; M3: a longer token loop is caught --------------------

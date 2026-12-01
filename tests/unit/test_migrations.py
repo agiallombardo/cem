@@ -117,8 +117,12 @@ def test_0007_runs_one_file_in_the_alembic_transaction_and_is_forward_only(
     # order: the timeout, then the lock, then the UPDATE, then the index
     order = [
         code.index("SET LOCAL lock_timeout"),
+        code.index(
+            "SET LOCAL timezone = 'UTC'"
+        ),  # the table's UTC guard needs both, even for 0 rows
+        code.index("SET LOCAL datestyle = 'ISO, MDY'"),
         code.index("LOCK TABLE landing.rejected_row IN SHARE ROW EXCLUSIVE MODE"),
-        code.index("UPDATE landing.rejected_row"),
+        code.index("UPDATE landing.rejected_row r SET resolved_at"),
         code.index("CREATE UNIQUE INDEX rejected_row_open_key_idx"),
     ]
     assert order == sorted(order)

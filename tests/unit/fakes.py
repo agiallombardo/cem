@@ -328,8 +328,11 @@ class FakeStore:
         self._log(f"core:{[r.record.source_key for r in rows]}")
         return len(rows)
 
-    async def reject(self, feed: FeedInfo, batch_id: int, rejects: Sequence[Reject]) -> None:
+    async def reject(
+        self, feed: FeedInfo, batch_id: int, rejects: Sequence[Reject], *, backfill: bool = False
+    ) -> None:
         self.ops.append(lambda: self.world.rejects.extend(rejects))
+        self.ops.append(lambda: self.world.reject_calls.append(backfill))
         self._log(f"reject:{[r.source_key for r in rejects]}")
 
     async def finish_batch(self, batch_id: int, **kw: Any) -> bool:
@@ -363,6 +366,7 @@ class World:
         self.shadow_partitions: list[int] = []
         self.ensure_error: Exception | None = None  # raised by ensure_shadow_partition
         self.rejects: list[Reject] = []
+        self.reject_calls: list[bool] = []  # one entry per store.reject call: its backfill flag
         self.events: list[str] = []
         self.batches: dict[int, dict[str, Any]] = {}
         self.linked: list[tuple[int, int]] = []
