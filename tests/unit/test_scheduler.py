@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -32,8 +33,14 @@ def feed(entity: str, ssid: int = 1, **kw: Any) -> FeedState:
     return FeedState(**base)
 
 
+#: The harness's tick interval. Long on purpose: once the pass that sets ``stop`` has run, nothing but
+#: ``stop`` can end the inter-tick wait, so no further pass can sneak in. The passes before it are
+#: not slowed down: the harness shortens exactly this wait (see ``Harness``).
+TICK_S = 5.0
+
+
 def cfg(**kw: Any) -> Settings:
-    return Settings(_env_file=None, ingest_scheduler_tick_s=0.001, **kw)  # type: ignore[call-arg]
+    return Settings(_env_file=None, ingest_scheduler_tick_s=TICK_S, **kw)  # type: ignore[call-arg]
 
 
 @pytest.fixture
@@ -167,18 +174,30 @@ async def test_tick_without_a_held_set_still_counts_held_feeds(db: FakeJobDB) ->
 
 
 class Harness:
-    """Replaces ``tick`` and ``purge_shadow``; stops the loop shortly after ``ticks`` passes (later
-    passes are not counted)."""
+    """Replaces ``tick`` and ``purge_shadow``. Every pass is counted (``ticks``). The ``ticks``-th
+    pass sets ``stop`` a moment later (so the maintenance it starts has run), and the inter-tick wait
+    after it is the full ``TICK_S``: only ``stop`` ends it, no later pass can run. The waits before
+    it are shortened to 1 ms. A pass that starts with ``stop`` already set is counted in
+    ``late_ticks`` (``run`` asserts there is none)."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch, ticks: int) -> None:
         self.stop = asyncio.Event()
         self.ticks = 0
         self.purges = 0
         self.limit = ticks
+        self.late_ticks = 0
         self.day = 0
         self.tick_errors: dict[int, Exception] = {}
         self.purge_errors: dict[int, Exception] = {}
         self.purge_calls = 0
+        real_wait_for = asyncio.wait_for
+
+        async def wait_for(aw: Any, timeout: float | None = None) -> Any:  # noqa: ASYNC109
+            if timeout == TICK_S and self.ticks < self.limit:  # the inter-tick wait
+                timeout = 0.001
+            return await real_wait_for(aw, timeout)
+
+        monkeypatch.setattr(asyncio, "wait_for", wait_for)
         monkeypatch.setattr(scheduler, "tick", self._tick)
         monkeypatch.setattr(scheduler, "purge_shadow", self._purge)
         monkeypatch.setattr(scheduler, "purge_full_compare_seen", self._purge_seen)
@@ -197,13 +216,13 @@ class Harness:
         now: datetime | None = None,
         held: set[tuple[str, str]] | None = None,
     ) -> int:
-        if self.ticks >= self.limit:
-            return 0  # a pass while the stop is pending: not counted
         self.ticks += 1
+        if self.stop.is_set():
+            self.late_ticks += 1
         if self.ticks == self.limit:
             # A short real delay: the maintenance task this pass starts (a task of its own, begun
             # at the loop's next wait) has run before the scheduler sees the stop; once stop is set
-            # no maintenance is started.
+            # no maintenance is started. The wait after this pass is TICK_S: no pass runs meanwhile.
             asyncio.get_running_loop().call_later(0.02, self.stop.set)
         if err := self.tick_errors.get(self.ticks):
             raise err
@@ -231,6 +250,7 @@ class Harness:
             scheduler.run_scheduler(None, cfg(), stop=self.stop, clock=self.clock, **kw),  # type: ignore[arg-type]
             2,
         )
+        assert self.late_ticks == 0, "a tick ran after stop was set"
 
 
 async def test_maintenance_runs_once_per_utc_day(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -326,6 +346,16 @@ async def test_once_reraises_the_tick_error_after_trying_maintenance(
     with pytest.raises(ConnectionError):
         await h.run(once=True)
     assert h.purges == 1
+
+
+async def test_stop_set_during_the_inter_tick_wait_runs_no_further_tick(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = Harness(monkeypatch, ticks=1)  # the wait after pass 1 is TICK_S: only stop ends it
+    started = time.monotonic()
+    await h.run()
+    assert h.ticks == 1 and h.late_ticks == 0
+    assert time.monotonic() - started < TICK_S / 2  # stop ended the wait, not the interval
 
 
 async def test_stop_before_start_does_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -644,8 +674,9 @@ async def test_once_does_not_start_the_inline_maintenance_once_stop_is_set(
     orig = h._tick
 
     async def tick(*a: Any, **kw: Any) -> int:
+        n = await orig(*a, **kw)
         h.stop.set()  # the tick sets stop as it ends
-        return await orig(*a, **kw)
+        return n
 
     monkeypatch.setattr(scheduler, "tick", tick)
     await h.run(once=True)
@@ -732,7 +763,7 @@ async def test_scheduler_started_and_stopped_are_logged(monkeypatch: pytest.Monk
     assert names[0] == "scheduler_started" and names[-1] == "scheduler_stopped"
     stopped = events[-1]
     assert stopped["reason"] == "stop" and stopped["duration_ms"] >= 0
-    assert events[0]["tick_s"] == 0.001 and events[0]["once"] is False
+    assert events[0]["tick_s"] == TICK_S and events[0]["once"] is False
 
     h = Harness(monkeypatch, ticks=99)
     with capture_logs() as events:
@@ -869,14 +900,14 @@ async def test_a_tick_whose_close_swallows_the_cancel_is_cancelled_again_each_le
                 await asyncio.sleep(30)
             except asyncio.CancelledError:
                 cancels[0] += 1
-                if cancels[0] >= 2:
+                if cancels[0] >= 3:
                     raise
 
     monkeypatch.setattr(scheduler, "tick", tick)
     stopper = asyncio.create_task(_stop_soon(h.stop, 0.02))
     await _run(h, _fast_cfg(ingest_shutdown_grace_s=0.01))  # before: never ends
     await stopper
-    assert cancels[0] == 2
+    assert cancels[0] == 3  # the cancel for stop, then one more each lease
 
 
 async def test_cancelling_the_scheduler_twice_reaches_the_tick_and_waits_for_it_to_end(
@@ -926,9 +957,74 @@ async def test_a_background_maintenance_that_swallows_the_cancel_is_cancelled_ag
                 await asyncio.sleep(30)
             except asyncio.CancelledError:
                 cancels[0] += 1
+                if cancels[0] >= 3:
+                    raise
+
+    monkeypatch.setattr(scheduler, "purge_shadow", stubborn)
+    # Two swallowed cancels: a wait that cancels once more at its timeout (``wait_for``) and then
+    # waits for ever is not enough, the cancel must be repeated each lease.
+    await _run(h, _fast_cfg())
+    assert cancels[0] == 3
+
+
+async def test_an_inline_maintenance_that_swallows_the_cancel_is_cancelled_again_each_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = Harness(monkeypatch, ticks=99)
+    cancels = [0]
+
+    async def stubborn(engine: Any, days: int) -> int:
+        while True:
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                cancels[0] += 1
                 if cancels[0] >= 2:
                     raise
 
     monkeypatch.setattr(scheduler, "purge_shadow", stubborn)
-    await _run(h, _fast_cfg())  # before: waits for ever for the first cancel to be honoured
+    stopper = asyncio.create_task(_stop_soon(h.stop, 0.02))
+    await _run(h, _fast_cfg(), once=True)  # no grace for maintenance: cancelled, then each lease
+    await stopper
     assert cancels[0] == 2
+
+
+@pytest.mark.parametrize("sleeps", range(5))
+async def test_a_tick_that_fails_as_the_scheduler_is_cancelled_leaves_nothing_unretrieved(
+    monkeypatch: pytest.MonkeyPatch, sleeps: int
+) -> None:
+    """The caller's cancel and the tick's failure in the same loop pass (0 to 4 steps apart): the
+    failure is retrieved anyway, asyncio never reports it (its text would reach the log raw)."""
+    import gc
+
+    h = Harness(monkeypatch, ticks=99)
+    go = asyncio.Event()
+    calls = [0]
+
+    async def tick(*a: Any, **kw: Any) -> int:
+        calls[0] += 1
+        if calls[0] > 1:
+            await asyncio.Event().wait()
+        await go.wait()
+        raise RuntimeError("canary-secret")
+
+    monkeypatch.setattr(scheduler, "tick", tick)
+    handled: list[dict[str, Any]] = []
+    loop = asyncio.get_running_loop()
+    loop.set_exception_handler(lambda loop, ctx: handled.append(ctx))
+    try:
+        run = asyncio.create_task(
+            scheduler.run_scheduler(None, cfg(), stop=h.stop, clock=h.clock)  # type: ignore[arg-type]
+        )
+        await asyncio.sleep(0.02)  # the tick waits for ``go``
+        go.set()
+        for _ in range(sleeps):
+            await asyncio.sleep(0)
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(run, 2)
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(None)
+    assert handled == []

@@ -232,13 +232,18 @@ On SIGTERM a worker lets running jobs finish their current page for `CEM_INGEST_
 the open page rolls back, the batch is closed and the job is released at once (back to `queued`, no attempt
 counted) to resume from its checkpoint. If the release itself fails, the lease expires and the job is reclaimed.
 A job still not done a lease (`CEM_INGEST_LEASE_S`) after that cancel (its close hangs) is cancelled again, and again
-every further lease (a `shutdown_job_recancelled` warning with its `job_id`; a job fenced as lost is left to the
-heartbeat's own `lost_job_recancelled`, and a job fenced as lost is not cancelled by the grace pass either); a close
-shorter than a lease is never interrupted, so the process cannot be held for ever by one job. The same applies when the
-bundle itself is cancelled (a second cancel is forwarded to the jobs, never abandoned). The release after the cancel is
-bounded to half a lease and is always awaited to its end (a failure is one `job_release_failed`). The worst-case exit
-after SIGTERM is the grace plus one lease (a hung close) plus half a lease (the release), plus the driver's own drain;
-a hung claim delays it by up to half a lease. The scheduler honours SIGTERM the same way: a tick still running gets the
+every further lease (a `shutdown_job_recancelled` warning with its `job_id`). A job fenced as lost is left to the
+heartbeat's own `lost_job_recancelled` (also by the grace pass) only while the heartbeat is alive. A close shorter than a
+lease is not interrupted by the shutdown guard (the heartbeat's fence and a cancel of the whole bundle can still cut a
+job), so one job cannot hold the process for ever. The same applies when the bundle itself is cancelled (a second cancel
+is forwarded to the jobs and to the heartbeat, never abandoned), and `--concurrency N` waits for every slot to end
+(cancelling the others when one fails, re-cancelling each lease) before the pool is closed. The release after the cancel is
+bounded to half a lease, cancelled again each lease past that, and always awaited to its end (a failure is one
+`job_release_failed`). The worst-case exit after SIGTERM is the grace plus one lease for each cancel a close swallows
+(the lost-job re-cancels run on the heartbeat's clock, one lease apart, and duplicate hand-backs of a refill add up to
+half a lease each), plus half a lease for the release and the driver's own drain; a hung claim delays it by up to half
+a lease. A helper of a bundle (heartbeat, shutdown guard) that died of an exception is logged once
+(`bundle_helper_crashed`, value-free). The scheduler honours SIGTERM the same way: a tick still running gets the
 grace and is then cancelled (not an error, whatever the cancel surfaces as; no maintenance is started after it), and is
 cancelled again each lease while it is not done; `--once` does not start its inline maintenance once stopped, and that
 maintenance is cancelled at once. A cancel that did not come from stop is never taken for a clean stop. `CEM_INGEST_HEARTBEAT_S` must be at most `CEM_INGEST_LEASE_S / 3`. Loaders that declare the same `bundle_key` share one

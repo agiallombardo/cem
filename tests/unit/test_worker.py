@@ -2268,6 +2268,145 @@ async def test_a_recancel_during_a_failing_release_logs_it_and_leaks_nothing(
     assert handled == []
 
 
+async def test_a_release_that_swallows_its_timeouts_cancel_is_cancelled_again_past_its_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The release is bounded to half a lease; one that swallows that cancel is cancelled again
+    each lease (a cancel of the waiter alone is forwarded to nothing)."""
+    from tests.unit import fakes_orchestration
+
+    db = FakeJobDB()
+    db.add(1)
+    cancels = [0]
+
+    async def stubborn(self: Any, *a: Any, **kw: Any) -> None:
+        while True:
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                cancels[0] += 1
+                if cancels[0] >= 2:
+                    raise
+
+    monkeypatch.setattr(fakes_orchestration.FakeJobStore, "release_after_cancel", stubborn)
+    w = make_worker(db, settings=lease_settings())
+    with captured() as events:
+        await asyncio.wait_for(w._release_after_cancel("w:0", db.jobs[1].row), 3)  # before: never
+    assert cancels[0] == 2
+    (failed,) = named(events, "job_release_failed")  # the teardown is logged
+    assert failed["reason"] == "shutdown_cancelled"
+    assert _other_tasks() == []
+
+
+class _TrackPool:
+    """Records the state of the world when the pool is closed."""
+
+    def __init__(self, db: FakeJobDB, ended: asyncio.Event | None = None) -> None:
+        self.db = db
+        self.closed_with: tuple[str, bool] | None = None
+        self.ended = ended
+
+    def session_for(self, loader_cls: type) -> None:
+        return None
+
+    async def aclose(self) -> None:
+        self.closed_with = (self.db.status(1), self.ended is not None and self.ended.is_set())
+
+
+def _slot_worker(db: FakeJobDB, pool: Any, **kw: Any) -> Worker:
+    return Worker(
+        None, lease_settings(ingest_bundle_max=1, **kw), pool, None, worker_id="w", jobs=db.tx
+    )  # type: ignore[arg-type]
+
+
+async def test_an_outer_cancel_waits_for_every_slot_before_the_pool_closes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two slots, one running a job with a 0.2 s close, the other idle: the idle slot's cancel must
+    not end ``run`` (and close the pool) while the job is still closing."""
+    db = FakeJobDB()
+    db.add(1)
+    started, ended = asyncio.Event(), asyncio.Event()
+
+    async def fn(job: JobRow) -> RunResult:
+        started.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.2)  # the close
+            raise
+        finally:
+            ended.set()
+        return ok()
+
+    stub_execute(monkeypatch, fn)
+    pool = _TrackPool(db, ended)
+    w = _slot_worker(db, pool)
+    run = asyncio.create_task(w.run(concurrency=2))
+    await started.wait()
+    run.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(run, 3)
+    assert pool.closed_with == ("queued", True)  # before: closed with the job still running
+    assert _other_tasks() == []
+
+
+async def test_once_with_a_failing_slot_stops_the_others_jobs_before_the_pool_closes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``--once --concurrency 2``: slot 1's claim fails while slot 0's job runs. The job is cancelled
+    and handed back (queued, no attempt) before the pool closes; then the claim error is raised."""
+    from tests.unit import fakes_orchestration
+
+    db = FakeJobDB()
+    db.add(1)
+    started, ended = asyncio.Event(), asyncio.Event()
+    real_claim = fakes_orchestration.FakeJobStore.claim
+
+    async def claim(self: Any, owner: str, *a: Any, **kw: Any) -> Any:
+        if owner == "w:1":
+            await started.wait()  # the other slot's job is running
+            raise ConnectionError("db down")
+        return await real_claim(self, owner, *a, **kw)
+
+    monkeypatch.setattr(fakes_orchestration.FakeJobStore, "claim", claim)
+
+    async def fn(job: JobRow) -> RunResult:
+        started.set()
+        try:
+            await asyncio.sleep(30)
+        finally:
+            ended.set()
+        return ok()
+
+    stub_execute(monkeypatch, fn)
+    pool = _TrackPool(db, ended)
+    w = _slot_worker(db, pool)
+    with captured() as events, pytest.raises(ConnectionError):
+        await asyncio.wait_for(w.run(concurrency=2, once=True), 3)
+    assert pool.closed_with == ("queued", True)  # before: closed with the job running
+    assert (db.status(1), db.jobs[1].attempts) == ("queued", 0)
+    assert [e["reason"] for e in named(events, "worker_stopped")] == ["error"]
+    assert _other_tasks() == []
+
+
+async def test_a_slot_that_ends_cancelled_by_itself_ends_the_run_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    w = make_worker(FakeJobDB())
+
+    async def slot(slot: int, once: bool, stop: asyncio.Event) -> None:
+        if slot == 1:
+            raise asyncio.CancelledError
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(w, "_slot", slot)
+    with captured() as events, pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(w.run(concurrency=2), 3)
+    assert [e["reason"] for e in named(events, "worker_stopped")] == ["cancelled"]
+    assert _other_tasks() == []
+
+
 # ---- the bundle's wind-down forwards a second cancel -----------------------------------------
 
 
@@ -2312,10 +2451,12 @@ async def test_an_outer_cancel_while_the_heartbeat_unwinds_is_not_swallowed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The bundle ends normally; a cancel landing while the heartbeat is still unwinding is not
-    swallowed (before: ``suppress(CancelledError)`` ate it and the slot went on claiming)."""
+    swallowed, and the heartbeat is not left alive behind it: when the bundle returns nothing is
+    left running (it would hold a connection while the pool closes)."""
     db = FakeJobDB()
     db.add(1)
     beat_cancelled = asyncio.Event()
+    unwound = [False]
     real = Worker._heartbeat
 
     async def slow_unwind(self: Worker, *a: Any, **kw: Any) -> None:
@@ -2323,7 +2464,10 @@ async def test_an_outer_cancel_while_the_heartbeat_unwinds_is_not_swallowed(
             await real(self, *a, **kw)
         except asyncio.CancelledError:
             beat_cancelled.set()
-            await asyncio.sleep(0.2)  # unwinding takes a while
+            try:
+                await asyncio.sleep(0.2)  # unwinding takes a while (the outer cancel cuts it)
+            finally:
+                unwound[0] = True
             raise
 
     monkeypatch.setattr(Worker, "_heartbeat", slow_unwind)
@@ -2339,8 +2483,191 @@ async def test_an_outer_cancel_while_the_heartbeat_unwinds_is_not_swallowed(
     bundle.cancel()
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(bundle, 3)
-    await asyncio.sleep(0.3)  # the heartbeat finishes unwinding on its own (already cancelled)
+    assert unwound[0] and _other_tasks() == []  # before: returned at once, the heartbeat alive
+
+
+async def test_a_heartbeat_whose_cancel_surfaces_as_an_error_does_not_hang_the_bundle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The cancel lands in a renewal and comes out as another exception (a driver failing while it
+    drains): the heartbeat must leave, not loop on over an empty bundle for ever."""
+    db = FakeJobDB()
+    db.add(1)
+    entered = asyncio.Event()
+    from tests.unit import fakes_orchestration
+
+    async def heartbeat(self: Any, *a: Any, **kw: Any) -> set[int]:
+        entered.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            raise RuntimeError("canary-secret") from None
+        return set()
+
+    monkeypatch.setattr(fakes_orchestration.FakeJobStore, "heartbeat", heartbeat)
+
+    async def fn(job: JobRow) -> RunResult:
+        await entered.wait()  # the renewal is in flight when the job ends
+        db.jobs[1].status = "succeeded"
+        return ok()
+
+    stub_execute(monkeypatch, fn)
+    w = make_worker(db, settings=lease_settings(ingest_bundle_max=1, ingest_heartbeat_s=0.1))
+    started = time.monotonic()
+    with captured() as events:
+        await asyncio.wait_for(w.run_bundle("w:0", await w.claim_bundle("w:0")), 3)
+    # at once, not at the wind-down's next re-cancel a lease (0.3 s) later
+    assert time.monotonic() - started < 0.15
+    assert not named(events, "bundle_helper_crashed")  # it was cancelled, it did not crash
     assert _other_tasks() == []
+
+
+@pytest.mark.parametrize("helper", ["heartbeat", "shutdown_guard"])
+async def test_a_bundle_helper_that_crashed_is_logged_value_free(
+    monkeypatch: pytest.MonkeyPatch, helper: str
+) -> None:
+    db = FakeJobDB()
+    db.add(1)
+    crashed = asyncio.Event()
+
+    async def boom(self: Worker, *a: Any, **kw: Any) -> None:
+        try:
+            raise ValueError("canary-secret")
+        finally:
+            crashed.set()
+
+    monkeypatch.setattr(
+        Worker, "_heartbeat" if helper == "heartbeat" else "_stop_after_grace", boom
+    )
+
+    async def fn(job: JobRow) -> RunResult:
+        await crashed.wait()
+        await asyncio.sleep(0.01)
+        db.jobs[1].status = "succeeded"
+        return ok()
+
+    stub_execute(monkeypatch, fn)
+    w = make_worker(db, settings=settings(ingest_bundle_max=1))
+    with captured() as events:
+        await asyncio.wait_for(
+            w.run_bundle("w:0", await w.claim_bundle("w:0"), asyncio.Event()), 3
+        )  # the bundle itself ends normally
+    (crash,) = named(events, "bundle_helper_crashed")
+    assert (crash["helper"], crash["lease_owner"], crash["worker"]) == (helper, "w:0", "w")
+    assert (crash["log_level"], crash["error_code"], crash["error_type"]) == (
+        "error", "bundle_helper_crashed", "ValueError",
+    )  # fmt: skip
+    assert isinstance(crash["exc_info"], ValueError)
+    assert "canary-secret" not in repr({k: v for k, v in crash.items() if k != "exc_info"})
+    assert _other_tasks() == []
+
+
+async def test_a_dead_heartbeat_does_not_leave_a_lost_job_to_nobody(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A job fenced as lost is left to the heartbeat only while that is alive: with a dead one the
+    shutdown guard cancels it again (before: nobody did, the bundle never ended)."""
+    db = FakeJobDB()
+    db.add(1)
+    started, cancelled = swallowing(db, monkeypatch, cancels_to_swallow=1)
+
+    async def dying_beat(
+        self: Worker, owner: str, active: dict[int, int], tasks: dict[int, Any], *a: Any, **kw: Any
+    ) -> None:
+        await started.wait()
+        await asyncio.sleep(0.005)
+        self._cancel_lost(tasks, 1, active[1])  # fenced as lost (the job swallows it) ...
+        # ... and the heartbeat is gone
+
+    monkeypatch.setattr(Worker, "_heartbeat", dying_beat)
+    w = make_worker(db, settings=lease_settings(ingest_bundle_max=1))
+    stop = asyncio.Event()
+    run = asyncio.create_task(w.run(stop=stop))
+    await asyncio.wait_for(cancelled[0].wait(), 2)
+    stop.set()
+    await asyncio.wait_for(run, 3)
+    assert cancelled[1].is_set()
+
+
+async def test_a_dead_heartbeat_does_not_leave_a_lost_job_to_the_bundle_wind_down_either(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = FakeJobDB()
+    db.add(1)
+    started, cancelled = swallowing(db, monkeypatch, cancels_to_swallow=1)
+
+    async def dying_beat(
+        self: Worker, owner: str, active: dict[int, int], tasks: dict[int, Any], *a: Any, **kw: Any
+    ) -> None:
+        await started.wait()
+        await asyncio.sleep(0.005)
+        self._cancel_lost(tasks, 1, active[1])
+
+    monkeypatch.setattr(Worker, "_heartbeat", dying_beat)
+    w = make_worker(db, settings=lease_settings(ingest_bundle_max=1))
+    bundle = asyncio.create_task(w.run_bundle("w:0", await w.claim_bundle("w:0")))
+    await asyncio.wait_for(cancelled[0].wait(), 2)
+    bundle.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(bundle, 3)
+    assert cancelled[1].is_set()
+
+
+async def test_the_shutdown_guard_is_stopped_before_the_wind_down_loop_starts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stop and an outer cancel together: only the wind-down's own clock re-cancels the job (the
+    guard's grace pass, 0.05 s later, would end this one at once)."""
+    db = FakeJobDB()
+    db.add(1)
+    started, cancelled = swallowing(db, monkeypatch, cancels_to_swallow=1)
+    w = make_worker(db, settings=lease_settings(ingest_bundle_max=1))  # grace 0.05 s, lease 0.3 s
+    stop = asyncio.Event()
+    bundle = asyncio.create_task(w.run_bundle("w:0", await w.claim_bundle("w:0"), stop))
+    await started.wait()
+    stop.set()
+    bundle.cancel()
+    await asyncio.sleep(0.15)  # past the grace, before the first lease
+    assert not cancelled[1].is_set() and not bundle.done()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(bundle, 3)
+    assert cancelled[1].is_set()
+
+
+@pytest.mark.parametrize("where", ["refill", "release_duplicate", "slot"])
+async def test_a_cancel_that_surfaces_as_an_error_is_not_swallowed(
+    monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    """The cancel lands in a database call that fails while it drains: the caller leaves with the
+    cancel, it does not log a claim failure and go on."""
+    from tests.unit import fakes_orchestration
+
+    db = FakeJobDB()
+    db.add(1)
+    entered = asyncio.Event()
+
+    async def failing(self: Any, *a: Any, **kw: Any) -> Any:
+        entered.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            raise RuntimeError("canary-secret") from None
+
+    w = make_worker(db, settings=lease_settings())
+    if where == "refill":
+        monkeypatch.setattr(fakes_orchestration.FakeJobStore, "claim", failing)
+        coro = w._refill("w:0", 1, [])
+    elif where == "release_duplicate":
+        monkeypatch.setattr(fakes_orchestration.FakeJobStore, "release", failing)
+        coro = w._release_duplicate("w:0", db.jobs[1].row)
+    else:
+        monkeypatch.setattr(fakes_orchestration.FakeJobStore, "claim", failing)
+        coro = w._slot(0, False, asyncio.Event())
+    task = asyncio.create_task(coro)
+    await asyncio.wait_for(entered.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 2)  # before: the error was logged and the call went on
 
 
 # ---- a refill starts its fresh jobs before it hands duplicates back ---------------------------

@@ -57,9 +57,14 @@
   requeued, and running jobs get ``ingest_shutdown_grace_s`` to finish before being cancelled; one
   still not done a lease later (its close hung) is cancelled again, and again every lease
   (``shutdown_job_recancelled``; a job fenced as lost is left to the heartbeat, also by the grace
-  pass), also when the bundle itself is cancelled (a second cancel is forwarded to the jobs), so no
-  job holds the process for ever. Worst case after ``stop``: the grace + one lease (a hung close) +
-  half a lease (the release), plus the driver's drain; a hung claim adds up to half a lease. A
+  pass, while the heartbeat is alive), also when the bundle itself is cancelled (a second cancel is
+  forwarded to the jobs and to the heartbeat), so no job holds the process for ever. A close
+  shorter than a lease is not interrupted by the guard (the heartbeat's fence and a cancel of the
+  bundle can still cut it). Worst case after ``stop``: the grace + one lease for each cancel a close
+  swallows (+ the lost-job re-cancels on the heartbeat's clock, and up to half a lease per duplicate
+  hand-back of a refill) + half a lease (the release), plus the driver's drain; a hung claim adds
+  up to half a lease. ``run`` waits for every slot to end (cancelling the others when one fails)
+  before the pool is closed. A
   cancelled job's open page rolls back (the checkpoint is the last committed page) and the runner
   closes its load batch while unwinding; the worker then releases the job (owner-fenced, no attempt)
   and, in the same transaction, closes any load batch of the job still 'running' ('stopped', 'worker
@@ -90,6 +95,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from cem.config import Settings
 from cem.db.transaction import transaction
+from cem.ingestion.cancelling import cancel_and_wait
 from cem.ingestion.errors import FeedDisabledError, FeedNotRegisteredError, InvalidJobRequestError
 from cem.ingestion.jobs import JobStore
 from cem.ingestion.parity_store import run_parity
@@ -118,6 +124,15 @@ DEFER_ALERT_S = 3600.0
 REFILL_ALERT_S = 900.0
 #: Deferrals beyond this many only repeat the capped delay (keeps ``2 ** n`` small).
 MAX_DEFER_STEP = 20
+
+
+def _raise_if_cancelling() -> None:
+    """Call in an ``except Exception``: when the running task is being cancelled, the exception is
+    a cancel that surfaced as an error (a driver failing while it drains): leave, do not go on. A
+    mere ``asyncio.timeout`` does not count (it uncancels the task before its error arrives)."""
+    task = asyncio.current_task()
+    if task is not None and task.cancelling():
+        raise asyncio.CancelledError
 
 
 @dataclass(slots=True)
@@ -317,6 +332,7 @@ class Worker:
                     **error_fields(exc, error_code=ERR_HEARTBEAT_FAILED),
                     exc_info=exc,
                 )
+                _raise_if_cancelling()  # the bundle ended: never loop on, whatever the cancel became
                 stale = [
                     i
                     for i in ids
@@ -366,24 +382,31 @@ class Worker:
         tasks: dict[int, asyncio.Task[None]],
         active: dict[int, int] | None = None,
         owner: str = "",
+        beat: asyncio.Future[None] | None = None,
     ) -> None:
-        """After the grace cancel every job; then, until this task is cancelled (the bundle ended),
-        cancel again each job still not done a lease later (its close hung), except one fenced as
-        lost: the heartbeat re-cancels those on its own clock. A close shorter than a lease is
-        never interrupted."""
+        """After the grace cancel every job not fenced as lost; then, until this task is cancelled
+        (the bundle ended), cancel again each job still not done a lease later (its close hung).
+        A job fenced as lost is left to the heartbeat (``beat``) while that is alive: it re-cancels
+        those on its own clock. A close shorter than a lease is not interrupted by this guard."""
         await stop.wait()
         await asyncio.sleep(self.settings.ingest_shutdown_grace_s)
         active = active if active is not None else {}
         for job_id in list(tasks):
-            if (job_id, active.get(job_id)) not in self._lost:
+            if not self._left_to_beat(job_id, active, beat):
                 self._cancel(tasks, job_id)
         while True:
             await asyncio.sleep(self.settings.ingest_lease_s)
             for job_id, task in list(tasks.items()):
-                if task.done() or (job_id, active.get(job_id)) in self._lost:
+                if task.done() or self._left_to_beat(job_id, active, beat):
                     continue
                 self._warn_recancelled(owner, job_id)
                 task.cancel()
+
+    def _left_to_beat(
+        self, job_id: int, active: dict[int, int], beat: asyncio.Future[None] | None
+    ) -> bool:
+        """A job fenced as lost is left to the heartbeat, while that is alive to do it."""
+        return (job_id, active.get(job_id)) in self._lost and (beat is None or not beat.done())
 
     def _warn_recancelled(self, owner: str, job_id: int) -> None:
         log.warning(
@@ -415,6 +438,7 @@ class Worker:
                     owner, self.settings.ingest_lease_s, free, exclude_ids=live_ids
                 )
         except Exception as exc:
+            _raise_if_cancelling()
             now = self._clock()
             repeat = state is not None and state.failing
             if state is not None and not repeat:
@@ -471,7 +495,7 @@ class Worker:
         refill_state = _RefillState()
         beat = asyncio.create_task(self._heartbeat(owner, active, tasks, health, proven))
         guard = (
-            asyncio.create_task(self._stop_after_grace(stop, tasks, active, owner))
+            asyncio.create_task(self._stop_after_grace(stop, tasks, active, owner, beat))
             if stop
             else None
         )
@@ -583,7 +607,7 @@ class Worker:
             names = {t: i for i, t in tasks.items()}
             for task in pending:
                 job_id = names.get(task, 0)
-                if not beat.done() and (job_id, active.get(job_id)) in self._lost:
+                if self._left_to_beat(job_id, active, beat):
                     continue
                 if warn:
                     self._warn_recancelled(owner, job_id)
@@ -606,15 +630,26 @@ class Worker:
                         task.exception()  # retrieved: _run_one already logged it
                 cancel_pending(pending, warn=True)
         finally:
-            helpers = [t for t in (beat, guard) if t is not None]
-            for t in helpers:
-                t.cancel()
+            helpers = {"heartbeat": beat, "shutdown_guard": guard}
             try:
-                await asyncio.wait(helpers)  # an outer cancel here propagates: they are cancelled
+                # A cancel the heartbeat swallowed or turned into an error is cancelled again each
+                # lease; an outer cancel landing here is forwarded the same way and re-raised.
+                await cancel_and_wait(
+                    [t for t in helpers.values() if t is not None], self.settings.ingest_lease_s
+                )
             finally:
-                for t in helpers:
-                    if t.done() and not t.cancelled():
-                        t.exception()  # retrieved
+                for name, helper in helpers.items():
+                    if helper is not None and helper.done() and not helper.cancelled():
+                        exc = helper.exception()
+                        if isinstance(exc, Exception):  # a helper that crashed: it is not silent
+                            log.error(
+                                "bundle_helper_crashed",
+                                worker=self.worker_id,
+                                lease_owner=owner,
+                                helper=name,
+                                **error_fields(exc, error_code="bundle_helper_crashed"),
+                                exc_info=exc,
+                            )
         if outer:
             raise asyncio.CancelledError
 
@@ -638,6 +673,7 @@ class Worker:
             ):
                 await store.release(job.job_id, owner)
         except Exception as exc:
+            _raise_if_cancelling()
             log.error(
                 "job_release_failed",
                 reason="claimed_twice",
@@ -792,10 +828,15 @@ class Worker:
         the caller, so nothing is lost). It is bounded to half a lease and logs its own failure; on
         failure the lease expires and the next claim reclaims the job from its checkpoint."""
         task = asyncio.create_task(self._release_quietly(owner, job))
+        every = self.settings.ingest_lease_s
         try:
             while not task.done():
-                with suppress(asyncio.CancelledError):  # a second cancel never abandons the release
-                    await asyncio.wait({task})
+                try:
+                    done, _ = await asyncio.wait({task}, timeout=every)
+                except asyncio.CancelledError:
+                    continue  # a second cancel never abandons the release
+                if not done:
+                    task.cancel()  # far past its own bound (half a lease): it swallowed the cancel
         finally:
             if task.done() and not task.cancelled():
                 task.exception()  # retrieved: _release_quietly logged it
@@ -906,6 +947,7 @@ class Worker:
             try:
                 jobs = await self.claim_bundle(owner)
             except Exception as exc:  # a database blip must not take the slot down
+                _raise_if_cancelling()
                 log.error(
                     "claim_failed",
                     worker=self.worker_id,
@@ -938,6 +980,26 @@ class Worker:
                 "lower the concurrency or CEM_INGEST_BUNDLE_MAX"
             )
 
+    async def _run_slots(self, concurrency: int, once: bool, stop: asyncio.Event) -> None:
+        """Run the slots; when one fails or is cancelled (or this is cancelled) cancel the others and
+        wait until every one is done (re-cancelling each lease), so nothing runs on once the caller
+        closes the pool. Then raise the first failure."""
+        slots = [asyncio.create_task(self._slot(i, once, stop)) for i in range(concurrency)]
+        first: BaseException | None = None
+        try:
+            pending = set(slots)
+            while pending and first is None:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for slot in slots:
+                    if slot in done:
+                        first = asyncio.CancelledError() if slot.cancelled() else slot.exception()
+                        if first is not None:
+                            break
+        finally:
+            await cancel_and_wait(slots, self.settings.ingest_lease_s)
+        if first is not None:
+            raise first
+
     async def run(
         self, concurrency: int = 1, *, once: bool = False, stop: asyncio.Event | None = None
     ) -> None:
@@ -948,7 +1010,7 @@ class Worker:
         log.info("worker_started", worker=self.worker_id, concurrency=concurrency, once=once)
         reason = "error"
         try:
-            await asyncio.gather(*(self._slot(i, once, stop) for i in range(concurrency)))
+            await self._run_slots(concurrency, once, stop)
             reason = "stop" if stop.is_set() else "drained"
         except asyncio.CancelledError:
             reason = "cancelled"

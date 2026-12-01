@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from cem.config import Settings
 from cem.db.transaction import transaction
+from cem.ingestion.cancelling import cancel_and_wait
 from cem.ingestion.jobs import JobStore
 from cem.ingestion.registry import all_loaders
 from cem.ingestion.scheduling import (
@@ -339,27 +340,6 @@ async def run_maintenance(engine: AsyncEngine, settings: Settings) -> Exception 
     return first
 
 
-async def _cancel_and_wait(task: asyncio.Future[Any], every_s: float) -> None:
-    """Cancel ``task`` and wait until it is done, cancelling it again each ``every_s`` seconds while
-    it is not (a hung close swallowed the cancel). Its exception is always retrieved (never logged
-    by asyncio as "never retrieved", which would print the raw error). If this waiter is cancelled
-    meanwhile, the task is cancelled again, the wait goes on, and the cancel is re-raised at the
-    end."""
-    outer = False
-    task.cancel()
-    while not task.done():
-        try:
-            await asyncio.wait({task}, timeout=every_s)
-        except asyncio.CancelledError:
-            outer = True
-        if not task.done():
-            task.cancel()
-    if not task.cancelled():
-        task.exception()
-    if outer:
-        raise asyncio.CancelledError
-
-
 async def _run_until_stop[T](
     coro: Coroutine[Any, Any, T], stop: asyncio.Event, grace_s: float, recancel_s: float
 ) -> tuple[asyncio.Task[T], bool]:
@@ -379,8 +359,9 @@ async def _run_until_stop[T](
         stopped = not task.done()  # only stop ends the first wait: the grace ran out
     finally:
         stopper.cancel()
-        if not task.done():
-            await _cancel_and_wait(task, recancel_s)
+        # Also a task that is done: its exception is retrieved (a caller cancelled in the very pass
+        # the task failed would leave it for asyncio to log, raw message included).
+        await cancel_and_wait([task], recancel_s)
     return task, stopped
 
 
@@ -460,4 +441,4 @@ async def _scheduler_loop(
     finally:
         if maintenance is not None:
             # a batch in flight rolls back; the next run starts over
-            await _cancel_and_wait(maintenance, settings.ingest_lease_s)
+            await cancel_and_wait([maintenance], settings.ingest_lease_s)
