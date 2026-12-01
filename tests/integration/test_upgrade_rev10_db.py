@@ -16,6 +16,7 @@ import psycopg
 import pytest
 from alembic import command
 from alembic.util import CommandError
+from sqlalchemy import make_url
 
 from tests.integration.conftest import alembic_config, throwaway_database
 from tests.integration.rev10_catalog import compare, libpq_url, snapshot
@@ -1059,6 +1060,40 @@ _OPERATOR_OBJECTS = {
         "view public.op_obj",
         "DROP VIEW public.op_obj",
     ),
+    "rule of another kind on a table": (
+        "CREATE TABLE public.op_tbl (id bigint); "
+        "CREATE RULE op_rule AS ON INSERT TO public.op_tbl DO ALSO "
+        "INSERT INTO public.op_tbl SELECT deal_id FROM core.v_deal_review",
+        "rule op_rule on table public.op_tbl",
+        "DROP TABLE public.op_tbl",
+    ),
+    "check constraint": (
+        "CREATE TABLE public.op_tbl (c numeric); "
+        "ALTER TABLE public.op_tbl ADD CONSTRAINT op_chk CHECK (core.deal_quantity('x', 1, 1, 1) > 0)",
+        "constraint op_chk on table public.op_tbl",
+        "DROP TABLE public.op_tbl",
+    ),
+    "column default": (
+        "CREATE TABLE public.op_tbl (c numeric DEFAULT core.deal_quantity('x', 1, 1, 1))",
+        "default value for column c of table public.op_tbl",
+        "DROP TABLE public.op_tbl",
+    ),
+    "index expression": (
+        "CREATE TABLE public.op_tbl (c numeric); "
+        "CREATE INDEX op_idx ON public.op_tbl ((core.deal_quantity('x', c, 1, 1)))",
+        "index public.op_idx",
+        "DROP TABLE public.op_tbl",
+    ),
+    "column of the array type of a dropped view": (
+        "CREATE TABLE public.op_tbl (c core.v_deal_review[])",
+        "column c of table public.op_tbl",
+        "DROP TABLE public.op_tbl",
+    ),
+    "view with a column of that row type (named once, not once more for the column)": (
+        "CREATE VIEW public.op_obj AS SELECT ARRAY[]::core.v_deal_review[] AS c",
+        "view public.op_obj",
+        "DROP VIEW public.op_obj",
+    ),
     "view over a view": (
         "CREATE VIEW public.op_base AS SELECT source_cutover_id FROM core.v_cutover_identity; "
         "CREATE VIEW public.op_obj AS SELECT source_cutover_id FROM public.op_base",
@@ -1089,6 +1124,114 @@ def test_an_object_that_depends_on_what_the_file_drops_stops_the_preflight_and_n
             conn.commit()
         upgrade(url)
         assert revision_of(url) == "0007"
+
+
+def test_a_rule_on_a_dropped_view_dies_with_it_and_blocks_nothing() -> None:
+    """A rule of the operator's ON a view the file drops (here one that names that view in its own action) is dropped
+    with it: it is no dependent. The wrapper's query used to name it as a view."""
+    with seeded_0006() as url:
+        with connect(url) as conn:
+            conn.execute("CREATE TABLE public.op_tbl (scope text)")
+            conn.execute(
+                "CREATE RULE op_rule AS ON INSERT TO summary.v_rebuild_pending DO INSTEAD "
+                "INSERT INTO public.op_tbl SELECT scope FROM summary.v_rebuild_pending"
+            )
+            conn.commit()
+            conn.execute("SET search_path = pg_catalog, pg_temp")
+            assert rows(conn, _wrapper().DEPENDENTS_SQL) == []
+            conn.rollback()
+        upgrade(url)
+        assert revision_of(url) == "0007"
+
+
+def test_a_rule_of_another_kind_is_named_by_what_it_is_and_the_files_own_view_rule_is_not_named() -> (
+    None
+):
+    """Only a view's `_RETURN` rule is labelled `view x` (and left out when x is one of the file's own views): an
+    operator's rule on a table or on one of the file's own views is named as a rule."""
+    with seeded_0006() as url, connect(url) as conn:
+        conn.execute("CREATE TABLE public.op_tbl (id bigint)")
+        conn.execute(
+            "CREATE RULE op_on_table AS ON INSERT TO public.op_tbl DO ALSO "
+            "INSERT INTO public.op_tbl SELECT deal_id FROM core.v_deal_review"
+        )
+        conn.execute(
+            "CREATE RULE op_on_file_view AS ON DELETE TO core.v_ticket_live DO INSTEAD "
+            "INSERT INTO public.op_tbl SELECT deal_id FROM core.v_deal_review"
+        )
+        conn.commit()
+        conn.execute("SET search_path = pg_catalog, pg_temp")
+        got = [r[0] for r in rows(conn, _wrapper().DEPENDENTS_SQL)]
+        conn.rollback()
+    assert got == [
+        "rule op_on_file_view on view core.v_ticket_live",
+        "rule op_on_table on table public.op_tbl",
+    ]
+
+
+_SEVEN_INDEXES = (
+    "core.identity_link_open_proposal_uq",
+    "core.source_identity_sfkey_idx",
+    "summary.rebuild_queue_scope_day_idx",
+    "summary.rebuild_queue_done_idx",
+    "summary.rebuild_queue_identity_idx",
+    "summary.rebuild_queue_customer_idx",
+    "landing.load_batch_success_idx",
+)
+
+
+def test_a_database_default_of_quote_all_identifiers_changes_nothing_in_the_upgrade(
+    clean_head_url: str,
+) -> None:
+    """With the default on, the catalog functions quote every name: the pre-flight must still find nothing on a clean
+    0006 (it compares the names of the file's own views), the final check must still accept the indexes, and a re-run
+    must not take the quoted definition of an index for another one (it would drop and build it again)."""
+    with seeded_0006() as url:
+        name = make_url(url).database
+        with connect(url) as conn:
+            conn.execute(f'ALTER DATABASE "{name}" SET quote_all_identifiers = on')  # type: ignore[arg-type]
+            conn.commit()
+        upgrade(url)
+        assert revision_of(url) == "0007"
+        oids = _index_oids(url)
+        assert sorted(oids) == sorted(_SEVEN_INDEXES)
+        command.stamp(alembic_config(url), "0006")
+        upgrade(url)  # the pre-flight and the index steps run again
+        assert revision_of(url) == "0007"
+        assert _index_oids(url) == oids  # nothing was dropped and built again
+        with connect(url) as conn:
+            conn.execute(f'ALTER DATABASE "{name}" RESET quote_all_identifiers')  # type: ignore[arg-type]
+            conn.commit()
+        _equals_a_clean_head(url, clean_head_url)
+
+
+def _index_oids(url: str) -> dict[str, int]:
+    names = ", ".join(f"'{i}'" for i in _SEVEN_INDEXES)
+    with connect(url) as conn:
+        return {
+            r[0]: r[1]
+            for r in rows(
+                conn,
+                "SELECT n.nspname || '.' || c.relname, c.oid::int FROM pg_class c "  # noqa: S608
+                f"JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname || '.' || c.relname IN ({names})",
+            )
+        }
+
+
+def test_the_readme_query_for_the_seven_indexes_returns_seven_valid_rows(
+    clean_head_url: str,
+) -> None:
+    query = next(
+        line.strip().strip("`")
+        for line in README.read_text(encoding="utf-8").splitlines()
+        if "'core.identity_link_open_proposal_uq'" in line and line.strip().startswith("`SELECT")
+    )
+    with connect(clean_head_url) as conn:
+        got = rows(conn, query)
+    assert got == [(name, True) for name in sorted(_SEVEN_INDEXES)]
+    assert {*_SEVEN_INDEXES} == {
+        f"{s.schema}.{s.name}" for s in (_wrapper().UNIQUE_INDEX, *_wrapper()._INDEXES)
+    }
 
 
 def test_the_preflight_caps_the_names_at_ten() -> None:

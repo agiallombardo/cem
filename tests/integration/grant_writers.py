@@ -1,0 +1,673 @@
+"""The least-privilege writers of the hub and the statements they run, for the grants tests of migration 0007.
+
+A ``Writer`` is a role that writes some tables (and nothing else): ``base`` is what its statements need at 0006 (checked),
+``before`` and ``after`` are README groups ("Grants") made before and after the upgrade. Every statement says whether it
+needs a group at head (``new``) or nothing new. The rows the statements point at are made by ``helper_rows`` at 0006.
+"""
+
+# ruff: noqa: S608  (the statements are test constants with ids of rows the test itself made)
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+from tests.integration.test_upgrade_rev10_db import README, connect, one
+
+SESSION = "SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'"
+STEP2 = "GRANT UPDATE (created_at) ON core.customer TO <role>;"
+
+
+@dataclass(frozen=True)
+class Stmt:
+    sql: str
+    new: bool = (
+        True  # needs a README group at head (False: nothing new, passes with the 0006 rights)
+    )
+    prep: tuple[
+        str, ...
+    ] = ()  # run as the admin, in the same transaction, right before the statement
+
+
+@dataclass
+class Writer:
+    name: str
+    tables: tuple[
+        str, ...
+    ]  # the tables the statements write (the derived needs are accounted per table)
+    statements: list[Stmt]
+    base: list[str]  # GRANT bodies at 0006: "USAGE ON SCHEMA core", "SELECT, INSERT ON core.ticket"
+    before: list[str] = field(default_factory=list)  # README groups made before the upgrade
+    after: list[str] = field(
+        default_factory=list
+    )  # README groups made after it (objects that exist only then)
+    step2: bool = False  # runbook step 2: GRANT UPDATE (created_at) ON core.customer (made before)
+    at_0006: bool = True  # False: the statements call objects that exist only at head
+    keep: dict[str, str] = field(
+        default_factory=dict
+    )  # "<priv> ON <object>" -> why revoking it changes no statement
+
+
+# ---- the README ------------------------------------------------------------------------------------------------
+
+
+def readme_groups() -> dict[str, list[str]]:
+    """The GRANT statements of the README's "Grants" code block, by group (`-- group <name>` comment lines)."""
+    groups: dict[str, list[str]] = {}
+    current: list[str] | None = None
+    for line in README.read_text(encoding="utf-8").splitlines():
+        header = re.match(r"-- group (\w+)", line)
+        if header:
+            current = groups.setdefault(header.group(1), [])
+        elif current is not None and line.startswith("GRANT "):
+            current.append(line)
+        elif current is not None and not line.startswith("--"):
+            current = None
+    return groups
+
+
+def privileges(statement: str) -> list[tuple[str, str]]:
+    """GRANT <privs> ON [SCHEMA] <objects> TO <role>;  ->  [(privilege, 'object' or 'SCHEMA name'), ...]."""
+    match = re.fullmatch(r"GRANT (.+?) ON (SCHEMA )?(.+?) TO <role>;", statement)
+    assert match, statement
+    privs = [p.strip() for p in re.split(r",\s*(?![^(]*\))", match.group(1))]
+    objects = [o.strip() for o in match.group(3).split(",")]
+    kind = "SCHEMA " if match.group(2) else ""
+    return [(p, f"{kind}{o}") for o in objects for p in privs]
+
+
+def names_of(statements: list[str]) -> set[str]:
+    """The relations and 'schema <s>' names the GRANT statements mention (what the derived needs are compared with)."""
+    out: set[str] = set()
+    for statement in statements:
+        for _priv, obj in privileges(statement):
+            out.add(f"schema {obj[7:]}" if obj.startswith("SCHEMA ") else obj)
+    return out
+
+
+def body_names(bodies: list[str]) -> set[str]:
+    out: set[str] = set()
+    for body in bodies:
+        obj = body.split(" ON ", 1)[1]
+        out.add(f"schema {obj[7:]}" if obj.startswith("SCHEMA ") else obj)
+    return out
+
+
+# ---- the rows the statements point at ---------------------------------------------------------------------------
+
+
+def helper_rows(url: str) -> dict[str, int]:
+    """Rows the statements point at, made as the admin and committed at 0006 (the upgrade keeps them)."""
+    with connect(url) as c:
+        c.execute(SESSION)  # type: ignore[arg-type]
+        c.execute("SELECT set_config('cem.actor', 'g', true)")
+        c.execute("INSERT INTO core.team (code, name) VALUES ('g_team', 'G'), ('g_team2', 'G2')")
+        c.execute("INSERT INTO core.customer (display_name) VALUES ('G A'), ('G B')")
+        # a customer with an identity, so that merging it into Child Co changes cut-over windows
+        c.execute(
+            "INSERT INTO core.source_identity (source_system_id, entity_kind, source_key, source_name) "
+            "SELECT source_system_id, 'account', 'A4', 'Acct four' FROM core.source_system WHERE code = 's_crm'"
+        )
+        c.execute(
+            "INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, confidence, link_status, "
+            "decided_by, valid_from) SELECT i.source_identity_id, c.customer_id, 'manual', 1, 'confirmed', 'g', '2025-01-01' "
+            "FROM core.source_identity i, core.customer c WHERE i.source_key = 'A4' AND c.display_name = 'G A'"
+        )
+        c.execute(
+            "INSERT INTO core.sla_policy (source_system_id, name, metric, target_seconds) "
+            "SELECT source_system_id, 'g seed pol', 'time_to_resolve', 3600 FROM core.source_system WHERE code = 's_new'"
+        )
+        c.execute(
+            "INSERT INTO core.ticket_sla_result (ticket_id, sla_policy_id, elapsed_seconds, met) "
+            "SELECT t.ticket_id, p.sla_policy_id, 10, true FROM core.ticket t, core.sla_policy p "
+            "WHERE t.source_key = 'T-300' AND p.name = 'g seed pol'"
+        )
+        c.execute(
+            "INSERT INTO core.assignee (source_system_id, source_key, team_id) "
+            "SELECT s.source_system_id, 'g-seed', t.team_id FROM core.source_system s, core.team t "
+            "WHERE s.code = 's_new' AND t.code = 'g_team'"
+        )
+        c.execute(
+            "INSERT INTO core.ticket (source_system_id, source_key, opened_at) "
+            "SELECT source_system_id, 'G-DEL', '2026-05-07' FROM core.source_system WHERE code = 's_new'"
+        )
+        c.execute(
+            "INSERT INTO core.alert (received_at, source_system_id, source_key) "
+            "SELECT d, source_system_id, k FROM core.source_system, "
+            "(VALUES ('2026-06-03'::timestamptz, 'G-ALDEL'), ('2026-06-04'::timestamptz, 'G-ALDEL2')) v(d, k) "
+            "WHERE code = 's_new'"
+        )
+        c.execute(
+            "INSERT INTO core.sold_line (deal_id, source_system_id, source_key, sku_id, quantity, unit_code) "
+            "SELECT d.deal_id, d.source_system_id, 'L-G2', k.sku_id, 1, 'endpoint' FROM core.deal d, core.sku k "
+            "WHERE d.source_key = 'D-1' AND k.sku_code = 'SKU-1'"
+        )
+        # cut-over rows to change, for everyone and for one customer (Child Co), on pairs the seed does not use:
+        # (s_crm -> s_new) rows to re-point and delete, (s_old -> s_new) a ticket row of one customer
+        c.execute(
+            "INSERT INTO core.source_cutover (legacy_source_system_id, successor_source_system_id, entity, customer_id, "
+            "cutover_at, decided_by) "
+            "SELECT l.source_system_id, n.source_system_id, v.entity, c.customer_id, v.at::timestamptz, 'g' "
+            "FROM (VALUES ('s_old', 's_new', 'ticket', true, '2026-03-10'), "
+            "('s_crm', 's_new', 'alert', false, '2026-02-15'), ('s_crm', 's_new', 'alert', true, '2026-02-16'), "
+            "('s_old', 's_crm', 'ticket', false, '2026-02-17'), ('s_old', 's_crm', 'alert', true, '2026-02-18')) "
+            "v(legacy, successor, entity, scoped, at) "
+            "JOIN core.source_system l ON l.code = v.legacy JOIN core.source_system n ON n.code = v.successor "
+            "LEFT JOIN core.customer c ON v.scoped AND c.display_name = 'Child Co'"
+        )
+        c.commit()
+
+        def q(sql: str) -> int:
+            return int(one(c, sql))
+
+        def cut(legacy: str, successor: str, entity: str, scoped: bool) -> int:
+            return q(
+                "SELECT source_cutover_id FROM core.source_cutover s "
+                f"WHERE s.legacy_source_system_id = (SELECT source_system_id FROM core.source_system WHERE code = '{legacy}') "
+                f"AND s.successor_source_system_id = (SELECT source_system_id FROM core.source_system WHERE code = '{successor}') "
+                f"AND s.entity = '{entity}' AND s.customer_id IS {'NOT ' if scoped else ''}NULL"
+            )
+
+        sid = "SELECT source_system_id FROM core.source_system WHERE code = '{}'"
+        cust = "SELECT customer_id FROM core.customer WHERE display_name = '{}'"
+        ident = (
+            "SELECT i.source_identity_id FROM core.source_identity i JOIN core.source_system s USING (source_system_id) "
+            "WHERE s.code = '{}' AND i.source_key = '{}'"
+        )
+        return {
+            "sid_new": q(sid.format("s_new")),
+            "sid_old": q(sid.format("s_old")),
+            "sid_crm": q(sid.format("s_crm")),
+            "ident": q(ident.format("s_new", "A1")),
+            "ident3": q(ident.format("s_crm", "A3")),
+            "t300": q("SELECT ticket_id FROM core.ticket WHERE source_key = 'T-300'"),
+            "t100": q("SELECT ticket_id FROM core.ticket WHERE source_key = 'T-100'"),
+            "t200": q("SELECT ticket_id FROM core.ticket WHERE source_key = 'T-200'"),
+            "tdel": q("SELECT ticket_id FROM core.ticket WHERE source_key = 'G-DEL'"),
+            "al1": q("SELECT alert_id FROM core.alert WHERE source_key = 'AL-1'"),
+            "aldel": q("SELECT alert_id FROM core.alert WHERE source_key = 'G-ALDEL'"),
+            "aldel2": q("SELECT alert_id FROM core.alert WHERE source_key = 'G-ALDEL2'"),
+            "pol": q("SELECT sla_policy_id FROM core.sla_policy WHERE name = 'g seed pol'"),
+            "lpA": q(cust.format("G A")),
+            "lpB": q(cust.format("G B")),
+            "prop": q(
+                "SELECT identity_link_id FROM core.identity_link WHERE link_status = 'proposed' ORDER BY 1 LIMIT 1"
+            ),
+            "linkend": q(
+                "SELECT l.identity_link_id FROM core.identity_link l JOIN core.source_identity i USING (source_identity_id) "
+                "JOIN core.source_system s USING (source_system_id) JOIN core.customer c USING (customer_id) "
+                "WHERE s.code = 's_crm' AND i.source_key = 'A1' AND c.display_name = 'Child Co'"
+            ),
+            "child": q(cust.format("Child Co")),
+            "parent": q(cust.format("Parent Co")),
+            "other": q(cust.format("Other Co")),
+            "cut_t": cut("s_old", "s_new", "ticket", False),
+            "cut_a": cut("s_old", "s_new", "alert", True),
+            "cut_t1": cut("s_old", "s_new", "ticket", True),
+            "cut_x": cut("s_crm", "s_new", "alert", False),
+            "cut_x1": cut("s_crm", "s_new", "alert", True),
+            "cut_d": cut("s_old", "s_crm", "ticket", False),
+            "cut_d1": cut("s_old", "s_crm", "alert", True),
+            "as": q("SELECT assignee_id FROM core.assignee WHERE source_key = 'g-seed'"),
+            "team1": q("SELECT team_id FROM core.team WHERE code = 'g_team'"),
+            "team2": q("SELECT team_id FROM core.team WHERE code = 'g_team2'"),
+            "sl2": q("SELECT sold_line_id FROM core.sold_line WHERE source_key = 'L-G2'"),
+            "deal": q("SELECT deal_id FROM core.deal WHERE source_key = 'D-1'"),
+            "sku": q("SELECT sku_id FROM core.sku WHERE sku_code = 'SKU-1'"),
+            "ce2": q(
+                "SELECT cost_entry_id FROM fin.cost_entry WHERE submission_id = '00000000-0000-0000-0000-000000000002'"
+            ),
+        }
+
+
+# windows that disagree with the cut-over rows: one moved, one missing, one that no row asks for
+_STALE_WINDOWS = (
+    "UPDATE core.cutover_identity_window SET cutover_at = cutover_at + interval '1 day' "
+    "WHERE (entity, source_identity_id, legacy_source_system_id) = "
+    "(SELECT entity, source_identity_id, legacy_source_system_id FROM core.cutover_identity_window "
+    "WHERE entity = 'ticket' ORDER BY source_identity_id LIMIT 1)",
+    "DELETE FROM core.cutover_identity_window WHERE (entity, source_identity_id) = "
+    "(SELECT entity, min(source_identity_id) FROM core.cutover_identity_window WHERE entity = 'alert' GROUP BY entity)",
+    "INSERT INTO core.cutover_identity_window (entity, source_identity_id, legacy_source_system_id, "
+    "successor_source_system_id, cutover_at) SELECT 'alert', source_identity_id, successor_source_system_id, "
+    "legacy_source_system_id, now() FROM core.cutover_identity_window WHERE entity = 'alert' LIMIT 1",
+)
+
+ID_KEYS = [
+    "sid_new",
+    "sid_old",
+    "sid_crm",
+    "ident",
+    "ident3",
+    "t300",
+    "t100",
+    "t200",
+    "tdel",
+    "al1",
+    "aldel",
+    "aldel2",
+    "pol",
+    "lpA",
+    "lpB",
+    "prop",
+    "linkend",
+    "child",
+    "parent",
+    "other",
+    "cut_t",
+    "cut_a",
+    "cut_t1",
+    "cut_x",
+    "cut_x1",
+    "cut_d",
+    "cut_d1",
+    "as",
+    "team1",
+    "team2",
+    "sl2",
+    "deal",
+    "sku",
+    "ce2",
+]
+
+Q = "SELECT, INSERT ON summary.rebuild_queue"
+ALL4 = "SELECT, INSERT, UPDATE, DELETE"
+CORE = "USAGE ON SCHEMA core"
+FIN = "USAGE ON SCHEMA fin"
+SUMMARY = "USAGE ON SCHEMA summary"
+
+
+def writers(i: dict[str, int]) -> list[Writer]:
+    """Every writer, with the statements that point at the rows of ``i`` (see ``helper_rows``)."""
+
+    def ins(table: str, cols: str, vals: str, new: bool = True) -> Stmt:
+        return Stmt(f"INSERT INTO {table} ({cols}) VALUES ({vals})", new)
+
+    cutover_cols = "legacy_source_system_id, successor_source_system_id, entity, customer_id, cutover_at, decided_by"
+    return [
+        Writer(
+            "ticket",
+            ("core.ticket",),
+            [
+                ins(
+                    "core.ticket",
+                    "source_system_id, source_key, source_identity_id, opened_at",
+                    f"{i['sid_new']}, 'G-1', {i['ident']}, '2026-05-06'",
+                ),
+                Stmt(
+                    f"UPDATE core.ticket SET resolved_at = '2026-05-10' WHERE ticket_id = {i['t300']}"
+                ),
+                Stmt(f"DELETE FROM core.ticket WHERE ticket_id = {i['tdel']}"),
+                Stmt(
+                    f"UPDATE core.ticket SET source_url = 'https://new.example/g' WHERE ticket_id = {i['t300']}",
+                    new=False,
+                ),
+            ],
+            [CORE, f"{ALL4} ON core.ticket"],
+            ["queue"],
+        ),
+        Writer(  # a ticket that continues a migration chain queued its rebuild at 0006 already: nothing new
+            "ticket_chain",
+            ("core.ticket",),
+            [
+                ins(
+                    "core.ticket",
+                    "source_system_id, source_key, source_identity_id, opened_at, migrated_from_ticket_id",
+                    f"{i['sid_new']}, 'G-2', {i['ident']}, '2026-05-08', {i['t200']}",
+                    new=False,
+                )
+            ],
+            [CORE, SUMMARY, "SELECT, INSERT ON core.ticket", Q],
+        ),
+        Writer(
+            "alert",
+            ("core.alert",),
+            [
+                ins(
+                    "core.alert",
+                    "received_at, source_system_id, source_key, source_identity_id",
+                    f"'2026-06-02', {i['sid_new']}, 'G-AL', {i['ident']}",
+                ),
+                Stmt(
+                    f"UPDATE core.alert SET closed_at = now() WHERE alert_id = {i['al1']} "
+                    f"AND received_at = '2026-06-01 10:00'"
+                ),
+                Stmt(
+                    f"UPDATE core.alert SET source_url = 'https://new.example/a' WHERE alert_id = {i['al1']} "
+                    f"AND received_at = '2026-06-01 10:00'",
+                    new=False,
+                ),
+                Stmt(
+                    f"DELETE FROM core.alert WHERE alert_id = {i['aldel']} AND received_at = '2026-06-03'"
+                ),
+            ],
+            [CORE, f"{ALL4} ON core.alert"],
+            ["queue"],
+        ),
+        Writer(
+            "alert_partition",
+            ("core.alert_2026",),
+            [
+                ins(
+                    "core.alert_2026",
+                    "received_at, source_system_id, source_key, source_identity_id",
+                    f"'2026-06-02', {i['sid_new']}, 'G-AL2', {i['ident']}",
+                ),
+                Stmt(
+                    f"UPDATE core.alert_2026 SET closed_at = now() WHERE alert_id = {i['al1']} "
+                    f"AND received_at = '2026-06-01 10:00'"
+                ),
+                Stmt(
+                    f"DELETE FROM core.alert_2026 WHERE alert_id = {i['aldel2']} AND received_at = '2026-06-04'"
+                ),
+            ],
+            [CORE, f"{ALL4} ON core.alert_2026"],
+            ["queue"],
+        ),
+        Writer(
+            "ticket_sla_result",
+            ("core.ticket_sla_result",),
+            [
+                ins(
+                    "core.ticket_sla_result",
+                    "ticket_id, sla_policy_id, elapsed_seconds, met",
+                    f"{i['t100']}, {i['pol']}, 5, false",
+                ),
+                Stmt(
+                    f"UPDATE core.ticket_sla_result SET met = NOT met WHERE ticket_id = {i['t300']} "
+                    f"AND sla_policy_id = {i['pol']}"
+                ),
+                Stmt(
+                    f"DELETE FROM core.ticket_sla_result WHERE ticket_id = {i['t300']} AND sla_policy_id = {i['pol']}"
+                ),
+            ],
+            [CORE, f"{ALL4} ON core.ticket_sla_result"],
+            ["queue", "sla_result"],
+        ),
+        Writer(
+            "identity_link",
+            ("core.identity_link",),
+            [
+                ins(
+                    "core.identity_link",
+                    "source_identity_id, customer_id, match_method, confidence, link_status, decided_by, valid_from",
+                    f"{i['ident3']}, {i['child']}, 'manual', 1, 'confirmed', 'g', '2025-01-01'",
+                ),
+                Stmt(
+                    f"UPDATE core.identity_link SET link_status = 'confirmed', decided_by = 'g', decided_at = now() "
+                    f"WHERE identity_link_id = {i['prop']}"
+                ),
+                Stmt(
+                    f"UPDATE core.identity_link SET valid_to = '2026-05-01' WHERE identity_link_id = {i['linkend']}"
+                ),
+            ],
+            [
+                CORE,
+                SUMMARY,
+                "INSERT ON core.audit_log",
+                "INSERT ON summary.rebuild_queue",
+                "SELECT, INSERT, UPDATE ON core.identity_link",
+                "SELECT ON core.customer",
+            ],
+            ["queue", "cutover_read"],
+            ["cutover_new"],
+            step2=True,
+        ),
+        Writer(
+            "customer",
+            ("core.customer",),
+            [
+                Stmt(
+                    f"UPDATE core.customer SET source_parent_customer_id = {i['child']} WHERE customer_id = {i['other']}"
+                ),
+                Stmt(f"SELECT core.merge_customer({i['lpA']}, {i['child']}, 'g')"),
+                Stmt(
+                    f"UPDATE core.customer SET display_name = 'G B renamed' WHERE customer_id = {i['lpB']}",
+                    new=False,
+                ),
+            ],
+            [
+                CORE,
+                SUMMARY,
+                "INSERT ON core.audit_log",
+                "INSERT ON summary.rebuild_queue",
+                "SELECT, UPDATE ON core.customer",
+                "SELECT, INSERT, UPDATE ON core.identity_link",
+            ],
+            ["queue", "cutover_read"],
+            ["cutover_new"],
+        ),
+        Writer(
+            "source_cutover",
+            ("core.source_cutover",),
+            [
+                ins(
+                    "core.source_cutover",
+                    cutover_cols,
+                    f"{i['sid_old']}, {i['sid_crm']}, 'alert', NULL, '2026-05-01', 'g'",
+                ),
+                ins(
+                    "core.source_cutover",
+                    cutover_cols,
+                    f"{i['sid_old']}, {i['sid_crm']}, 'ticket', {i['child']}, '2026-05-02', 'g'",
+                ),
+                Stmt(
+                    f"UPDATE core.source_cutover SET cutover_at = '2026-03-02' WHERE source_cutover_id = {i['cut_t']}"
+                ),
+                Stmt(
+                    f"UPDATE core.source_cutover SET cutover_at = '2026-03-12' WHERE source_cutover_id = {i['cut_t1']}"
+                ),
+                Stmt(
+                    f"UPDATE core.source_cutover SET entity = 'ticket' WHERE source_cutover_id = {i['cut_x']}"
+                ),
+                Stmt(
+                    f"UPDATE core.source_cutover SET entity = 'ticket' WHERE source_cutover_id = {i['cut_x1']}"
+                ),
+                Stmt(f"DELETE FROM core.source_cutover WHERE source_cutover_id = {i['cut_d']}"),
+                Stmt(f"DELETE FROM core.source_cutover WHERE source_cutover_id = {i['cut_d1']}"),
+            ],
+            [
+                CORE,
+                SUMMARY,
+                "INSERT ON core.audit_log",
+                Q,
+                f"{ALL4} ON core.source_cutover",
+                "SELECT ON summary.day_state",
+            ],
+            ["cutover_read"],
+            ["cutover_new"],
+        ),
+        Writer(
+            "assignee",
+            ("core.assignee",),
+            [
+                ins(
+                    "core.assignee",
+                    "source_system_id, source_key, team_id",
+                    f"{i['sid_new']}, 'g-as', {i['team1']}",
+                ),
+                Stmt(
+                    f"UPDATE core.assignee SET team_id = {i['team2']} WHERE assignee_id = {i['as']}"
+                ),
+                Stmt(f"DELETE FROM core.assignee WHERE assignee_id = {i['as']}"),
+            ],
+            [CORE, f"{ALL4} ON core.assignee"],
+            ["audit_core"],
+        ),
+        Writer(
+            "sku",
+            ("core.sku",),
+            [
+                ins(
+                    "core.sku",
+                    "source_system_id, sku_code, name, is_ignored",
+                    f"{i['sid_crm']}, 'G-SKU', 'x', true",
+                ),
+                Stmt(f"UPDATE core.sku SET is_ignored = true WHERE sku_id = {i['sku']}"),
+            ],
+            [CORE, SUMMARY, "SELECT, INSERT, UPDATE ON core.sku", Q],
+            ["audit_core"],
+        ),
+        Writer(
+            "measure_definition",
+            ("core.measure_definition",),
+            [
+                ins(
+                    "core.measure_definition",
+                    "code, name, measure_kind, source_system_id",
+                    f"'g_m', 'G', 'usage', {i['sid_crm']}",
+                )
+            ],
+            [CORE, SUMMARY, "INSERT ON core.measure_definition", Q],
+            ["audit_core"],
+        ),
+        Writer(
+            "shared_key_rule",
+            ("core.shared_key_rule",),
+            [
+                ins(
+                    "core.shared_key_rule",
+                    "source_system_a, source_system_b",
+                    f"{i['sid_new']}, {i['sid_crm']}",
+                )
+            ],
+            [CORE, "INSERT ON core.shared_key_rule"],
+            ["audit_core"],
+        ),
+        Writer(
+            "sla_policy",
+            ("core.sla_policy",),
+            [
+                ins(
+                    "core.sla_policy",
+                    "source_system_id, name, metric, target_seconds",
+                    f"{i['sid_new']}, 'g pol', 'time_to_acknowledge', 60",
+                )
+            ],
+            [CORE, "INSERT ON core.sla_policy"],
+            ["audit_core"],
+        ),
+        Writer(
+            "unit_conversion",
+            ("core.unit_conversion",),
+            [
+                ins(
+                    "core.unit_conversion",
+                    "from_unit_code, to_unit_code, factor",
+                    "'endpoint', 'server', 2",
+                )
+            ],
+            [CORE, SUMMARY, "INSERT ON core.unit_conversion", Q],
+            ["audit_core"],
+        ),
+        Writer(
+            "identity_xref",
+            ("core.identity_xref",),
+            [
+                ins(
+                    "core.identity_xref",
+                    "source_identity_id, ref_source_system_id, ref_source_key, evidence",
+                    f"{i['ident3']}, {i['sid_old']}, 'yy', 'manual'",
+                )
+            ],
+            [CORE, "INSERT ON core.identity_xref"],
+            ["audit_core"],
+        ),
+        Writer(
+            "fx_rate",
+            ("fin.fx_rate",),
+            [
+                ins(
+                    "fin.fx_rate",
+                    "currency, rate_date, rate_to_reporting",
+                    "'JPY', '2026-01-01', 0.007",
+                )
+            ],
+            [FIN, "INSERT ON fin.fx_rate"],
+            ["audit_fin"],
+        ),
+        Writer(
+            "sold_line_price",
+            ("fin.sold_line_price",),
+            [
+                ins(
+                    "fin.sold_line_price",
+                    "sold_line_id, currency, total_amount, amount_basis",
+                    f"{i['sl2']}, 'EUR', 5, 'annual'",
+                )
+            ],
+            [FIN, "INSERT ON fin.sold_line_price"],
+            ["audit_fin"],
+        ),
+        Writer(  # nothing new: the superseding insert needs UPDATE (is_superseded) on fin.cost_entry at 0006 as well
+            "cost_entry",
+            ("fin.cost_entry",),
+            [
+                ins(
+                    "fin.cost_entry",
+                    "submission_id, cost_category, period_start, period_end, amount, currency, entered_by, "
+                    "supersedes_entry_id",
+                    f"'00000000-0000-0000-0000-000000000003', 'analyst_labor', '2026-01-01', '2026-01-31', 1300, "
+                    f"'USD', 'g', {i['ce2']}",
+                    new=False,
+                )
+            ],
+            [
+                FIN,
+                "SELECT, INSERT ON fin.cost_entry",
+                "UPDATE (is_superseded) ON fin.cost_entry",
+                "INSERT ON fin.audit_log",
+            ],
+        ),
+        Writer(  # nothing new: deal changes that count queued their rebuild at 0006 already
+            "deal",
+            ("core.deal",),
+            [
+                Stmt(
+                    f"UPDATE core.deal SET norm_stage = 'lost' WHERE deal_id = {i['deal']}",
+                    new=False,
+                )
+            ],
+            [CORE, SUMMARY, "SELECT, UPDATE ON core.deal", Q],
+        ),
+        Writer(
+            "sold_line",
+            ("core.sold_line",),
+            [
+                ins(
+                    "core.sold_line",
+                    "deal_id, source_system_id, source_key, sku_id, quantity, unit_code",
+                    f"{i['deal']}, {i['sid_crm']}, 'L-G3', {i['sku']}, 1, 'endpoint'",
+                    new=False,
+                )
+            ],
+            [CORE, SUMMARY, "INSERT ON core.sold_line", "SELECT ON core.deal", Q],
+        ),
+        # the jobs: the functions exist only at head, the groups are made for them (README "Grants")
+        Writer(
+            "job_refresh",
+            (),
+            [Stmt("SELECT core.refresh_cutover_windows()", prep=_STALE_WINDOWS)],
+            [],
+            [],
+            ["job_refresh"],
+            at_0006=False,
+        ),
+        Writer(
+            "job_purge",
+            (),
+            [Stmt("SELECT summary.purge_rebuild_queue()")],
+            [],
+            [],
+            ["job_purge"],
+            at_0006=False,
+        ),
+        Writer(
+            "job_claim",
+            (),
+            [Stmt("SELECT * FROM summary.claim_rebuild()")],
+            [],
+            [],
+            ["job_claim"],
+            at_0006=False,
+        ),
+    ]

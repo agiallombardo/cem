@@ -6,7 +6,8 @@ unique index the new core.merge_customer infers with ON CONFLICT (CONCURRENTLY, 
 file's transaction committed, (5) in the transaction that stamps the version: every index and constraint is
 checked, and a missing one raises, so that Alembic stays at 0006 and a re-run repairs it. Run ONE upgrade at a
 time: the file's transaction and the final check lock the alembic_version row first and refuse to go on when the version
-is no longer 0006 (another upgrade finished). See the header of the SQL file for what changes, the locks and the re-run
+is no longer 0006 (another upgrade finished, or whatever the table holds then), and an index that an earlier run left
+behind is dropped only while the version is 0006. See the header of the SQL file for what changes, the locks and the re-run
 rules.
 
 Revision ID: 0007
@@ -87,6 +88,9 @@ CUSTOMER_LOOP_SQL = (
 )
 # The pre-flight and the checks below must not depend on the caller's search_path (transaction-local).
 PIN_SEARCH_PATH = "SET LOCAL search_path = pg_catalog, pg_temp"
+# A database or role default of quote_all_identifiers = on would quote every name the catalog functions return (the
+# pre-flight compares names, the final check compares index definitions): switched off next to the search_path.
+PIN_QUOTING = "SET LOCAL quote_all_identifiers = off"
 
 # Objects the file drops (the views without CASCADE, so that a dependent of the operator's blocks the DROP with 2BP01 and,
 # before this check, left half state A on every attempt). A name that does not exist (a re-run, or head) is ignored.
@@ -102,15 +106,14 @@ DROPPED_FUNCTIONS: tuple[str, ...] = (
     "core.ticket_effective_parent(bigint)",
     "core.deal_quantity(text,numeric,numeric,numeric)",
 )
-# The dependents the file itself drops or replaces before it drops the objects above (each is one of the file's own
-# views, spelled as the query below spells it). The integration test compares this list with the catalog at 0006 and at
-# head, so that it can only ever name the file's own objects and never hides an operator's.
+# The dependents the file itself replaces before it drops the objects above (each is one of the file's own views, spelled
+# as the query below spells it; a view the file drops is not listed: its own rule is skipped by the query). The
+# integration test compares this list with the catalog at 0006 and at head, so that it can only ever name the file's own
+# objects and never hides an operator's.
 FILE_DEPENDENTS: tuple[str, ...] = (
     "view core.v_after_cutover_record",
     "view core.v_alert_effective",
     "view core.v_cutover_window",
-    "view core.v_deal_offering",
-    "view core.v_deal_review",
     "view core.v_health_finding_effective",
     "view core.v_ticket_audit_mode",
     "view core.v_ticket_effective",
@@ -118,15 +121,28 @@ FILE_DEPENDENTS: tuple[str, ...] = (
 )
 
 
+def _safe(text: str) -> str:
+    """A name or version read from the catalog, as it may be printed: control characters (an ESC, a newline) are escaped."""
+    return "".join(
+        c if c.isprintable() else c.encode("unicode_escape").decode("ascii") for c in text
+    )
+
+
 def _array(names: tuple[str, ...]) -> str:
     return "ARRAY[" + ", ".join(f"'{n}'" for n in names) + "]"
 
 
 # What depends (pg_depend, normal dependencies) on the dropped views, on their row and array types and on the dropped
-# functions: a view or materialized view through its rewrite rule, a function (a SQL-standard BEGIN ATOMIC body or a
-# signature that names the row type), a constraint, a column default, a policy, a trigger, an index, a column of that type.
+# functions: a view or materialized view through its `_RETURN` rule (named by its relation, and left out when it is one
+# of the file's own views), a rule of another kind (named by pg_describe_object; a rule on a dropped view dies with it and
+# is skipped), a function (a SQL-standard BEGIN ATOMIC body or a signature that names the row type), a constraint, a
+# column default, a policy, a trigger, an index, a column of that type (a column of a view counts as the view).
 # Not covered: the text of a plpgsql or SQL-string function body (PostgreSQL records no dependency for it).
-# Run with search_path = pg_catalog, pg_temp, so that every name is schema-qualified.
+# Run with search_path = pg_catalog, pg_temp and quote_all_identifiers = off, so that every name is schema-qualified.
+_VIEW_LABEL = (
+    "(SELECT CASE c.relkind WHEN 'm' THEN 'materialized view ' ELSE 'view ' END || c.oid::regclass::text "
+    "FROM pg_class c WHERE c.oid = {oid})"
+)
 DEPENDENTS_SQL = (
     "WITH dropped_rel AS ("  # noqa: S608
     f"SELECT to_regclass(n)::oid AS oid FROM unnest({_array(DROPPED_VIEWS)}) n WHERE to_regclass(n) IS NOT NULL), "
@@ -138,12 +154,19 @@ DEPENDENTS_SQL = (
     f"UNION ALL SELECT 'pg_proc'::regclass::oid, to_regprocedure(n)::oid FROM unnest({_array(DROPPED_FUNCTIONS)}) n "
     "WHERE to_regprocedure(n) IS NOT NULL) "
     "SELECT dependent FROM ("
-    "SELECT DISTINCT CASE WHEN d.classid = 'pg_rewrite'::regclass "
-    "THEN (SELECT CASE c.relkind WHEN 'm' THEN 'materialized view ' ELSE 'view ' END || c.oid::regclass::text "
-    "FROM pg_rewrite r JOIN pg_class c ON c.oid = r.ev_class WHERE r.oid = d.objid) "
+    "SELECT DISTINCT CASE "
+    "WHEN d.classid = 'pg_rewrite'::regclass AND EXISTS "
+    "(SELECT 1 FROM pg_rewrite r WHERE r.oid = d.objid AND r.rulename = '_RETURN') "
+    "THEN "
+    + _VIEW_LABEL.format(oid="(SELECT r.ev_class FROM pg_rewrite r WHERE r.oid = d.objid)")
+    + " "
+    "WHEN d.classid = 'pg_class'::regclass AND d.objsubid <> 0 AND EXISTS "
+    "(SELECT 1 FROM pg_class c WHERE c.oid = d.objid AND c.relkind IN ('v', 'm')) "
+    "THEN " + _VIEW_LABEL.format(oid="d.objid") + " "  # noqa: S608
     "ELSE pg_describe_object(d.classid, d.objid, d.objsubid) END AS dependent "
     "FROM pg_depend d JOIN target t ON t.classid = d.refclassid AND t.objid = d.refobjid "
-    "WHERE d.deptype = 'n') x "
+    "WHERE d.deptype = 'n' AND NOT (d.classid = 'pg_rewrite'::regclass AND EXISTS "
+    "(SELECT 1 FROM pg_rewrite r WHERE r.oid = d.objid AND r.ev_class IN (SELECT oid FROM dropped_rel)))) x "
     f"WHERE dependent <> ALL ({_array(FILE_DEPENDENTS)}) ORDER BY dependent"
 )
 SHOWN_DEPENDENTS = 10
@@ -269,6 +292,7 @@ _VALIDATE: tuple[tuple[str, tuple[str, ...]], ...] = (
 def _preflight() -> None:
     bind = op.get_bind()
     bind.execute(sa.text(PIN_SEARCH_PATH))  # transaction-local; the autocommit block below ends it
+    bind.execute(sa.text(PIN_QUOTING))
     problems: list[str] = []
     for table, col in URL_COLUMNS:
         n = bind.execute(sa.text(URL_VIOLATION_SQL.format(table=table, col=col))).scalar_one()
@@ -289,7 +313,7 @@ def _preflight() -> None:
         )
     dependents = [row[0] for row in bind.execute(sa.text(DEPENDENTS_SQL)).fetchall()]
     if dependents:
-        shown = ", ".join(dependents[:SHOWN_DEPENDENTS])
+        shown = ", ".join(_safe(d) for d in dependents[:SHOWN_DEPENDENTS])
         more = len(dependents) - SHOWN_DEPENDENTS
         problems.append(
             f"{len(dependents)} object(s) depend on objects 0007 drops: {shown}"
@@ -299,6 +323,13 @@ def _preflight() -> None:
         raise CommandError(
             "0007 pre-flight: " + "; ".join(problems) + "; see README 'Deploying migrations'"
         )
+
+
+def _version_found(versions: list[str]) -> str:
+    """Why the version is not 0006, for a message: another upgrade finished (the table holds 0007), or what it holds."""
+    if versions == ["0007"]:
+        return "another upgrade finished"
+    return "found: " + (", ".join(_safe(v) for v in versions) or "no version row")
 
 
 def _lock_version(bind: Any, tail: str) -> None:
@@ -311,7 +342,19 @@ def _lock_version(bind: Any, tail: str) -> None:
     versions = [r[0] for r in bind.execute(sa.text(VERSION_LOCK_SQL)).fetchall()]
     if versions != ["0006"]:
         raise CommandError(
-            "0007: the version is no longer 0006 (another upgrade finished); " + tail
+            f"0007: the version is no longer 0006 ({_version_found(versions)}); " + tail
+        )
+
+
+def _require_0006(name: str) -> None:
+    """Right before an index that an earlier run left behind is dropped (autocommit, no lock): the version must still be
+    0006. A second upgrade that began late and found a leftover (another upgrade's index being built, or one that is
+    valid already) would otherwise drop an index of a database that is stamped 0007."""
+    rows = op.get_bind().execute(sa.text("SELECT version_num FROM alembic_version")).fetchall()
+    versions = [r[0] for r in rows]
+    if versions != ["0006"]:
+        raise CommandError(
+            f"0007: the version is no longer 0006 ({_version_found(versions)}); index {name} was not dropped"
         )
 
 
@@ -326,9 +369,10 @@ def _index_state(spec: IndexSpec) -> tuple[bool, str, bool] | None:
 
 def _unqualified(indexdef: str) -> str:
     """pg_get_indexdef spells a function the caller's search_path can see without its schema: compare sf_id18 with
-    and without `core.` as the same (the table is always qualified, the rest is pg_catalog). The final check
-    (_verify) pins search_path and compares exactly."""
-    return indexdef.replace("core.sf_id18(", "sf_id18(")
+    and without `core.` as the same (the table is always qualified, the rest is pg_catalog), and a database default of
+    quote_all_identifiers = on quotes every name (no name here needs quotes: they are removed). The final check (_verify)
+    pins search_path and quoting and compares exactly."""
+    return indexdef.replace('"', "").replace("core.sf_id18(", "sf_id18(")
 
 
 def _build_index(spec: IndexSpec) -> None:
@@ -344,6 +388,7 @@ def _build_index(spec: IndexSpec) -> None:
                 f"0007: index {name} is being built by another session; run one upgrade at a time"
             )
         if not valid or _unqualified(indexdef) != _unqualified(spec.indexdef):
+            _require_0006(name)
             op.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {name}")
     try:
         op.execute(
@@ -356,6 +401,7 @@ def _build_index(spec: IndexSpec) -> None:
         with suppress(Exception):
             state = _index_state(spec)
             if state is not None and not state[0] and not state[2]:
+                _require_0006(name)
                 op.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {name}")
         raise
 
@@ -371,6 +417,7 @@ def _verify() -> None:
     problems: list[str] = []
     with bind.begin_nested() as savepoint:
         bind.execute(sa.text(PIN_SEARCH_PATH))
+        bind.execute(sa.text(PIN_QUOTING))
         for spec in (UNIQUE_INDEX, *_INDEXES):
             state = _index_state(spec)
             name = f"{spec.schema}.{spec.name}"

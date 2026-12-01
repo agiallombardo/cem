@@ -504,7 +504,9 @@ def test_0007_drops_the_invalid_leftover_of_a_failed_build_and_reraises(
     # after the failure the catalog shows an invalid index that nobody is building
     states = iter([None, (False, "x", False)])
     fake.get_bind = lambda: SimpleNamespace(
-        execute=lambda clause, params=None: SimpleNamespace(first=lambda: next(states))
+        execute=lambda clause, params=None: SimpleNamespace(
+            first=lambda: next(states), fetchall=lambda: [("0006",)]
+        )
     )
 
     def execute(sql: str) -> None:
@@ -528,7 +530,9 @@ def test_0007_a_failed_build_does_not_drop_an_index_another_session_is_building(
     fake = _fake_0007_op(statements)
     states = iter([None, (False, "x", True)])
     fake.get_bind = lambda: SimpleNamespace(
-        execute=lambda clause, params=None: SimpleNamespace(first=lambda: next(states))
+        execute=lambda clause, params=None: SimpleNamespace(
+            first=lambda: next(states), fetchall=lambda: [("0006",)]
+        )
     )
 
     def execute(sql: str) -> None:
@@ -618,9 +622,18 @@ def test_0007_the_file_and_the_final_check_start_by_locking_the_version_row(
     assert tuple(statements[savepoint_at - 3 : savepoint_at]) == _LOCK
 
 
-@pytest.mark.parametrize("versions", [("0007",), ("0005",), (), ("0006", "0007")])
+@pytest.mark.parametrize(
+    ("versions", "found"),
+    [
+        (("0007",), "another upgrade finished"),
+        (("0005",), "found: 0005"),
+        ((), "found: no version row"),
+        (("0006", "0007"), "found: 0006, 0007"),
+        (("00\x1b[31m07\n",), "found: 00\\x1b[31m07\\n"),  # printed escaped, never raw
+    ],
+)
 def test_0007_the_file_does_not_run_when_the_version_is_no_longer_0006(
-    monkeypatch: pytest.MonkeyPatch, versions: tuple[str, ...]
+    monkeypatch: pytest.MonkeyPatch, versions: tuple[str, ...], found: str
 ) -> None:
     from alembic.util import CommandError
 
@@ -629,9 +642,9 @@ def test_0007_the_file_does_not_run_when_the_version_is_no_longer_0006(
     monkeypatch.setattr(mod, "op", _fake_0007_op(statements, versions=versions))
     with pytest.raises(CommandError) as caught:
         mod.upgrade()
+    # another upgrade finished only when the table holds 0007; any other list is printed as it is
     assert str(caught.value) == (
-        "0007: the version is no longer 0006 (another upgrade finished); "
-        "nothing was changed by this run"
+        f"0007: the version is no longer 0006 ({found}); nothing was changed by this run"
     )
     assert not any(s.startswith(("FILE ", "DROP", "ALTER TABLE")) for s in statements)
     # the unique index step ran before (it is idempotent), the file did not
@@ -699,7 +712,10 @@ def test_0007_the_expected_dependents_are_the_files_own_views_and_the_dropped_ob
 def test_0007_readme_carries_the_wrappers_own_query_and_messages() -> None:
     mod = _load_0007()
     readme = (REPO / "README.md").read_text(encoding="utf-8")
-    assert f"`SET search_path = pg_catalog, pg_temp; {mod.DEPENDENTS_SQL};`" in readme
+    assert (
+        f"`SET search_path = pg_catalog, pg_temp; SET quote_all_identifiers = off; {mod.DEPENDENTS_SQL};`"
+        in readme
+    )
     for message in (
         "0007: the version is no longer 0006 (another upgrade finished); nothing was changed by this run",
         "0007: the version is no longer 0006 (another upgrade finished); this run stamps nothing",
@@ -707,7 +723,82 @@ def test_0007_readme_carries_the_wrappers_own_query_and_messages() -> None:
         "DependentObjectsStillExist [2BP01]",
         "database_unavailable: QueryCanceled",
         "database_unavailable: OperationalError",
+        "0007: the version is no longer 0006 (found: 0005); nothing was changed by this run",
+        "was not dropped",
+        "UniqueViolation [23505] cutover_identity_window_pkey",
+        "root_error_type",
     ):
         assert message in readme, message
     for name in (*mod.DROPPED_VIEWS, *(f.split("(")[0] for f in mod.DROPPED_FUNCTIONS)):
         assert name.split(".")[1] in readme
+
+
+def test_0007_the_dependents_error_prints_names_with_control_characters_escaped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from alembic.util import CommandError
+
+    mod = _load_0007()
+    names = ("view public.v\x1b[31m_red\nERROR: fake", "function public.f\r\x07()")
+    monkeypatch.setattr(mod, "op", _fake_0007_op([], dependents=names))
+    with pytest.raises(CommandError) as caught:
+        mod.upgrade()
+    message = str(caught.value)
+    assert message.isprintable()
+    assert "view public.v\\x1b[31m_red\\nERROR: fake, function public.f\\r\\x07()" in message
+
+
+def test_0007_the_preflight_and_the_final_check_switch_identifier_quoting_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mod = _load_0007()
+    statements: list[str] = []
+    monkeypatch.setattr(mod, "op", _fake_0007_op(statements))
+    mod.upgrade()
+    pins = [i for i, s in enumerate(statements) if s == mod.PIN_SEARCH_PATH]
+    assert len(pins) == 2  # the pre-flight and the final check
+    for at in pins:
+        assert statements[at + 1] == "SET LOCAL quote_all_identifiers = off"
+
+
+def test_0007_a_quoted_index_definition_is_the_same_as_the_unquoted_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """quote_all_identifiers = on makes pg_get_indexdef quote every name: not a different definition."""
+    mod = _load_0007()
+    statements: list[str] = []
+    spec = _spec(mod, "source_identity_sfkey_idx")
+    quoted = (
+        'CREATE INDEX "source_identity_sfkey_idx" ON "core"."source_identity" USING "btree" '
+        '(lower("core"."sf_id18"("source_key")))'
+    )
+    monkeypatch.setattr(mod, "op", _fake_0007_op(statements, index_state=(True, quoted, False)))
+    mod._build_index(spec)
+    assert not any(s.startswith("DROP") for s in statements)
+
+
+@pytest.mark.parametrize("found", [("0007",), ("0005",), ()])
+def test_0007_an_index_left_behind_is_not_dropped_once_the_version_moved(
+    monkeypatch: pytest.MonkeyPatch, found: tuple[str, ...]
+) -> None:
+    """A second upgrade that began late must not drop an index of a database another upgrade stamped."""
+    from alembic.util import CommandError
+
+    mod = _load_0007()
+    statements: list[str] = []
+    spec = _spec(mod, "rebuild_queue_identity_idx")
+    state = (False, spec.indexdef, False)  # an invalid leftover
+    monkeypatch.setattr(mod, "op", _fake_0007_op(statements, index_state=state, versions=found))
+    with pytest.raises(CommandError, match="the version is no longer 0006") as caught:
+        mod._build_index(spec)
+    assert str(caught.value).endswith(f"index {spec.schema}.{spec.name} was not dropped")
+    assert not any(s.startswith(("DROP", "CREATE")) for s in statements)
+    # and with the version at 0006 the same leftover is dropped (the version read is not a lock: no FOR UPDATE)
+    statements.clear()
+    monkeypatch.setattr(mod, "op", _fake_0007_op(statements, index_state=state))
+    mod._build_index(spec)
+    read = next(s for s in statements if "alembic_version" in s)
+    assert "FOR UPDATE" not in read
+    assert statements.index(read) < next(
+        i for i, s in enumerate(statements) if s.startswith("DROP INDEX")
+    )

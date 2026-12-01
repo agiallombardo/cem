@@ -108,7 +108,8 @@
 -- A deadlock (40P01) or lock timeout (55P03) rolls the file back and is safe to retry. What this guarantees: a
 -- transaction that reads ONE hub view waits for the file and then runs, it cannot deadlock with it. Not covered:
 -- several views in one query or transaction (their locks are taken in the order the query names them, which can
--- cross the file's order), a join of the tables with no view, and core.lookup_by_any_id (it reads tables). Such a
+-- cross the file's order), a join of the tables with no view, a writer that locks several of the tables in another
+-- order than the file, and core.lookup_by_any_id (it reads tables). Such a
 -- session can still deadlock with the file; PostgreSQL ends one of the two with 40P01, the file's transaction is
 -- rolled back or the reader's query fails, and a retry is safe. Stop such readers (the API included) for the
 -- upgrade.
@@ -128,31 +129,37 @@
 -- refused: stop merges and run the upgrade again promptly. Half state B (the file committed, an index or VALIDATE
 -- failed): revision 10 code is in place and the NOT VALID checks guard every new or updated row. Writes by a role
 -- that lacks the grants below fail with "permission denied" from the file's commit on: those of ticket, alert,
--- SLA-result, assignee, sku and the other audited-table writers unless the "before" grants were made, and those of
--- link, customer and cut-over writers until the "after" grants are made (the triggers write the new tables as the
--- caller). Run the upgrade again; if it stays stuck after the file, make the "after" grants right away AND again once
--- the version is 0007. Run one upgrade at a time: the file's transaction and the final check lock the
+-- SLA-result, assignee, sku and the other audited-table writers unless the "before" groups were made, and those of
+-- link, customer and cut-over writers also until the "cutover_new" group is made (their triggers write the new tables
+-- as the caller). Run the upgrade again; if it stays stuck after the file, make the "cutover_new" group right away. Run
+-- one upgrade at a time: the file's transaction and the final check lock the
 -- alembic_version row first and stop with "the version is no longer 0006" when another upgrade has finished; two
 -- that overlap otherwise stop with "being built by another session", a deadlock or "0007 is not complete" (a re-run
 -- repairs it); use one login role for all upgrades (an index build by another role is only recognised while the
 -- index is invalid).
 --
--- Grants. Every trigger below runs with the caller's rights, so a least-privilege writer needs more than at 0006.
--- Before the upgrade (objects that exist at 0006): INSERT and SELECT on summary.rebuild_queue for the writers of
--- core.ticket (insert, delete), core.alert and its partitions, core.ticket_sla_result (which also needs SELECT on
--- core.ticket) and of core.identity_link, core.customer (parent change, merge) and core.source_cutover; SELECT on
--- core.identity_link, core.source_cutover and summary.day_state for the last three; INSERT on core.audit_log for the
--- writers of core.assignee, sku, measure_definition, shared_key_rule, sla_policy, unit_conversion and identity_xref;
--- INSERT on fin.audit_log for those of fin.fx_rate and fin.sold_line_price. After the upgrade (the objects are
--- new): SELECT, INSERT, DELETE on core.cutover_refresh_request and cutover_refresh_xact, SELECT, INSERT, UPDATE,
--- DELETE on core.cutover_identity_window and SELECT on core.v_cutover_pair and v_cutover_window_expected for the
--- link, customer and cut-over writers. Ready statements: README "Grants". The new views, and core.v_deal_review,
--- v_deal_offering and summary.v_rebuild_pending (dropped and created again), have no grant; every other relation
--- keeps its grants. The new functions, and the six-argument core.deal_quantity, carry PostgreSQL's default EXECUTE
--- for PUBLIC: apply any REVOKE again. CREATE OR REPLACE VIEW also clears the reloptions (security_barrier,
--- security_invoker, check_option) of the views it replaces, and CREATE OR REPLACE TRIGGER resets the firing mode
--- (ENABLE REPLICA / ALWAYS, DISABLE) of the triggers it replaces: list them, the ACLs of the three views and of the
--- four-argument deal_quantity before the upgrade and set them again afterwards (README runbook).
+-- Grants. Every trigger below, and every function it calls, runs with the caller's rights, so a least-privilege writer
+-- needs more than at 0006: USAGE on schemas and rights on the relations the new triggers touch (the README derives the
+-- list from the catalog; the integration tests run the statements). Groups (a holder keeps what it holds): queue =
+-- USAGE on schema summary + SELECT, INSERT on summary.rebuild_queue (writers of core.ticket: insert, delete, update of a
+-- column that counts; core.alert and its partitions; core.ticket_sla_result; core.identity_link, core.customer;
+-- core.source_cutover); sla_result = SELECT on core.ticket (SLA-result writers); cutover_read = SELECT on core.customer,
+-- core.identity_link, core.source_cutover, core.ticket and summary.day_state (link, customer and cut-over writers);
+-- audit_core = INSERT on core.audit_log (writers of core.assignee, sku, measure_definition, shared_key_rule,
+-- sla_policy, unit_conversion, identity_xref); audit_fin = INSERT on fin.audit_log (fin.fx_rate, fin.sold_line_price).
+-- These objects exist at 0006: make the grants before the upgrade. After it (the objects are new): cutover_new = SELECT,
+-- INSERT, DELETE on core.cutover_refresh_request and cutover_refresh_xact, SELECT, INSERT, UPDATE, DELETE on
+-- core.cutover_identity_window and SELECT on core.v_cutover_pair and v_cutover_window_expected (link, customer and
+-- cut-over writers); job_refresh, job_purge and job_claim for the roles that call core.refresh_cutover_windows(),
+-- summary.purge_rebuild_queue() and summary.claim_rebuild(). fin.cost_entry, core.deal and core.sold_line writers need
+-- nothing new. Ready statements and what a holder of each group can forge: README "Grants" (never UPDATE or DELETE on
+-- summary.rebuild_queue for a writer, never on the audit logs; grant only to trusted roles). The new views, and
+-- core.v_deal_review, v_deal_offering and summary.v_rebuild_pending (dropped and created again), have no grant; every
+-- other relation keeps its grants. The new functions, and the six-argument core.deal_quantity, carry PostgreSQL's
+-- default EXECUTE for PUBLIC: apply any REVOKE again. CREATE OR REPLACE VIEW also clears the reloptions
+-- (security_barrier, security_invoker, check_option) of the views it replaces, and CREATE OR REPLACE TRIGGER resets the
+-- firing mode (ENABLE REPLICA / ALWAYS, DISABLE) of the triggers it replaces: list them, the ACLs of the three views and
+-- of the four-argument deal_quantity before the upgrade and set them again afterwards (README runbook).
 --
 -- Re-runnable: every statement here is a no-op or a replacement the second time (CREATE OR
 -- REPLACE, IF NOT EXISTS, DROP ... IF EXISTS; the constraint trigger, which has no OR REPLACE, is dropped
