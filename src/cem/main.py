@@ -11,6 +11,7 @@ from fastapi.routing import APIRoute
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from cem import __version__
+from cem.api.body_limit import BodyLimitMiddleware
 from cem.api.errors import register_exception_handlers
 from cem.api.middleware import RequestContextMiddleware
 from cem.api.router import api_router
@@ -107,7 +108,7 @@ def create_app(settings: Settings | None = None, *, configure_logs: bool = True)
         openapi_url="/openapi.json" if settings.is_dev else None,
     )
     app.state.settings = settings
-    app.request_context = RequestContextMiddleware(app.dispatch)
+    app.request_context = RequestContextMiddleware(BodyLimitMiddleware(app.dispatch))
     register_exception_handlers(app)
     app.include_router(api_router, prefix=API_PREFIX)
     return app

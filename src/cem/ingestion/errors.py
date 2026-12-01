@@ -33,8 +33,10 @@ class InvalidJobStateError(IngestError):
 
 
 class JobBusyError(IngestError):
-    """A control call could not take the job's row: a worker's page transaction holds it (or the
-    control log was locked). Transient: the caller may retry after ``retry_after_s``."""
+    """A call could not take a row's lock: a pause, resume or cancel found the job's row held by a
+    worker's page transaction (or the control log locked), or a start found the queued job it must
+    merge into locked by another transaction for about 2 seconds. Transient: the caller may
+    retry after ``retry_after_s``."""
 
     status_code = 409
     code = "job_busy"
@@ -70,3 +72,11 @@ class ShadowPurgedError(IngestError):
 class InvalidJobRequestError(IngestError):
     status_code = 422
     code = "invalid_job_request"
+
+
+class LoaderConfigError(RuntimeError):
+    """A loader cannot run because its configuration is missing or unsafe (no URL, credentials in the
+    URL, a token over plain http). Retrying cannot fix it: the runner fails the job at once."""
+
+    safe_to_store = True  # our own message, no source values
+    retryable = False

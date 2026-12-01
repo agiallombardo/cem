@@ -108,3 +108,100 @@ def test_per_source_limits_parse_from_env(monkeypatch) -> None:  # type: ignore[
         "CEM_INGEST_SOURCE_LIMITS", '{"sf": {"max_concurrency": 4, "rate_per_s": 10}}'
     )
     assert Settings(_env_file=None).source_limits("sf") == (4, 10.0)  # type: ignore[call-arg]
+
+
+# ---- I7: a total deadline and a byte limit inside the session -------------------------------------
+
+
+def _session_over(handler, **kw):  # type: ignore[no-untyped-def]
+    from cem.ingestion.session import SourceSession
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    return SourceSession(client, TokenBucket(0), asyncio.Semaphore(1), **kw)
+
+
+async def test_a_slow_exchange_hits_the_total_deadline_while_holding_the_permit() -> None:
+    import pytest
+
+    from cem.ingestion.session import ResponseError
+
+    async def slow(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(5)
+        return httpx.Response(200, content=b"{}")
+
+    session = _session_over(slow, total_timeout_s=0.05)
+    with pytest.raises(ResponseError, match="time limit"):
+        await session.request("GET", "https://s.test/x")
+    with pytest.raises(ResponseError, match="time limit"):
+        await session.read_bounded("GET", "https://s.test/x", max_bytes=100)
+    assert not session.semaphore.locked()  # the permit came back
+
+
+async def test_the_deadline_does_not_count_the_wait_for_the_permit() -> None:
+    session = _session_over(lambda r: httpx.Response(200, content=b"ok"), total_timeout_s=0.2)
+    await session.semaphore.acquire()
+    waiter = asyncio.ensure_future(session.request("GET", "https://s.test/x"))
+    await asyncio.sleep(0.4)  # waits longer than the deadline for the permit
+    session.semaphore.release()
+    assert (await waiter).content == b"ok"
+
+
+async def test_request_keeps_its_return_contract_and_gains_a_byte_limit() -> None:
+    import pytest
+
+    from cem.ingestion.session import ResponseError
+
+    session = _session_over(lambda r: httpx.Response(404, content=b"x" * 50, headers={"x-k": "v"}))
+    plain = await session.request("GET", "https://s.test/x")
+    assert plain.status_code == 404 and plain.content == b"x" * 50  # no raise_for_status
+
+    limited = await session.request("GET", "https://s.test/x", max_bytes=100)
+    assert limited.status_code == 404 and limited.content == b"x" * 50
+    assert limited.headers["x-k"] == "v" and limited.text == "x" * 50
+
+    with pytest.raises(ResponseError, match="larger than 10 bytes"):
+        await session.request("GET", "https://s.test/x", max_bytes=10)
+    declared = _session_over(
+        lambda r: httpx.Response(200, content=b"", headers={"content-length": "999"})
+    )
+    with pytest.raises(ResponseError, match="larger than 10 bytes"):
+        await declared.read_bounded("GET", "https://s.test/x", max_bytes=10)
+
+
+async def test_read_bounded_raises_for_status_before_reading() -> None:
+    import pytest
+
+    session = _session_over(lambda r: httpx.Response(500, content=b"x"))
+    with pytest.raises(httpx.HTTPStatusError):
+        await session.read_bounded("GET", "https://s.test/x", max_bytes=100)
+
+
+async def test_the_pool_passes_the_configured_total_deadline() -> None:
+    pool = SessionPool(
+        Settings(_env_file=None, ingest_http_total_timeout_s=77),  # type: ignore[call-arg]
+        lambda cls, s: httpx.AsyncClient(),
+    )
+    session = pool.session_for(_loader("sf", "account", None))
+    assert session.total_timeout_s == 77
+    await pool.aclose()
+
+
+async def test_a_head_204_or_304_declared_length_is_not_refused_and_huge_ones_are() -> None:
+    import pytest
+
+    from cem.ingestion.session import ResponseError
+
+    head = _session_over(
+        lambda r: httpx.Response(200, content=b"", headers={"content-length": "999999"})
+    )
+    assert (await head.request("HEAD", "https://s.test/x", max_bytes=10)).status_code == 200
+    for status in (204, 304):
+        quiet = _session_over(
+            lambda r, status=status: httpx.Response(status, headers={"content-length": "999999"})
+        )
+        assert (await quiet.request("GET", "https://s.test/x", max_bytes=10)).status_code == status
+    huge = _session_over(
+        lambda r: httpx.Response(200, content=b"", headers={"content-length": "9" * 5000})
+    )
+    with pytest.raises(ResponseError, match="larger than 10 bytes"):
+        await huge.read_bounded("GET", "https://s.test/x", max_bytes=10)

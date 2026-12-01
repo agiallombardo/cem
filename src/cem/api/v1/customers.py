@@ -17,6 +17,12 @@ router = APIRouter(dependencies=[Depends(read_caller)])
 @router.get(
     "/lookup",
     summary="Find a customer by any ID from any source system",
+    openapi_extra={
+        "x-lint-ignore": {
+            "bare-array": "Live endpoint: consumers read a JSON array, so the wire stays; a lookup "
+            "returns the identities of one customer (a handful), not a growing list."
+        }
+    },
     responses=errors(*AUTHED, 422),
 )
 async def lookup(

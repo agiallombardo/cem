@@ -163,15 +163,89 @@ by `(created_at DESC, job_id DESC)`, diffs by `(diff_kind, parity_diff_id)`, con
 FIRST page (default limit) with `next_cursor`: a client that wants the whole history must follow `next_cursor`.
 
 **Errors.** Every failure is `{"error": {"code", "message", "request_id"}}`. A 422 `validation_error` adds `fields` (the
-paths of the failing request fields, never their values; `message` names each one with its rule); `invalid_cursor` has `fields` (the cursor parameter) but its `message` names no rule; `invalid_job_request` has a `message` only, no `fields`. 409 `conflicting_active_job` adds `active_job_id`. Other
+paths of the failing request fields, never their values; `message` names each one with its rule; at most 20 are listed, each path clipped to 100 characters, and `message` ends `(and N more)` when there were more); `invalid_cursor` has `fields` (the cursor parameter) but its `message` names no rule; `invalid_job_request` has a `message` only, no `fields`. 409 `conflicting_active_job` adds `active_job_id`. Other
 409 codes: `invalid_job_state`, `job_busy`, `feed_disabled`, `shadow_purged`, `shadow_not_ready`.
 `POST /ingest/jobs` answers 409 `feed_disabled` for a feed that is switched off or retired (no worker would
 ever claim the job); a feed paused until a time (`paused_until`) accepts it, and the job waits queued until
 the pause ends. A parity side that is not a registered feed is 404 `feed_not_registered`.
 `job_busy` is transient: a worker's page transaction holds the job's row, so a pause, resume or cancel could
-not take it. The call is retried for about 6 seconds (3 tries) before it gives up; the answer is 409
+not take it. That call is retried for about 6 seconds (3 tries) before it gives up; the answer is 409
 `job_busy` with a `Retry-After` header, and the request may simply be sent again. Only the last try writes
-a `refused` row to the control log.
+a `refused` row to the control log. `POST /ingest/jobs` can answer `job_busy` too, but only when it must merge into a
+*queued* job whose row stays locked by another transaction: it waits about 2 seconds in all (4 tries of 500 ms)
+for that lock and writes no control-log row. Creating a job is not bounded: a start may wait behind another
+start's, or a scheduler tick's, uncommitted insert in the same lane, and when that commits the start answers as for any active job (coalesce 200, 409 `conflicting_active_job`, or 201 if the other rolled back).
+An answer that needs no write (a running or paused equivalent job: 200 `coalesced`, or a different request: 409
+`conflicting_active_job`) never waits. `cem ingest start` and `cem ingest parity` exit 4 on `job_busy`.
+
+**Other statuses, limits and what to do.**
+
+| Status / code | Meaning | What to do |
+|---|---|---|
+| 400 `actor_required`, `invalid_actor` | `X-CEM-Actor` missing or malformed on a write | Fix the header; do not retry as is |
+| 400 `bad_request` | A body the JSON parser cannot read at all: invalid UTF-8, nesting thousands deep, a number of thousands of digits. Ordinary invalid JSON is a 422 | Fix the body; do not retry as is |
+| 401 `unauthorized` / 403 `forbidden_scope` | No or wrong key / a `read` key on a write | Fix the credentials |
+| 404 | `job_not_found`, `parity_not_found`, `feed_not_registered` | Do not retry |
+| 405 `method_not_allowed` | `Allow` lists every method of the path | Use one of them |
+| 409 `conflicting_active_job`, `invalid_job_state`, `feed_disabled`, `shadow_purged`, `shadow_not_ready` | The request conflicts with the current state | Do not retry as is; read the state first |
+| 409 `job_busy` | A worker holds the job's row (pause, resume, cancel), or another transaction holds the feed's queued job that a start must merge into (transient) | Retry after `Retry-After` (5 s) |
+| 413 `payload_too_large` | The request body is over **1 MiB**; nothing was done (a declared `Content-Length` is refused before any byte is read; a chunked body is counted as a route reads it: a route that takes no body, such as a pause, ignores it) | Send less |
+| 422 `validation_error`, `invalid_cursor`, `invalid_job_request` | The request is not valid | Fix the request; do not retry as is |
+| 500 `internal_error`, `database_error` | A fault on our side | Report the `request_id`; retry only an idempotent call |
+| 503 `database_unavailable`, `not_ready` | The database is unreachable or timed out (`/health/ready` answers `not_ready` after 5 s; the check is cut off and finishes draining in the background, and a probe that arrives meanwhile is answered `not_ready` without a second connection) | Retry after `Retry-After` (5 s) with the same request, except `POST /ingest/jobs`: see the recipe below |
+
+A write that got no answer (a timeout, a dropped connection, a 5xx) may or may not have been applied.
+Each write route's answer is read in the same transaction as the change, so a 503 or 500 means the change
+was **not** committed, except when the connection was lost while the commit was being acknowledged.
+Recipe: **pause, resume and cancel** (a job or a feed) are safe to send again: they only move to the
+requested state, so a repeat is a no-op (200) or a 409 `invalid_job_state`. **`POST /ingest/jobs` is the
+exception.** While the job it started is still active, a repeat returns that same job (200, `coalesced`);
+once that job has ended, the identical request starts a **new** job (a whole new pass over the source).
+So after a timeout, `GET /ingest/jobs?source_system=...&entity=...&status=queued` (and `running`, `paused`)
+first, and send the start again only if no job of yours is there. The API takes no `Idempotency-Key` yet.
+There is no per-key rate limit in the API itself: apply one at the TLS proxy, which should also cap the
+request size (the API refuses a declared body over 1 MiB with 413 on every route, and a chunked one as a route reads it).
+
+**Compatibility.** `/api/v1` changes only additively: new routes, new optional request fields, new
+response fields, new enum values (a feed's `last_run_status` gained `stopped` this way) and new error codes.
+Readers must ignore unknown response fields and accept unknown enum values and codes. A removal, a rename or a changed meaning would
+be a new version (`/api/v2`) served beside this one.
+
+### Examples
+
+Set up once (`cem serve` listens on 127.0.0.1:8000 here; use TLS in a real deployment, and put a real
+`CEM_API_KEYS` secret in `KEY`). Reads need only the `Authorization` header; writes also need `X-CEM-Actor`.
+The start, pause and resume calls need a loader that is registered (the only one in this repository is the
+template `example_http` / `items`) and a `landing.feed` row for it (no migration adds one), and `42` and `7`
+below stand for a job id and a parity run id from your own system. The examples change state: they start,
+pause, resume and cancel things.
+
+(Page through a list by passing the response's `next_cursor` as `&cursor=...`; the controls history needs an `operate` key.)
+
+```bash
+API=http://127.0.0.1:8000/api/v1
+KEY='replace-me'
+OP=(-H "Authorization: Bearer $KEY" -H "X-CEM-Actor: alice")
+
+curl $API/health/live
+curl $API/health/ready
+curl "${OP[@]}" "$API/customers/lookup?key=ACME-001"
+curl "${OP[@]}" $API/feeds/health
+curl "${OP[@]}" $API/feeds/late
+curl "${OP[@]}" -X POST $API/feeds/example_http/items/pause -H 'Content-Type: application/json' -d '{"until": "2030-01-01T00:00:00Z"}'
+curl "${OP[@]}" -X POST $API/feeds/example_http/items/resume
+curl "${OP[@]}" -X POST $API/ingest/jobs -H 'Content-Type: application/json' -d '{"kind": "manual", "source_system": "example_http", "entity": "items"}'
+curl "${OP[@]}" "$API/ingest/jobs?status=running&limit=20"
+curl "${OP[@]}" $API/ingest/jobs/42
+curl "${OP[@]}" $API/ingest/jobs/42/parity
+curl "${OP[@]}" "$API/ingest/jobs/42/controls?limit=100"
+curl "${OP[@]}" -X POST $API/ingest/jobs/42/pause
+curl "${OP[@]}" -X POST $API/ingest/jobs/42/resume
+curl "${OP[@]}" -X POST $API/ingest/jobs/42/cancel
+curl "${OP[@]}" $API/ingest/status
+curl "${OP[@]}" $API/ingest/parity/7
+curl "${OP[@]}" "$API/ingest/parity/7/diffs?kind=hash_differs&limit=100"
+```
 
 ## Ingestion
 
@@ -209,7 +283,12 @@ database is reachable only if it succeeds. A job's lease also counts as proven w
 renewing it (a gated page commit), so a job that keeps writing pages is not fenced for failing heartbeats; a unit that
 commits without renewing (the lease was not due) proves nothing. A job whose lease expires (crashed worker) is reclaimed. A failed run is requeued with exponential backoff and jitter
 (`CEM_INGEST_RETRY_BASE_S`, capped at `CEM_INGEST_RETRY_MAX_S`) until `CEM_INGEST_MAX_ATTEMPTS` (the default
-for every job, however it was started), then it is `failed`. Terminal states (succeeded, failed, cancelled) are final.
+for every job, however it was started), then it is `failed`. A 429 or 503 with a `Retry-After` (seconds or an HTTP
+date; garbage, zero, negative and past dates are ignored) makes the wait at least that long (stretched by up to 25% at random, so workers do not all resume together; a value near the cap gets little or no stretch, one equal to the cap none, and one beyond it is spread over the cap's top quarter),
+never more than `CEM_INGEST_RETRY_MAX_S`; the attempt is counted as for any failure. A loader or source session that cannot be built
+(missing credentials, say) is a failed run too (`job_setup_failed`, ERROR): retried, or failed at once when the error is a
+configuration one. A requeue, failure or deferral that the lease fence refused (the job was reclaimed first) is logged as
+`job_write_lost` and the job as `lost`, not as a retry. Terminal states (succeeded, failed, cancelled) are final.
 
 **Coalescing.** Starting a job while the feed already has an active job in that lane never creates a
 second one. Only an *equivalent* request is merged: a queued job absorbs it (priority bumped), a running
@@ -245,7 +324,8 @@ half a lease each), plus half a lease for the release and the driver's own drain
 a lease. A helper of a bundle (heartbeat, shutdown guard) that died of an exception is logged once
 (`bundle_helper_crashed`, value-free). The scheduler honours SIGTERM the same way: a tick still running gets the
 grace and is then cancelled (not an error, whatever the cancel surfaces as; no maintenance is started after it), and is
-cancelled again each lease while it is not done; `--once` does not start its inline maintenance once stopped, and that
+cancelled again each lease while it is not done; a tick that outlasts the larger of one lease and a minute (a connection that went dead without an
+error) is cut off, plus the driver's own cancel and drain (about 10 s on a dead connection), and logged as `scheduler_tick_failed`, and the next tick runs; a feed whose queued job is locked by another transaction is skipped after one 500 ms lock timeout (`feed_enqueue_busy`, WARNING) and retried by the next tick; a start or tick waiting behind another's uncommitted insert is not bounded by that timeout (it then skips that feed or answers as for any active job, and the tick's other feeds are kept), so a slow peer tick can hold others up until the bound above; `--once` does not start its inline maintenance once stopped, and that
 maintenance is cancelled at once. A cancel that did not come from stop is never taken for a clean stop. `CEM_INGEST_HEARTBEAT_S` must be at most `CEM_INGEST_LEASE_S / 3`. Loaders that declare the same `bundle_key` share one
 HTTP client (auth, connection pool); a loader without one gets its own. `cem ingest worker --concurrency N` runs N bundles at once.
 Free places of a bundle are refilled when a job ends and every `CEM_INGEST_POLL_S` while places are free, through
@@ -385,7 +465,7 @@ the `changed_fields` of a `merge` row.
 | 1 | a run failed, or a confirmation was declined; also any other database error (a failing migration, a missing table, a refused statement) as `error: database_error: <class>` followed by the SQLSTATE and the constraint name when the driver gives them (`IntegrityError [23514] load_batch_check`; never the server's message); also any other unexpected failure as `error: unexpected_error: <class>`, which includes an `OSError` that is not a connection failure (a full disk, a permission error) |
 | 2 | bad input or configuration (including `invalid_cursor`, a bad `--actor`, a missing `CEM_ENVIRONMENT` and domain refusals such as `conflicting_active_job`); `cem db upgrade` also exits 2 as `error: migration_error: ...` on an Alembic refusal; `cem ingest worker` exits 2 when `CEM_DB_POOL_SIZE + CEM_DB_MAX_OVERFLOW` is below `concurrency * (CEM_INGEST_BUNDLE_MAX + 1) + 1` (defaults 10 + 10 allow `--concurrency` up to 3) |
 | 3 | the database is unavailable: cannot connect, timed out (`error: database_unavailable: <class>`; the API's 503 rule); this covers a TLS verification failure at connect time too |
-| 4 | transient, try again (`job_busy`: a worker holds the job's row; `pause`, `resume` and `cancel` are retried for about 6 seconds first) |
+| 4 | transient, try again (`job_busy`: a worker holds the job's row; `pause`, `resume` and `cancel` are retried for about 6 seconds first; `start` and `parity` give up after about 2 seconds when the queued job they must merge into stays locked by another transaction) |
 | 141 | a closed stdout (`cem ... \| head`) ends an interactive command quietly, including `ingest list` and the job line of `start` and `parity` (not `--help`, which click prints before any command runs); the worker and scheduler log their crash event instead. A stderr that is closed (`2>&-`), whose reader went away or that fails on write (EPIPE, EIO, EBADF, a full disk) does not change the exit code of any command, an exception that escapes a command included: its messages are lost and nothing goes to stdout instead. Under `2>&-` fd 2 is pointed at /dev/null for the process, so prompts can be answered and `serve` starts |
 
 ## Retention
@@ -448,11 +528,30 @@ Writing the loader: copy `src/cem/ingestion/sources/example_http.py` and subclas
   ambient decimal context; an exponent beyond +/-1000, or more than 1000 fractional digits, trailing zeros included, is refused), and a value that overflows (a datetime at year
   9999 in a negative offset, an out-of-range `source_updated_at`) rejects that one row to `landing.rejected_row`,
   never the page. In your loader, derive `source_key` only from a string or integer id (see `_safe_key` in the
-  example), convert dates inside the per-item `try`, do not let an item dated later than the clock taken before the request
-  plus `MAX_CLOCK_SKEW` move the watermark (the example loads it and ignores it for the cursor; it never clamps the value,
-  because a clamped value matches every later `updated_since` and loses changes on every run; an item 0 to 5 minutes
-  ahead can still move the cursor past changes stamped in that gap, up to 5 minutes per such item), and merge the configured URL's query string instead of replacing it (the example does:
+  example), convert dates inside the per-item `try`, cap the cursor at the clock read before the pass's first request and carry that clock to every page in the page token
+  (the example uses `"<page>|<iso>"`), so a change made between two pages cannot push the cursor past an item already read.
+  An item dated after it is loaded and ignored for the cursor (never clamped: a clamped value matches every later
+  `updated_since` and loses changes on every run). Subtract ONE fixed overlap (`QUERY_OVERLAP`) from the cursor when the query
+  value is built, never when it is stored, so the cursor stays a true high-water mark; hash dedupe skips an unchanged row's new version, but the overlap is NOT free: every run re-reads the window and
+  its unchanged rows are locked and logged by the upsert, and a rejected item inside it is rejected again (a new
+  `rejected_row` each run) while the cursor stands still. The example's overlap is `ExampleHttpLoader.query_overlap`
+  (5 minutes; a loader whose source has an inclusive `updated_since` and commits in order sets it to `timedelta(0)`). A live job never
+  stores a cursor below the one it started from. The `"<page>|<iso>"` token is forward-only: an older worker cannot read it, so drain or replace
+  every worker before a paged job continues.
+  Treat a response without `next_page` (or with anything but null or a greater integer) as an error, not as the end of
+  the data. Merge the configured URL's query string instead of replacing it (the example does:
   `?tenant=1` is kept, the loader's own `page` / `updated_*` parameters win on a clash).
+- **Do not use offset / page-number paging for a delta load of a set that is being updated.** When the source orders by a field
+  that changes (`updated_at`), an item updated between two pages jumps to the front and pushes another item over the page
+  boundary, so that item is missed in the pass and can stay missed run after run; the overlap does not help. Use a keyset
+  cursor (the last `updated_at` plus id) or a snapshot cursor the source holds still for the pass. The example pages by
+  number only because its endpoint is imaginary.
+- Read through `ctx.session`: `read_bounded(...)` returns the decoded body of a successful response through a byte limit, and
+  `request(..., max_bytes=...)` does the same for a response you want to inspect. Every exchange runs under
+  `CEM_INGEST_HTTP_TOTAL_TIMEOUT_S` (unset: the larger of 300 s and twice `CEM_INGEST_HTTP_TIMEOUT_S`; a value you set must exceed `CEM_INGEST_HTTP_TIMEOUT_S`), counted after the wait for the
+  concurrency permit and the rate limit, so a source that drips bytes cannot hold a permit for ever.
+- A `LoaderConfigError` (`cem.ingestion.errors`) or an HTTP 3xx/4xx other than 408/425/429 fails the job at once and is not
+  retried; 5xx and transport errors are. A token is sent only over https outside `CEM_ENVIRONMENT=dev`.
 - Add unit tests with a fake session (see `tests/unit/test_example_http.py`).
 
 ## Logging
@@ -462,7 +561,8 @@ one-line JSON events (`CEM_LOG_JSON=false` for a console renderer) with `timesta
 (constant) and the deploy context `service`, `version`, `environment`, `instance` (`host:pid`).
 
 - **One event per request**: `request_completed` carries `method`, `route` (the full template, e.g.
-  `/api/v1/ingest/jobs/{job_id}`, or `unmatched`), `status_code`, `duration_ms`, `outcome`
+  `/api/v1/ingest/jobs/{job_id}`, or `unmatched`: also the route of a request refused 413 on its declared `Content-Length`, which is
+  decided before routing; a chunked body that is too large logs its real route), `status_code`, `duration_ms`, `outcome`
   (`success`, `client_error`, `denied`, `declined`, `cancelled`, `failure`), `request_id`, `app`, `scope`,
   `error_code` and business ids (`job_id`, `parity_id`). A returned 4xx is INFO, a 5xx is ERROR, health probes are
   DEBUG, a client disconnect is `cancelled`. Query strings, tokens and the actor are never logged. Routes add
@@ -491,7 +591,7 @@ one-line JSON events (`CEM_LOG_JSON=false` for a console renderer) with `timesta
   `heartbeat_failed` (WARNING: a renewal failed or timed out), `lease_expired_unrenewed` and `lease_not_renewed`,
   `lost_job_recancelled` and `shutdown_job_recancelled` (WARNING: a job whose close hung is cancelled again after a lease,
   by the heartbeat or by the shutdown), `job_release_failed` (ERROR: a release failed; the lease expires and the job is
-  reclaimed), `job_crashed` (ERROR: the worker's own bookkeeping for a job failed; the lease expires and the job is
+  reclaimed), `job_setup_failed` (ERROR: the loader or its session could not be built; the run is retried or failed), `job_write_lost` (WARNING: a requeue, failure or deferral, or the runner's own end of a non-retryable failure, matched nothing because the lease was reclaimed first; the job is logged `lost`), `feed_enqueue_busy` (WARNING: the scheduler skipped a feed whose queued job was locked by another transaction; the next tick retries it), `job_crashed` (ERROR: the worker's own bookkeeping for a job failed; the lease expires and the job is
   reclaimed), `refill_suspended` (WARNING: the refill is skipped because the heartbeat is failing), and from the
   scheduler `feed_held_off` and the `held_off` count on `scheduler_tick`, `scheduler_maintenance_failed` (ERROR: a
   purge step failed; retried on the next pass), `shadow_job_purged` (`job_id`, `partition_state`, and `previous_state`

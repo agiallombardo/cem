@@ -715,8 +715,10 @@ async def test_a_refusal_followed_by_a_lease_reclaim_still_marks_nothing(
 ) -> None:
     feed = await _seeded(engine)
 
-    async def crash_before_the_job_ends(*_: Any, **__: Any) -> None:
-        return None  # the process dies after the refusal committed: the job stays 'running'
+    async def crash_before_the_job_ends(*_: Any, **__: Any) -> bool:
+        return (
+            True  # (a no-op) the process dies after the refusal committed: the job stays 'running'
+        )
 
     monkeypatch.setattr(store_mod.LandingStore, "fail_job", crash_before_the_job_ends)
     job = await _enqueue_and_claim(engine, feed, "scheduled")

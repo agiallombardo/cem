@@ -129,9 +129,12 @@ class FakeStore:
         self.ops.append(lambda: self.world.released.append((job_id, owner)))
         self._log("release_job")
 
-    async def fail_job(self, job_id: int, owner: str, error: str | None) -> None:
+    async def fail_job(self, job_id: int, owner: str, error: str | None) -> bool:
+        if self.world.fail_refused:  # the owner fence matched nothing
+            return False
         self.ops.append(lambda: self.world.failed_jobs.append((job_id, owner, error)))
         self._log("fail_job")
+        return True
 
     async def current_state(
         self, feed: FeedInfo, keys: Sequence[str]
@@ -375,6 +378,7 @@ class World:
         self.dropped: list[tuple[int, str, str | None]] = []  # control log 'dropped' rows
         self.released: list[tuple[int, str]] = []  # JobStore.release calls (job_id, owner)
         self.failed_jobs: list[tuple[int, str, str | None]] = []  # JobStore.fail calls
+        self.fail_refused = False  # JobStore.fail matches nothing (the lease was reclaimed)
         self.control_reads: list[int] = []  # tx number of every job_control read
         self.on_control_read: Callable[[int], None] | None = None  # hook; arg = 1-based read number
         self.write_calls = 0  # write_records calls (each is one savepoint in the runner)

@@ -1190,6 +1190,19 @@ async def test_a_non_retryable_failure_ends_the_job_as_failed() -> None:
     assert world.ended == [] and world.failed_jobs == [(1, "w1", result.error)]
 
 
+async def test_a_non_retryable_failure_the_fence_refused_is_a_lost_run() -> None:
+    world = World()
+    world.fail_refused = True
+
+    class Looping(PagedLoader):
+        async def fetch_page(self, ctx: Any) -> Any:
+            return Page([rec("k")], next_page_token="same", watermark="w")
+
+    result = await run(world, Looping([]), make_job())
+    assert result.status == "lost" and result.write_lost and not result.retryable
+    assert world.failed_jobs == []
+
+
 # ---- full_compare cold-review fixes (A1-A11), job control log and logging events (B) -----------------
 
 
@@ -1689,3 +1702,124 @@ def test_seen_keys_still_use_the_unclipped_key() -> None:
     limit = runner_mod.MAX_SOURCE_KEY_LENGTH
     page = Page([rec("k" * limit), rec("k" * (limit + 1))])
     assert runner_mod._seen_keys(page) == ["k" * limit]  # too long for the seen table: skipped
+
+
+# ---- M1: permanent failures are not retried; M3: a longer token loop is caught --------------------
+
+
+def _http_error(status: int) -> httpx.HTTPStatusError:
+    request = httpx.Request("GET", "https://api.example.com/items")
+    return httpx.HTTPStatusError(
+        "x", request=request, response=httpx.Response(status, request=request)
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "retryable"),
+    [(301, False), (302, False), (400, False), (401, False), (403, False), (404, False),
+     (408, True), (425, True), (429, True), (500, True), (503, True)],
+)  # fmt: skip
+async def test_http_status_decides_whether_the_failure_is_retried(
+    status: int, retryable: bool
+) -> None:
+    class Failing(PagedLoader):
+        async def fetch_page(self, ctx: Any) -> Any:
+            raise _http_error(status)
+
+    result = await run(World(), Failing([]), make_job())
+    assert result.status == "failed" and result.retryable is retryable
+
+
+async def test_a_transport_error_stays_retryable() -> None:
+    class Failing(PagedLoader):
+        async def fetch_page(self, ctx: Any) -> Any:
+            raise httpx.ConnectError("down", request=httpx.Request("GET", "https://x.test/"))
+
+    assert (await run(World(), Failing([]), make_job())).retryable is True
+
+
+async def test_a_loader_config_error_is_not_retried() -> None:
+    from cem.ingestion.errors import LoaderConfigError
+
+    class Failing(PagedLoader):
+        async def fetch_page(self, ctx: Any) -> Any:
+            raise LoaderConfigError("CEM_X_URL is not set")
+
+    result = await run(World(), Failing([]), make_job())
+    assert result.status == "failed" and result.retryable is False
+    assert "CEM_X_URL is not set" in str(result.error)
+
+
+async def test_a_token_cycle_longer_than_one_step_is_a_paging_loop() -> None:
+    class Cycle(PagedLoader):
+        async def fetch_page(self, ctx: Any) -> Any:
+            self.seen.append(ctx)
+            nxt = {None: "A", "A": "B", "B": "A"}[ctx.page_token]
+            return Page([], next_page_token=nxt)
+
+    loader = Cycle([])
+    result = await run_job(loader, make_job(), World().uow(), SESSION, max_pages=1000)
+    assert result.status == "failed" and not result.retryable
+    assert "paging loop" in str(result.error)
+    assert len(loader.seen) == 3  # None, A, B: B answered A again, which was already called with
+
+
+# ---- I8: Retry-After from a 429 / 503 -------------------------------------------------------------
+
+
+def _limited(status: int, retry_after: str | None) -> httpx.HTTPStatusError:
+    request = httpx.Request("GET", "https://api.example.com/items")
+    headers = {} if retry_after is None else {"Retry-After": retry_after}
+    return httpx.HTTPStatusError(
+        "x", request=request, response=httpx.Response(status, headers=headers, request=request)
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "header", "expected"),
+    [(429, "3600", 3600.0), (503, "120", 120.0), (429, " 7 ", 7.0), (429, "0", None),
+     (429, "-5", None), (429, "nan", None), (429, "inf", None), (429, "soon", None),
+     (429, "", None), (429, None, None), (500, "60", None), (401, "60", None),
+     (429, "99999999", runner_mod.MAX_RETRY_AFTER_S)],
+)  # fmt: skip
+def test_retry_after_is_validated_and_capped(
+    status: int, header: str | None, expected: float | None
+) -> None:
+    assert runner_mod.retry_after_s(_limited(status, header)) == expected
+
+
+def test_retry_after_reads_an_http_date() -> None:
+    soon = datetime.now(UTC) + timedelta(seconds=600)
+    got = runner_mod.retry_after_s(_limited(429, soon.strftime("%a, %d %b %Y %H:%M:%S GMT")))
+    assert got is not None and 590 <= got <= 600
+    past = datetime.now(UTC) - timedelta(hours=1)
+    assert (
+        runner_mod.retry_after_s(_limited(429, past.strftime("%a, %d %b %Y %H:%M:%S GMT"))) is None
+    )
+    assert runner_mod.retry_after_s(_limited(429, "Mon, 99 Foo 2026 99:99:99 GMT")) is None
+
+
+def test_retry_after_ignores_other_errors() -> None:
+    assert runner_mod.retry_after_s(RuntimeError("x")) is None
+
+
+async def test_a_429_run_result_carries_retry_after() -> None:
+    class Limited(PagedLoader):
+        async def fetch_page(self, ctx: Any) -> Any:
+            raise _limited(429, "1800")
+
+    result = await run(World(), Limited([]), make_job())
+    assert result.status == "failed" and result.retryable and result.retry_after_s == 1800.0
+
+
+async def test_a_long_token_cycle_is_caught_and_only_digests_are_kept() -> None:
+    big = "x" * 2048
+
+    class Cycle(PagedLoader):
+        async def fetch_page(self, ctx: Any) -> Any:
+            n = int((ctx.page_token or f"{big}0")[len(big) :])
+            return Page([], next_page_token=f"{big}{(n + 1) % 50}")
+
+    result = await run_job(Cycle([]), make_job(), World().uow(), SESSION, max_pages=1000)
+    assert result.status == "failed" and "paging loop" in str(result.error)
+    assert len(runner_mod._token_digest(big)) == 16

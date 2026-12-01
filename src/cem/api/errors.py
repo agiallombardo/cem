@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from cem.api.body_limit import CODE as PAYLOAD_TOO_LARGE
 from cem.api.middleware import request_log
 from cem.db.errors import is_db_unavailable
 from cem.ingestion.errors import IngestError
@@ -28,9 +29,18 @@ _STATUS_CODES = {
     403: "forbidden",
     404: "not_found",
     405: "method_not_allowed",
+    413: PAYLOAD_TOO_LARGE,
     422: "validation_error",
     429: "rate_limited",
 }
+
+
+#: Seconds a client should wait before retrying a 503 (``Retry-After``). A transient outage.
+UNAVAILABLE_RETRY_AFTER_S = 5
+#: At most this many failing field paths are listed (and named in ``message``) in a 422, and each
+#: path is clipped: a body of thousands of unknown keys must not come back as a multi-megabyte error.
+MAX_REPORTED_FIELDS = 20
+MAX_FIELD_PATH_LENGTH = 100
 
 
 class ApiError(Exception):
@@ -71,6 +81,10 @@ def error_response(
     return JSONResponse(body, status_code=status_code, headers=headers)
 
 
+def retry_after_header() -> dict[str, str]:
+    return {"Retry-After": str(UNAVAILABLE_RETRY_AFTER_S)}
+
+
 async def _api_error(request: Request, exc: Exception) -> JSONResponse:
     assert isinstance(exc, ApiError)  # noqa: S101 - narrowing for the type checker
     return error_response(
@@ -82,7 +96,30 @@ async def _http_error(request: Request, exc: Exception) -> JSONResponse:
     assert isinstance(exc, StarletteHTTPException)  # noqa: S101
     code = _STATUS_CODES.get(exc.status_code, "http_error")
     message = exc.detail if isinstance(exc.detail, str) else "Request failed"
-    return error_response(request, exc.status_code, code, message, dict(exc.headers or {}))
+    headers = dict(exc.headers or {})
+    if exc.status_code == 405:
+        # Starlette names the methods of the first route that matched the path; merge every route's.
+        allowed = _allowed_methods(request)
+        if allowed:
+            headers["Allow"] = ", ".join(allowed)
+    return error_response(request, exc.status_code, code, message, headers)
+
+
+_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
+
+
+def _allowed_methods(request: Request) -> list[str]:
+    """Every method some route accepts for this path (so ``DELETE /ingest/jobs`` says GET and POST).
+    Asks the router's own matcher once per method, so it follows included routers however FastAPI
+    nests them."""
+    from starlette.routing import Match
+
+    allowed = []
+    for method in _METHODS:
+        scope = {**request.scope, "method": method}
+        if any(route.matches(scope)[0] is Match.FULL for route in request.app.router.routes):
+            allowed.append(method)
+    return allowed
 
 
 def _is_missing_actor(errors: Sequence[Any]) -> bool:
@@ -91,6 +128,13 @@ def _is_missing_actor(errors: Sequence[Any]) -> bool:
     return any(
         e["type"] == "missing" and tuple(e["loc"]) == ("header", ACTOR_HEADER) for e in errors
     )
+
+
+def _path(loc: Sequence[Any]) -> str:
+    path = ".".join(str(p) for p in loc)
+    if len(path) > MAX_FIELD_PATH_LENGTH:
+        return path[:MAX_FIELD_PATH_LENGTH] + "..."
+    return path
 
 
 async def _validation_error(request: Request, exc: Exception) -> JSONResponse:
@@ -105,14 +149,20 @@ async def _validation_error(request: Request, exc: Exception) -> JSONResponse:
             request, 400, "actor_required", f"{ACTOR_HEADER} is required on write requests"
         )
     # Field locations and rule names only: never echo the submitted input back.
-    fields = sorted({".".join(str(p) for p in e["loc"]) for e in errors})
+    all_fields = sorted({_path(e["loc"]) for e in errors})
+    fields = all_fields[:MAX_REPORTED_FIELDS]
     # The message names each field with the rule that failed (pydantic's error type: ``missing``,
     # ``extra_forbidden``, ``value_error``, ...), which is a fixed name, never the value.
+    wanted = set(fields)
     rules: dict[str, set[str]] = {}
     for e in errors:
-        rules.setdefault(".".join(str(p) for p in e["loc"]), set()).add(str(e["type"]))
+        path = _path(e["loc"])
+        if path in wanted:
+            rules.setdefault(path, set()).add(str(e["type"]))
     shown = [f"{f} ({', '.join(sorted(rules[f]))})" for f in fields]
     message = "Invalid request: " + ", ".join(shown) if fields else "Invalid request"
+    if len(all_fields) > len(fields):
+        message += f" (and {len(all_fields) - len(fields)} more)"
     return error_response(request, 422, "validation_error", message, fields=fields)
 
 
@@ -125,7 +175,9 @@ async def _database_error(request: Request, exc: Exception) -> JSONResponse:
     fields["dependency_error_code"] = fields["error_code"]  # SQLSTATE when the driver gave one
     fields["db_unavailable"] = unavailable
     if unavailable:
-        return error_response(request, 503, code, "The database is unavailable")
+        return error_response(
+            request, 503, code, "The database is unavailable", retry_after_header()
+        )
     return error_response(request, 500, code, "A database error occurred")
 
 

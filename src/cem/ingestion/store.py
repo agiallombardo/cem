@@ -690,11 +690,12 @@ class LandingStore:
 
         await JobStore(self.conn).release(job_id, owner)
 
-    async def fail_job(self, job_id: int, owner: str, error: str | None) -> None:
-        """End a job this worker holds as 'failed' and count the attempt (``JobStore.fail``)."""
+    async def fail_job(self, job_id: int, owner: str, error: str | None) -> bool:
+        """End a job this worker holds as 'failed' and count the attempt (``JobStore.fail``).
+        False when the owner fence matched nothing (the lease was reclaimed first)."""
         from cem.ingestion.jobs import JobStore  # jobs imports this module
 
-        await JobStore(self.conn).fail(job_id, owner, error)
+        return await JobStore(self.conn).fail(job_id, owner, error)
 
     async def link_batch(self, job_id: int, batch_id: int) -> None:
         await self.conn.execute(_LINK_BATCH, {"job_id": job_id, "batch_id": batch_id})

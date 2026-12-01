@@ -1,6 +1,6 @@
 import asyncio
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -60,18 +60,21 @@ async def test_pages_use_the_token_strip_pii_and_report_the_watermark() -> None:
     session = _session(PAGES, seen)
 
     p1 = await loader.fetch_page(_ctx(session, watermark="2026-11-01T00:00:00+00:00"))
-    assert p1.next_page_token == "2"
+    assert p1.next_page_token is not None and p1.next_page_token.startswith("2|")
     assert [r.source_key for r in p1.records] == ["A-1"]
     assert p1.records[0].payload == {
         "name": "One", "status": "open", "updated_at": "2026-11-27T10:00:00Z",
     }  # fmt: skip
     blob = json.dumps([r.payload for r in p1.records])
     assert "notes" not in blob and "contact_email" not in blob
-    assert seen[0].url.params["updated_since"] == "2026-11-01T00:00:00+00:00"
+    # one fixed overlap is subtracted at query time (QUERY_OVERLAP); the stored cursor stays exact
+    assert seen[0].url.params["updated_since"] == "2026-10-31T23:55:00+00:00"
     assert p1.watermark == datetime(2026, 11, 27, 10, tzinfo=UTC).isoformat()
 
     # page 2 is fetched statelessly from the token and the committed progress watermark
-    p2 = await loader.fetch_page(_ctx(session, page_token="2", progress_watermark=p1.watermark))
+    p2 = await loader.fetch_page(
+        _ctx(session, page_token=p1.next_page_token, progress_watermark=p1.watermark)
+    )
     assert p2.next_page_token is None
     assert seen[1].url.params["page"] == "2"
     assert (
@@ -300,5 +303,233 @@ async def test_the_configured_query_string_is_kept_and_merged() -> None:
     q = seen[0].url.params
     assert q["tenant"] == "1"
     assert q["page"] == "1"  # the loader's own parameter wins on a clash
-    assert q["updated_since"] == "2026-11-01T00:00:00+00:00"
+    assert q["updated_since"] == "2026-10-31T23:55:00+00:00"
     assert len(q.multi_items()) == 3
+
+
+# ---- I1/I2: pass-start clock in the token, one overlap at query time ---------------------------------
+
+
+async def test_the_pass_start_clock_travels_in_the_page_token_and_caps_the_cursor() -> None:
+    """Page 2 runs later than page 1; an item stamped between them must not move the cursor."""
+    loader = ExampleHttpLoader(_settings())
+    t0 = datetime.now(UTC)
+    page1_items = [{"id": "a", "updated_at": (t0 - timedelta(hours=1)).isoformat()}]
+    p1 = await loader.fetch_page(_ctx(_session({1: {"items": page1_items, "next_page": 2}}, [])))
+    page_str, _, iso = (p1.next_page_token or "").partition("|")
+    assert page_str == "2"
+    stamp = datetime.fromisoformat(iso)
+    assert t0 <= stamp <= datetime.now(UTC)  # the clock taken before page 1's request
+
+    # k3 changed AFTER the pass started (a pause between pages): it loads, but is ignored for the
+    # cursor, so the next run still asks from before it.
+    late = [{"id": "k3", "updated_at": (stamp + timedelta(seconds=30)).isoformat()}]
+    p2 = await loader.fetch_page(
+        _ctx(
+            _session({2: {"items": late, "next_page": None}}, []),
+            page_token=p1.next_page_token,
+            progress_watermark=p1.watermark,
+        )
+    )
+    assert [r.source_key for r in p2.records] == ["k3"]
+    assert p2.watermark == p1.watermark  # unchanged: the late instant was ignored
+    # the clock is NOT re-read on page 2: the same stamp is what bounds it (token is final)
+    assert p2.next_page_token is None
+
+
+async def test_a_bare_page_token_is_still_accepted() -> None:
+    p = await ExampleHttpLoader(_settings()).fetch_page(
+        _ctx(_session({3: {"items": [], "next_page": 4}}, []), page_token="3")
+    )
+    assert p.next_page_token is not None and p.next_page_token.startswith("4|")
+
+
+async def test_one_overlap_is_subtracted_at_query_time_and_the_cursor_stays_exact() -> None:
+    from cem.ingestion.sources.example_http import QUERY_OVERLAP
+
+    seen: list[httpx.Request] = []
+    wm = "2026-11-01T12:00:00+00:00"
+    items = [{"id": "a", "updated_at": "2026-11-01T12:00:00Z"}]
+    page = await ExampleHttpLoader(_settings()).fetch_page(
+        _ctx(_session(_one_page(items), seen), watermark=wm, progress_watermark=wm)
+    )
+    sent = datetime.fromisoformat(seen[0].url.params["updated_since"])
+    assert sent == datetime(2026, 11, 1, 12, tzinfo=UTC) - QUERY_OVERLAP
+    assert page.watermark == wm  # a true high-water mark, not the overlapped value
+
+
+async def test_an_item_stamped_just_before_the_cursor_is_asked_for() -> None:
+    """The late-committed item (2 s older than the cursor) is inside the query window."""
+    from cem.ingestion.sources.example_http import QUERY_OVERLAP
+
+    assert QUERY_OVERLAP.total_seconds() >= 60
+    seen: list[httpx.Request] = []
+    wm = datetime(2026, 11, 1, 12, tzinfo=UTC)
+    await ExampleHttpLoader(_settings()).fetch_page(
+        _ctx(_session(_one_page([]), seen), watermark=wm.isoformat())
+    )
+    since = datetime.fromisoformat(seen[0].url.params["updated_since"])
+    assert since < wm - timedelta(seconds=2)
+
+
+# ---- I3: next_page must be present, null, or a greater int --------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"items": []},  # key absent: truncated or error body, not "end of data"
+        {"items": [], "error": "rate_limited"},
+        {"items": [], "next_page": False},
+        {"items": [], "next_page": True},
+        {"items": [], "next_page": "2"},
+        {"items": [], "next_page": 2.0},
+        {"items": [], "next_page": 1},  # not greater than the current page
+        {"items": [], "next_page": 0},
+        {"items": [], "next_page": -3},
+        {"items": [], "next_page": [2]},
+    ],
+)
+async def test_a_bad_next_page_is_a_response_error(body: dict) -> None:
+    from cem.ingestion.sources.example_http import ResponseError
+
+    with pytest.raises(ResponseError, match="next_page"):
+        await ExampleHttpLoader(_settings()).fetch_page(_ctx(_session({1: body}, [])))
+
+
+async def test_a_null_next_page_ends_the_pass() -> None:
+    page = await ExampleHttpLoader(_settings()).fetch_page(
+        _ctx(_session({1: {"items": [], "next_page": None}}, []))
+    )
+    assert page.next_page_token is None
+
+
+# ---- I7: the loader uses the session's bounded read -------------------------------------------------
+
+
+async def test_the_template_reads_through_the_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = _session(_one_page([]), [])
+    calls: list[int] = []
+    original = session.read_bounded
+
+    async def spy(method, url, *, max_bytes, **kw):  # type: ignore[no-untyped-def]
+        calls.append(max_bytes)
+        return await original(method, url, max_bytes=max_bytes, **kw)
+
+    monkeypatch.setattr(
+        type(session), "read_bounded", lambda self, *a, **k: spy(*a, **k), raising=False
+    )
+    await ExampleHttpLoader(_settings()).fetch_page(_ctx(session))
+    from cem.ingestion.sources.example_http import MAX_RESPONSE_BYTES
+
+    assert calls == [MAX_RESPONSE_BYTES]
+
+
+# ---- M2: a token never travels over plain http outside dev ------------------------------------------
+
+
+async def test_a_token_over_plain_http_is_refused_outside_dev() -> None:
+    from pydantic import SecretStr
+
+    for env, allowed in (("prod", False), ("dev", True)):
+        settings = Settings(  # type: ignore[call-arg]
+            _env_file=None,
+            environment=env,
+            example_http_url="http://s.example/items",
+            example_http_token=SecretStr("tok-123"),
+            **(
+                {}
+                if env == "dev"
+                else {
+                    "database_url": "postgresql+psycopg://u:p@db.example.com/d?sslmode=verify-full&sslrootcert=system",
+                    "api_keys": "dash:aaaaaaaaaaaaaaaa",
+                }
+            ),
+        )
+        seen: list[httpx.Request] = []
+        loader = ExampleHttpLoader(settings)
+        if allowed:
+            await loader.fetch_page(_ctx(_session(_one_page([]), seen)))
+            assert seen[0].headers["authorization"] == "Bearer tok-123"
+        else:
+            with pytest.raises(LoaderConfigError, match="https"):
+                await loader.fetch_page(_ctx(_session(_one_page([]), seen)))
+            assert seen == []  # nothing was sent
+
+
+# ---- M4: an overlong integer rejects the item, not the page ------------------------------------------
+
+
+async def test_an_overlong_integer_rejects_its_item_not_the_page() -> None:
+    huge = "9" * 6000
+    body = (
+        '{"items": [{"id": 1, "name": "ok"}, {"id": ' + huge + "}, "
+        '{"id": 3, "name": ' + huge + '}, {"id": 4, "name": [' + huge + "]}, "
+        '{"id": 5, "notes": ' + huge + '}], "next_page": null}'
+    )
+    page = await ExampleHttpLoader(_settings()).fetch_page(_ctx(_big_session(body.encode())))
+    assert [r.source_key for r in page.records] == ["1", "5"]  # a dropped field is not stored
+    assert [(r.source_key, r.reason) for r in page.rejects] == [
+        (None, "item has an invalid value"),
+        ("3", "item has an invalid value"),
+        ("4", "item has an invalid value"),
+    ]
+
+
+# ---- review round: deep nesting, the cursor floor, the overlap switch --------------------------------
+
+
+def _nested(depth: int) -> list:
+    value: list = []
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+async def test_a_deeply_nested_item_does_not_fail_the_page() -> None:
+    items = [{"id": "ok", "name": "x"}, {"id": "bad", "name": _nested(900)}]
+    page = await ExampleHttpLoader(_settings()).fetch_page(_ctx(_session(_one_page(items), [])))
+    # the walk is iterative: nesting is the runner's to judge (canonical_json), not a page failure
+    assert [r.source_key for r in page.records] == ["ok", "bad"] and page.rejects == []
+
+
+async def test_json_nested_beyond_the_parser_is_a_response_error() -> None:
+    from cem.ingestion.session import ResponseError
+
+    body = b'{"items":' + b"[" * 200_000 + b"]" * 200_000 + b',"next_page":null}'
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, content=body))
+    )
+    session = SourceSession(client, TokenBucket(0), asyncio.Semaphore(2))
+    with pytest.raises(ResponseError):
+        await ExampleHttpLoader(_settings()).fetch_page(_ctx(session))
+
+
+async def test_an_item_inside_the_overlap_never_pulls_the_cursor_back() -> None:
+    wm = "2026-11-01T12:00:00+00:00"
+    items = [{"id": "old", "updated_at": "2026-11-01T11:57:00+00:00"}]
+    page = await ExampleHttpLoader(_settings()).fetch_page(
+        _ctx(_session(_one_page(items), []), watermark=wm)
+    )
+    assert [r.source_key for r in page.records] == ["old"]  # still loaded
+    assert page.watermark is None  # the runner keeps the cursor it has
+
+
+@pytest.mark.parametrize("operator_value", ["2026-11-01T12:00:00", "yesterday"])
+async def test_a_naive_or_non_iso_start_watermark_is_not_compared(operator_value: str) -> None:
+    items = [{"id": "a", "updated_at": "2026-11-01T11:57:00+00:00"}]
+    page = await ExampleHttpLoader(_settings()).fetch_page(
+        _ctx(_session(_one_page(items), []), watermark=operator_value)
+    )
+    assert page.watermark == "2026-11-01T11:57:00+00:00"
+
+
+async def test_a_loader_can_switch_the_overlap_off() -> None:
+    class Exact(ExampleHttpLoader):
+        query_overlap = timedelta(0)
+
+    seen: list[httpx.Request] = []
+    await Exact(_settings()).fetch_page(
+        _ctx(_session(_one_page([]), seen), watermark="2026-11-01T00:00:00+00:00")
+    )
+    assert seen[0].url.params["updated_since"] == "2026-11-01T00:00:00+00:00"

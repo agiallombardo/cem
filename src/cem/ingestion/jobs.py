@@ -8,7 +8,7 @@ No advisory locks (a transaction-mode pooler does not keep them): claiming is
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal
@@ -68,7 +68,10 @@ _FEED_STATES = text(
     "FROM (SELECT j.status, j.finished_at, j.created_at, j.job_id FROM landing.ingest_job j "
     "WHERE j.source_system_id = f.source_system_id AND j.entity = f.entity AND j.lane = 'delta' "
     "ORDER BY j.created_at DESC, j.job_id DESC LIMIT " + str(RECENT_JOBS) + ") r "
-    "WHERE r.status IN ('succeeded','failed','cancelled')) rj ON true"
+    "WHERE r.status IN ('succeeded','failed','cancelled')) rj ON true "
+    # A fixed order: two scheduler ticks that visit the feeds in different orders could deadlock on
+    # each other's uncommitted inserts (the insert wait is not bounded).
+    "ORDER BY f.source_system_id, f.entity"
 )
 _INSERT_JOB = text(
     "INSERT INTO landing.ingest_job (kind, source_system_id, entity, priority, requested_by, "
@@ -78,22 +81,37 @@ _INSERT_JOB = text(
     "ON CONFLICT (source_system_id, entity, lane) WHERE status IN ('queued','running','paused') "
     "DO NOTHING RETURNING job_id"
 )
-# FOR NO KEY UPDATE, not FOR UPDATE: the lock only has to serialise two enqueuers of one lane (they
-# conflict with each other and with the worker's gate, which holds the same mode) and fence a
-# concurrent merge; nothing here changes a key column, so blocking FOR KEY SHARE (the foreign-key
-# checks of ingest_checkpoint / ingest_job_control inserts) is unneeded. When the lane has no
-# active row nothing is locked: the partial unique index and ON CONFLICT DO NOTHING in _INSERT_JOB
-# decide, and the loop in ``enqueue`` re-reads.
-_ACTIVE_IN_LANE = text(
+# The lane's active row. ``enqueue`` reads it WITHOUT a lock first (a worker's gate holds the row
+# lock for a whole page, slice or sweep unit, and a start must not queue behind that to be told
+# "already running"), and locks it only to MERGE into a queued row (a queued row is never held by a
+# unit, only briefly by another enqueuer or a claim). FOR NO KEY UPDATE, not FOR UPDATE: the lock only
+# has to serialise two enqueuers of one lane (they conflict with each other and with the worker's
+# gate, which holds the same mode) and fence a concurrent merge; nothing here changes a key column,
+# so blocking FOR KEY SHARE (the foreign-key checks of ingest_checkpoint / ingest_job_control
+# inserts) is unneeded. When the lane has no active row nothing is locked: the partial unique index
+# and ON CONFLICT DO NOTHING in _INSERT_JOB decide, and the loop in ``enqueue`` re-reads.
+_ACTIVE_IN_LANE_SQL = (
     "SELECT job_id, kind, status, start_watermark, window_from, window_to, params, "
     "EXISTS (SELECT 1 FROM landing.ingest_checkpoint c WHERE c.job_id = ingest_job.job_id) "
     "AS has_checkpoint FROM landing.ingest_job "
     "WHERE source_system_id = :ssid AND entity = :entity AND lane = "
     "(CASE WHEN CAST(:kind AS text) IN ('scheduled','manual') THEN 'delta' ELSE CAST(:kind AS text) END) "
-    "AND status IN ('queued','running','paused') FOR NO KEY UPDATE"
+    "AND status IN ('queued','running','paused')"
 )
+_ACTIVE_IN_LANE = text(_ACTIVE_IN_LANE_SQL)
+_ACTIVE_IN_LANE_LOCKED = text(_ACTIVE_IN_LANE_SQL + " FOR NO KEY UPDATE")
+_GET_LOCK_TIMEOUT = text("SELECT current_setting('lock_timeout')")
+_SET_LOCK_TIMEOUT = text("SELECT set_config('lock_timeout', :value, true)")
+#: How long a MERGE waits for a queued row's lock per try, and how many probes ``enqueue`` makes
+#: (a lost insert race or a lock timeout costs one): the merge waits about ``ENQUEUE_TRIES *
+#: ENQUEUE_LOCK_TIMEOUT`` in all, then ``JobBusyError`` (409 ``job_busy``). Creating a job is not
+#: bounded: it may wait behind another start's or a scheduler tick's uncommitted insert.
+ENQUEUE_LOCK_TIMEOUT = "500ms"
+ENQUEUE_TRIES = 4
+_BUSY_MSG = "the feed's queued job is locked by another transaction; retry"
+_TIMED_OUT = object()  # ``JobStore._bounded``: the lock wait ran out
 # The original requester stays; only an equivalent request ever gets here (see plan_enqueue). The
-# row is already locked (_ACTIVE_IN_LANE), so ``old`` and the UPDATE see the same row. Returns the
+# row is already locked (_ACTIVE_IN_LANE_LOCKED), so ``old`` and the UPDATE see the same row. Returns the
 # NAMES of the fields the merge changed (never values: a watermark can be a source value); empty =
 # a pure no-op coalesce, which is not recorded.
 _MERGE = text(
@@ -404,6 +422,22 @@ class ControlResult:
     error: IngestError | None = None
 
 
+def _active_jobs(rows: Sequence[Any]) -> list[ActiveJob]:
+    return [
+        ActiveJob(
+            r["job_id"],
+            r["kind"],
+            r["status"],
+            r["start_watermark"],
+            r["window_from"],
+            r["window_to"],
+            r["params"] or {},
+            bool(r["has_checkpoint"]),
+        )
+        for r in rows
+    ]
+
+
 @dataclass(frozen=True, slots=True)
 class EnqueueResult:
     job_id: int
@@ -446,11 +480,19 @@ class JobStore:
         window_to: datetime | None = None,
         max_attempts: int = 5,
         params: dict[str, Any] | None = None,
+        lock_tries: int = ENQUEUE_TRIES,
     ) -> EnqueueResult:
         """Create a job, or coalesce into the feed's active job in the same lane.
 
         Only an EQUIVALENT request coalesces (same watermark, backfill window, or parity ``params``);
-        another one raises ``ConflictingActiveJobError``. A merge keeps the original requester, and when
+        another one raises ``ConflictingActiveJobError``. The lane's active row is read WITHOUT a
+        lock, so ``existing`` and ``conflict`` answers never wait behind a worker's page; a merge into
+        a queued row takes its row lock, waiting at most ``ENQUEUE_LOCK_TIMEOUT`` per try; once
+        ``lock_tries`` (default ``ENQUEUE_TRIES``) of those timed out it raises ``JobBusyError``.
+        Probes after a lost insert are separate (at most ``ENQUEUE_TRIES`` probes in all). Creating
+        a job is not bounded: it waits behind another transaction's uncommitted insert in the lane
+        (another start, a scheduler tick), then answers as for any active job (coalesce, conflict,
+        or a new job if that insert rolled back). A merge keeps the original requester, and when
         it changes the job (``EnqueueResult.merged_fields``) it appends a 'merge' row to the control
         log in the same transaction (actor = ``requested_by``).
         """
@@ -468,29 +510,32 @@ class JobStore:
             "params": json.dumps(body, sort_keys=True),
         }
         request = EnqueueRequest(kind, start_watermark, window_from, window_to, body)
-        for _ in range(2):  # a concurrent insert can win between the probe and ours
+        timeouts = 0
+        for _ in range(ENQUEUE_TRIES):
+            # 1. A plain snapshot: never waits for a worker's row lock.
             active = (await self.conn.execute(_ACTIVE_IN_LANE, sql_params)).mappings().all()
-            decision = plan_enqueue(
-                [
-                    ActiveJob(
-                        r["job_id"],
-                        r["kind"],
-                        r["status"],
-                        r["start_watermark"],
-                        r["window_from"],
-                        r["window_to"],
-                        r["params"] or {},
-                        bool(r["has_checkpoint"]),
-                    )
-                    for r in active
-                ],
-                request,
-            )
+            decision = plan_enqueue(_active_jobs(active), request)
+            if decision.action == "merge":
+                # 2. Only a merge writes to the row: take its lock (bounded) and plan again on what
+                # is really there (a claim or another merge may have got in first).
+                locked = await self._bounded(
+                    _ACTIVE_IN_LANE_LOCKED, sql_params, lambda result: result.mappings().all()
+                )
+                if locked is _TIMED_OUT:
+                    timeouts += 1  # still locked: probe again (the row may have moved on)
+                    if timeouts >= lock_tries:
+                        raise JobBusyError(_BUSY_MSG)
+                    continue
+                active = locked
+                decision = plan_enqueue(_active_jobs(active), request)
             if decision.action == "create":
+                # Not bounded: behind another transaction's uncommitted insert in the lane (another
+                # start, a scheduler tick) this waits until it ends, then does nothing (the unique
+                # index) and the next probe answers as for any active job.
                 inserted = (await self.conn.execute(_INSERT_JOB, sql_params)).scalar_one_or_none()
                 if inserted is not None:
                     return EnqueueResult(int(inserted), True, False, "queued")
-                continue
+                continue  # a concurrent insert won: the unique index says so; probe again
             assert decision.job_id is not None  # noqa: S101
             if decision.action == "conflict":
                 raise ConflictingActiveJobError(
@@ -509,7 +554,28 @@ class JobStore:
                 return EnqueueResult(decision.job_id, False, True, "queued", changed)
             status = next(r["status"] for r in active if r["job_id"] == decision.job_id)
             return EnqueueResult(decision.job_id, False, True, str(status))
+        if timeouts:
+            raise JobBusyError(_BUSY_MSG)
         raise IntegrityError("enqueue", {}, Exception("could not enqueue after retry"))
+
+    async def _bounded(
+        self, statement: Any, sql_params: dict[str, Any], fetch: Callable[[Any], Any]
+    ) -> Any:
+        """Run ``statement`` and return ``fetch(result)``, waiting for a lock at most
+        ``ENQUEUE_LOCK_TIMEOUT``; ``_TIMED_OUT`` when it timed out (SQLSTATE 55P03). The timeout is
+        transaction-local and restored afterwards (the rest of the caller's transaction keeps its
+        own); it runs in a savepoint, so the transaction stays usable."""
+        previous = (await self.conn.execute(_GET_LOCK_TIMEOUT)).scalar_one()
+        try:
+            async with self.conn.begin_nested():
+                await self.conn.execute(_SET_LOCK_TIMEOUT, {"value": ENQUEUE_LOCK_TIMEOUT})
+                got = fetch(await self.conn.execute(statement, sql_params))
+        except DBAPIError as exc:
+            if _is_lock_timeout(exc):
+                return _TIMED_OUT  # the savepoint's rollback also undid the SET LOCAL
+            raise
+        await self.conn.execute(_SET_LOCK_TIMEOUT, {"value": previous})
+        return got
 
     # ---- worker ------------------------------------------------------------------------------
 
@@ -555,30 +621,34 @@ class JobStore:
         rows = await self.conn.execute(_STILL_OURS, {"owner": owner, "ids": ids})
         return {int(r[0]) for r in rows}
 
-    async def requeue(self, job_id: int, owner: str, delay_s: float, error: str | None) -> None:
+    async def requeue(self, job_id: int, owner: str, delay_s: float, error: str | None) -> bool:
         """A failed run, to retry after ``delay_s`` (database clock): costs an attempt. Only when
         that matched (we still own the job), and in the same transaction, every load batch of the
-        job still 'running' is closed 'failed'."""
+        job still 'running' is closed 'failed'. Returns whether the owner fence matched."""
         matched = (
             await self.conn.execute(
                 _REQUEUE, {"job_id": job_id, "owner": owner, "delay_s": delay_s, "error": error}
             )
         ).first()
-        if matched is not None:
-            await self.conn.execute(_CLOSE_FAILED_RUN_BATCHES, {"job_id": job_id})
+        if matched is None:
+            return False
+        await self.conn.execute(_CLOSE_FAILED_RUN_BATCHES, {"job_id": job_id})
+        return True
 
-    async def defer(self, job_id: int, owner: str, delay_s: float, error: str | None) -> None:
+    async def defer(self, job_id: int, owner: str, delay_s: float, error: str | None) -> bool:
         """Put a job whose run could not start (through no fault of its own) back to 'queued' to try
         again after ``delay_s`` (database clock), counting NO attempt: a long maintenance step
         (a purge's DETACH ... CONCURRENTLY) only delays it, never burns ``max_attempts``. Owner-
-        fenced; any load batch of the job still 'running' is closed 'failed' as in ``requeue``."""
+        fenced; any load batch of the job still 'running' is closed 'failed' as in ``requeue``. Returns whether the owner fence matched."""
         matched = (
             await self.conn.execute(
                 _DEFER, {"job_id": job_id, "owner": owner, "delay_s": delay_s, "error": error}
             )
         ).first()
-        if matched is not None:
-            await self.conn.execute(_CLOSE_FAILED_RUN_BATCHES, {"job_id": job_id})
+        if matched is None:
+            return False
+        await self.conn.execute(_CLOSE_FAILED_RUN_BATCHES, {"job_id": job_id})
+        return True
 
     async def release(self, job_id: int, owner: str) -> None:
         """Give back a claimed job that never ran: queued again, nothing counted."""
@@ -599,16 +669,18 @@ class JobStore:
         await self.conn.execute(_CLOSE_CANCELLED_BATCHES, {"job_id": job_id})
         return True
 
-    async def fail(self, job_id: int, owner: str, error: str | None) -> None:
+    async def fail(self, job_id: int, owner: str, error: str | None) -> bool:
         """End a job this worker owns as 'failed' (costs an attempt). A pending pause / cancel
         request is logged as 'dropped'; ``finished_at`` is the database clock. Only when that matched,
         and in the same transaction, every load batch of the job still 'running' is closed 'failed'
-        (see ``requeue``)."""
+        (see ``requeue``). Returns whether the owner fence matched."""
         matched = (
             await self.conn.execute(_FAIL, {"job_id": job_id, "owner": owner, "error": error})
         ).first()
-        if matched is not None:
-            await self.conn.execute(_CLOSE_FAILED_RUN_BATCHES, {"job_id": job_id})
+        if matched is None:
+            return False
+        await self.conn.execute(_CLOSE_FAILED_RUN_BATCHES, {"job_id": job_id})
+        return True
 
     # ---- control -----------------------------------------------------------------------------
 

@@ -237,8 +237,9 @@ async def test_parity_failed_is_logged_with_error_fields_and_the_exception(
     class _FakeJobStore:
         def __init__(self, conn: object) -> None: ...
 
-        async def fail(self, job_id: int, owner: str, error: str | None) -> None:
+        async def fail(self, job_id: int, owner: str, error: str | None) -> bool:
             failed_jobs.append((job_id, error))
+            return True
 
     monkeypatch.setattr(parity_store, "_execute", boom)
     monkeypatch.setattr(parity_store, "ParityStore", _FakeParityStore)
@@ -311,8 +312,9 @@ async def test_a_transient_parity_error_is_retryable_and_closes_nothing(
     class _FakeJobStore:
         def __init__(self, conn: object) -> None: ...
 
-        async def fail(self, *args: object) -> None:
+        async def fail(self, *args: object) -> bool:
             writes.append("fail")
+            return True
 
     def no_uow(actor: str):  # type: ignore[no-untyped-def]
         writes.append("transaction")
@@ -344,8 +346,9 @@ async def test_a_deliberate_refusal_is_not_retried(
     class _FakeJobStore:
         def __init__(self, conn: object) -> None: ...
 
-        async def fail(self, job_id: int, *args: object) -> None:
+        async def fail(self, job_id: int, *args: object) -> bool:
             failed.append(job_id)
+            return True
 
     monkeypatch.setattr(parity_store, "_execute", boom)
     monkeypatch.setattr(parity_store, "ParityStore", _FakeParityStore)

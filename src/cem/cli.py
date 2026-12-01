@@ -6,7 +6,8 @@ a database error that is not an availability problem (a failing migration, a mis
 refused statement) exits 1 as ``database_error`` (with the SQLSTATE and constraint name when the
 driver gives them); any other unexpected failure exits 1 as ``unexpected_error`` (the class name
 only); 4 transient, try again (``job_busy``: a worker holds the job's row, see
-``cem ingest pause``). A closed stdout (``| head``) ends an interactive command quietly
+``cem ingest pause``; ``cem ingest start`` and ``parity`` also exit 4 when the queued job they
+must merge into stays locked for about 2 seconds). A closed stdout (``| head``) ends an interactive command quietly
 with 141 (``--help`` is not covered: click prints it before any command runs). A stderr that is
 closed (``2>&-``), whose reader went away or that fails on write (EPIPE, EIO, EBADF, a full
 disk) does not change the exit code, also for an exception that escapes a command: its

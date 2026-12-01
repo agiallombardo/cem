@@ -2838,6 +2838,203 @@ async def test_a_lease_renewal_is_reported_only_once_the_commit_succeeded(
     assert len(ages) == (0 if commit_fails else 1)
 
 
+# ---- I8: Retry-After; M5: a loader that cannot be built; 8: a write the fence refused -------------
+
+
+async def _failed_with(monkeypatch: pytest.MonkeyPatch, **kw: Any) -> FakeJobDB:
+    db = FakeJobDB()
+    db.add(1, max_attempts=5)
+
+    async def fn(job: JobRow) -> RunResult:
+        return ok("failed", error="HTTPStatusError: 429", **kw)
+
+    stub_execute(monkeypatch, fn)
+    await make_worker(db).run(once=True)
+    return db
+
+
+@pytest.mark.parametrize(("retry_after", "lo", "hi"), [(60.0, 60, 75.5), (5000.0, 75, 100.5),
+                                                       (1.0, 5, 10.5), (None, 5, 10.5)])  # fmt: skip
+async def test_the_retry_delay_is_the_larger_of_backoff_and_retry_after(
+    monkeypatch: pytest.MonkeyPatch, retry_after: float | None, lo: float, hi: float
+) -> None:
+    """Backoff here is 5..10 s (base 10) and the cap ``ingest_retry_max_s`` is 100 s; the attempt is
+    counted as for any failure."""
+    t0 = datetime.now(UTC)
+    db = await _failed_with(monkeypatch, retry_after_s=retry_after)
+    r = db.jobs[1]
+    assert r.status == "queued" and r.attempts == 1 and r.not_before is not None
+    assert lo <= (r.not_before - t0).total_seconds() <= hi
+
+
+class _BrokenPool(StubPool):
+    def __init__(self, exc: Exception) -> None:
+        self.exc = exc
+
+    def session_for(self, loader_cls: type) -> None:
+        raise self.exc
+
+
+def _registered(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(worker_mod, "get_loader", lambda system, entity: PagedLoader)
+
+
+async def test_a_session_that_cannot_be_built_is_retried_like_a_failed_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M5: missing credentials in ``make_client`` must not leave the job running until its lease
+    expires: it is requeued (an attempt counted) with the described error, no crash."""
+    db = FakeJobDB()
+    db.add(1, max_attempts=5)
+    _registered(monkeypatch)
+    w = make_worker(db)
+    w.pool = _BrokenPool(KeyError("token-secret"))  # type: ignore[assignment]
+    with captured() as events:
+        await w.run_bundle("w:0", await w.claim_bundle("w:0"))
+    r = db.jobs[1]
+    assert (r.status, r.attempts, r.lease_owner) == ("queued", 1, None)
+    assert r.last_error is not None and "KeyError" in r.last_error
+    assert "token-secret" not in r.last_error
+    assert not named(events, "job_crashed") and len(named(events, "job_retry")) == 1
+    assert completed(events)["result"] == "retry"
+
+
+async def test_a_loader_config_error_while_building_the_session_fails_the_job_at_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cem.ingestion.errors import LoaderConfigError
+
+    db = FakeJobDB()
+    db.add(1, max_attempts=5)
+    _registered(monkeypatch)
+    w = make_worker(db)
+    w.pool = _BrokenPool(LoaderConfigError("EXAMPLE_TOKEN is not set"))  # type: ignore[assignment]
+    with captured() as events:
+        await w.run_bundle("w:0", await w.claim_bundle("w:0"))
+    assert db.jobs[1].status == "failed"
+    assert not named(events, "job_crashed") and not named(events, "job_retry")
+    assert completed(events)["result"] == "failed"
+
+
+@pytest.mark.parametrize("kind", ["retry", "fail", "defer"])
+async def test_a_write_the_owner_fence_refused_is_logged_as_lost(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """Jobs 8: the lease was taken first, so requeue / fail / defer matched nothing; the job is not
+    logged as retried, failed or deferred."""
+    db = FakeJobDB()
+    db.add(1, max_attempts=1 if kind == "fail" else 5)
+
+    async def fn(job: JobRow) -> RunResult:
+        db.jobs[1].lease_owner = "someone-else"
+        return ok("failed", error="boom", deferred=kind == "defer")
+
+    stub_execute(monkeypatch, fn)
+    w = make_worker(db)
+    with captured() as events:
+        await w.run_bundle("w:0", await w.claim_bundle("w:0"))
+    assert not named(events, "job_retry") and not named(events, "job_failed")
+    assert not named(events, "job_deferred") and not named(events, "job_crashed")
+    (lost,) = named(events, "job_write_lost")
+    assert lost["log_level"] == "warning"
+    assert completed(events)["result"] == "lost"
+    assert 1 not in w._deferrals
+
+
+async def test_retry_after_is_jittered_and_still_capped(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(worker_mod, "_RNG", lambda: 1.0)
+    t0 = datetime.now(UTC)
+    db = await _failed_with(monkeypatch, retry_after_s=60.0)
+    assert (db.jobs[1].not_before - t0).total_seconds() == pytest.approx(75, abs=1)  # type: ignore[operator]
+    db = await _failed_with(monkeypatch, retry_after_s=95.0)  # 95 * 1.25 > the 100 s cap
+    assert (db.jobs[1].not_before - t0).total_seconds() == pytest.approx(100, abs=1)  # type: ignore[operator]
+    monkeypatch.setattr(worker_mod, "_RNG", lambda: 0.0)
+    db = await _failed_with(monkeypatch, retry_after_s=5000.0)  # beyond the cap: spread below it
+    assert (db.jobs[1].not_before - t0).total_seconds() == pytest.approx(75, abs=1)  # type: ignore[operator]
+
+
+async def test_a_retry_after_equal_to_the_cap_is_waited_in_full(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(worker_mod, "_RNG", lambda: 0.0)  # the worst case for a spread
+    t0 = datetime.now(UTC)
+    db = await _failed_with(monkeypatch, retry_after_s=100.0)  # the cap is 100 s
+    assert (db.jobs[1].not_before - t0).total_seconds() == pytest.approx(100, abs=1)  # type: ignore[operator]
+
+
+async def test_the_setup_failure_code_reaches_the_retry_events(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = FakeJobDB()
+    db.add(1, max_attempts=5)
+    _registered(monkeypatch)
+    w = make_worker(db)
+    w.pool = _BrokenPool(KeyError("x"))  # type: ignore[assignment]
+    with captured() as events:
+        await w.run_bundle("w:0", await w.claim_bundle("w:0"))
+    assert named(events, "job_retry") and completed(events)["error_code"] == "job_setup_failed"
+
+
+async def test_a_setup_failure_that_fails_the_job_emits_job_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cem.ingestion.errors import LoaderConfigError
+
+    db = FakeJobDB()
+    db.add(1)
+    _registered(monkeypatch)
+    w = make_worker(db)
+    w.pool = _BrokenPool(LoaderConfigError("no token"))  # type: ignore[assignment]
+    with captured() as events:
+        await w.run_bundle("w:0", await w.claim_bundle("w:0"))
+    (failed,) = named(events, "job_failed")
+    assert failed["error_code"] == "job_setup_failed"
+    assert completed(events)["error_code"] == "job_setup_failed"
+
+
+@pytest.mark.parametrize(
+    ("exc", "status", "code"),
+    [
+        (UnknownLoaderError("no loader"), "failed", "unknown_loader"),
+        (FeedNotRegisteredError("no feed"), "failed", "feed_not_registered"),
+        (FeedDisabledError("off"), "queued", None),
+    ],
+)
+async def test_a_classified_error_raised_while_building_the_loader_keeps_its_handling(
+    monkeypatch: pytest.MonkeyPatch, exc: Exception, status: str, code: str | None
+) -> None:
+    db = FakeJobDB()
+    db.add(1, max_attempts=5)
+    _registered(monkeypatch)
+    w = make_worker(db)
+    w.pool = _BrokenPool(exc)  # type: ignore[assignment]
+    with captured() as events:
+        await w.run_bundle("w:0", await w.claim_bundle("w:0"))
+    r = db.jobs[1]
+    assert (r.status, r.attempts) == (status, 1 if status == "failed" else 0)
+    assert not named(events, "job_setup_failed") and not named(events, "job_retry")
+    if code:
+        assert completed(events)["error_code"] == code
+
+
+async def test_a_run_whose_failed_end_was_refused_is_logged_as_lost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The runner ended the job 'failed' itself (non-retryable) but the fence matched nothing."""
+    db = FakeJobDB()
+    db.add(1)
+
+    async def fn(job: JobRow) -> RunResult:
+        return ok("lost", write_lost=True)
+
+    stub_execute(monkeypatch, fn)
+    w = make_worker(db)
+    with captured() as events:
+        await w.run_bundle("w:0", await w.claim_bundle("w:0"))
+    assert named(events, "job_write_lost") and not named(events, "job_failed")
+    assert completed(events)["result"] == "lost"
+
+
 # ---- fix round 3: the release's deadline and the wind-down's warnings survive re-cancels ------
 
 

@@ -202,7 +202,7 @@ class Settings(BaseSettings):
     ingest_bundle_max: int = Field(
         5, ge=1
     )  # places of a worker slot: jobs it runs at once (a new bundle is one source system's)
-    ingest_max_attempts: int = Field(5, ge=1)
+    ingest_max_attempts: int = Field(5, ge=1, le=32767)  # smallint column
     # Caps on what a caller (API or CLI) may ask for when starting a job.
     ingest_backfill_max_days: int = Field(
         800, ge=1
@@ -235,6 +235,11 @@ class Settings(BaseSettings):
     # processes against one source may send N times this rate. Size them as limit / processes.
     ingest_source_limits: dict[str, SourceLimit] = Field(default_factory=dict)
     ingest_http_timeout_s: float = Field(30.0, gt=0)
+    # Hard ceiling on one whole HTTP exchange (headers and body), taken after the wait for a
+    # concurrency permit and a rate-limit token. The timeout above is per read, so a server that
+    # drips bytes never trips it; this one does. Unset: max(300, 2 x ingest_http_timeout_s). A value
+    # set explicitly must exceed ingest_http_timeout_s.
+    ingest_http_total_timeout_s: float | None = Field(None, gt=0)
     # On SIGTERM a worker lets running jobs finish their current page for this long, then cancels
     # them (the open page rolls back; the worker releases the job at once, no attempt spent, and it
     # resumes from its last committed page; only if that release fails does the lease expire and
@@ -358,6 +363,22 @@ class Settings(BaseSettings):
             self.ingest_source_max_concurrency if conc is None else conc,
             self.ingest_source_rate_per_s if rate is None else rate,
         )
+
+    @model_validator(mode="after")
+    def _check_http_deadline(self) -> Settings:
+        if self.ingest_http_total_timeout_s is None:
+            self.ingest_http_total_timeout_s = max(300.0, 2 * self.ingest_http_timeout_s)
+        elif self.ingest_http_total_timeout_s <= self.ingest_http_timeout_s:
+            raise ValueError(
+                "CEM_INGEST_HTTP_TOTAL_TIMEOUT_S must be greater than CEM_INGEST_HTTP_TIMEOUT_S"
+            )
+        return self
+
+    @property
+    def http_total_timeout_s(self) -> float:
+        """The deadline of one whole HTTP exchange (resolved at load: never None)."""
+        value = self.ingest_http_total_timeout_s
+        return value if value is not None else max(300.0, 2 * self.ingest_http_timeout_s)
 
     @model_validator(mode="after")
     def _parse_keys(self) -> Settings:

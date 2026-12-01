@@ -484,10 +484,10 @@ async def test_retry_with_a_delay_waits_and_counts_one_attempt(
     job = (await _enqueue(engine, feed)).job_id
     await _claim(engine, "w1")
     async with transaction(engine, "w") as conn:
-        await JobStore(conn).requeue(job, "not-the-owner", 600, "x")  # ignored
+        assert await JobStore(conn).requeue(job, "not-the-owner", 600, "x") is False  # ignored
     assert (await _row(engine, job))["status"] == "running"
     async with transaction(engine, "w") as conn:
-        await JobStore(conn).requeue(job, "w1", 600, "boom")
+        assert await JobStore(conn).requeue(job, "w1", 600, "boom") is True
     row = await _row(engine, job)
     assert (row["status"], row["last_error"], row["lease_owner"], row["attempts"]) == (
         "queued",
@@ -532,10 +532,10 @@ async def test_defer_requeues_with_a_delay_and_counts_no_attempt(
         got = await _claim(engine, owner)
         assert [j.job_id for j in got] == [job]
         async with transaction(engine, "w") as conn:
-            await JobStore(conn).defer(job, "not-the-owner", 600, "x")  # ignored
+            assert await JobStore(conn).defer(job, "not-the-owner", 600, "x") is False  # ignored
         assert (await _row(engine, job))["status"] == "running"
         async with transaction(engine, "w") as conn:
-            await JobStore(conn).defer(job, owner, 600, "partition busy")
+            assert await JobStore(conn).defer(job, owner, 600, "partition busy") is True
         row = await _row(engine, job)
         assert (row["status"], row["last_error"], row["lease_owner"], row["attempts"]) == (
             "queued",
@@ -665,7 +665,8 @@ async def test_fail_marks_the_job_failed_and_finished(
     job = (await _enqueue(engine, feed)).job_id
     await _claim(engine, "w1")
     async with transaction(engine, "w") as conn:
-        await JobStore(conn).fail(job, "w1", "no more")
+        assert await JobStore(conn).fail(job, "other", "x") is False
+        assert await JobStore(conn).fail(job, "w1", "no more") is True
     row = await _row(engine, job)
     assert (row["status"], row["last_error"], row["lease_owner"]) == ("failed", "no more", None)
     assert row["finished_at"] is not None and row["attempts"] == 1

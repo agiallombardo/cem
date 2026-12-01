@@ -60,12 +60,16 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import math
+import re
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -131,6 +135,13 @@ class RunResult:
     #: partition's lock timed out behind a purge): the worker requeues it with a delay and counts
     #: NO attempt. Only with ``status == 'failed'`` and ``retryable``.
     deferred: bool = False
+    #: Seconds the source asked us to wait (``Retry-After`` of a 429 / 503), validated and capped at
+    #: ``MAX_RETRY_AFTER_S``; ``None`` when absent or unusable. The worker waits at least this long
+    #: (capped by ``ingest_retry_max_s``); no attempt accounting changes.
+    retry_after_s: float | None = None
+    #: Only with ``status == 'lost'``: the run's own write that ends the job (a non-retryable
+    #: failure) matched nothing because the lease was reclaimed first (the worker logs it).
+    write_lost: bool = False
 
 
 class RunAbortedError(Exception):
@@ -153,6 +164,55 @@ class RunDeferredError(RunAbortedError):
 
     def __init__(self, message: str, *, code: str) -> None:
         super().__init__(message, retryable=True, code=code)
+
+
+#: HTTP statuses that may pass on their own; every other 3xx/4xx is a permanent answer.
+_RETRYABLE_STATUSES = frozenset({408, 425, 429})
+
+
+def _is_retryable(exc: BaseException) -> bool:
+    """Whether a failed run is worth another attempt. A permanent answer is not: a redirect or a
+    client error other than 408/425/429 (a revoked token, a wrong URL) and a loader's own
+    configuration error fail the job at once. A 5xx, a transport error and anything unknown stay
+    retryable."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        return not (300 <= status < 500 and status not in _RETRYABLE_STATUSES)
+    return bool(getattr(exc, "retryable", True))
+
+
+_DELTA_SECONDS = re.compile(r"\d{1,12}(\.\d{1,6})?")
+
+#: Largest ``Retry-After`` read from a source (a day); the worker caps it again by its own setting.
+MAX_RETRY_AFTER_S = 86_400.0
+
+
+def _token_digest(token: str) -> bytes:
+    return hashlib.blake2b(token.encode("utf-8", "surrogatepass"), digest_size=16).digest()
+
+
+def retry_after_s(exc: BaseException) -> float | None:
+    """The wait a 429 / 503 asks for in ``Retry-After`` (delta-seconds or an HTTP-date), in seconds,
+    capped at ``MAX_RETRY_AFTER_S``. ``None`` for any other error, a missing header, and a value that
+    is garbage, NaN, infinite, zero, negative or a date in the past."""
+    if not isinstance(exc, httpx.HTTPStatusError) or exc.response.status_code not in (429, 503):
+        return None
+    raw = exc.response.headers.get("Retry-After", "").strip()
+    if not raw:
+        return None
+    if _DELTA_SECONDS.fullmatch(raw):
+        seconds = float(raw)
+    else:
+        try:
+            when = parsedate_to_datetime(raw)
+        except (TypeError, ValueError, IndexError, OverflowError):
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=UTC)
+        seconds = (when - datetime.now(UTC)).total_seconds()
+    if not math.isfinite(seconds) or seconds <= 0:
+        return None
+    return min(seconds, MAX_RETRY_AFTER_S)
 
 
 def _error_code(exc: BaseException) -> str | None:
@@ -805,6 +865,9 @@ async def run_job(
 
     counts = _Counts()
     pages_run = 0
+    tokens_seen: set[bytes] = (
+        set()
+    )  # 16-byte digests, not the tokens; cleared with pages_run: per backfill chunk and per pass
     tail_done = not fc or fc_phase == "done"  # the full_compare sweep has nothing left to do
     try:
         if kind == "shadow" and job is not None and verdict == "continue" and not done:
@@ -842,6 +905,7 @@ async def run_job(
                 if tail == "restart":
                     restarted_in_run = True
                     cp, done, pages_run = Checkpoint(), False, 0
+                    tokens_seen.clear()
                     # The abandoned pass's counts stay on its own segment (closed 'stopped'); the
                     # new pass counts in a fresh one.
                     async with uow(actor) as store:
@@ -892,13 +956,23 @@ async def run_job(
             page = await loader.fetch_page(ctx)
             pages_run += 1
             last_page = page.next_page_token is None
-            if not last_page and page.next_page_token == ctx.page_token:
+            next_digest = (
+                None if page.next_page_token is None else _token_digest(page.next_page_token)
+            )
+            if not last_page and (
+                page.next_page_token == ctx.page_token or next_digest in tokens_seen
+            ):
                 raise RunAbortedError(
-                    "the source returned the same next_page_token it was called with "
-                    "(a paging loop)",
+                    "the source returned the same next_page_token it was called with, or an earlier "
+                    "one of this chunk or pass (a paging loop)",
                     retryable=False,
                     code="paging_loop",
                 )
+            if next_digest is not None:
+                # A bounded set (the page cap bounds it) of digests of this chunk's or pass's
+                # tokens: it catches a cycle of any length, not only a token that repeats at once,
+                # and 100,000 opaque 2 KB tokens cost megabytes, not hundreds.
+                tokens_seen.add(next_digest)
             n_rows = len(page.records) + len(page.rejects)
             new_cp = Checkpoint(
                 page_token=page.next_page_token,
@@ -963,6 +1037,7 @@ async def run_job(
             blog.debug("page_committed", **fields)
             if more_chunks:
                 pages_run = 0  # the page cap is per chunk: the next window starts counting again
+                tokens_seen.clear()
             if end_of_work or cp.pages_done % PROGRESS_EVERY_PAGES == 0:
                 blog.info(
                     "load_progress", pages=cp.pages_done, rows_received=counts.received,
@@ -1065,7 +1140,7 @@ async def run_job(
         # the worker requeues or fails closes them 'failed' (JobStore.requeue / fail), so no batch
         # stays 'running'; the job is simply re-run (and re-fails the same way) on the next claim.
         error = describe_error(exc)
-        retryable = bool(getattr(exc, "retryable", True))
+        retryable = _is_retryable(exc)
         deferred = isinstance(exc, RunDeferredError)
         if deferred:
             # Not a failure: the shadow partition's lock timed out behind a purge; the worker
@@ -1088,10 +1163,14 @@ async def run_job(
             # counts the attempt), instead of waiting for its lease to expire and being reclaimed
             # into the same failure.
             async with uow(actor) as store:
-                await store.fail_job(job.job_id, owner, error)
+                ended = await store.fail_job(job.job_id, owner, error)
+            if not ended:
+                # The lease was reclaimed first: the job is another worker's now.
+                return RunResult(batch_id, "lost", counts.received, counts.changed,
+                                 counts.rejected, None, None, False, write_lost=True)  # fmt: skip
         return RunResult(
             batch_id, "failed", counts.received, counts.changed, counts.rejected, None, error,
-            retryable=retryable, deferred=deferred,
+            retryable=retryable, deferred=deferred, retry_after_s=retry_after_s(exc),
         )  # fmt: skip
     except (
         BaseException

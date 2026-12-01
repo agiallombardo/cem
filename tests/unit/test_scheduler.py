@@ -1028,3 +1028,47 @@ async def test_a_tick_that_fails_as_the_scheduler_is_cancelled_leaves_nothing_un
     finally:
         loop.set_exception_handler(None)
     assert handled == []
+
+
+async def test_a_hung_tick_is_cut_off_and_the_next_one_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A tick stuck on a dead connection is bounded (``_tick_bound_s``): it is a failed tick
+    (logged, the loop goes on), not an endless wait that stops all scheduling."""
+    h = Harness(monkeypatch, ticks=1)
+    calls = 0
+    monkeypatch.setattr(scheduler, "_tick_bound_s", lambda settings: 0.05)
+
+    async def tick(*a: Any, **kw: Any) -> int:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await asyncio.sleep(30)
+        return await h._tick(*a, **kw)
+
+    monkeypatch.setattr(scheduler, "tick", tick)
+    with capture_logs() as events:
+        await h.run()
+    assert calls == 2 and h.ticks == 1
+    (failed,) = [e for e in events if e["event"] == "scheduler_tick_failed"]
+    assert failed["error_type"] == "TimeoutError"
+
+
+async def test_one_busy_feed_does_not_stop_the_others_in_the_tick(db: FakeJobDB) -> None:
+    from cem.ingestion.errors import JobBusyError
+
+    db.feeds = [feed("account"), feed("deal")]
+    db.fail_ops["enqueue"] = JobBusyError("busy")  # raised once: the first feed's enqueue
+    with capture_logs() as events:
+        n = await scheduler.tick(None, cfg(), NOW)  # type: ignore[arg-type]
+    assert n == 1 and [e["entity"] for e in db.enqueued] == ["deal"]
+    assert (
+        db.enqueued[0]["lock_tries"] == 1
+    )  # one lock try per feed: the next tick retries a busy one
+    (busy,) = [e for e in events if e["event"] == "feed_enqueue_busy"]
+    assert busy["entity"] == "account" and busy["log_level"] == "warning"
+
+
+def test_the_tick_bound_is_a_lease_but_at_least_a_minute() -> None:
+    assert scheduler._tick_bound_s(cfg(ingest_lease_s=5, ingest_heartbeat_s=1)) == 60
+    assert scheduler._tick_bound_s(cfg(ingest_lease_s=300)) == 300

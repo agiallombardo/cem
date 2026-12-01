@@ -43,7 +43,7 @@ from __future__ import annotations
 import itertools
 import time
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import structlog
@@ -1074,7 +1074,9 @@ async def run_parity(
                 await ps.finish_run(failed_run.parity_id, status="failed", counts=kept, error=error)
             # JobStore.fail, not end_job: the run failed, so it costs an attempt (like every failed
             # run), and a pending pause / cancel request is logged as 'dropped'.
-            await JobStore(store.conn).fail(job.job_id, owner, error)
+            ended = await JobStore(store.conn).fail(job.job_id, owner, error)
+        if not ended:
+            return replace(_stopped("lost"), write_lost=True)  # the lease was reclaimed first
         if failed_run is not None and failed_run.key_map:
             await purge_run_pairs(unit_of_work, actor, failed_run.parity_id)
         return RunResult(None, "failed", 0, 0, 0, None, error, retryable=False)

@@ -392,7 +392,7 @@ def test_openapi_declares_bearer_security_except_on_health(app: FastAPI) -> None
     assert scheme["type"] == "http" and scheme["scheme"] == "bearer"
     for (path, _), op in _ops(app).items():
         if "/health/" in path and not path.endswith(("/feeds/health",)) and "feeds" not in path:
-            assert "security" not in op, path
+            assert op["security"] == [], path  # explicitly public, not merely unannotated
         else:
             assert op["security"] == [{"BearerAuth": []}], path
 

@@ -155,7 +155,7 @@ def _stub_control_path(monkeypatch: pytest.MonkeyPatch) -> None:
                 raise RuntimeError(f"leaks {CANARY_EXC}")
             return ControlResult(make_job(job_id=job_id), "requested")
 
-    async def job(engine: object, actor: str, job_id: int) -> JobOut:
+    async def job(conn: object, job_id: int, include_actor: bool = False) -> JobOut:
         from datetime import UTC, datetime
 
         t = datetime(2026, 1, 1, tzinfo=UTC)
@@ -166,7 +166,7 @@ def _stub_control_path(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(service, "transaction", tx)
     monkeypatch.setattr(service, "JobStore", Store)
-    monkeypatch.setattr(ingest_routes, "_job", job)
+    monkeypatch.setattr(ingest_routes.repo, "get_job", job)
 
 
 def test_no_canary_reaches_the_output_and_events_are_complete(
