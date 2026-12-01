@@ -36,8 +36,8 @@ SELECT tenant_id, principal, operation, key, state, lease_until FROM idempotency
 - **Scope**: as SKILL.md (`principal` is `''` unless ownership is per user); the operation is logical (`orders.pay:42`, not URL or version), so `/v1` and `/v2` share a row, stored version-neutral and rendered per caller version.
 - Authenticate and authorize before the store. Pass `tenant` and `principal` (from the credential) to `do_effect`. Before replaying, check the stored resource is visible to this caller; otherwise 404.
 - `request_hash`: sha256 of the canonical request (quantised decimals) *after* the version transform, without newly added defaults: a `/v1` retry resent as `/v2` matches.
-- Provider key: `sha256(json.dumps([tenant, principal, operation, key]))` (a JSON array has no ambiguous delimiter).
-- Purge only `done` and `failed` rows past `expires_at`, in bounded batches. Never purge `in_progress`, `unknown` or `parked`: alert on them and finish recovery inside the provider's key retention (often 24 h), or a late retry double-charges.
+- Provider key: `sha256(json.dumps([tenant, principal, operation, key]))`.
+- Purge only `done` and `failed` rows past `expires_at`. Never purge `in_progress`, `unknown` or `parked`: alert on them and finish recovery inside the provider's key retention (often 24 h), or a late retry double-charges.
 
 **(a) Effect is DB-only: one transaction.**
 
@@ -93,7 +93,7 @@ UPDATE idempotency SET state=:s2, status=:s, headers=:h, body=:b, expires_at=:no
 
 1. Claim and commit, with `lease_until` longer than the call timeout. On rowcount 0, **read**: no row: claim again, bounded. A different `request_hash` is 422 (first); `done` or `failed` replays; `in_progress` or `unknown` within the lease, or `parked`, is 409 + `Retry-After`; past the lease, takeover.
 2. Call the provider with the derived key, outside any transaction or lock.
-3. **Every** later transition is `WHERE <pk> AND owner=:me AND state='in_progress'`: `done`, `failed` (a definite decline), `unknown` (timeout, 5xx, crash: keep the row), `parked`, or the delete when nothing was executed (a connect failure, our own 401/429 from the provider). A connect failure deletes only if no attempt of this executor could have reached the provider (first executor, `attempts=1`, no internal retry); otherwise it sets `unknown`. Rowcount 0: the lease was taken over; touch nothing, re-read and apply step 1, but replay only `done` or `failed`, else 409 + `Retry-After`; no row is 409, never a new claim (this executor may have sent).
+3. **Every** later transition is `WHERE <pk> AND owner=:me AND state='in_progress'`: `done`, `failed` (a definite decline), `unknown` (timeout, 5xx, crash: keep the row), `parked`, or the delete when nothing was executed (a connect failure, our own 401/429 from the provider). Any of these deletes only if `attempts=1` and no attempt of this executor could have reached the provider; otherwise it sets `unknown`. Rowcount 0 from `forget`: re-read the owner; if still mine, set `unknown`; else touch nothing. Any other rowcount 0: the lease was taken over; touch nothing, re-read and apply step 1, but replay only `done` or `failed`, else 409 + `Retry-After`; no row is 409, never a new claim (this executor may have sent).
 4. Takeover sets `in_progress`, the new `owner`, `attempts + 1`; rowcount 0: another retry won, 409.
 5. Recovery resolves by **lookup** at the provider or its key, never a blind re-execute. "Not found" does not prove the original is not in flight: re-send only with the same derived key. No lookup and no key, or a lookup but no key still "not found" after the provider's settle window: `parked` for a human.
 
@@ -101,7 +101,7 @@ UPDATE idempotency SET state=:s2, status=:s, headers=:h, body=:b, expires_at=:no
 
 authenticate -> rate limit -> authorize -> validate -> idempotency -> effect.
 
-Validating first lets an anonymous caller probe field rules; idempotency before authorization replays to the wrong principal. FastAPI parses the JSON body before dependencies, so an unparseable body gets 400 before 401: it discloses nothing and the body cap bounds its cost; if policy demands 401 first, authenticate in ASGI middleware. Parseable bodies get authentication first ([fastapi.md](fastapi.md)).
+Validating first lets an anonymous caller probe field rules; idempotency before authorization replays to the wrong principal. FastAPI parses the JSON body before dependencies, so an unparseable body gets 400 (`{` raises `RequestValidationError`: 422 by default, 400 through the example's handler) before 401: it discloses nothing and the body cap bounds its cost; if policy demands 401 first, authenticate in ASGI middleware. Parseable bodies get authentication first ([fastapi.md](fastapi.md)).
 
 ## Pagination, filter, sort
 
@@ -119,8 +119,8 @@ SELECT id FROM items WHERE tenant_id=:t AND sort >= :s AND (sort > :s OR (sort =
 
 ```sql
 -- keyset_low
-SELECT id, sort FROM (SELECT id, sort FROM items WHERE tenant_id=:t AND sort=:s AND id<:id ORDER BY id DESC LIMIT 50)
-UNION ALL SELECT id, sort FROM (SELECT id, sort FROM items WHERE tenant_id=:t AND sort>:s ORDER BY sort, id DESC LIMIT 50)
+SELECT id, sort FROM (SELECT id, sort FROM items WHERE tenant_id=:t AND sort=:s AND id<:id ORDER BY id DESC LIMIT 50) AS a
+UNION ALL SELECT id, sort FROM (SELECT id, sort FROM items WHERE tenant_id=:t AND sort>:s ORDER BY sort, id DESC LIMIT 50) AS b
 ORDER BY sort, id DESC LIMIT 50;
 ```
 
@@ -129,7 +129,7 @@ ORDER BY sort, id DESC LIMIT 50;
 
 ## Concurrency and caching
 
-- Strong ETag (hash of the stored representation); `If-Match` on writes, `If-None-Match` for 304.
+- Strong ETag (hash of the stored representation, or its `version`); `If-Match` on writes, `If-None-Match` for 304.
 - Tenant data: `Cache-Control: private` or `no-store`; `Vary` on what changes the body.
 - State machines: explicit action routes or a guarded status field: `UPDATE orders SET status='shipped' WHERE tenant_id=? AND id=? AND status='paid'`, then check `rowcount`. On 0, re-read within the tenant: absent is 404; the target state, or a later one reachable only through it, is 200 (a retried transition is a no-op); else 409. No read-decide-write in code.
 

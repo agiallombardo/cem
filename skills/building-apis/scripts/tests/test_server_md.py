@@ -99,6 +99,17 @@ def test_forget_is_for_the_first_executor_only():
     assert row(c)["request_hash"] == "h1"
 
 
+def test_a_provider_429_after_a_takeover_sets_unknown_because_forget_matches_nothing():
+    c = db()
+    assert run(c, "claim", me="A", now=100) == 1 and run(c, "takeover", me="B", now=500) == 1  # A's send may have gone through
+    assert run(c, "forget", me="B") == 0  # B gets our own 429: step 3 deletes only at attempts=1
+    assert row(c)["owner"] == "B" and row(c)["state"] == "in_progress"  # rowcount 0 and still mine: step 3 sets `unknown`, it does not touch nothing
+    assert settle(c, "unknown", "B") == 1 and row(c)["state"] == "unknown"
+    assert run(c, "claim", me="C", now=501, hash="different") == 0 and row(c)["request_hash"] == "h1"  # the intent survives
+    assert "Any of these deletes only if `attempts=1` and no attempt of this executor could have reached the provider; otherwise it sets `unknown`." in DOC
+    assert "Rowcount 0 from `forget`: re-read the owner; if still mine, set `unknown`; else touch nothing." in DOC
+
+
 def test_done_and_resolve_restart_retention():
     c = db()
     assert run(c, "claim", me="A", now=100) == 1 and row(c)["state"] == "in_progress"
@@ -266,3 +277,6 @@ def test_low_cardinality_sort_two_seek_form_walks_every_row_once():
         walked += [r[0] for r in page]
         after = {"s": page[-1][1], "id": page[-1][0]}
     assert walked == [r[1] for r in sorted((r for r in rows if r[0] == "t"), key=lambda r: (r[2], -r[1]))]
+    seeks = plan(c, SQL["keyset_low"], t="t", s=1, id=5)
+    assert "sort=? AND id<?" in seeks and "sort>?" in seeks  # both seeks use the index, not a scan of the tie group
+    assert " AS a" in SQL["keyset_low"] and " AS b" in SQL["keyset_low"]  # MySQL and Postgres 15 need derived-table aliases

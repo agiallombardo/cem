@@ -22,7 +22,7 @@ Principle: **decide the contract explicitly, make unsafe retries impossible, nev
 | GraphQL | [graphql.md](references/graphql.md) |
 | Document an API | §6 below |
 
-Modes combine (a live-endpoint bug fix is server + evolution). Read the reference before writing code.
+Modes combine (a live-endpoint bug fix is server + evolution). Read it before coding.
 
 ## 2. Before writing (all modes)
 
@@ -73,7 +73,7 @@ Rules tagged ★ are the ones most often missed.
 
 **Lists ★.** Every list is bounded, child collections included. Cursor: opaque, unique tiebreaker, bound to sort *and* filters (mismatch is invalid input), a position and not a security token. `next_cursor` is always present, null at the end.
 
-**Money and time ★.** Decimal string or integer minor units, plus a currency validated against a real ISO 4217 list (`ZZZ` must fail). Reject JSON numbers for decimal amounts. Times are RFC 3339 with offset; reject naive times, do not assume UTC.
+**Money and time ★.** Decimal string or integer minor units, plus a currency from a real ISO 4217 list (`ZZZ` must fail). Reject JSON numbers for decimal amounts. Times are RFC 3339 with offset; reject naive times, do not assume UTC.
 
 **Input ★.**
 - Reject unknown fields on writes, and whitespace-only required strings.
@@ -97,7 +97,7 @@ Rules tagged ★ are the ones most often missed.
 - Bound size. Never put response bodies or tokens in exception text.
 - Encode path segments and reject `.` and `..`: `quote()` leaves dots, and URL normalisation climbs the path.
 
-Assumed known (do them): plural nouns, status codes, keyset pagination, integer minor units, retry only idempotent GETs, never 401.
+Assumed known (do them): plural nouns, status codes, keyset pagination, integer minor units, retry per the connectors.md matrix.
 
 ## 5. Common mistakes
 
@@ -118,9 +118,9 @@ Generate the reference from the spec.
 
 ## 7. Verify (run it, don't read it)
 
-Per mode: **server** lint, then the probes. **Connector, webhooks, GraphQL**: the Tests list in [connectors.md](references/connectors.md) (`httpx.MockTransport`), [webhooks.md](references/webhooks.md), [graphql.md](references/graphql.md). **Live API** also `oasdiff breaking old.json new.json`, and check security changes in its diff: no operation may lose its `security`.
+Per mode: **server** lint, then the probes. **Connector, webhooks, GraphQL**: the Tests list in [connectors.md](references/connectors.md) (`httpx.MockTransport`), [webhooks.md](references/webhooks.md), [graphql.md](references/graphql.md). **Live API** also `oasdiff breaking old.json new.json`, and a test calling every secured operation without a credential (401) and with the lowest scope (403); `oasdiff changelog` lists security changes at INFO level, which `breaking` omits.
 
-Lint the generated spec. `<skill-dir>` is the directory holding this SKILL.md:
+Lint the generated spec (`<skill-dir>` holds this SKILL.md):
 
 ```
 python3 -I <skill-dir>/scripts/openapi_lint.py openapi.json --strict
@@ -128,9 +128,9 @@ python3 -I <skill-dir>/scripts/openapi_lint.py openapi.json --strict
 
 - New API: zero findings, or an `x-lint-ignore` with a reason.
 - Live API: never change the wire format to turn the lint green; record each legacy finding as `x-lint-ignore: {"<rule>": "<reason>"}`.
-- `x-lint-ignore` goes on the node the finding is reported at: operation, path item, the response or security scheme concerned, or the document root (`--help` lists them); one that suppresses nothing is a warning. A repeat-safe POST carries `x-idempotent: "<reason>"`; a PUT/PATCH guarded by state or deliberately last-write-wins carries `x-concurrency: "<reason>"`.
+- `x-lint-ignore` goes on the node the finding is reported at (`--help` lists them); one that suppresses nothing is a warning. A repeat-safe POST carries `x-idempotent: "<reason>"`; a PUT/PATCH guarded by state or deliberately last-write-wins carries `x-concurrency: "<reason>"`.
 - FastAPI spellings: `@app.post(..., openapi_extra={"x-idempotent": "...", "x-lint-ignore": {...}})`; document root: set the key on the `app.openapi()` dict.
-- The lint checks structure only (security, responses, bare arrays, refs, retry and precondition declarations, operationIds; not `webhooks` or `callbacks`). It does **not** check money types, list bounds, cursors, error-shape uniformity or aware times: a clean lint proves none of that; the probes below must.
+- The lint checks structure only (security, responses, bare arrays, refs, retry and precondition declarations, operationIds; not `webhooks` or `callbacks`). It does **not** check money types, list bounds, cursors, error-shape uniformity or aware times; the probes below must.
 
 Input: 3.0 or 3.1 JSON (YAML without aliases if PyYAML is installed). FastAPI dump (`<app>` is the FastAPI object, not an ASGI wrapper): `python -c "import json, <module>; print(json.dumps(<module>.<app>.openapi()))" > openapi.json`.
 
@@ -138,7 +138,7 @@ Then turn this probe list into tests:
 - Two tenants x every route; viewer role x every write.
 - Same key twice; same key, different body; 8 concurrent identical requests; concurrent state changes (overpay, double-ship).
 - Page through with equal sort keys and inserts mid-walk; tampered, empty and foreign cursors; every list capped and paginated.
-- A JSON-number money amount is rejected; a naive time (no offset) is rejected.
+- New endpoints; on a live one assert legacy behaviour is unchanged (evolution.md): a JSON number for a decimal amount, or a fractional minor-unit amount, is rejected; a naive time is rejected.
 - `NaN`, `1e400`, a 400-digit number, NUL, `"\ud800"`, a 1 MB string, an unknown field, wrong content type.
 - Non-ASCII API key header (`hmac.compare_digest` on `str` raises `TypeError`; compare bytes).
 - Every error status returns the same required members, framework 404/405/413/422/500 included; a timeout on an outbound write calls the provider once.

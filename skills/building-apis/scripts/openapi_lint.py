@@ -14,7 +14,8 @@ WARN: key-in-query post-not-retryable idempotency-optional no-precondition bad-i
 NOT checked, so a clean lint proves nothing about them (prove them by tests, SKILL.md section 7): money types, list bounds and
 cursors, error-shape uniformity, aware times.
 unresolved-ref fails closed: every reachable $ref (also one that resolves into an x-* or other unscanned place) must be local
-and resolve; a $ref inside a content/responses/... name map, or to a non-object where an object is needed, is an error.
+and resolve; a $ref inside a content/responses/... name map, or to a non-object where an object is needed, is an error. `x-*` keys are
+extensions only in `paths`, an operation's `responses` and `components`; in every other name map (headers, content, schemes...) they are names.
 bad-method: an unknown path-item key, an operation carrying $ref, or an operation, parameter, requestBody, scheme or
 `parameters` that is not an object (list).
 
@@ -34,15 +35,15 @@ NOSUPPRESS = {"unresolved-ref", "bad-method", "bad-ignore"}
 RULES = NOSUPPRESS | {"no-security", "unknown-security", "bad-security", "key-in-query", "no-success-response", "no-response-schema", "missing-error",
                       "bare-array", "post-not-retryable", "idempotency-optional", "no-precondition", "duplicate-operation-id"}
 DATA = {"example", "default", "enum", "const"}  # values that are data, not schema
-NAMEMAPS = {"properties", "patternProperties", "$defs", "definitions", "responses", "headers", "content", "links", "encoding", "paths", "components", "parameters"}
+NAMEMAPS = {"properties", "patternProperties", "$defs", "definitions", "responses", "headers", "content", "links", "encoding", "paths", "components"}
 PROPS = {"properties", "patternProperties", "$defs", "definitions", "schemas"}  # name maps whose values are schemas: a `$ref` key is a name there
 VERSION_KEYS = {"version", "etag", "revision", "row_version"}
 SCHEME_NEEDS = {"apiKey": ("in", "name"), "http": ("scheme",), "oauth2": ("flows",), "openIdConnect": ("openIdConnectUrl",), "mutualTLS": ()}
-ANNOTATIONS = {"title", "description", "example", "examples", "default", "deprecated", "$comment"}
+ANNOTATIONS = {"title", "description", "example", "examples", "default", "deprecated", "$comment", "nullable", "readOnly", "writeOnly", "externalDocs", "xml"}
 COMPOSE = ("allOf", "anyOf", "oneOf")
 UNSAFE = re.compile("[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
 MISSING = object()
-ROOT, ANCHORS, USED = None, {}, set()
+ROOT, ANCHORS, USED, RES, ARR, V31 = None, {}, set(), {}, {}, False
 
 d = lambda x: x if isinstance(x, dict) else {}  # noqa: E731
 lst = lambda x: x if isinstance(x, list) else []  # noqa: E731
@@ -59,12 +60,14 @@ def lookup(ref):  # Resolve a local JSON pointer ('#/a~1b/%20c') or, in 3.1, an 
         elif isinstance(node, list) and part.isascii() and part.isdigit() and len(part) < 9 and int(part) < len(node): node = node[int(part)]  # noqa: E701
         else: return MISSING  # noqa: E701
     return node
-def res(node):  # Follow a pure $ref chain to its end; MISSING when it is dangling, remote, non-string or cyclic.
-    seen = set()
+def res(node):  # Follow a pure $ref chain to its end (memoised by id); MISSING when it is dangling, remote, non-string or cyclic.
+    chain, seen = [], set()
     while isinstance(node, dict) and "$ref" in node:
-        if id(node) in seen or not isinstance(node["$ref"], str): return MISSING  # noqa: E701
-        seen.add(id(node))
+        if id(node) in RES: node = RES[id(node)]; break  # noqa: E701,E702
+        if id(node) in seen or not isinstance(node["$ref"], str): node = MISSING; break  # noqa: E701,E702
+        seen.add(id(node)); chain.append(node)  # noqa: E702
         node = lookup(node["$ref"])
+    RES.update((id(c), node) for c in chain)
     return node
 
 def reach(s):  # s and every schema reachable through $ref/allOf/anyOf/oneOf, once each (visited set).
@@ -73,31 +76,48 @@ def reach(s):  # s and every schema reachable through $ref/allOf/anyOf/oneOf, on
         x = todo.pop()
         if isinstance(x, dict) and id(x) not in seen:
             seen.add(id(x))
-            yield x
-            todo += ([lookup(x["$ref"])] if isinstance(x.get("$ref"), str) else []) + [b for k in COMPOSE for b in lst(x.get(k))]
-def is_array(s):
-    return any(x.get("type") == "array" or (isinstance(x.get("type"), list) and "array" in x["type"]) for x in reach(s))
-def media_schemas(resp):  # The schema of each JSON media type (None when absent); False for a media type that is not an object.
+            pure = "$ref" in x and not V31  # in 3.0 the siblings of a $ref are ignored
+            if not pure: yield x  # noqa: E701
+            todo += ([lookup(x["$ref"])] if isinstance(x.get("$ref"), str) else []) + ([] if pure else [b for k in COMPOSE for b in lst(x.get(k))])
+def is_array(s):  # cached per schema; a pure $ref is its target
+    t = res(s) if isinstance(s, dict) and "$ref" in s and (not V31 or len(s) == 1) else s
+    if id(t) not in ARR: ARR[id(t)] = t is not MISSING and any(x.get("type") == "array" or (isinstance(x.get("type"), list) and "array" in x["type"]) for x in reach(t))  # noqa: E701
+    return ARR[id(t)]
+def dangling(r, ctx, n):  # Report a $ref that does not resolve, once per node (the point of use and `scan` may both see it).
+    if id(n) not in r.dang:
+        r.dang.add(id(n))
+        r.add(E, "unresolved-ref", ctx, "$ref %s is dangling, remote, cyclic or not a string: nothing behind it was checked (bundle the spec)"
+              % (repr(n["$ref"][:80]) if isinstance(n["$ref"], str) else tn(n["$ref"])))
+def media_schemas(resp, r, ctx):  # The schema of each JSON media type (None when absent); False for a media type that is not an object.
     for mt, m in d(resp.get("content")).items():
         mt = str(mt).split(";")[0].strip().lower()
-        if (mt in ("application/json", "*/*", "application/*") or mt.endswith("+json")) and res(m) is not MISSING:  # a dangling ref: `scan`
-            yield res(m).get("schema") if isinstance(res(m), dict) else False
+        if mt in ("application/json", "*/*", "application/*") or mt.endswith("+json"):
+            x = res(m)
+            if x is MISSING: dangling(r, ctx, m)  # noqa: E701
+            else: yield x.get("schema") if isinstance(x, dict) else False  # noqa: E701
 
-def schema_state(raw):  # 'bad' (false, a string...), 'empty' (missing, true, {} or annotations only), 'skip' (dangling ref) or 'ok'.
-    if isinstance(raw, dict) and "$ref" in raw and any(k not in ANNOTATIONS and not str(k).startswith("x-") for k in raw if k != "$ref"):
-        return "ok"  # a $ref with real siblings is not a pure ref (3.1)
-    r = res(raw) if raw is not None else {}
-    if r is MISSING:
-        return "skip"
-    if r is True or (isinstance(r, dict) and all(k in ANNOTATIONS or str(k).startswith("x-") for k in r)):
-        return "empty"
-    return "ok" if isinstance(r, dict) else "bad"
+def schema_state(raw):  # 'bad' (false, a string...), 'empty' (nothing constrains it), 'skip' (dangling ref) or 'ok'.
+    if raw is None: return "empty"  # noqa: E701
+    seen, todo = set(), [raw]
+    while todo:  # every schema reached over $ref/allOf/anyOf/oneOf must hold only annotations, $ref and composition (3.0: a $ref hides its siblings)
+        x = todo.pop()
+        if x is True: continue  # noqa: E701
+        if not isinstance(x, dict): return "bad"  # noqa: E701
+        if id(x) in seen: continue  # noqa: E701
+        seen.add(id(x))
+        if "$ref" in x:
+            if res(x) is MISSING: return "skip"  # noqa: E701
+            todo.append(lookup(x["$ref"]))
+        if "$ref" in x and not V31: continue  # noqa: E701
+        if not all(k in ANNOTATIONS or k == "$ref" or str(k).startswith("x-") or (k in COMPOSE and isinstance(x[k], list)) for k in x): return "ok"  # noqa: E701
+        todo += [b for k in COMPOSE for b in lst(x.get(k))]
+    return "empty"
 def reason(node, rule):  # The x-lint-ignore object of node when it validly ignores rule, else None.
     ig = d(node).get("x-lint-ignore")
     return ig if isinstance(d(ig).get(rule), str) and d(ig)[rule].strip() else None
 
 class Run:
-    def __init__(self): self.items, self.sup, self.shown, self.ids = [], set(), set(), {}  # noqa: E701
+    def __init__(self): self.items, self.sup, self.shown, self.ids, self.dang = [], set(), set(), {}, set()  # noqa: E701
     def add(self, level, rule, ctx, msg, *nodes, extra=""):
         """nodes: the dicts whose x-lint-ignore may suppress this finding."""
         hit = [ig for ig in (reason(n, rule) for n in nodes) if ig is not None]
@@ -109,7 +129,8 @@ class Run:
             self.items.append((level, rule, ctx, msg, extra))
 def getobj(node, r, ctx, what, rule="bad-method"):  # The object behind node (and its $refs), or None after reporting. A dangling chain is reported by `scan`.
     x = res(node)
-    if x is not MISSING and not isinstance(x, dict):
+    if x is MISSING: dangling(r, ctx, node)  # noqa: E701
+    elif not isinstance(x, dict):
         isref = isinstance(node, dict)
         r.add(E, "unresolved-ref" if isref else rule, ctx, "%s is %s, not an object%s" % (what, tn(x), ": its $ref target" if isref else ""))
     return x if isinstance(x, dict) else None
@@ -159,14 +180,14 @@ def check_op(method, path, item, op, doc, r):
         rr = getobj(v, r, ctx, "response " + c, "no-response-schema")
         if rr is None: continue  # noqa: E701
         success = c in ok and c[0] != "3" and c not in ("204", "205") and method != "head"
-        located = c in ("201", "202") and any(str(h).lower() == "location" for h in d(rr.get("headers")))
-        if success and not located and not (isinstance(rr.get("content"), dict) and rr["content"]): add(E, "no-response-schema", "response %s has no content" % c, rr)  # noqa: E701
-        for s in media_schemas(rr):
+        located = c in ("201", "202") and any(str(h).lower() == "location" and isinstance(hv, dict) for h, hv in d(rr.get("headers")).items())
+        if success and not located and not (isinstance(rr.get("content"), dict) and rr["content"]): add(E, "no-response-schema", "response %s has no content" % c, rr, v)  # noqa: E701
+        for s in media_schemas(rr, r, ctx):
             st = schema_state(s)
             if st == "bad":
-                add(E, "no-response-schema", "response %s media type or schema is not an object or true" % c, rr)
+                add(E, "no-response-schema", "response %s media type or schema is not an object or true" % c, rr, v)
             elif st == "empty" and success:
-                add(E, "no-response-schema", "response %s JSON media type has no schema" % c, rr)
+                add(E, "no-response-schema", "response %s JSON media type has no schema" % c, rr, v)
             elif st == "ok" and success and method == "get" and is_array(s):
                 add(E, "bare-array", "top-level array response cannot grow; wrap in an object")
     has_code = lambda *exact: any(c in ("DEFAULT", "4XX") or c in exact for c in errs)  # noqa: E731
@@ -180,20 +201,21 @@ def check_op(method, path, item, op, doc, r):
         if not excuse("x-idempotent") and key is None: add(W, "post-not-retryable", "POST has no Idempotency-Key header and no x-idempotent reason")  # noqa: E701
         elif not excuse("x-idempotent") and key.get("required") is not True: add(W, "idempotency-optional", "Idempotency-Key is optional: the client that omits it double-charges (live API: evolution.md)")  # noqa: E701
     if method in ("put", "patch") and "if-match" not in hdrs and not excuse("x-concurrency"):
-        if not VERSION_KEYS & {k for s in media_schemas(rb or {}) for x in reach(s) for k in d(x.get("properties"))}:
+        if not VERSION_KEYS & {k for s in media_schemas(rb or {}, r, ctx) for x in reach(s) for k in d(x.get("properties"))}:
             add(W, "no-precondition", "no If-Match header, no version/etag/revision/row_version body property and no x-concurrency reason")
     if isinstance(op.get("operationId"), str):
         r.ids.setdefault(op["operationId"], []).append(ctx)
 def path_item(raw, r, ctx):  # A path item with the siblings of every $ref hop merged (the outer wins); None when it is not an object.
-    item, node, seen = {}, raw, set()
+    item, node, seen, last = {}, raw, set(), raw
     while True:
         if not isinstance(node, dict):
-            if node is not MISSING: r.add(E, "bad-method" if node is raw else "unresolved-ref", ctx, "path item is %s, not an object" % tn(node))  # noqa: E701
+            if node is MISSING: dangling(r, ctx, last)  # noqa: E701
+            else: r.add(E, "bad-method" if node is raw else "unresolved-ref", ctx, "path item is %s, not an object" % tn(node))  # noqa: E701
             return None
         item.update({k: v for k, v in node.items() if k != "$ref" and k not in item})
         if "$ref" not in node: return item  # noqa: E701
-        if not isinstance(node["$ref"], str) or id(node) in seen: return None  # reported by `scan`  # noqa: E701
-        seen.add(id(node))
+        if not isinstance(node["$ref"], str) or id(node) in seen: return dangling(r, ctx, node)  # noqa: E701
+        seen.add(id(node)); last = node  # noqa: E702
         node = lookup(node["$ref"])
 
 def scan(doc, r):
@@ -209,15 +231,13 @@ def scan(doc, r):
         seen[id(n)] = n  # keeps the filtered copies alive: a freed id must not be reused
         if names is None:
             if "x-lint-ignore" in n: found.append((ctx, n["x-lint-ignore"]))  # noqa: E701
-            if "$ref" in n and (not isinstance(n["$ref"], str) or res(n) is MISSING):
-                r.add(E, "unresolved-ref", ctx, "$ref %s is dangling, remote, cyclic or not a string: nothing behind it was checked (bundle the spec)"
-                      % (repr(n["$ref"][:80]) if isinstance(n["$ref"], str) else tn(n["$ref"])))
+            if "$ref" in n and (not isinstance(n["$ref"], str) or res(n) is MISSING): dangling(r, ctx, n)  # noqa: E701
             elif "$ref" in n: todo.append((n["$ref"], lookup(n["$ref"]), None))  # noqa: E701
         for k, v in n.items():
             k = str(k)
-            sub = ctx if ctx != "document" else k
+            sub = k if ctx == "document" else k.upper() + ctx[3:] if ctx[:4] == "ANY " and k in METHODS else ctx  # keeps the method
             if names is None:
-                if k.startswith("x-") or k in DATA or k in ("webhooks", "callbacks"):
+                if k.startswith("x-") or k in DATA or k in ("webhooks", "callbacks") or (k == "parameters" and isinstance(v, dict)):  # a Link's are data
                     continue
                 if k == "examples":  # a map of Example Objects (their `value` is data); in 3.1 schemas a list of data
                     todo += [(ctx, {a: b for a, b in e.items() if a not in ("value", "externalValue")}, None) for e in d(v).values() if isinstance(e, dict)]
@@ -226,7 +246,8 @@ def scan(doc, r):
                 continue
             if names not in PROPS and k == "$ref" and isinstance(v, str):
                 r.add(E, "unresolved-ref", ctx, "a $ref string directly inside the %s map: it is a name there, so nothing behind it was checked" % names)
-            if names not in PROPS and (k.startswith("x-") or k == "$ref") or (names == "components" and k == "callbacks"):
+            ext = names in ("paths", "components") or (names == "responses" and not ctx.startswith("components/"))  # where x-* is an extension
+            if names not in PROPS and (ext and k.startswith("x-") or k == "$ref") or (names == "components" and k == "callbacks"):
                 continue
             if names == "examples" and isinstance(v, dict): v = {a: b for a, b in v.items() if a not in ("value", "externalValue")}  # noqa: E701
             sub = "ANY " + k if names == "paths" else "components/" + k if names == "components" else ctx + "/" + k
@@ -244,15 +265,14 @@ def check_ignores(found, r):
 
 def lint(doc):
     """(findings, suppressed count, operations); a finding is (level, rule, context, message, extra)."""
-    global ROOT, ANCHORS, USED
-    ROOT, USED, ANCHORS = doc, set(), {}
-    if str(d(doc).get("openapi", "")).startswith("3.1"):
-        todo = [doc]
-        while todo:
-            n = todo.pop()
-            todo += list(n.values()) if isinstance(n, dict) else n if isinstance(n, list) else []
-            if isinstance(n, dict) and isinstance(n.get("$anchor"), str):
-                ANCHORS.setdefault(n["$anchor"], n)
+    global ROOT, ANCHORS, USED, RES, ARR, V31
+    ROOT, USED, ANCHORS, RES, ARR = doc, set(), {}, {}, {}
+    V31 = str(d(doc).get("openapi", "")).startswith("3.1")
+    todo = [doc] if V31 else []
+    while todo:  # document order, first anchor wins; example and other data are not schemas
+        n = todo.pop()
+        if isinstance(n, dict) and isinstance(n.get("$anchor"), str): ANCHORS.setdefault(n["$anchor"], n)  # noqa: E701
+        todo += reversed([v for k, v in n.items() if k not in DATA and k != "examples"] if isinstance(n, dict) else n if isinstance(n, list) else [])
     r, nops = Run(), 0
     for path, raw in d(doc.get("paths")).items():
         path, c = str(path), "ANY " + str(path)

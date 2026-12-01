@@ -40,7 +40,7 @@ Rule: additive or opt-in. A caller you cannot redeploy sees no change until it a
 
 A sunset date alone does not authorise removal. Mobile and unmanaged clients cannot be forced to update: the old version lives until its traffic is gone.
 
-Signalling (tells callers; does not replace steps 1-5):
+Signalling (does not replace steps 1-5):
 - `Deprecation: @1767225600` (RFC 9745; `@` + unix seconds)
 - `Sunset: Thu, 31 Dec 2026 23:59:59 GMT` (RFC 8594; HTTP-date)
 - `Link: <https://docs.example.com/migrate>; rel="deprecation"`, and `rel="sunset"`
@@ -49,13 +49,13 @@ Signalling (tells callers; does not replace steps 1-5):
 
 **Add an enum value (e.g. `on_hold` order state).** Closed-enum clients break. An opt-in version returns the new value. Legacy callers get a mapped value only if their *client action* is equally safe (mapping to `pending` may make a client ship or charge). If none is, keep legacy-visible objects out of the new state.
 
-**Money float to exact.** Add a sibling (`amount_decimal` string, or `amount_minor` + `currency`); keep the float untouched for legacy. Follow the dual-write rule under Rollback. A non-USD object must not appear to legacy callers as USD or null: gate its creation, or show it only to tenants that opted in. Never convert silently.
+**Money float to exact.** Add a sibling (`amount_decimal` string, or `amount_minor` + `currency`); keep the float untouched for legacy. Follow the dual-write rule under Rollback. A non-USD object must not appear to legacy callers as USD or null: gate its creation or show it only to opted-in tenants. Never convert silently.
 
-**Unbounded list that times out.** Keep the complete result for legacy callers and make it work: stream a server-side keyset walk, serve a precomputed export, or raise the timeout, with a per-caller concurrency limit. Add a new paginated route, or `?limit=` as opt-in. No silent cap. If infrastructure truly cannot serve the full list, fail loudly with a typed 503, or a documented 4xx agreed with the caller, never 200 with partial data.
+**Unbounded list that times out.** Keep the complete result for legacy callers and make it work: stream a keyset walk, serve a precomputed export, or raise the timeout, with a per-caller concurrency limit. Add a paginated route or opt-in `?limit=`. No silent cap. If infrastructure cannot serve the full list, fail loudly with a typed 503, or a documented 4xx agreed with the caller, never 200 with partial data.
 
 **200 to 4xx / new required field.** Accept as optional, measure who omits it, warn in logs and a response header, enforce only on the new version.
 
-**403 to 404 (security fix).** Ship to everyone: a leak outweighs compatibility. Check mobile apps and SDKs. Same body as a missing resource, comparable timing. Announce.
+**403 to 404 (security fix).** Ship to everyone: a leak outweighs compatibility. Check mobile apps and SDKs. Same body as a missing resource, similar timing. Announce.
 
 **Refunds gain an idempotency key.** Accept the key now; require it in a later version. Until then, keyless protection is a *balance cap under a row lock* plus an optional unique business reference, not a time-window dedupe. Call the provider with a derived key outside the lock; a pending refund row reserves the balance.
 
@@ -71,7 +71,7 @@ On style or strictness alone these are never exceptions, even under "money" or "
 - Dual-write both fields, or derive one from the other on read. Backfill before exposing it. When a request sends both: on create (nothing stored) disagreeing values are rejected for callers that opted in; on update compare each with the stored value, the changed field wins and both changed and disagreeing is rejected for them. For legacy callers the old field wins and the sibling is ignored (a legacy GET-modify-PUT echoes both). Write down read precedence.
 - Put behaviour behind flags. A flag cannot undo rows already in the new state: name the point of no return (the DB contract step comes last; after it, forward-fix only) and what rollback does with those rows ([zero-downtime-migrations.md](../../database-architect/references/zero-downtime-migrations.md)).
 - Contract tests: replay recorded legacy requests on the new build.
-- Diff the spec: `oasdiff breaking old.json new.json`; check security changes in the diff. Record legacy lint findings as `x-lint-ignore`, with a reason.
+- Diff the spec: `oasdiff breaking old.json new.json`, plus a test calling every secured operation without credentials (401) and with the lowest scope (403); `oasdiff changelog` lists security changes at INFO, which `breaking` omits. Record legacy lint findings as `x-lint-ignore`, with a reason.
 
 ## Plan output (one per item)
 

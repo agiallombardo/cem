@@ -402,3 +402,36 @@ def test_an_id_seeded_by_an_outer_layer_is_the_one_in_the_body_and_header(c):
     exec(snippet("class ReqId"), ns)  # noqa: S102
     r = TestClient(ns["asgi"], raise_server_exceptions=False).get("/nope", headers=A)
     assert r.status_code == 404 and r.json()["request_id"] == "outer-1" and r.headers.get_list("x-request-id") == ["outer-1"]
+
+
+def digest_of_model(model_src, **kw):
+    ns = {"X": X}
+    exec("import datetime\nfrom pydantic import SecretStr, Field\n" + model_src, ns)
+    return X.request_digest(ns["M"](**OK, **kw))
+
+
+MONEY2 = "class M(X.PaymentIn):\n    fee: X.Money\n"
+
+
+def test_every_money_field_is_quantised_a_secret_counts_and_so_does_an_excluded_field():
+    assert digest_of_model(MONEY2, fee="1") == digest_of_model(MONEY2, fee="1.00") != digest_of_model(MONEY2, fee="1.01")
+    secret = "class M(X.PaymentIn):\n    card: SecretStr\n"
+    assert digest_of_model(secret, card="tok_A") != digest_of_model(secret, card="tok_B") and digest_of_model(secret, card="tok_A") == digest_of_model(secret, card="tok_A")
+    hidden = "class M(X.PaymentIn):\n    payee: str = Field(exclude=True)\n"
+    assert digest_of_model(hidden, payee="a") != digest_of_model(hidden, payee="b")
+    kinds = "class M(X.PaymentIn):\n    due: datetime.datetime\n    u: X.uuid.UUID\n    e: X.Currency\n"
+    assert digest_of_model(kinds, due="2030-01-02T03:04:05Z", u=str(uuid.UUID(int=1)), e="USD") != digest_of_model(kinds, due="2030-01-02T03:04:06Z", u=str(uuid.UUID(int=1)), e="USD")
+
+
+def test_the_digest_of_a_set_does_not_depend_on_the_hash_seed():
+    code = ("import sys; sys.path.insert(0, %r)\nimport fastapi_example as X\n"
+            "class M(X.PaymentIn):\n    tags: set[str]\n"
+            "print(X.request_digest(M(amount='5', currency='USD', reference='r', tags={'alpha', 'beta', 'gamma', 'delta', 'eps'})))" % str(REFS))
+    import os
+    outs = {subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env={**os.environ, "PYTHONHASHSEED": seed}, check=True).stdout for seed in ("1", "2", "3")}
+    assert len(outs) == 1, outs
+
+
+def test_a_value_with_no_canonical_form_fails_loudly():
+    with pytest.raises(TypeError):
+        X.canon(object())

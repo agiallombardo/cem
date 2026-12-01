@@ -1,13 +1,13 @@
 """Run: `uvicorn fastapi_example:asgi` (serve `asgi`, the size-capped wrapper; `app` stays the FastAPI object for
 routes, `app.openapi()` and `app.dependency_overrides`). In-memory stand-ins mark where a DB goes ("real:")."""
-import base64, hashlib, hmac, itertools, json, re, threading, uuid
+import base64, datetime, enum, hashlib, hmac, itertools, json, re, threading, uuid
 from decimal import Decimal
 from typing import Annotated, Literal
 from fastapi import Depends, FastAPI, Header, Path, Query, Request, Response, Security
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.security import APIKeyHeader
-from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, PlainSerializer, WithJsonSchema
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, PlainSerializer, SecretBytes, SecretStr, WithJsonSchema
 from starlette.exceptions import HTTPException
 
 KEYS = {"key-a": ("tenant-a", {"payments:read", "payments:write"}), "key-ro": ("tenant-a", {"payments:read"}),
@@ -90,10 +90,18 @@ def require(scope):
     def dep(key: Annotated[str | None, Security(api_key)]) -> str:
         return authenticate(key, scope)
     return dep
-def request_digest(body: BaseModel) -> str:
-    """Canonical request: only what the caller sent (a newly added default must not change it), JSON-safe types, amount quantised ("5" == "5.00")."""
-    canon = {**body.model_dump(mode="json", exclude_unset=True, exclude={"amount"}), "amount": f"{body.amount:.2f}"}
-    return hashlib.sha256(json.dumps(canon, sort_keys=True).encode()).hexdigest()
+def canon(v):  # explicit canonical form for hashing: a type with no rule here raises TypeError instead of hashing the wrong thing
+    if isinstance(v, BaseModel): return {n: canon(getattr(v, n)) for n in v.model_fields_set}  # what the caller sent, excluded fields too
+    if isinstance(v, (list, tuple, set, frozenset)): return sorted(map(canon, v), key=json.dumps) if isinstance(v, (set, frozenset)) else list(map(canon, v))
+    if isinstance(v, dict): return {str(k): canon(x) for k, x in v.items()}
+    if isinstance(v, (SecretStr, SecretBytes)): v = v.get_secret_value()  # the real value: the masked form would make two cards collide
+    if isinstance(v, enum.Enum): v = v.value
+    if isinstance(v, Decimal): return f"{v:.2f}"  # every Decimal quantised: "5" == "5.00"
+    if isinstance(v, (datetime.date, uuid.UUID, bytes)): return v.hex() if isinstance(v, bytes) else str(v)  # ISO for dates and datetimes
+    if v is None or isinstance(v, (str, int, float)): return v
+    raise TypeError("no canonical form for " + type(v).__name__)
+def request_digest(body: PaymentIn) -> str:  # sha256 of canon(body): only what the caller sent, so a newly added default does not change it
+    return hashlib.sha256(json.dumps(canon(body), sort_keys=True).encode()).hexdigest()
 
 @app.post("/payments", status_code=201, response_model=PaymentOut, responses=errors(400, 401, 403, 413, 422))
 def create(request: Request, body: PaymentIn, response: Response,

@@ -147,9 +147,40 @@ def test_no_response_schema(resp):
     assert pairs(one("get", get_op(responses={"200": resp, **R401}), schemas={"Empty": {}, "Chain": ref("Empty")})) == [(E, "no-response-schema")]
 
 
+def lint_schema(schema, version="3.0.3", schemas=None):
+    s = one("get", get_op(responses={"200": js(schema), **R401}), schemas={"Empty": {}, "Any": {"nullable": True}, "Full": OBJ, "F": False, **(schemas or {})})
+    return pairs(s | {"openapi": version})
+
+
+@pytest.mark.parametrize("schema", [{"allOf": [{}]}, {"allOf": [True]}, {"anyOf": [{}]}, {"anyOf": [True]}, {"anyOf": []}, {"allOf": []}, {"nullable": True},
+                                    {"readOnly": True}, {"writeOnly": True}, {"externalDocs": {"url": "x"}}, {"xml": {"name": "a"}},
+                                    {"allOf": [ref("Empty")], "description": "d"}, {"anyOf": [{}, {"description": "y"}]}, ref("Any"), {"$ref": "#/components/schemas/Any", "nullable": True},
+                                    {"allOf": [ref("Self")]}, ref("Self")])
+@pytest.mark.parametrize("version", ["3.0.3", "3.1.0"])
+def test_schemas_that_constrain_nothing_are_empty(schema, version):
+    assert lint_schema(schema, version, {"Self": {"allOf": [ref("Self")]}}) == [(E, "no-response-schema")]
+
+
+def test_schema_state_directions_and_3x_siblings():
+    for v in ("3.0.3", "3.1.0"):
+        assert lint_schema({"allOf": [{}, {"type": "object"}]}, v) == [] and lint_schema({"oneOf": [{"type": "string"}, {}]}, v) == []
+        assert (E, "no-response-schema") in lint_schema(ref("F"), v) and (E, "no-response-schema") in lint_schema({"allOf": [False]}, v)
+    assert lint_schema({"$ref": "#/components/schemas/Empty", "type": "object"}) == [(E, "no-response-schema")]  # 3.0: siblings of $ref are ignored
+    assert lint_schema({"$ref": "#/components/schemas/Empty", "type": "object"}, "3.1.0") == []
+    alias = {"A": {"$ref": "#/components/schemas/Empty", "type": "object", "properties": {"a": {"type": "string"}}}}
+    assert lint_schema(ref("A"), "3.1.0", alias) == []  # real siblings at the second hop
+    for v, want in (("3.0.3", [(W, "no-precondition")]), ("3.1.0", [])):
+        rb = {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/V", "properties": {"version": {}}}}}}
+        put = one("put", get_op(responses={"200": js(OBJ), "400": DESC, **R401}, requestBody=rb), "/w", schemas={"V": {}}) | {"openapi": v}
+        assert pairs(put) == want, v
+    arr = {"$ref": "#/components/schemas/Full", "type": "array", "items": {}}
+    assert lint_schema(arr) == [] and lint_schema(arr, "3.1.0") == [(E, "bare-array")]
+
+
 def test_non_empty_schemas_are_not_empty():
-    for schema in ({"type": "object"}, {"anyOf": [{}, {"description": "y"}]}, {"type": "string"}, OBJ, ref("Full")):
-        assert pairs(one("get", get_op(responses={"200": js(schema), **R401}), schemas={"Full": OBJ})) == [], schema
+    for schema in ({"type": "object"}, {"anyOf": [{}, {"type": "string"}]}, {"type": "string"}, OBJ, ref("Full"), {"nullable": True, "type": "object"},
+                   {"allOf": [ref("Full")], "description": "d"}, {"$ref": "#/components/schemas/Alias"}):
+        assert pairs(one("get", get_op(responses={"200": js(schema), **R401}), schemas={"Full": OBJ, "Alias": {"$ref": "#/components/schemas/Full", "description": "d"}})) == [], schema
     s = one("get", get_op(responses={"200": js({"$ref": "#/components/schemas/Empty", "type": "object", "properties": {"a": {"type": "string"}}}), **R401}),
             schemas={"Empty": {}}) | {"openapi": "3.1.0"}
     assert pairs(s) == []  # a $ref with real siblings is not a pure ref
@@ -248,6 +279,8 @@ def test_header_parameters_merge_case_insensitively_and_the_operation_wins():
     assert pairs(s) == []
     s = spec({"/p": {"parameters": [key("Idempotency-Key", True)], "post": get_op(responses={"201": js(OBJ), **R401})}})
     assert pairs(s) == []  # a path-level key counts
+    merged = lambda a, b: len(L.merged_params({"parameters": [a]}, {"parameters": [b]}, L.Run(), "x"))  # noqa: E731
+    assert merged(key("X-Key", True), key("x-key", False)) == 1 and merged({"name": "Q", "in": "query"}, {"name": "q", "in": "query"}) == 2
 
 
 def body(**p):
@@ -452,7 +485,8 @@ def test_odd_pointers_do_not_resolve(ref_):
 def test_pointer_into_a_list_resolves():
     assert pairs(spec({"/a": {"get": get_op(responses={"200": js({"$ref": "#/paths/~1a/get/security/0"}), **R401})}})) == []
     assert pairs(spec({"/a": {"get": get_op(responses={"200": js({"$ref": "#/info"}), **R401})}})) == []
-    assert pairs(spec({"/a b": {"get": get_op(responses={"200": js({"$ref": "#/info"}), **R401})}})) == []  # %-escapes decode
+    assert pairs(spec({"/a": {"get": get_op(responses={"200": js({"$ref": "#/components/schemas/a%20b"}), **R401})}}, schemas={"a b": OBJ})) == []  # %-escapes decode
+    assert (E, "unresolved-ref") in pairs(spec({"/a": {"get": get_op(responses={"200": js({"$ref": "#/components/schemas/a b%2"}), **R401})}}, schemas={"a b": OBJ}))
 
 
 def test_vendor_extensions_inside_an_operation_are_not_scanned():
@@ -629,3 +663,107 @@ def test_yaml(tmp_path, capsys):
     assert cli(tmp_path, capsys, None, raw=b"a: [", name="s.yaml")[0] == 2
 
 
+
+
+# --- `x-*` is an extension only in paths, an operation's responses and components; everywhere else it is a name
+def with_name(where, value, name="x-n"):
+    s = spec({"/a": {"get": get_op()}})
+    op = s["paths"]["/a"]["get"]
+    r200 = op["responses"]["200"]
+    med = r200["content"]["application/json"]
+    if where in ("properties", "patternProperties", "$defs", "definitions"):
+        s["components"]["schemas"]["A"] = {"type": "object", where: {name: value}}
+    elif where == "headers":
+        r200["headers"] = {name: value}
+    elif where == "content":
+        r200["content"][name] = value
+    elif where == "encoding":
+        med["encoding"] = {name: value}
+    elif where == "links":
+        r200["links"] = {name: value}
+    elif where == "scheme":  # a scheme named x-n that the operation really uses
+        s["components"]["securitySchemes"][name] = value
+        op["security"] = [{name: []}]
+    else:  # components.<where>
+        s["components"].setdefault(where, {})[name] = value
+    return s
+
+
+WHERES = ["properties", "patternProperties", "$defs", "definitions", "headers", "content", "encoding", "links", "scheme", "schemas", "responses", "parameters",
+          "examples", "requestBodies", "headers", "securitySchemes", "links", "pathItems"]
+
+
+@pytest.mark.parametrize("where", sorted(set(WHERES)))
+@pytest.mark.parametrize("target", ["#/nope", "https://remote/x.json", "other.yaml#/X"])
+def test_lowercase_x_names_in_every_name_map_are_scanned(where, target):
+    assert (E, "unresolved-ref") in pairs(with_name(where, {"$ref": target}))
+    assert (E, "unresolved-ref") in pairs(with_name(where, {"$ref": target}, "X-N"))  # the same with the capitals the old lint saw
+
+
+def test_a_dangling_response_header_schema_under_a_lowercase_name_is_reported_and_bad_ignore_sees_a_scheme_named_x_k():
+    s = with_name("headers", {"schema": {"$ref": "#/nope"}})
+    assert (E, "unresolved-ref") in pairs(s)
+    s = spec()
+    s["components"]["securitySchemes"]["x-k"] = {"type": "apiKey", "in": "header", "name": "x", "x-lint-ignore": {"bogus": "r"}}
+    assert pairs(s) == [(W, "bad-ignore")]
+
+
+def test_extensions_stay_extensions_in_paths_operation_responses_and_components():
+    s = spec({"x-p": {"$ref": "#/nope"}, "/a": {"get": get_op()}})
+    s["paths"]["/a"]["get"]["responses"]["x-r"] = {"$ref": "#/nope"}
+    s["components"]["x-c"] = {"$ref": "#/nope"}
+    assert pairs(s) == []
+
+
+def test_a_dangling_ref_at_the_point_of_use_is_reported_even_when_scan_does_not_walk_there():
+    for make in (lambda: spec({"/a": {"get": get_op(security=[{"x-s": []}])}}, ) | {"components": {"securitySchemes": {"x-s": {"$ref": "#/nope"}}}},
+                 lambda: spec({"/a": {"$ref": "#/x-gone/A"}}) | {"x-gone": {}},
+                 lambda: spec({"/a": {"get": get_op(responses={"200": {"description": "d", "content": {"application/json": {"$ref": "#/x-gone/M"}}}, **R401})}})):
+        got = [f for f in run(make()) if f[1] == "unresolved-ref"]
+        assert len(got) == 1, got  # once, not once per route
+
+
+def test_a_link_objects_parameters_are_data_not_nodes():
+    s = with_name("links", {"operationId": "x", "parameters": {"id": {"$ref": "#/x"}}})
+    assert pairs(s) == []
+
+
+def test_unresolved_and_ignore_findings_name_the_method():
+    s = spec({"/a": {"get": get_op(), "put": get_op(parameters=[{"name": "n", "in": "query", "schema": {"$ref": "#/nope"}}], **{"x-lint-ignore": {"no-security": "r"}}),
+                     "post": get_op(parameters=[{"name": "n", "in": "query", "schema": {"$ref": "#/nope"}}], **IDEM)}})
+    got = sorted((f[1], f[2]) for f in run(s))
+    assert ("unresolved-ref", "PUT /a") in got and ("unresolved-ref", "POST /a") in got and ("bad-ignore", "PUT /a") in got, got
+
+
+def test_the_first_anchor_wins_and_example_data_is_not_an_anchor_site():
+    s = spec({"/a": {"get": get_op(responses={"200": js({"$ref": "#L"}), **R401})}}) | {"openapi": "3.1.0"}
+    s["components"]["schemas"]["Z"] = {"type": "object", "example": {"$anchor": "L", "type": "array"}, "$anchor": "L"}
+    s["components"]["schemas"]["Zz"] = {"type": "array", "$anchor": "L"}
+    assert pairs(s) == []  # the document-order first (an object) wins; the example's array does not count
+    s["components"]["schemas"]["Z"] = {"type": "object", "example": {"$anchor": "L"}}
+    assert pairs(s) == [(E, "bare-array")]  # only Zz is a site
+    s["components"]["schemas"]["Zz"] = {"type": "object"}
+    assert pairs(s) == [(E, "unresolved-ref")]  # an anchor inside an example is not one
+
+
+def test_a_ignore_beside_a_response_ref_is_honoured_and_a_null_location_header_is_not_a_location():
+    shared = {"description": "x"}
+    s = spec({"/a": {"get": get_op(responses={"200": {"$ref": "#/components/responses/R", "x-lint-ignore": {"no-response-schema": "legacy"}}, **R401})}})
+    s["components"]["responses"] = {"R": shared}
+    assert pairs(s) == []
+    del s["paths"]["/a"]["get"]["responses"]["200"]["x-lint-ignore"]
+    assert pairs(s) == [(E, "no-response-schema")]
+    for hdrs, want in (({"Location": {"schema": {"type": "string"}}}, []), ({"Location": None}, [(E, "no-response-schema")])):
+        assert pairs(one("post", get_op(responses={"201": {"description": "c", "headers": hdrs}, **R401}, **IDEM), "/w")) == want, hdrs
+
+
+def test_long_ref_chains_and_shared_unions_lint_fast_and_correctly():
+    n = 3000
+    schemas = {"S%d" % i: ref("S%d" % (i + 1)) for i in range(n)} | {"S%d" % n: OBJ}
+    assert pairs(spec({"/a": {"get": get_op(responses={"200": js(ref("S0")), **R401})}}, schemas=schemas)) == []
+    schemas["S%d" % n] = ref("S0")  # closes the chain into a cycle
+    assert (E, "unresolved-ref") in pairs(spec({"/a": {"get": get_op(responses={"200": js(ref("S0")), **R401})}}, schemas=schemas))
+    union = {"U": {"anyOf": [{"type": "string"}] * 50 + [OBJ]}}
+    paths = {"/g%d" % i: {"get": get_op(responses={"200": js(ref("U")), **R401})} for i in range(300)}
+    assert pairs(spec(paths, schemas=union)) == []
+    assert len(L.ARR) == 1  # one is_array answer per schema, not per operation
