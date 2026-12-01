@@ -365,6 +365,20 @@ async def _run_until_stop[T](
     return task, stopped
 
 
+def _tick_bound_s(settings: Settings) -> float:
+    """A tick is a few short statements: one lease bounds it (a hung one is a failed tick)."""
+    return float(settings.ingest_lease_s)
+
+
+async def _bounded_tick(
+    engine: AsyncEngine, settings: Settings, now: datetime, held: set[tuple[str, str]]
+) -> int:
+    """``tick`` cut off after ``_tick_bound_s``: a connection that went dead without an error would
+    otherwise stop all scheduling for ever (the next tick runs after the failure is logged)."""
+    async with asyncio.timeout(_tick_bound_s(settings)):
+        return await tick(engine, settings, now, held)
+
+
 async def _scheduler_loop(
     engine: AsyncEngine,
     settings: Settings,
@@ -388,7 +402,7 @@ async def _scheduler_loop(
         while not stop.is_set():
             error: Exception | None = None
             tick_task, stopped = await _run_until_stop(
-                tick(engine, settings, clock(), held),
+                _bounded_tick(engine, settings, clock(), held),
                 stop,
                 settings.ingest_shutdown_grace_s,
                 settings.ingest_lease_s,

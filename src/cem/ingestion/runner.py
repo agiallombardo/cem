@@ -61,11 +61,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
+import re
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -131,6 +134,10 @@ class RunResult:
     #: partition's lock timed out behind a purge): the worker requeues it with a delay and counts
     #: NO attempt. Only with ``status == 'failed'`` and ``retryable``.
     deferred: bool = False
+    #: Seconds the source asked us to wait (``Retry-After`` of a 429 / 503), validated and capped at
+    #: ``MAX_RETRY_AFTER_S``; ``None`` when absent or unusable. The worker waits at least this long
+    #: (capped by ``ingest_retry_max_s``); no attempt accounting changes.
+    retry_after_s: float | None = None
 
 
 class RunAbortedError(Exception):
@@ -168,6 +175,36 @@ def _is_retryable(exc: BaseException) -> bool:
         status = exc.response.status_code
         return not (300 <= status < 500 and status not in _RETRYABLE_STATUSES)
     return bool(getattr(exc, "retryable", True))
+
+
+_DELTA_SECONDS = re.compile(r"\d{1,12}(\.\d{1,6})?")
+
+#: Largest ``Retry-After`` read from a source (a day); the worker caps it again by its own setting.
+MAX_RETRY_AFTER_S = 86_400.0
+
+
+def retry_after_s(exc: BaseException) -> float | None:
+    """The wait a 429 / 503 asks for in ``Retry-After`` (delta-seconds or an HTTP-date), in seconds,
+    capped at ``MAX_RETRY_AFTER_S``. ``None`` for any other error, a missing header, and a value that
+    is garbage, NaN, infinite, zero, negative or a date in the past."""
+    if not isinstance(exc, httpx.HTTPStatusError) or exc.response.status_code not in (429, 503):
+        return None
+    raw = exc.response.headers.get("Retry-After", "").strip()
+    if not raw:
+        return None
+    if _DELTA_SECONDS.fullmatch(raw):
+        seconds = float(raw)
+    else:
+        try:
+            when = parsedate_to_datetime(raw)
+        except (TypeError, ValueError, IndexError, OverflowError):
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=UTC)
+        seconds = (when - datetime.now(UTC)).total_seconds()
+    if not math.isfinite(seconds) or seconds <= 0:
+        return None
+    return min(seconds, MAX_RETRY_AFTER_S)
 
 
 def _error_code(exc: BaseException) -> str | None:
@@ -1115,7 +1152,7 @@ async def run_job(
                 await store.fail_job(job.job_id, owner, error)
         return RunResult(
             batch_id, "failed", counts.received, counts.changed, counts.rejected, None, error,
-            retryable=retryable, deferred=deferred,
+            retryable=retryable, deferred=deferred, retry_after_s=retry_after_s(exc),
         )  # fmt: skip
     except (
         BaseException

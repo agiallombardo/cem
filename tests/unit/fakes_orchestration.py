@@ -151,16 +151,20 @@ class FakeJobStore:
             return None
         return r
 
-    async def requeue(self, job_id: int, owner: str, delay_s: float, error: str | None) -> None:
+    async def requeue(self, job_id: int, owner: str, delay_s: float, error: str | None) -> bool:
         if r := self._owned("requeue", job_id, owner):
             r.status, r.lease_owner, r.lease_until = "queued", None, None
             r.not_before, r.last_error = self.db.now() + timedelta(seconds=delay_s), error
             r.attempts += 1
+            return True
+        return False
 
-    async def defer(self, job_id: int, owner: str, delay_s: float, error: str | None) -> None:
+    async def defer(self, job_id: int, owner: str, delay_s: float, error: str | None) -> bool:
         if r := self._owned("defer", job_id, owner):
             r.status, r.lease_owner, r.lease_until = "queued", None, None  # nothing counted
             r.not_before, r.last_error = self.db.now() + timedelta(seconds=delay_s), error
+            return True
+        return False
 
     async def release(self, job_id: int, owner: str) -> None:
         if r := self._owned("release", job_id, owner):
@@ -174,10 +178,12 @@ class FakeJobStore:
             return True
         return False
 
-    async def fail(self, job_id: int, owner: str, error: str | None) -> None:
+    async def fail(self, job_id: int, owner: str, error: str | None) -> bool:
         if r := self._owned("fail", job_id, owner):
             r.status, r.lease_owner, r.lease_until, r.last_error = "failed", None, None, error
             r.attempts += 1
+            return True
+        return False
 
     # ---- scheduler ----------------------------------------------------------------------------
 

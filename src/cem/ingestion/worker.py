@@ -87,7 +87,7 @@ import time
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import ClassVar, Protocol
 
 import structlog
@@ -100,7 +100,7 @@ from cem.ingestion.errors import FeedDisabledError, FeedNotRegisteredError, Inva
 from cem.ingestion.jobs import JobStore
 from cem.ingestion.parity_store import run_parity
 from cem.ingestion.registry import UnknownLoaderError, get_loader
-from cem.ingestion.runner import RunResult, describe_error, run_job
+from cem.ingestion.runner import RunResult, _is_retryable, describe_error, run_job
 from cem.ingestion.scheduling import backoff_delay, decide_retry
 from cem.ingestion.session import SessionPool
 from cem.ingestion.store import LEASE_RENEWED, JobRow, UnitOfWork, sql_unit_of_work
@@ -112,6 +112,7 @@ log = structlog.get_logger(__name__)
 ERR_RUN_FAILED = "run_failed"
 ERR_RUN_DEFERRED = "run_deferred"
 ERR_JOB_CRASHED = "job_crashed"
+ERR_SETUP_FAILED = "job_setup_failed"
 ERR_CLAIM_FAILED = "claim_failed"
 ERR_HEARTBEAT_FAILED = "heartbeat_failed"
 ERR_LEASE_EXPIRED = "lease_expired_unrenewed"
@@ -133,6 +134,10 @@ def _raise_if_cancelling() -> None:
     task = asyncio.current_task()
     if task is not None and task.cancelling():
         raise asyncio.CancelledError
+
+
+class _SetupError(Exception):
+    """The loader or its source session could not be built (the cause is chained)."""
 
 
 @dataclass(slots=True)
@@ -197,9 +202,9 @@ class JobsPort(Protocol):
         self, owner: str, lease_s: float, limit: int, exclude_ids: Sequence[int] = ()
     ) -> list[JobRow]: ...
     async def heartbeat(self, owner: str, job_ids: Sequence[int], lease_s: float) -> set[int]: ...
-    async def requeue(self, job_id: int, owner: str, delay_s: float, error: str | None) -> None: ...
-    async def defer(self, job_id: int, owner: str, delay_s: float, error: str | None) -> None: ...
-    async def fail(self, job_id: int, owner: str, error: str | None) -> None: ...
+    async def requeue(self, job_id: int, owner: str, delay_s: float, error: str | None) -> bool: ...
+    async def defer(self, job_id: int, owner: str, delay_s: float, error: str | None) -> bool: ...
+    async def fail(self, job_id: int, owner: str, error: str | None) -> bool: ...
     async def release_after_cancel(self, job_id: int, owner: str) -> bool: ...
     async def release(self, job_id: int, owner: str) -> None: ...
 
@@ -784,9 +789,21 @@ class Worker:
         except (FeedNotRegisteredError, UnknownLoaderError, InvalidJobRequestError) as exc:
             # Not retryable: nothing about the job changes between attempts.
             code = getattr(exc, "code", None) or "unknown_loader"
-            await self._fail(owner, job, describe_error(exc))
-            out.outcome, out.error_code = "failed", code
-            log.warning("job_failed", error_code=code, outcome="failure")
+            if await self._fail(owner, job, describe_error(exc), out):
+                out.outcome, out.error_code = "failed", code
+                log.warning("job_failed", error_code=code, outcome="failure")
+        except _SetupError as setup:
+            cause = setup.__cause__ or setup
+            log.error(
+                "job_setup_failed",
+                **error_fields(cause, error_code=ERR_SETUP_FAILED),
+                exc_info=cause,
+            )
+            error = describe_error(cause)
+            if _is_retryable(cause):
+                await self._retry_or_fail(owner, job, error, out)
+            elif await self._fail(owner, job, error, out):
+                out.outcome, out.error_code = "failed", ERR_SETUP_FAILED
         except FeedDisabledError:
             # switched off after the claim: wait queued, no cost
             await self._release(owner, job, "feed_disabled", out)
@@ -795,7 +812,7 @@ class Worker:
             if result.status == "failed" and result.retryable and result.deferred:
                 await self._defer(owner, job, result.error, out)
             elif result.status == "failed" and result.retryable:
-                await self._retry_or_fail(owner, job, result.error, out)
+                await self._retry_or_fail(owner, job, result.error, out, result.retry_after_s)
             elif result.status == "failed":  # not retryable: the runner already ended the job
                 out.outcome, out.error_code = "failed", ERR_RUN_FAILED
                 log.warning("job_failed", error_code=ERR_RUN_FAILED, outcome="failure")
@@ -808,9 +825,16 @@ class Worker:
         if job.kind == "parity":
             return await run_parity(job, self.uow)
         loader_cls = get_loader(job.source_system, job.entity)
-        session = self.pool.session_for(loader_cls)
+        try:
+            # Missing credentials in ``make_client`` or a loader that cannot be built: a failed
+            # attempt, not a job left running until its lease expires.
+            session = self.pool.session_for(loader_cls)
+            loader = loader_cls()
+        except Exception as exc:
+            _raise_if_cancelling()
+            raise _SetupError from exc
         return await run_job(
-            loader_cls(), job, self.uow, session, batch_size=self.settings.ingest_batch_size
+            loader, job, self.uow, session, batch_size=self.settings.ingest_batch_size
         )
 
     async def _release(self, owner: str, job: JobRow, reason: str, out: _JobOutcome) -> None:
@@ -885,9 +909,10 @@ class Worker:
         delay = backoff_delay(
             min(count, MAX_DEFER_STEP), s.ingest_retry_base_s, s.ingest_retry_max_s
         ).total_seconds()
+        matched = True
         try:
             async with self._jobs(owner) as store:
-                await store.defer(job.job_id, owner, delay, error)
+                matched = await store.defer(job.job_id, owner, delay, error)
         except Exception as exc:
             # One more try with the same delay. Safe: defer is owner-fenced and needs status
             # 'running', so after a commit whose acknowledgement was lost the retry matches nothing,
@@ -899,6 +924,10 @@ class Worker:
             )
             async with self._jobs(owner) as store:
                 await store.defer(job.job_id, owner, delay, error)
+            # (matched stays True: the first try may have applied, so a refusal now proves nothing)
+        if not matched:
+            self._log_write_lost(out, "defer")
+            return
         self._deferrals[job.job_id] = _Deferral(count, deferred_s, self._clock(), delay)
         out.outcome, out.error_code = "deferred", ERR_RUN_DEFERRED
         deferred_for_s = deferred_s
@@ -912,8 +941,20 @@ class Worker:
             error_code=ERR_RUN_DEFERRED,
         )
 
+    @staticmethod
+    def _log_write_lost(out: _JobOutcome, op: str) -> None:
+        """An owner-fenced write matched nothing: the lease was reclaimed first, so the job is
+        another worker's now and nothing here was applied (not a retry, a failure or a deferral)."""
+        out.outcome, out.error_code = "lost", None
+        log.warning("job_write_lost", op=op, reason="lease_lost")
+
     async def _retry_or_fail(
-        self, owner: str, job: JobRow, error: str | None, out: _JobOutcome
+        self,
+        owner: str,
+        job: JobRow,
+        error: str | None,
+        out: _JobOutcome,
+        retry_after_s: float | None = None,
     ) -> None:
         s = self.settings
         now = datetime.now(UTC)
@@ -922,23 +963,34 @@ class Worker:
         decision = decide_retry(
             failed, job.max_attempts, now, s.ingest_retry_base_s, s.ingest_retry_max_s
         )
+        delay_s = decision.delay_s
+        if delay_s is not None and retry_after_s is not None:
+            # The source asked for a wait: honour it, but never beyond our own cap.
+            delay_s = max(delay_s, min(retry_after_s, s.ingest_retry_max_s))
         async with self._jobs(owner) as store:
-            if decision.requeue and decision.delay_s is not None:
-                await store.requeue(job.job_id, owner, decision.delay_s, error)
+            if decision.requeue and delay_s is not None:
+                matched = await store.requeue(job.job_id, owner, delay_s, error)
             else:
-                await store.fail(job.job_id, owner, error)
-        if decision.requeue:
+                matched = await store.fail(job.job_id, owner, error)
+        if not matched:
+            self._log_write_lost(out, "requeue" if decision.requeue else "fail")
+        elif decision.requeue:
             out.outcome, out.error_code = "retry", ERR_RUN_FAILED
             log.warning("job_retry", attempt=failed, max_attempts=job.max_attempts,
-                        delay_s=decision.delay_s, not_before=decision.not_before)  # fmt: skip
+                        delay_s=delay_s, retry_after_s=retry_after_s,
+                        not_before=now + timedelta(seconds=delay_s or 0))  # fmt: skip
         else:
             out.outcome, out.error_code = "failed", ERR_RUN_FAILED
             log.warning("job_failed", attempt=failed, max_attempts=job.max_attempts,
                         error_code=ERR_RUN_FAILED, outcome="failure")  # fmt: skip
 
-    async def _fail(self, owner: str, job: JobRow, error: str) -> None:
+    async def _fail(self, owner: str, job: JobRow, error: str, out: _JobOutcome) -> bool:
+        """End the job 'failed' now. False (and the outcome 'lost') when the fence matched nothing."""
         async with self._jobs(owner) as store:
-            await store.fail(job.job_id, owner, error)
+            matched = await store.fail(job.job_id, owner, error)
+        if not matched:
+            self._log_write_lost(out, "fail")
+        return matched
 
     async def _slot(self, slot: int, once: bool, stop: asyncio.Event) -> None:
         owner = self.owner_for(slot)

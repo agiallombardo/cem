@@ -1749,3 +1749,51 @@ async def test_a_token_cycle_longer_than_one_step_is_a_paging_loop() -> None:
     assert result.status == "failed" and not result.retryable
     assert "paging loop" in str(result.error)
     assert len(loader.seen) == 3  # None, A, B: B answered A again, which was already called with
+
+
+# ---- I8: Retry-After from a 429 / 503 -------------------------------------------------------------
+
+
+def _limited(status: int, retry_after: str | None) -> httpx.HTTPStatusError:
+    request = httpx.Request("GET", "https://api.example.com/items")
+    headers = {} if retry_after is None else {"Retry-After": retry_after}
+    return httpx.HTTPStatusError(
+        "x", request=request, response=httpx.Response(status, headers=headers, request=request)
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "header", "expected"),
+    [(429, "3600", 3600.0), (503, "120", 120.0), (429, " 7 ", 7.0), (429, "0", None),
+     (429, "-5", None), (429, "nan", None), (429, "inf", None), (429, "soon", None),
+     (429, "", None), (429, None, None), (500, "60", None), (401, "60", None),
+     (429, "99999999", runner_mod.MAX_RETRY_AFTER_S)],
+)  # fmt: skip
+def test_retry_after_is_validated_and_capped(
+    status: int, header: str | None, expected: float | None
+) -> None:
+    assert runner_mod.retry_after_s(_limited(status, header)) == expected
+
+
+def test_retry_after_reads_an_http_date() -> None:
+    soon = datetime.now(UTC) + timedelta(seconds=600)
+    got = runner_mod.retry_after_s(_limited(429, soon.strftime("%a, %d %b %Y %H:%M:%S GMT")))
+    assert got is not None and 590 <= got <= 600
+    past = datetime.now(UTC) - timedelta(hours=1)
+    assert (
+        runner_mod.retry_after_s(_limited(429, past.strftime("%a, %d %b %Y %H:%M:%S GMT"))) is None
+    )
+    assert runner_mod.retry_after_s(_limited(429, "Mon, 99 Foo 2026 99:99:99 GMT")) is None
+
+
+def test_retry_after_ignores_other_errors() -> None:
+    assert runner_mod.retry_after_s(RuntimeError("x")) is None
+
+
+async def test_a_429_run_result_carries_retry_after() -> None:
+    class Limited(PagedLoader):
+        async def fetch_page(self, ctx: Any) -> Any:
+            raise _limited(429, "1800")
+
+    result = await run(World(), Limited([]), make_job())
+    assert result.status == "failed" and result.retryable and result.retry_after_s == 1800.0

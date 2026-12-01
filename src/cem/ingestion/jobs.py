@@ -603,30 +603,34 @@ class JobStore:
         rows = await self.conn.execute(_STILL_OURS, {"owner": owner, "ids": ids})
         return {int(r[0]) for r in rows}
 
-    async def requeue(self, job_id: int, owner: str, delay_s: float, error: str | None) -> None:
+    async def requeue(self, job_id: int, owner: str, delay_s: float, error: str | None) -> bool:
         """A failed run, to retry after ``delay_s`` (database clock): costs an attempt. Only when
         that matched (we still own the job), and in the same transaction, every load batch of the
-        job still 'running' is closed 'failed'."""
+        job still 'running' is closed 'failed'. Returns whether the owner fence matched."""
         matched = (
             await self.conn.execute(
                 _REQUEUE, {"job_id": job_id, "owner": owner, "delay_s": delay_s, "error": error}
             )
         ).first()
-        if matched is not None:
-            await self.conn.execute(_CLOSE_FAILED_RUN_BATCHES, {"job_id": job_id})
+        if matched is None:
+            return False
+        await self.conn.execute(_CLOSE_FAILED_RUN_BATCHES, {"job_id": job_id})
+        return True
 
-    async def defer(self, job_id: int, owner: str, delay_s: float, error: str | None) -> None:
+    async def defer(self, job_id: int, owner: str, delay_s: float, error: str | None) -> bool:
         """Put a job whose run could not start (through no fault of its own) back to 'queued' to try
         again after ``delay_s`` (database clock), counting NO attempt: a long maintenance step
         (a purge's DETACH ... CONCURRENTLY) only delays it, never burns ``max_attempts``. Owner-
-        fenced; any load batch of the job still 'running' is closed 'failed' as in ``requeue``."""
+        fenced; any load batch of the job still 'running' is closed 'failed' as in ``requeue``. Returns whether the owner fence matched."""
         matched = (
             await self.conn.execute(
                 _DEFER, {"job_id": job_id, "owner": owner, "delay_s": delay_s, "error": error}
             )
         ).first()
-        if matched is not None:
-            await self.conn.execute(_CLOSE_FAILED_RUN_BATCHES, {"job_id": job_id})
+        if matched is None:
+            return False
+        await self.conn.execute(_CLOSE_FAILED_RUN_BATCHES, {"job_id": job_id})
+        return True
 
     async def release(self, job_id: int, owner: str) -> None:
         """Give back a claimed job that never ran: queued again, nothing counted."""
@@ -647,16 +651,18 @@ class JobStore:
         await self.conn.execute(_CLOSE_CANCELLED_BATCHES, {"job_id": job_id})
         return True
 
-    async def fail(self, job_id: int, owner: str, error: str | None) -> None:
+    async def fail(self, job_id: int, owner: str, error: str | None) -> bool:
         """End a job this worker owns as 'failed' (costs an attempt). A pending pause / cancel
         request is logged as 'dropped'; ``finished_at`` is the database clock. Only when that matched,
         and in the same transaction, every load batch of the job still 'running' is closed 'failed'
-        (see ``requeue``)."""
+        (see ``requeue``). Returns whether the owner fence matched."""
         matched = (
             await self.conn.execute(_FAIL, {"job_id": job_id, "owner": owner, "error": error})
         ).first()
-        if matched is not None:
-            await self.conn.execute(_CLOSE_FAILED_RUN_BATCHES, {"job_id": job_id})
+        if matched is None:
+            return False
+        await self.conn.execute(_CLOSE_FAILED_RUN_BATCHES, {"job_id": job_id})
+        return True
 
     # ---- control -----------------------------------------------------------------------------
 

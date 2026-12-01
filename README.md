@@ -271,7 +271,12 @@ database is reachable only if it succeeds. A job's lease also counts as proven w
 renewing it (a gated page commit), so a job that keeps writing pages is not fenced for failing heartbeats; a unit that
 commits without renewing (the lease was not due) proves nothing. A job whose lease expires (crashed worker) is reclaimed. A failed run is requeued with exponential backoff and jitter
 (`CEM_INGEST_RETRY_BASE_S`, capped at `CEM_INGEST_RETRY_MAX_S`) until `CEM_INGEST_MAX_ATTEMPTS` (the default
-for every job, however it was started), then it is `failed`. Terminal states (succeeded, failed, cancelled) are final.
+for every job, however it was started), then it is `failed`. A 429 or 503 with a `Retry-After` (seconds or an HTTP
+date; garbage, zero, negative and past dates are ignored) makes the wait at least that long, never more than
+`CEM_INGEST_RETRY_MAX_S`; the attempt is counted as for any failure. A loader or source session that cannot be built
+(missing credentials, say) is a failed run too (`job_setup_failed`, ERROR): retried, or failed at once when the error is a
+configuration one. A requeue, failure or deferral that the lease fence refused (the job was reclaimed first) is logged as
+`job_write_lost` and the job as `lost`, not as a retry. Terminal states (succeeded, failed, cancelled) are final.
 
 **Coalescing.** Starting a job while the feed already has an active job in that lane never creates a
 second one. Only an *equivalent* request is merged: a queued job absorbs it (priority bumped), a running
@@ -307,7 +312,8 @@ half a lease each), plus half a lease for the release and the driver's own drain
 a lease. A helper of a bundle (heartbeat, shutdown guard) that died of an exception is logged once
 (`bundle_helper_crashed`, value-free). The scheduler honours SIGTERM the same way: a tick still running gets the
 grace and is then cancelled (not an error, whatever the cancel surfaces as; no maintenance is started after it), and is
-cancelled again each lease while it is not done; `--once` does not start its inline maintenance once stopped, and that
+cancelled again each lease while it is not done; a tick that outlasts one lease (a connection that went dead without an
+error) is cut off and logged as `scheduler_tick_failed`, and the next tick runs; `--once` does not start its inline maintenance once stopped, and that
 maintenance is cancelled at once. A cancel that did not come from stop is never taken for a clean stop. `CEM_INGEST_HEARTBEAT_S` must be at most `CEM_INGEST_LEASE_S / 3`. Loaders that declare the same `bundle_key` share one
 HTTP client (auth, connection pool); a loader without one gets its own. `cem ingest worker --concurrency N` runs N bundles at once.
 Free places of a bundle are refilled when a job ends and every `CEM_INGEST_POLL_S` while places are free, through
@@ -567,7 +573,7 @@ one-line JSON events (`CEM_LOG_JSON=false` for a console renderer) with `timesta
   `heartbeat_failed` (WARNING: a renewal failed or timed out), `lease_expired_unrenewed` and `lease_not_renewed`,
   `lost_job_recancelled` and `shutdown_job_recancelled` (WARNING: a job whose close hung is cancelled again after a lease,
   by the heartbeat or by the shutdown), `job_release_failed` (ERROR: a release failed; the lease expires and the job is
-  reclaimed), `job_crashed` (ERROR: the worker's own bookkeeping for a job failed; the lease expires and the job is
+  reclaimed), `job_setup_failed` (ERROR: the loader or its session could not be built; the run is retried or failed), `job_write_lost` (WARNING: a requeue, failure or deferral matched nothing because the lease was reclaimed first), `job_crashed` (ERROR: the worker's own bookkeeping for a job failed; the lease expires and the job is
   reclaimed), `refill_suspended` (WARNING: the refill is skipped because the heartbeat is failing), and from the
   scheduler `feed_held_off` and the `held_off` count on `scheduler_tick`, `scheduler_maintenance_failed` (ERROR: a
   purge step failed; retried on the next pass), `shadow_job_purged` (`job_id`, `partition_state`, and `previous_state`

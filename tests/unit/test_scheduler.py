@@ -1028,3 +1028,27 @@ async def test_a_tick_that_fails_as_the_scheduler_is_cancelled_leaves_nothing_un
     finally:
         loop.set_exception_handler(None)
     assert handled == []
+
+
+async def test_a_hung_tick_is_cut_off_and_the_next_one_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A tick stuck on a dead connection is bounded (``_tick_bound_s``): it is a failed tick
+    (logged, the loop goes on), not an endless wait that stops all scheduling."""
+    h = Harness(monkeypatch, ticks=1)
+    calls = 0
+    monkeypatch.setattr(scheduler, "_tick_bound_s", lambda settings: 0.05)
+
+    async def tick(*a: Any, **kw: Any) -> int:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await asyncio.sleep(30)
+        return await h._tick(*a, **kw)
+
+    monkeypatch.setattr(scheduler, "tick", tick)
+    with capture_logs() as events:
+        await h.run()
+    assert calls == 2 and h.ticks == 1
+    (failed,) = [e for e in events if e["event"] == "scheduler_tick_failed"]
+    assert failed["error_type"] == "TimeoutError"
