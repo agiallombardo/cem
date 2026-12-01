@@ -1660,7 +1660,8 @@ async def test_an_overlong_rejected_key_is_clipped_to_the_limit_with_an_ellipsis
     assert (result.rows_changed, result.rows_rejected) == (1, 1)
     (stored,) = [r.source_key for r in world.rejects]
     assert stored is not None and len(stored) == limit
-    assert stored == "k" * (limit - 1) + "…"
+    assert stored == runner_mod._clip_key(long_key)
+    assert stored.startswith("k" * (limit - 18) + "…#")  # the cut prefix, an ellipsis, the digest
 
 
 async def test_an_overlong_key_in_a_loader_reject_is_clipped_too() -> None:
@@ -1677,7 +1678,7 @@ async def test_an_overlong_key_in_a_loader_reject_is_clipped_too() -> None:
     result = await run(world, Rejecting([]))
     assert (result.rows_changed, result.rows_rejected) == (1, 2)
     assert [(r.source_key, r.reason) for r in world.rejects] == [
-        ("x" * (limit - 1) + "…", "bad"),
+        (runner_mod._clip_key("x" * (limit + 1)), "bad"),
         (None, "no key"),
     ]
 
@@ -1696,6 +1697,37 @@ async def test_a_key_of_exactly_the_limit_is_stored_unchanged() -> None:
 
     await run(world, Rejecting([]))
     assert sorted(r.source_key or "" for r in world.rejects) == [exact, exact]
+
+
+def test_overlong_keys_that_share_a_prefix_clip_to_different_keys() -> None:
+    """The open-reject rule merges rows of the same key and reason: a clip that made two overlong
+    keys equal would hide one of the rejects. The clip carries a digest of the whole key."""
+    limit = runner_mod.MAX_SOURCE_KEY_LENGTH
+    a = runner_mod._clip_key("p" * limit + "a")
+    b = runner_mod._clip_key("p" * limit + "b")
+    assert a != b
+    assert a is not None and b is not None and len(a) == len(b) == limit
+    assert runner_mod._clip_key("p" * limit + "a") == a  # stable: the same key clips the same way
+    for longest in ("p" * (limit * 8), "😀" * (limit + 1)):
+        clipped = runner_mod._clip_key(longest)
+        assert clipped is not None and len(clipped) == limit
+
+
+def test_a_key_up_to_the_limit_and_a_non_key_are_not_clipped() -> None:
+    limit = runner_mod.MAX_SOURCE_KEY_LENGTH
+    assert runner_mod._clip_key("k" * limit) == "k" * limit
+    assert runner_mod._clip_key(None) is None
+    assert runner_mod._clip_key("") == ""
+
+
+def test_an_overlong_key_that_cannot_be_utf8_encoded_is_clipped_without_raising() -> None:
+    limit = runner_mod.MAX_SOURCE_KEY_LENGTH
+    clipped = runner_mod._clip_key("a" * limit + "\ud800")
+    assert clipped is not None and len(clipped) == limit
+    other = runner_mod._clip_key("a" * limit + "\ud801")
+    assert other != clipped  # distinct lone surrogates are distinct keys
+    # a surrogate in the kept prefix stays in it; the store turns such a key into NULL
+    assert runner_mod._clip_key("\ud800" + "a" * limit) is not None
 
 
 def test_seen_keys_still_use_the_unclipped_key() -> None:

@@ -1013,7 +1013,7 @@ return renderCards(rows);</pre></div></div>
     "landing.source_cursor": "Where each feed left off.",
     "landing.source_record_current": "Latest known version of each record: one probe answers whether it has changed.",
     "landing.source_record": "One row per changed version of a source record, kept permanently. Partitioned by year.",
-    "landing.rejected_row": "Rows a loader could not place, such as no partition for their year. Never silent.",
+    "landing.rejected_row": "Rows a loader could not place, such as no partition for their year. Never silent. One open row per source key and reason: a bad item read again on every run adds no row (a changed payload refreshes it; a reject without a key is always recorded), while the run counters still count every refusal.",
     "summary.ticket_daily": "Daily ticket totals per source identity. The customer is resolved when read.",
     "summary.alert_daily": "Daily alert totals per source identity. The customer is resolved when read.",
     "summary.alert_step_daily": "Per-job and per-rule automation totals by day.",

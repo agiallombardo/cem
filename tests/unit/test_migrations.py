@@ -76,6 +76,57 @@ def test_0003_wrapper_issues_no_session_level_set_or_reset(monkeypatch: pytest.M
     assert offending == []
 
 
+def _load_0007() -> Any:
+    spec = importlib.util.spec_from_file_location(
+        "mig0007", REPO / "migrations" / "versions" / "0007_reject_dedupe.py"
+    )
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_0007_runs_one_file_in_the_alembic_transaction_and_is_forward_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mod = _load_0007()
+    assert (mod.revision, mod.down_revision) == ("0007", "0006")
+    statements: list[str] = []
+
+    class Cursor:
+        def execute(self, sql: str) -> None:
+            statements.append(sql)
+
+        def __enter__(self) -> Cursor:
+            return self
+
+        def __exit__(self, *exc: Any) -> None:
+            return None
+
+    class Bind:
+        connection = SimpleNamespace(driver_connection=SimpleNamespace(cursor=Cursor))
+
+    monkeypatch.setattr(mod, "op", SimpleNamespace(get_bind=lambda: Bind()))
+    mod.upgrade()
+    assert len(statements) == 1  # the whole file in one execute, inside Alembic's transaction
+    sql = statements[0]
+    assert _SESSION_STATE.search(sql) is None
+    assert not re.search(r"(?im)^\s*(BEGIN|COMMIT|ROLLBACK)\b", sql)
+    code = re.sub(r"(?m)^--.*$", "", sql)
+    assert "CONCURRENTLY" not in code  # it cannot run in a transaction, and must not half-apply
+    # order: the timeout, then the lock, then the UPDATE, then the index
+    order = [
+        code.index("SET LOCAL lock_timeout"),
+        code.index("LOCK TABLE landing.rejected_row IN SHARE ROW EXCLUSIVE MODE"),
+        code.index("UPDATE landing.rejected_row"),
+        code.index("CREATE UNIQUE INDEX rejected_row_open_key_idx"),
+    ]
+    assert order == sorted(order)
+    assert "DELETE" not in code.upper()  # the extras are resolved, not deleted
+    with pytest.raises(NotImplementedError, match="forward-fix only"):
+        mod.downgrade()
+
+
 @pytest.mark.parametrize(
     "bad_url", ["mysql://u:PWCANARY@h/d", "postgresql+psycopg://u:PWCANARY@h:notaport/d"]
 )

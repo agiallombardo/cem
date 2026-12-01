@@ -205,7 +205,7 @@ Three were considered.
 
 **Migrations**
 
-- The database migrations in `migrations/` live in the API project, not in this repository, and are owned by it. Migration 0001 is the reviewed baseline, which is revision 7 of this schema. Each later revision of the schema ships as a new migration numbered 0007 or higher, in the order the API project assigns; the numbers 0002 to 0006 are the API project's own and are not revisions of this schema (migration 0003, approved by the owner on 2026-11-28, was folded into the file at revision 9). Revision numbers and migration numbers are two separate sequences: revision 10 is not migration 0010. The schema file is the target state those migrations converge to.
+- The database migrations in `migrations/` live in the API project, not in this repository, and are owned by it. Migration 0001 is the reviewed baseline, which is revision 7 of this schema. Each later revision of the schema ships as a new migration numbered 0008 or higher, in the order the API project assigns; the numbers 0002 to 0007 are the API project's own and are not revisions of this schema (migration 0003, approved by the owner on 2026-11-28, was folded into the file at revision 9). Revision numbers and migration numbers are two separate sequences: revision 10 is not migration 0010. The schema file is the target state those migrations converge to.
 
 ### 5.2 Calls made on your behalf — check these
 
@@ -770,7 +770,8 @@ Three were considered.
 **Open questions (the builder cannot settle these)**
 
 The owner has answered the questions on alert volume, shared tenants, a bundle line of 1, the renewal link,
-cut-over, who curates and load order. Those answers are in 5.1. Six are still open.
+cut-over, who curates and load order. Those answers are in 5.1. Five are still open; question 5 was answered on
+2026-12-01 and keeps its number.
 
 1. **Which pairs of systems share customer IDs?** The owner will provide this later. The shared-key rules ship
    empty, and these rules drive discovery.
@@ -782,9 +783,13 @@ cut-over, who curates and load order. Those answers are in 5.1. Six are still op
 4. **Past quantities and rollups follow an identity's latest customer, not the customer it belonged to on
    that day.** That is right when a wrong match is corrected, but a divestiture would also move all past
    history to the new owner. Should the two cases be told apart?
-5. **What makes a rejected row unique?** A retried load batch can record a rejected row twice, because
-   `landing.rejected_row` has no natural key. Is a rejected row the same when it comes from the same source
-   record for the same reason, or must the batch match too?
+5. **What makes a rejected row unique?** *Answered by the owner on 2026-12-01.* An open rejected row (not yet
+   resolved, with a source key) is the same when it has the same source system, entity, source key and reason; the
+   batch does not matter. A repeat adds no row: with a different payload the open row takes the newest payload and
+   batch (its `rejected_at` stays the first-seen time), with the same payload nothing is written. A reject without a
+   key is always recorded. The counters (`rows_rejected`, `reject_ratio_24h`) still count every refused row.
+   Enforced by migration 0007 (partial unique index `rejected_row_open_key_idx`, with `md5(reason)` because
+   reasons are unbounded) and by the loader code, which also works before the migration runs.
 6. **Should the audit logs be locked down?** Rows in `core.audit_log` and `fin.audit_log` can be edited or
    deleted one at a time by a role that owns them; only TRUNCATE is refused. Should the schema refuse that, or
    should infrastructure withhold the grants (section 11)?
@@ -1012,6 +1017,7 @@ No new tables are needed unless the source brings a new *kind* of thing.
 | Has this source record changed | `landing.source_record_current` primary key (one probe) |
 | Version history of a source record | `source_record_key_idx` |
 | Loader rejects awaiting attention | `rejected_row_open_idx` |
+| Is this reject already open (one open reject per source key and reason) | `rejected_row_open_key_idx` (unique, partial: open rows with a key; migration 0007) |
 | Last success of a feed (feed health) | `load_batch_success_idx` |
 | Rebuild work waiting | `rebuild_queue_open_idx` |
 | Processed queue rows to purge, oldest first | `rebuild_queue_done_idx` |
@@ -1067,7 +1073,7 @@ Three notes for whoever writes the queries:
 | Access to money is restricted | Infrastructure, outside this scope. If table rights are restricted by role, the audit and cost triggers run as the caller and need insert rights on the audit tables |
 | A source URL is safe to show | Every URL column accepts only NULL or an address starting `http://` or `https://`. Loaders store NULL for any other scheme. The app URL-encodes `source_key` when it fills `source_system.record_url_template` |
 | A function cannot be hijacked through the search path | Every plpgsql and trigger function sets `search_path = pg_catalog, pg_temp` and qualifies its names; inlineable SQL functions have no SET clause and use no operator or call that needs an implicit cast (typed literals or `OPERATOR(pg_catalog.x)`), which holds when `pg_catalog` is searched first (the default); `core.deal_quantity` holds whatever the path, because every operator in it is schema-qualified. `core.sf_id18` is unpinned because it is an index expression and needs no cast. Infrastructure must not give write roles CREATE on any schema |
-| A retried load does not record a rejected row twice | Not enforced. `landing.rejected_row` has no natural key (open question 5) |
+| A retried load, or a re-read bad item, does not record an open rejected row twice | One open row per source system, entity, source key and reason (the owner's answer to open question 5, 2026-12-01): the unique index `rejected_row_open_key_idx` (migration 0007) and the loader's own check. A reject without a key is always recorded. The counters still count every refused row |
 
 ### 11.1 Operations: scheduled jobs and connection settings
 
@@ -1150,8 +1156,8 @@ tested with 4,000 per-family rows). The step count per alert is still a guess. `
 
 The schema file is the target state. The database migrations are in `migrations/` in the API project, which owns them;
 this repository has no such directory. Migration 0001 is the reviewed baseline, which is revision 7 of this schema.
-Each later revision ships as a new migration numbered 0007 or higher, in the order the API project assigns, and the
-migrations together converge to the file. The numbers 0002 to 0006 are
+Each later revision ships as a new migration numbered 0008 or higher, in the order the API project assigns, and the
+migrations together converge to the file. The numbers 0002 to 0007 are
 the API project's own and are not revisions of this schema. Migration 0003 (the `stopped` load status and the rule
 that a backfill is not a feed's last success) is folded into the file as of revision 9. Revision numbers and migration
 numbers are two separate sequences.
@@ -1326,7 +1332,7 @@ of them. The rows below follow the decided changes, in the order they were made.
 | E5 | Two concurrent commits could each add a share for one identity, both pass the check and together exceed 1 | The commit-time check takes an advisory lock per identity. Shares within 0.00001 of 1 count as 1 |
 | E6 | One succeeded run with no finish time hid every later success from feed health | A run has status `running` exactly while its finish time is NULL, and the latest success is picked by finish time with NULLs last |
 | E7 | Salesforce IDs were compared with case in 18-character form, which ignores case by construction, and a key stored as 15 characters was found only in some paths | Both paths compare `lower(sf_id18(id))` on both sides, with a new index. Two 15-character IDs that differ only by case stay apart |
-| E8 | A retried loader batch could stack up duplicate proposed links, and could record a rejected row twice. **Partly addressed** | A unique index allows one open proposal per identity and customer. The rejected-row duplicate on retry is still open, because a rejected row has no natural key (open question 5) |
+| E8 | A retried loader batch could stack up duplicate proposed links, and could record a rejected row twice. **Addressed** | A unique index allows one open proposal per identity and customer. The rejected-row duplicate is addressed as well (owner's answer to open question 5, 2026-12-01): one open rejected row per source key and reason (migration 0007) |
 | E9 | The allocated daily views kept a merged-away customer's ID on the allocated part but resolved merges on the remainder | Both parts resolve through merges |
 | E10 | Three equal thirds were listed as shares that do not add to 1 and left a tiny remainder row | A total within 0.00001 of 1 counts as 1 |
 | E11 | A summary that had never been built reported no missing days | It is listed once, with no day and `never_built` true |

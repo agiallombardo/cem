@@ -357,7 +357,11 @@ and its `landing.ingest_checkpoint` commit in one transaction, so a crash resume
 page (possibly in another process). Records are hashed (sha256 of canonical JSON); a row is written
 only when its hash differs from `landing.source_record_current`. Bad rows (naive timestamp, a
 key with a NUL or a lone surrogate, a payload string the database refuses, a constraint) go to
-`landing.rejected_row` (a key that cannot be stored is stored as NULL). Errors are classified by SQLSTATE: a
+`landing.rejected_row` (a key that cannot be stored is stored as NULL). **One open reject per item:** while a reject of
+the same source system, entity, key and reason is still unresolved, a repeat adds no row (a different payload refreshes the open
+row's payload and batch; the same payload writes nothing; a reject without a key is always recorded; resolve it and a
+repeat opens a new one). The counters still count every refused row (`rows_rejected`, `reject_ratio_24h`, job progress).
+Errors are classified by SQLSTATE: a
 data exception (class 22) is always the row's own, even when every row of a small chunk has it; a missing
 partition, or every row of a chunk failing with one other SQLSTATE, is systemic and fails the run
 non-retryably (the same write would fail again) instead of rejecting rows and moving the cursor on.
@@ -533,8 +537,9 @@ Writing the loader: copy `src/cem/ingestion/sources/example_http.py` and subclas
   An item dated after it is loaded and ignored for the cursor (never clamped: a clamped value matches every later
   `updated_since` and loses changes on every run). Subtract ONE fixed overlap (`QUERY_OVERLAP`) from the cursor when the query
   value is built, never when it is stored, so the cursor stays a true high-water mark; hash dedupe skips an unchanged row's new version, but the overlap is NOT free: every run re-reads the window and
-  its unchanged rows are locked and logged by the upsert, and a rejected item inside it is rejected again (a new
-  `rejected_row` each run) while the cursor stands still. The example's overlap is `ExampleHttpLoader.query_overlap`
+  its unchanged rows are locked and logged by the upsert, and a rejected item inside it is rejected again on every run while the
+  cursor stands still: it no longer adds a `rejected_row` (the open one stays, see "One open reject per item"), but each run still counts it in
+  `rows_rejected` and `reject_ratio_24h`, so the overlap still costs reads, locks and a rejected-row count. The example's overlap is `ExampleHttpLoader.query_overlap`
   (5 minutes; a loader whose source has an inclusive `updated_since` and commits in order sets it to `timedelta(0)`). A live job never
   stores a cursor below the one it started from. The `"<page>|<iso>"` token is forward-only: an older worker cannot read it, so drain or replace
   every worker before a paged job continues.
@@ -632,7 +637,7 @@ Deploy a migration before the worker and scheduler code that uses it. See "Deplo
 
 - **Back up first.** Take a backup or note a point-in-time-restore (PITR) point right before `cem db upgrade`.
 - **Forward-fix only.** Downgrades are not supported (every revision's `downgrade` raises, except 0005's,
-  which only works on a database whose head is 0005: from head, 0006's `downgrade` raises first). To go back, restore the backup / PITR point, or ship a new migration
+  which only works on a database whose head is 0005: from head, 0007's `downgrade` raises first). To go back, restore the backup / PITR point, or ship a new migration
   that fixes forward.
 - **One transaction per migration.** Each revision commits on its own (`migrations/env.py`), so its locks are
   released when it commits; a failure rolls back that revision only, and the ones before it stay applied.
@@ -653,6 +658,23 @@ Deploy a migration before the worker and scheduler code that uses it. See "Deplo
     Fix the rows that query returns, then re-run `cem db upgrade`: that is safe.
   - Until then Alembic stays at 0002, and the new checks are already enforced on every new or updated row.
   - Every writer of `load_batch` must satisfy both checks once the file has committed.
+- **0007 deploy order (reject dedupe).** Deploy the new code and replace EVERY worker and scheduler FIRST, then run
+  `cem db upgrade`. The new code works with and without the unique index; code from before this change on a migrated
+  database fails the page on its plain `INSERT` of a duplicate open reject (in the batch and again row by row).
+  - What it does, in one transaction (it cannot half-apply): resolves (`resolved_at = now()`) every open reject of a
+    source system, entity, key and reason except the newest one (by `rejected_at`, then `rejected_row_id`), deletes nothing,
+    then builds the partial unique index `rejected_row_open_key_idx` on open rejects that have a key.
+    `rejected_row_open_idx` stays. `landing.v_feed_health.open_rejected_rows` drops once, by the number of resolved extras.
+  - Locks: `SET LOCAL lock_timeout = '5s'` first, then `LOCK TABLE landing.rejected_row IN SHARE ROW EXCLUSIVE MODE`.
+    Writers of `rejected_row` (a loader recording a reject, a person or job resolving one) wait until the migration commits;
+    readers (the API, the feed health view) do not. The wait for the lock fails after 5 s, and a re-run is safe.
+    The lock lasts for one scan of the table plus the index build: about 0.8 s for 200,000 open rejects on a developer machine.
+    It is not `CREATE INDEX CONCURRENTLY`: a concurrent unique build fails on a duplicate that arrives while it runs, and
+    old code keeps inserting duplicates until its last worker is gone.
+  - Pre-flight, on the database before you upgrade (the duplicates it lists are the extras that will be resolved):
+    `SELECT source_system_id, entity, source_key, reason, count(*) AS open_rows FROM landing.rejected_row WHERE resolved_at IS NULL AND source_key IS NOT NULL GROUP BY 1, 2, 3, 4 HAVING count(*) > 1;`
+  - A clipped overlong key now ends with `…#` and 16 hex digits of the whole key's SHA-256 (it used to end with `…`), so two
+    overlong keys with one prefix stay two rejects.
 - **A hub whose baseline was loaded with psql** (not through Alembic) has no `alembic_version` row: mark it
   with `uv run alembic stamp 0001` once (from the repository root, `CEM_DATABASE_URL` set; a bad one prints `FAILED: invalid configuration: ...`), then `cem db upgrade` applies 0002 onwards.
 
@@ -671,7 +693,8 @@ src/cem/
   cli.py config.py logging.py main.py
 migrations/
   sql/            numbered SQL migrations (0001 baseline, 0002 ingest control, 0003 stopped runs,
-                  0004 full_compare, 0005 purge / parity locks, 0006 job control log)
+                  0004 full_compare, 0005 purge / parity locks, 0006 job control log,
+                  0007 reject dedupe)
   versions/       Alembic revisions that apply them
   env.py
 tests/

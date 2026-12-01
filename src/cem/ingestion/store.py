@@ -249,17 +249,48 @@ _END_JOB = text(
     "THEN clock_timestamp() END "
     "WHERE job_id = :job_id AND lease_owner = :owner AND status = 'running'"
 )
-_INSERT_REJECT = text(
-    "INSERT INTO landing.rejected_row (source_system_id, entity, source_key, load_batch_id, "
-    "reason, payload, rejected_at) "
-    "VALUES (:ssid, :entity, :source_key, :batch_id, :reason, CAST(:payload AS jsonb), :now)"
+# Recording rejects (see LandingStore.reject: two statements in one savepoint, _REFRESH_REJECTS then
+# _INSERT_REJECTS). An OPEN reject (resolved_at IS NULL, key not NULL) is
+# one per (source system, entity, key, reason): a bad item re-read on every run stays one row.
+# Written to work with AND without migration 0007's unique index rejected_row_open_key_idx (the code
+# is deployed before the migration): no conflict target (a bare ON CONFLICT DO NOTHING works either
+# way, an inferred target would fail without the index) and an explicit check for an open row first.
+# The lookup predicates repeat what the index holds (source_key IS NOT NULL, resolved_at IS NULL,
+# md5(reason) = md5(..)) plus the plain comparisons, so the index serves them (a partial index is only
+# used when the query's own restrictions imply its predicate) and a hash collision is never a match.
+# A recurrence with a different payload refreshes the open row (payload and load_batch_id; rejected_at
+# stays the first-seen time). Same payload: nothing is written (jsonb equality, key order is ignored).
+# A NULL payload (the page-level rejects, or the fallback after a payload jsonb refused) never
+# overwrites a stored one. The rows to change are locked first, in rejected_row_id order, so two jobs
+# refreshing the same keys cannot deadlock inside this statement (_INSERT_REJECTS inserts in key order
+# for the same reason, and the caller sorts); rows that need no change are not locked.
+_REFRESH_REJECTS = text(
+    "WITH incoming AS (SELECT t.k, t.r, CAST(t.p AS jsonb) AS p "
+    "FROM unnest(CAST(:keys AS text[]), CAST(:reasons AS text[]), CAST(:payloads AS text[])) "
+    "AS t(k, r, p) WHERE t.k IS NOT NULL AND t.p IS NOT NULL), "
+    "locked AS (SELECT r.rejected_row_id, i.p FROM incoming i JOIN landing.rejected_row r "
+    "ON r.source_system_id = :ssid AND r.entity = :entity AND r.source_key IS NOT NULL "
+    "AND r.resolved_at IS NULL AND r.source_key = i.k AND md5(r.reason) = md5(i.r) "
+    "AND r.reason = i.r "
+    "WHERE r.payload IS DISTINCT FROM i.p ORDER BY r.rejected_row_id FOR UPDATE OF r) "
+    "UPDATE landing.rejected_row u SET payload = l.p, load_batch_id = :batch_id "
+    "FROM locked l WHERE u.rejected_row_id = l.rejected_row_id"
 )
+# Insert what is not there yet, in the caller's order (the caller sorts by key: two jobs inserting the
+# same keys then wait on each other's first key instead of crossing). A row without a key is always
+# recorded. A concurrent identical insert loses quietly (ON CONFLICT DO NOTHING; with the index it
+# waits for the other transaction first).
 _INSERT_REJECTS = text(
     "INSERT INTO landing.rejected_row (source_system_id, entity, source_key, load_batch_id, "
     "reason, payload, rejected_at) "
     "SELECT :ssid, :entity, t.k, :batch_id, t.r, CAST(t.p AS jsonb), :now "
     "FROM unnest(CAST(:keys AS text[]), CAST(:reasons AS text[]), CAST(:payloads AS text[])) "
-    "AS t(k, r, p)"
+    "WITH ORDINALITY AS t(k, r, p, n) "
+    "WHERE t.k IS NULL OR NOT EXISTS (SELECT 1 FROM landing.rejected_row r "
+    "WHERE r.source_system_id = :ssid AND r.entity = :entity AND r.source_key IS NOT NULL "
+    "AND r.resolved_at IS NULL AND r.source_key = t.k AND md5(r.reason) = md5(t.r) "
+    "AND r.reason = t.r) "
+    "ORDER BY t.n ON CONFLICT DO NOTHING"
 )
 _FC_BEGIN = text(
     "INSERT INTO landing.full_compare_state (job_id) VALUES (:job_id) ON CONFLICT (job_id) DO NOTHING"
@@ -859,8 +890,11 @@ class LandingStore:
         return await loader.load_core(self.conn, [r.record for r in rows])
 
     async def reject(self, feed: FeedInfo, batch_id: int, rejects: Sequence[Reject]) -> None:
-        """Record rows nobody could place, in ONE multi-row insert (its own savepoint). Only if that
-        insert fails (a payload jsonb refuses) does it retry row by row, then without the payload.
+        """Record rows nobody could place, in one SAVEPOINT. An OPEN reject of the same source key and
+        reason is not added again (the migration-0007 rule): a different payload refreshes it, the
+        same one writes nothing, a reject without a key is always recorded. Duplicates inside
+        ``rejects`` collapse to the last one. Only if the batch fails (a payload jsonb refuses) does it
+        retry row by row, then without the payload (which never overwrites a stored one).
 
         A source key with a NUL character or a lone surrogate (not valid UTF-8) is stored as NULL
         (text columns cannot hold either) and both are dropped from the reason, so a rejected row can
@@ -880,39 +914,50 @@ class LandingStore:
             )
             for r in rejects
         ]
+        # One entry per (key, reason), the last one winning but a missing payload never replacing an
+        # earlier one; sorted by key so every job takes its inserts in the same order. Keyless rows last.
+        merged: dict[tuple[str, str], Reject] = {}
+        keyless: list[Reject] = []
+        for r in clean:
+            if r.source_key is None:
+                keyless.append(r)
+                continue
+            earlier = merged.get((r.source_key, r.reason))
+            payload = (
+                r.payload_json
+                if r.payload_json is not None or earlier is None
+                else earlier.payload_json
+            )
+            merged[(r.source_key, r.reason)] = Reject(r.source_key, r.reason, payload)
+        ordered = [merged[k] for k in sorted(merged)] + keyless
         base = {
             "ssid": feed.source_system_id,
             "entity": feed.entity,
             "batch_id": batch_id,
             "now": datetime.now(UTC),
         }
-        try:
+
+        async def record(items: Sequence[Reject], payloads: Sequence[str | None]) -> None:
+            params = {
+                **base,
+                "keys": [r.source_key for r in items],
+                "reasons": [r.reason for r in items],
+                "payloads": list(payloads),
+            }
             async with self.savepoint():
-                await self.conn.execute(
-                    _INSERT_REJECTS,
-                    {
-                        **base,
-                        "keys": [r.source_key for r in clean],
-                        "reasons": [r.reason for r in clean],
-                        "payloads": [r.payload_json for r in clean],
-                    },
-                )
+                await self.conn.execute(_REFRESH_REJECTS, params)
+                await self.conn.execute(_INSERT_REJECTS, params)
+
+        try:
+            await record(ordered, [r.payload_json for r in ordered])
             return
         except (*ROW_ERRORS, UnicodeEncodeError):
             pass
-        for item in clean:
-            params = {
-                **base,
-                "source_key": item.source_key,
-                "reason": item.reason,
-                "payload": item.payload_json,
-            }
+        for item in ordered:
             try:
-                async with self.savepoint():
-                    await self.conn.execute(_INSERT_REJECT, params)
+                await record([item], [item.payload_json])
             except (*ROW_ERRORS, UnicodeEncodeError):
-                async with self.savepoint():
-                    await self.conn.execute(_INSERT_REJECT, {**params, "payload": None})
+                await record([item], [None])
 
 
 #: ``uow(actor)``: one transaction yielding a store. Contract: a gated lease (``LandingStore.job_gate``
