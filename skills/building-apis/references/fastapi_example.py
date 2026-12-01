@@ -95,7 +95,7 @@ async def raw_body(request: Request) -> bytes:
 def request_digest(raw: bytes) -> str:
     """sha256 of the body as sent, canonical JSON (sorted keys, no whitespace), computed after validation. Key order and whitespace do not matter;
     "5" and "5.00" are different requests (a retry resends the same bytes); a new model default never changes it; every field type works.
-    Secrets in the body are hashed too: use a keyed HMAC if it holds any. JSON bodies only: binary hashes its bytes; multipart/form hashes sorted parts (name, filename, content type, value or file sha256), never the random boundary."""
+    Secrets in the body are hashed too: use a keyed HMAC if it holds any. JSON bodies only: binary hashes its bytes; multipart/form hashes parts sorted by name, keeping the sent order within a name (name, filename, content type, value or file sha256), never the random boundary."""
     num = lambda s: {"\u0000num": s}  # numbers stay text, tagged so 1 and "1" differ: no precision loss, no exponent expansion
     try:
         sent = json.loads(raw, parse_float=num, parse_int=num) if raw.strip() else None  # no body hashes as null
