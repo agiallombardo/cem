@@ -103,8 +103,8 @@ _START_ERRORS = errors(
     "registered feed (feed_not_registered)",
     s409="conflicting_active_job (a different request is already active in this lane; "
     "the body carries `active_job_id`), invalid_job_state, feed_disabled, shadow_purged "
-    "or shadow_not_ready; or job_busy (the feed's queued job stayed locked for about 2 "
-    "seconds: try again after the Retry-After header)",
+    "or shadow_not_ready; or job_busy (the queued job to merge into stayed locked by another transaction for about "
+    "2 seconds: try again after the Retry-After header)",
     s503="The database is unavailable (database_unavailable). Do not just resend: if the commit "
     "was lost in flight the job may exist, so read GET /ingest/jobs first (see x-idempotent); "
     "wait for the Retry-After header either way",
@@ -149,9 +149,10 @@ async def start_job(
     the request is merged into it (``coalesced = true``, HTTP 200) instead of creating a second
     one. A different request (another backfill window, other parity sides or mode, another start
     watermark) is refused with 409 ``conflicting_active_job``. A running or paused equivalent job
-    (200) and a conflict (409) come from a plain read and never wait behind a worker; creating a job
-    and merging into a *queued* one wait for a lock, each at most about 2 seconds, and if it stays
-    held the call is refused with 409 ``job_busy`` (retry after ``Retry-After``).
+    (200) and a conflict (409) come from a plain read and never wait behind a worker; merging into a
+    *queued* job waits for its row lock about 2 seconds in all, and if it stays held the call is
+    refused with 409 ``job_busy`` (retry after ``Retry-After``). Creating a job is not bounded: it
+    may wait behind another start's or a scheduler tick's uncommitted insert, then coalesce.
     """
     parity = None
     if body.parity is not None:

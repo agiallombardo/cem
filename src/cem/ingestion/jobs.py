@@ -99,9 +99,10 @@ _ACTIVE_IN_LANE = text(_ACTIVE_IN_LANE_SQL)
 _ACTIVE_IN_LANE_LOCKED = text(_ACTIVE_IN_LANE_SQL + " FOR NO KEY UPDATE")
 _GET_LOCK_TIMEOUT = text("SELECT current_setting('lock_timeout')")
 _SET_LOCK_TIMEOUT = text("SELECT set_config('lock_timeout', :value, true)")
-#: How long a merge waits for a queued row's lock per try, and how many times ``enqueue`` re-probes
-#: (after a lost insert race or a lock timeout) before it gives up: a start waits about
-#: ``ENQUEUE_TRIES * ENQUEUE_LOCK_TIMEOUT`` at most, then ``JobBusyError`` (409 ``job_busy``).
+#: How long a MERGE waits for a queued row's lock per try, and how many times ``enqueue`` re-probes
+#: (after a lost insert race or a lock timeout): the merge waits about ``ENQUEUE_TRIES *
+#: ENQUEUE_LOCK_TIMEOUT`` in all, then ``JobBusyError`` (409 ``job_busy``). Creating a job is not
+#: bounded: it may wait behind another start's or a scheduler tick's uncommitted insert.
 ENQUEUE_LOCK_TIMEOUT = "500ms"
 ENQUEUE_TRIES = 4
 _TIMED_OUT = object()  # ``JobStore._bounded``: the lock wait ran out
@@ -475,15 +476,17 @@ class JobStore:
         window_to: datetime | None = None,
         max_attempts: int = 5,
         params: dict[str, Any] | None = None,
+        tries: int | None = None,
     ) -> EnqueueResult:
         """Create a job, or coalesce into the feed's active job in the same lane.
 
         Only an EQUIVALENT request coalesces (same watermark, backfill window, or parity ``params``);
         another one raises ``ConflictingActiveJobError``. The lane's active row is read WITHOUT a
         lock, so ``existing`` and ``conflict`` answers never wait behind a worker's page; a merge into
-        a queued row (its row lock) and the insert of a new job (another transaction's uncommitted
-        row in the lane) each wait at most ``ENQUEUE_LOCK_TIMEOUT``, re-probing up to
-        ``ENQUEUE_TRIES`` times, and when the lock stays held raise ``JobBusyError``. A merge keeps the original requester, and when
+        a queued row takes its row lock, waiting at most ``ENQUEUE_LOCK_TIMEOUT`` per try over up
+        to ``tries`` (default ``ENQUEUE_TRIES``) tries, and when the lock stays held raises
+        ``JobBusyError``. Creating a job is not bounded: it waits behind another transaction's
+        uncommitted insert in the lane (another start, a scheduler tick) and then coalesces. A merge keeps the original requester, and when
         it changes the job (``EnqueueResult.merged_fields``) it appends a 'merge' row to the control
         log in the same transaction (actor = ``requested_by``).
         """
@@ -502,7 +505,7 @@ class JobStore:
         }
         request = EnqueueRequest(kind, start_watermark, window_from, window_to, body)
         busy = False
-        for _ in range(ENQUEUE_TRIES):
+        for _ in range(tries or ENQUEUE_TRIES):
             busy = False
             # 1. A plain snapshot: never waits for a worker's row lock.
             active = (await self.conn.execute(_ACTIVE_IN_LANE, sql_params)).mappings().all()
@@ -519,16 +522,12 @@ class JobStore:
                 active = locked
                 decision = plan_enqueue(_active_jobs(active), request)
             if decision.action == "create":
-                # Under the same bounded wait: the insert waits for another transaction's
-                # uncommitted row in the lane (a scheduler tick holds one per feed).
-                outcome = await self._bounded(
-                    _INSERT_JOB, sql_params, lambda result: result.scalar_one_or_none()
-                )
-                if outcome is _TIMED_OUT:
-                    busy = True  # 55P03: probe again (that row may have committed or gone)
-                    continue
-                if outcome is not None:
-                    return EnqueueResult(int(outcome), True, False, "queued")
+                # Not bounded: behind another transaction's uncommitted insert in the lane (another
+                # start, a scheduler tick) this waits until it ends, then does nothing (the unique
+                # index) and the next probe coalesces into that job.
+                inserted = (await self.conn.execute(_INSERT_JOB, sql_params)).scalar_one_or_none()
+                if inserted is not None:
+                    return EnqueueResult(int(inserted), True, False, "queued")
                 continue  # a concurrent insert won: the unique index says so; probe again
             assert decision.job_id is not None  # noqa: S101
             if decision.action == "conflict":
@@ -549,7 +548,7 @@ class JobStore:
             status = next(r["status"] for r in active if r["job_id"] == decision.job_id)
             return EnqueueResult(decision.job_id, False, True, str(status))
         if busy:
-            raise JobBusyError("the feed's queued job is busy; retry")
+            raise JobBusyError("the feed's queued job is locked by another transaction; retry")
         raise IntegrityError("enqueue", {}, Exception("could not enqueue after retry"))
 
     async def _bounded(

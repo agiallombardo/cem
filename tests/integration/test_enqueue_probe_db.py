@@ -21,7 +21,9 @@ from cem.ingestion.errors import ConflictingActiveJobError, JobBusyError
 from cem.ingestion.jobs import EnqueueResult, JobStore
 from tests.integration.conftest import Feed, register_feed
 
-pytestmark = pytest.mark.integration
+# quiet_queue: _claim takes from the global queue, so jobs another file left queued must not be
+# claimed first (the tests here assert on their own job only).
+pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("quiet_queue")]
 
 
 async def _enqueue(
@@ -235,31 +237,40 @@ async def test_a_lost_insert_race_falls_back_to_the_unique_index_and_reprobes(
     assert calls >= 2
 
 
-async def test_an_insert_behind_another_transactions_uncommitted_row_is_job_busy_in_a_bound(
+async def test_a_start_behind_another_transactions_uncommitted_insert_waits_and_coalesces(
     engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A scheduler tick keeps each feed's insert uncommitted until it ends: a start in the same
-    lane must not wait for it without limit (the insert is under the same lock_timeout)."""
+    """A scheduler tick keeps each feed's insert uncommitted until it ends. A start in the same
+    lane is not bounded by the merge lock timeout: it waits for that transaction and, when it
+    commits, coalesces into its job (no job_busy)."""
     monkeypatch.setattr(jobs, "ENQUEUE_LOCK_TIMEOUT", "100ms")
     feed = await register_feed(engine)
     inserted, release = asyncio.Event(), asyncio.Event()
+    holder_result: list[EnqueueResult] = []
 
     async def hold() -> None:
         async with transaction(engine, "scheduler") as conn:
-            await JobStore(conn).enqueue(
-                kind="scheduled", source_system_id=feed.source_system_id,
-                entity=feed.entity, requested_by="scheduler",
-            )  # fmt: skip
+            store = JobStore(conn)
+            holder_result.append(
+                await store.enqueue(
+                    kind="scheduled",
+                    source_system_id=feed.source_system_id,
+                    entity=feed.entity,
+                    requested_by="scheduler",
+                )
+            )
             inserted.set()
             await release.wait()
 
     holder = asyncio.create_task(hold())
     try:
         await asyncio.wait_for(inserted.wait(), timeout=10)
+        asyncio.get_running_loop().call_later(0.6, release.set)  # longer than the merge timeout
         started = time.monotonic()
-        with pytest.raises(JobBusyError):
-            await asyncio.wait_for(_enqueue(engine, feed), timeout=10)
-        assert time.monotonic() - started < 3
+        result = await asyncio.wait_for(_enqueue(engine, feed), timeout=10)
+        assert time.monotonic() - started >= 0.5  # it waited for the other transaction
     finally:
         release.set()
         await holder
+    expected = (holder_result[0].job_id, False, True)
+    assert (result.job_id, result.created, result.coalesced) == expected

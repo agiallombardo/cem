@@ -43,6 +43,12 @@ async def _check(engine: AsyncEngine) -> None:
             raise
 
 
+def _cut_off(task: asyncio.Task[None]) -> None:
+    """The check's deadline: one cancel, never a second while the driver drains the first."""
+    if not task.done() and not task.cancelling():
+        task.cancel()
+
+
 def _retrieved(task: asyncio.Task[None]) -> None:
     """Done callback: the check's exception is read, so asyncio never logs it as unretrieved."""
     if not task.cancelled():
@@ -65,29 +71,25 @@ async def ready(engine: EngineDep, request: Request) -> HealthStatus:
         # for up to about 10 s): answer at once and take no second connection.
         error = TimeoutError("the previous readiness check is still draining")
     else:
-        created = task is None or task.done()
         if task is None or task.done():
             # Its own task: the answer never waits for the driver's cancel and drain of a silent
             # socket. Kept (``state.ready_task``, one per app) until it ends; a probe that arrives
-            # while a check is still within its time joins it instead of taking a connection.
+            # while a check is still within its time joins it instead of taking a connection. The
+            # check has ONE deadline, set here, and no request can cancel it.
             task = asyncio.create_task(_check(engine))
             task.add_done_callback(_retrieved)
             state.ready_task = task
-        try:
-            done, _ = await asyncio.wait({task}, timeout=READY_TIMEOUT_S)
-        except BaseException:  # the request itself was cancelled: do not leave the check behind
-            if created:
-                task.cancel()
-            raise
+            deadline = asyncio.get_running_loop().call_later(READY_TIMEOUT_S, _cut_off, task)
+            task.add_done_callback(lambda _: deadline.cancel())
+        done, _ = await asyncio.wait({task}, timeout=READY_TIMEOUT_S)
         if task in done:
             exc = (
-                TimeoutError("the readiness check was cancelled")
+                TimeoutError(f"the readiness check took over {READY_TIMEOUT_S:g} s")
                 if task.cancelled()
                 else task.exception()
             )
             error = exc if isinstance(exc, Exception) else None
-        else:
-            task.cancel()  # cancel and drain in the background; the answer does not wait
+        else:  # still running or draining: this probe's own bound is up
             error = TimeoutError(f"the readiness check took over {READY_TIMEOUT_S:g} s")
     if error is not None:
         if getattr(state, "ready_ok", True):

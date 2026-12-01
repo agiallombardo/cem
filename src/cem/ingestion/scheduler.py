@@ -247,10 +247,11 @@ async def tick(
                     requested_by="scheduler",
                     priority=PRIORITY["scheduled"],
                     max_attempts=settings.ingest_max_attempts,
+                    tries=1,  # a busy feed costs one 500 ms try: the next tick retries it
                 )
             except JobBusyError:
-                # The feed's queued row is locked (a claim, another start): it is already queued,
-                # so skip it. The savepoint inside enqueue keeps the tick's transaction usable.
+                # Its queued row is locked (a claim, another start); the next tick retries. The
+                # savepoint inside enqueue keeps the tick's transaction usable.
                 log.warning(
                     "feed_enqueue_busy", source_system=feed.source_system, entity=feed.entity
                 )
@@ -375,8 +376,8 @@ async def _run_until_stop[T](
 
 
 def _tick_bound_s(settings: Settings) -> float:
-    """A tick is two round trips per due feed (more behind a slow pooler): a lease, but at least a
-    minute, bounds it (a hung one is a failed tick). The driver's own cancel and drain (about 10 s
+    """A tick is a handful of round trips per due feed (more behind a slow pooler), and may wait
+    behind another start's uncommitted insert: a lease, but at least a minute, bounds it (a hung one is a failed tick). The driver's own cancel and drain (about 10 s
     on a dead connection) come on top."""
     return float(max(60, settings.ingest_lease_s))
 

@@ -311,3 +311,70 @@ def test_readiness_answers_at_the_bound_while_the_cancel_is_swallowed_and_takes_
         time.sleep(1.2)  # the drain ended: the next probe checks again
         assert c.get("/api/v1/health/ready").status_code == 503
         assert _StubbornConnect.calls == 2
+
+
+async def test_a_cancelled_probe_does_not_cancel_the_check_other_probes_wait_for(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from cem.api.v1 import health
+
+    class Conn:
+        async def execute(self, *_: Any) -> None:
+            await asyncio.sleep(0.3)
+
+        async def invalidate(self) -> None: ...
+
+    class Connect:
+        async def __aenter__(self) -> Conn:
+            return Conn()
+
+        async def __aexit__(self, *exc: object) -> None:
+            return None
+
+    engine = SimpleNamespace(connect=lambda: Connect())
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()))
+    monkeypatch.setattr(health, "READY_TIMEOUT_S", 2.0)
+    first = asyncio.create_task(health.ready(engine, request))  # type: ignore[arg-type]
+    await asyncio.sleep(0.05)
+    second = asyncio.create_task(health.ready(engine, request))  # type: ignore[arg-type]
+    await asyncio.sleep(0.05)
+    first.cancel()
+    assert (await second).status == "ok"  # the healthy check ran to its end
+
+
+async def test_a_second_cancel_is_not_sent_while_the_check_drains(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from cem.api.v1 import health
+
+    cancels = 0
+
+    class Connect:
+        async def __aenter__(self) -> Any:
+            nonlocal cancels
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                cancels += 1
+                try:
+                    await asyncio.sleep(0.5)
+                except asyncio.CancelledError:
+                    cancels += 1
+                raise
+
+        async def __aexit__(self, *exc: object) -> None:
+            return None
+
+    engine = SimpleNamespace(connect=lambda: Connect())
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()))
+    monkeypatch.setattr(health, "READY_TIMEOUT_S", 0.2)
+    probes = [asyncio.create_task(health.ready(engine, request)) for _ in range(3)]  # type: ignore[arg-type]
+    await asyncio.sleep(0.05)
+    results = await asyncio.gather(*probes, return_exceptions=True)
+    assert all(type(r).__name__ == "ApiError" for r in results)
+    await asyncio.wait({request.app.state.ready_task}, timeout=3)
+    assert cancels == 1  # one cancel at the deadline, none while it drained

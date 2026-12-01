@@ -171,11 +171,12 @@ the pause ends. A parity side that is not a registered feed is 404 `feed_not_reg
 `job_busy` is transient: a worker's page transaction holds the job's row, so a pause, resume or cancel could
 not take it. That call is retried for about 6 seconds (3 tries) before it gives up; the answer is 409
 `job_busy` with a `Retry-After` header, and the request may simply be sent again. Only the last try writes
-a `refused` row to the control log. `POST /ingest/jobs` can answer `job_busy` too: when it must merge into a
-*queued* job, or insert a job, while another transaction holds that lane's row (another start, a scheduler
-tick), it waits at most about 2 seconds in all (4 tries of 500 ms) and writes no control-log row. An answer
-that needs no write (a running or paused equivalent job: 200 `coalesced`, or a different request: 409
-`conflicting_active_job`) never waits. `cem ingest start` and `cem ingest parity` exit 4 on it.
+a `refused` row to the control log. `POST /ingest/jobs` can answer `job_busy` too, but only when it must merge into a
+*queued* job whose row stays locked by another transaction: it waits about 2 seconds in all (4 tries of 500 ms)
+for that lock and writes no control-log row. Creating a job is not bounded: a start may wait behind another
+start's, or a scheduler tick's, uncommitted insert in the same lane, and when that commits it coalesces (200).
+An answer that needs no write (a running or paused equivalent job: 200 `coalesced`, or a different request: 409
+`conflicting_active_job`) never waits. `cem ingest start` and `cem ingest parity` exit 4 on `job_busy`.
 
 **Other statuses, limits and what to do.**
 
@@ -187,8 +188,8 @@ that needs no write (a running or paused equivalent job: 200 `coalesced`, or a d
 | 404 | `job_not_found`, `parity_not_found`, `feed_not_registered` | Do not retry |
 | 405 `method_not_allowed` | `Allow` lists every method of the path | Use one of them |
 | 409 `conflicting_active_job`, `invalid_job_state`, `feed_disabled`, `shadow_purged`, `shadow_not_ready` | The request conflicts with the current state | Do not retry as is; read the state first |
-| 409 `job_busy` | A worker holds the job's row (pause, resume, cancel), or another transaction holds the feed's queued job or lane insert (start) (transient) | Retry after `Retry-After` (5 s) |
-| 413 `payload_too_large` | The request body is over **1 MiB**; nothing was done (a declared `Content-Length` is refused before any byte is read; a chunked body is counted as it streams) | Send less |
+| 409 `job_busy` | A worker holds the job's row (pause, resume, cancel), or another transaction holds the feed's queued job that a start must merge into (transient) | Retry after `Retry-After` (5 s) |
+| 413 `payload_too_large` | The request body is over **1 MiB**; nothing was done (a declared `Content-Length` is refused before any byte is read; a chunked body is counted as a route reads it: a route that takes no body, such as a pause, ignores it) | Send less |
 | 422 `validation_error`, `invalid_cursor`, `invalid_job_request` | The request is not valid | Fix the request; do not retry as is |
 | 500 `internal_error`, `database_error` | A fault on our side | Report the `request_id`; retry only an idempotent call |
 | 503 `database_unavailable`, `not_ready` | The database is unreachable or timed out (`/health/ready` answers `not_ready` after 5 s; the check is cut off and finishes draining in the background, and a probe that arrives meanwhile is answered `not_ready` without a second connection) | Retry after `Retry-After` (5 s) with the same request, except `POST /ingest/jobs`: see the recipe below |
@@ -203,7 +204,7 @@ once that job has ended, the identical request starts a **new** job (a whole new
 So after a timeout, `GET /ingest/jobs?source_system=...&entity=...&status=queued` (and `running`, `paused`)
 first, and send the start again only if no job of yours is there. The API takes no `Idempotency-Key` yet.
 There is no per-key rate limit in the API itself: apply one at the TLS proxy, which should also cap the
-request size (the API refuses a body over 1 MiB with 413 regardless).
+request size (the API refuses a declared body over 1 MiB with 413 on every route, and a chunked one as a route reads it).
 
 **Compatibility.** `/api/v1` changes only additively: new routes, new optional request fields, new
 response fields, new enum values (a feed's `last_run_status` gained `stopped` this way) and new error codes.
@@ -219,6 +220,8 @@ template `example_http` / `items`) and a `landing.feed` row for it (no migration
 below stand for a job id and a parity run id from your own system. The examples change state: they start,
 pause, resume and cancel things.
 
+(Page through a list by passing the response's `next_cursor` as `&cursor=...`; the controls history needs an `operate` key.)
+
 ```bash
 API=http://127.0.0.1:8000/api/v1
 KEY='replace-me'
@@ -232,11 +235,9 @@ curl "${OP[@]}" $API/feeds/late
 curl "${OP[@]}" -X POST $API/feeds/example_http/items/pause -H 'Content-Type: application/json' -d '{"until": "2030-01-01T00:00:00Z"}'
 curl "${OP[@]}" -X POST $API/feeds/example_http/items/resume
 curl "${OP[@]}" -X POST $API/ingest/jobs -H 'Content-Type: application/json' -d '{"kind": "manual", "source_system": "example_http", "entity": "items"}'
-# list running jobs; pass the response's next_cursor as &cursor=... for the next page
 curl "${OP[@]}" "$API/ingest/jobs?status=running&limit=20"
 curl "${OP[@]}" $API/ingest/jobs/42
 curl "${OP[@]}" $API/ingest/jobs/42/parity
-# the controls history needs an operate key
 curl "${OP[@]}" "$API/ingest/jobs/42/controls?limit=100"
 curl "${OP[@]}" -X POST $API/ingest/jobs/42/pause
 curl "${OP[@]}" -X POST $API/ingest/jobs/42/resume
@@ -283,7 +284,7 @@ renewing it (a gated page commit), so a job that keeps writing pages is not fenc
 commits without renewing (the lease was not due) proves nothing. A job whose lease expires (crashed worker) is reclaimed. A failed run is requeued with exponential backoff and jitter
 (`CEM_INGEST_RETRY_BASE_S`, capped at `CEM_INGEST_RETRY_MAX_S`) until `CEM_INGEST_MAX_ATTEMPTS` (the default
 for every job, however it was started), then it is `failed`. A 429 or 503 with a `Retry-After` (seconds or an HTTP
-date; garbage, zero, negative and past dates are ignored) makes the wait at least that long (stretched by up to 25% at random, so workers do not all resume together),
+date; garbage, zero, negative and past dates are ignored) makes the wait at least that long (stretched by up to 25% at random, so workers do not all resume together; at the cap, spread over its top quarter),
 never more than `CEM_INGEST_RETRY_MAX_S`; the attempt is counted as for any failure. A loader or source session that cannot be built
 (missing credentials, say) is a failed run too (`job_setup_failed`, ERROR): retried, or failed at once when the error is a
 configuration one. A requeue, failure or deferral that the lease fence refused (the job was reclaimed first) is logged as
@@ -324,7 +325,7 @@ a lease. A helper of a bundle (heartbeat, shutdown guard) that died of an except
 (`bundle_helper_crashed`, value-free). The scheduler honours SIGTERM the same way: a tick still running gets the
 grace and is then cancelled (not an error, whatever the cancel surfaces as; no maintenance is started after it), and is
 cancelled again each lease while it is not done; a tick that outlasts the larger of one lease and a minute (a connection that went dead without an
-error) is cut off, plus the driver's own cancel and drain (about 10 s on a dead connection), and logged as `scheduler_tick_failed`, and the next tick runs; a feed whose queued job stays locked is skipped for that tick (`feed_enqueue_busy`, WARNING) and the others are still enqueued; `--once` does not start its inline maintenance once stopped, and that
+error) is cut off, plus the driver's own cancel and drain (about 10 s on a dead connection), and logged as `scheduler_tick_failed`, and the next tick runs; a feed whose queued job is locked by another transaction is skipped after one 500 ms try (`feed_enqueue_busy`, WARNING) and retried by the next tick; a start or tick waiting behind another's uncommitted insert is not bounded by that try, so a slow peer tick can hold others up until the bound above; `--once` does not start its inline maintenance once stopped, and that
 maintenance is cancelled at once. A cancel that did not come from stop is never taken for a clean stop. `CEM_INGEST_HEARTBEAT_S` must be at most `CEM_INGEST_LEASE_S / 3`. Loaders that declare the same `bundle_key` share one
 HTTP client (auth, connection pool); a loader without one gets its own. `cem ingest worker --concurrency N` runs N bundles at once.
 Free places of a bundle are refilled when a job ends and every `CEM_INGEST_POLL_S` while places are free, through
@@ -464,7 +465,7 @@ the `changed_fields` of a `merge` row.
 | 1 | a run failed, or a confirmation was declined; also any other database error (a failing migration, a missing table, a refused statement) as `error: database_error: <class>` followed by the SQLSTATE and the constraint name when the driver gives them (`IntegrityError [23514] load_batch_check`; never the server's message); also any other unexpected failure as `error: unexpected_error: <class>`, which includes an `OSError` that is not a connection failure (a full disk, a permission error) |
 | 2 | bad input or configuration (including `invalid_cursor`, a bad `--actor`, a missing `CEM_ENVIRONMENT` and domain refusals such as `conflicting_active_job`); `cem db upgrade` also exits 2 as `error: migration_error: ...` on an Alembic refusal; `cem ingest worker` exits 2 when `CEM_DB_POOL_SIZE + CEM_DB_MAX_OVERFLOW` is below `concurrency * (CEM_INGEST_BUNDLE_MAX + 1) + 1` (defaults 10 + 10 allow `--concurrency` up to 3) |
 | 3 | the database is unavailable: cannot connect, timed out (`error: database_unavailable: <class>`; the API's 503 rule); this covers a TLS verification failure at connect time too |
-| 4 | transient, try again (`job_busy`: a worker holds the job's row; `pause`, `resume` and `cancel` are retried for about 6 seconds first; `start` and `parity` give up after about 2 seconds when the feed's queued job, or the lane's insert, stays held by another transaction) |
+| 4 | transient, try again (`job_busy`: a worker holds the job's row; `pause`, `resume` and `cancel` are retried for about 6 seconds first; `start` and `parity` give up after about 2 seconds when the queued job they must merge into stays locked by another transaction) |
 | 141 | a closed stdout (`cem ... \| head`) ends an interactive command quietly, including `ingest list` and the job line of `start` and `parity` (not `--help`, which click prints before any command runs); the worker and scheduler log their crash event instead. A stderr that is closed (`2>&-`), whose reader went away or that fails on write (EPIPE, EIO, EBADF, a full disk) does not change the exit code of any command, an exception that escapes a command included: its messages are lost and nothing goes to stdout instead. Under `2>&-` fd 2 is pointed at /dev/null for the process, so prompts can be answered and `serve` starts |
 
 ## Retention
@@ -590,7 +591,7 @@ one-line JSON events (`CEM_LOG_JSON=false` for a console renderer) with `timesta
   `heartbeat_failed` (WARNING: a renewal failed or timed out), `lease_expired_unrenewed` and `lease_not_renewed`,
   `lost_job_recancelled` and `shutdown_job_recancelled` (WARNING: a job whose close hung is cancelled again after a lease,
   by the heartbeat or by the shutdown), `job_release_failed` (ERROR: a release failed; the lease expires and the job is
-  reclaimed), `job_setup_failed` (ERROR: the loader or its session could not be built; the run is retried or failed), `job_write_lost` (WARNING: a requeue, failure or deferral, or the runner's own end of a non-retryable failure, matched nothing because the lease was reclaimed first; the job is logged `lost`), `feed_enqueue_busy` (WARNING: the scheduler skipped a feed whose queued job stayed locked), `job_crashed` (ERROR: the worker's own bookkeeping for a job failed; the lease expires and the job is
+  reclaimed), `job_setup_failed` (ERROR: the loader or its session could not be built; the run is retried or failed), `job_write_lost` (WARNING: a requeue, failure or deferral, or the runner's own end of a non-retryable failure, matched nothing because the lease was reclaimed first; the job is logged `lost`), `feed_enqueue_busy` (WARNING: the scheduler skipped a feed whose queued job was locked by another transaction; the next tick retries it), `job_crashed` (ERROR: the worker's own bookkeeping for a job failed; the lease expires and the job is
   reclaimed), `refill_suspended` (WARNING: the refill is skipped because the heartbeat is failing), and from the
   scheduler `feed_held_off` and the `held_off` count on `scheduler_tick`, `scheduler_maintenance_failed` (ERROR: a
   purge step failed; retried on the next pass), `shadow_job_purged` (`job_id`, `partition_state`, and `previous_state`

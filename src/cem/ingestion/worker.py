@@ -981,8 +981,12 @@ class Worker:
             # The source asked for a wait: honour it (up to 25% more, jittered, so that every job and
             # process of a source that said 429 does not resume at the same instant), never beyond
             # our own cap.
-            asked = min(retry_after_s * (1 + RETRY_AFTER_JITTER * _RNG()), s.ingest_retry_max_s)
-            delay_s = max(delay_s, asked)
+            cap = s.ingest_retry_max_s
+            if retry_after_s >= cap:
+                lo, hi = cap * (1 - RETRY_AFTER_JITTER), cap  # at the cap: spread below it
+            else:
+                lo, hi = retry_after_s, min(cap, retry_after_s * (1 + RETRY_AFTER_JITTER))
+            delay_s = max(delay_s, lo + _RNG() * (hi - lo))
         async with self._jobs(owner) as store:
             if decision.requeue and delay_s is not None:
                 matched = await store.requeue(job.job_id, owner, delay_s, error)

@@ -25,7 +25,7 @@ Credentials never go in the URL (URLs reach logs and error text): the token is s
 ``Authorization: Bearer`` header taken from settings (``example_http_token``, a secret). A URL that
 carries userinfo or a credential-looking query parameter is refused. A response is read through a
 byte limit (``MAX_RESPONSE_BYTES``). An item that cannot be parsed is reported in ``Page.rejects``
-(it lands in ``rejected_row``); it never fails the page.
+(it lands in ``rejected_row``); it never fails the page, with one exception: a body nested deeper than the JSON parser can go (about 10,000 levels) is not valid JSON for it, so that page fails with a ``ResponseError`` on every run.
 
 A loader is STATELESS between pages: the ``page_token`` is ``"<page>|<iso>"`` (a bare ``"<page>"``
 is still accepted by this version; the change is FORWARD-ONLY: an older worker cannot read a

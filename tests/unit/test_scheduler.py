@@ -1062,6 +1062,7 @@ async def test_one_busy_feed_does_not_stop_the_others_in_the_tick(db: FakeJobDB)
     with capture_logs() as events:
         n = await scheduler.tick(None, cfg(), NOW)  # type: ignore[arg-type]
     assert n == 1 and [e["entity"] for e in db.enqueued] == ["deal"]
+    assert db.enqueued[0]["tries"] == 1  # one try per feed: the next tick retries a busy one
     (busy,) = [e for e in events if e["event"] == "feed_enqueue_busy"]
     assert busy["entity"] == "account" and busy["log_level"] == "warning"
 
