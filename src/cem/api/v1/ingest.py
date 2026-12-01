@@ -4,6 +4,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Path, Query, Request, Response
 from pydantic import AfterValidator, StringConstraints
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 from cem.api.auth import OperateReadCaller, ReadCaller, WriteCaller, read_caller
 from cem.api.deps import EngineDep, ReadConn
@@ -12,6 +13,7 @@ from cem.api.middleware import request_log
 from cem.db.transaction import transaction
 from cem.ingestion import service
 from cem.ingestion.errors import JobNotFoundError
+from cem.ingestion.service import clip
 from cem.repositories import ingest as repo
 from cem.schemas.common import AUTHED, errors
 from cem.schemas.ingest import (
@@ -63,18 +65,55 @@ def _bad_cursor() -> ApiError:
     )
 
 
-async def _job(engine: EngineDep, actor: str, job_id: int) -> JobOut:
-    async with transaction(engine, actor) as conn:
-        job = await repo.get_job(conn, job_id)
+async def _read_job(conn: AsyncConnection, job_id: int) -> JobOut:
+    """The job as the API shows it, read on the transaction that made the change: a failing read
+    must not report an error for work that already committed."""
+    job = await repo.get_job(conn, job_id)
     if job is None:
-        raise JobNotFoundError(f"job {job_id} not found")
+        raise JobNotFoundError(f"job {clip(job_id)} not found")
     return job
+
+
+# Only job_busy sets Retry-After; declared on the 409 so a client library knows to read it.
+_RETRY_AFTER_409 = {
+    "Retry-After": {
+        "description": "Seconds to wait before trying again (job_busy only).",
+        "schema": {"type": "integer", "minimum": 0},
+    }
+}
+
+_START_IDEMPOTENT = (
+    "Coalescing: while an equivalent job is active in the feed's lane, a repeat returns that job "
+    "(200, coalesced) instead of creating another. Once that job has ended a repeat starts a new "
+    "one, so after a timeout read GET /ingest/jobs before sending it again."
+)
+_STATE_GUARDED = (
+    "State-guarded: the call only moves the job towards the requested state, so repeating it is a "
+    "no-op (200) or a refusal (409 invalid_job_state), never a second effect."
+)
+
+_START_ERRORS = errors(
+    *AUTHED,
+    403,
+    404,
+    409,
+    413,
+    422,
+    s404="No feed is registered for the source system and entity, or a parity side is not a "
+    "registered feed (feed_not_registered)",
+    s409="conflicting_active_job (a different request is already active in this lane; "
+    "the body carries `active_job_id`), invalid_job_state, feed_disabled, shadow_purged "
+    "or shadow_not_ready; or job_busy (the feed's queued job stayed locked for about 2 "
+    "seconds: try again after the Retry-After header)",
+)
+_START_ERRORS[409]["headers"] = _RETRY_AFTER_409
 
 
 @router.post(
     "/jobs",
     status_code=201,
     summary="Start a manual, backfill, shadow or parity job",
+    openapi_extra={"x-idempotent": _START_IDEMPOTENT},
     responses={
         200: {
             "model": JobStarted,
@@ -91,18 +130,7 @@ async def _job(engine: EngineDep, actor: str, job_id: int) -> JobOut:
                 }
             },
         },
-        **errors(
-            *AUTHED,
-            403,
-            404,
-            409,
-            422,
-            s404="No feed is registered for the source system and entity, or a parity side is not a "
-            "registered feed (feed_not_registered)",
-            s409="conflicting_active_job (a different request is already active in this lane; "
-            "the body carries `active_job_id`), invalid_job_state, feed_disabled, shadow_purged "
-            "or shadow_not_ready",
-        ),
+        **_START_ERRORS,
     },
 )
 async def start_job(
@@ -117,7 +145,9 @@ async def start_job(
     If the feed already has an active job in the same lane and the request is *equivalent* to it,
     the request is merged into it (``coalesced = true``, HTTP 200) instead of creating a second
     one. A different request (another backfill window, other parity sides or mode, another start
-    watermark) is refused with 409 ``conflicting_active_job``.
+    watermark) is refused with 409 ``conflicting_active_job``. Both answers come from a plain read
+    and never wait behind a worker; only merging into a *queued* job takes its row lock, and if that
+    stays locked the call is refused with 409 ``job_busy`` (retry after ``Retry-After``).
     """
     parity = None
     if body.parity is not None:
@@ -140,6 +170,7 @@ async def start_job(
         priority=body.priority,
         parity=parity,
         wide_event=request_log(request),
+        read_job=_read_job,
     )
     request_log(request).update(
         job_id=result.job_id, job_created=result.created, job_coalesced=result.coalesced
@@ -149,7 +180,7 @@ async def start_job(
     else:
         response.status_code = 200
     return JobStarted(
-        job=await _job(engine, caller.actor, result.job_id),
+        job=result.job,
         created=result.created,
         coalesced=result.coalesced,
         merged_fields=list(result.merged_fields) or None,
@@ -199,7 +230,7 @@ async def get_job(job_id: int, conn: ReadConn, caller: ReadCaller) -> JobOut:
     """``requested_by`` is null unless the key has the operate scope."""
     job = await repo.get_job(conn, job_id, include_actor=caller.scope == "operate")
     if job is None:
-        raise JobNotFoundError(f"job {job_id} not found")
+        raise JobNotFoundError(f"job {clip(job_id)} not found")
     return job
 
 
@@ -219,8 +250,8 @@ async def get_job_parity(job_id: int, conn: ReadConn) -> ParityRunOut:
     if run is not None:
         return run
     if await repo.get_job(conn, job_id) is None:
-        raise JobNotFoundError(f"job {job_id} not found")
-    raise ApiError(404, "parity_not_found", f"job {job_id} has no parity run")
+        raise JobNotFoundError(f"job {clip(job_id)} not found")
+    raise ApiError(404, "parity_not_found", f"job {clip(job_id)} has no parity run")
 
 
 @router.get(
@@ -245,7 +276,7 @@ async def get_job_controls(
     ``next_cursor`` back as ``cursor`` until it is null."""
     async with transaction(engine, caller.actor) as conn:
         if await repo.get_job(conn, job_id) is None:
-            raise JobNotFoundError(f"job {job_id} not found")
+            raise JobNotFoundError(f"job {clip(job_id)} not found")
         try:
             items, next_cursor = await repo.list_job_controls(
                 conn, job_id, limit=limit, cursor=cursor
@@ -266,18 +297,13 @@ _CONTROL_ERRORS = errors(
     "row right now (job_busy: the call was retried for about 6 seconds; try again after the "
     "Retry-After header)",
 )
-# Only job_busy sets Retry-After; declared on the 409 so a client library knows to read it.
-_CONTROL_ERRORS[409]["headers"] = {
-    "Retry-After": {
-        "description": "Seconds to wait before trying again (job_busy only).",
-        "schema": {"type": "integer", "minimum": 0},
-    }
-}
+_CONTROL_ERRORS[409]["headers"] = _RETRY_AFTER_409
 
 
 @router.post(
     "/jobs/{job_id}/pause",
     summary="Pause a job (a running job pauses between pages)",
+    openapi_extra={"x-idempotent": _STATE_GUARDED},
     responses=_CONTROL_ERRORS,
 )
 async def pause_job(
@@ -286,39 +312,41 @@ async def pause_job(
     """Refused (409) for parity jobs and for finished jobs; pausing a paused job (or one with a
     pause already pending) is a 200 no-op. A running job pauses at its next page boundary, so its
     status stays ``running`` (with ``control_request: pause``) until then."""
-    await service.control_job(
-        engine, caller.actor, job_id, "pause", wide_event=request_log(request)
+    _, job = await service.control_job_view(
+        engine, caller.actor, job_id, "pause", wide_event=request_log(request), read_job=_read_job
     )
-    return await _job(engine, caller.actor, job_id)
+    return job  # type: ignore[no-any-return]
 
 
 @router.post(
     "/jobs/{job_id}/resume",
     summary="Resume a paused job from its checkpoint",
+    openapi_extra={"x-idempotent": _STATE_GUARDED},
     responses=_CONTROL_ERRORS,
 )
 async def resume_job(
     job_id: int, caller: WriteCaller, engine: EngineDep, request: Request
 ) -> JobOut:
-    await service.control_job(
-        engine, caller.actor, job_id, "resume", wide_event=request_log(request)
+    _, job = await service.control_job_view(
+        engine, caller.actor, job_id, "resume", wide_event=request_log(request), read_job=_read_job
     )
-    return await _job(engine, caller.actor, job_id)
+    return job  # type: ignore[no-any-return]
 
 
 @router.post(
     "/jobs/{job_id}/cancel",
     summary="Cancel a job (a running job stops between pages)",
+    openapi_extra={"x-idempotent": _STATE_GUARDED},
     responses=_CONTROL_ERRORS,
 )
 async def cancel_job(
     job_id: int, caller: WriteCaller, engine: EngineDep, request: Request
 ) -> JobOut:
     """A queued or paused job is cancelled at once; a running one at its next page boundary."""
-    await service.control_job(
-        engine, caller.actor, job_id, "cancel", wide_event=request_log(request)
+    _, job = await service.control_job_view(
+        engine, caller.actor, job_id, "cancel", wide_event=request_log(request), read_job=_read_job
     )
-    return await _job(engine, caller.actor, job_id)
+    return job  # type: ignore[no-any-return]
 
 
 @router.get("/status", dependencies=reads, summary="Queue summary", responses=errors(*AUTHED))
@@ -335,7 +363,7 @@ async def status(conn: ReadConn) -> IngestStatus:
 async def get_parity(parity_id: int, conn: ReadConn) -> ParityRunOut:
     run = await repo.get_parity(conn, parity_id)
     if run is None:
-        raise ApiError(404, "parity_not_found", f"parity run {parity_id} not found")
+        raise ApiError(404, "parity_not_found", f"parity run {clip(parity_id)} not found")
     return run
 
 
@@ -355,7 +383,7 @@ async def parity_diffs(
     """Keyset-paged on ``(diff_kind, parity_diff_id)``: pass ``next_cursor`` back as ``cursor``."""
     run = await repo.get_parity(conn, parity_id)
     if run is None:
-        raise ApiError(404, "parity_not_found", f"parity run {parity_id} not found")
+        raise ApiError(404, "parity_not_found", f"parity run {clip(parity_id)} not found")
     try:
         rows, next_cursor = await repo.list_diffs(conn, parity_id, kind, limit, cursor)
     except InvalidCursorError:

@@ -78,22 +78,34 @@ _INSERT_JOB = text(
     "ON CONFLICT (source_system_id, entity, lane) WHERE status IN ('queued','running','paused') "
     "DO NOTHING RETURNING job_id"
 )
-# FOR NO KEY UPDATE, not FOR UPDATE: the lock only has to serialise two enqueuers of one lane (they
-# conflict with each other and with the worker's gate, which holds the same mode) and fence a
-# concurrent merge; nothing here changes a key column, so blocking FOR KEY SHARE (the foreign-key
-# checks of ingest_checkpoint / ingest_job_control inserts) is unneeded. When the lane has no
-# active row nothing is locked: the partial unique index and ON CONFLICT DO NOTHING in _INSERT_JOB
-# decide, and the loop in ``enqueue`` re-reads.
-_ACTIVE_IN_LANE = text(
+# The lane's active row. ``enqueue`` reads it WITHOUT a lock first (a worker's gate holds the row
+# lock for a whole page, slice or sweep unit, and a start must not queue behind that to be told
+# "already running"), and locks it only to MERGE into a queued row (a queued row is never held by a
+# unit, only briefly by another enqueuer or a claim). FOR NO KEY UPDATE, not FOR UPDATE: the lock only
+# has to serialise two enqueuers of one lane (they conflict with each other and with the worker's
+# gate, which holds the same mode) and fence a concurrent merge; nothing here changes a key column,
+# so blocking FOR KEY SHARE (the foreign-key checks of ingest_checkpoint / ingest_job_control
+# inserts) is unneeded. When the lane has no active row nothing is locked: the partial unique index
+# and ON CONFLICT DO NOTHING in _INSERT_JOB decide, and the loop in ``enqueue`` re-reads.
+_ACTIVE_IN_LANE_SQL = (
     "SELECT job_id, kind, status, start_watermark, window_from, window_to, params, "
     "EXISTS (SELECT 1 FROM landing.ingest_checkpoint c WHERE c.job_id = ingest_job.job_id) "
     "AS has_checkpoint FROM landing.ingest_job "
     "WHERE source_system_id = :ssid AND entity = :entity AND lane = "
     "(CASE WHEN CAST(:kind AS text) IN ('scheduled','manual') THEN 'delta' ELSE CAST(:kind AS text) END) "
-    "AND status IN ('queued','running','paused') FOR NO KEY UPDATE"
+    "AND status IN ('queued','running','paused')"
 )
+_ACTIVE_IN_LANE = text(_ACTIVE_IN_LANE_SQL)
+_ACTIVE_IN_LANE_LOCKED = text(_ACTIVE_IN_LANE_SQL + " FOR NO KEY UPDATE")
+_GET_LOCK_TIMEOUT = text("SELECT current_setting('lock_timeout')")
+_SET_LOCK_TIMEOUT = text("SELECT set_config('lock_timeout', :value, true)")
+#: How long a merge waits for a queued row's lock per try, and how many times ``enqueue`` re-probes
+#: (after a lost insert race or a lock timeout) before it gives up: a start waits about
+#: ``ENQUEUE_TRIES * ENQUEUE_LOCK_TIMEOUT`` at most, then ``JobBusyError`` (409 ``job_busy``).
+ENQUEUE_LOCK_TIMEOUT = "500ms"
+ENQUEUE_TRIES = 4
 # The original requester stays; only an equivalent request ever gets here (see plan_enqueue). The
-# row is already locked (_ACTIVE_IN_LANE), so ``old`` and the UPDATE see the same row. Returns the
+# row is already locked (_ACTIVE_IN_LANE_LOCKED), so ``old`` and the UPDATE see the same row. Returns the
 # NAMES of the fields the merge changed (never values: a watermark can be a source value); empty =
 # a pure no-op coalesce, which is not recorded.
 _MERGE = text(
@@ -404,6 +416,22 @@ class ControlResult:
     error: IngestError | None = None
 
 
+def _active_jobs(rows: Sequence[Any]) -> list[ActiveJob]:
+    return [
+        ActiveJob(
+            r["job_id"],
+            r["kind"],
+            r["status"],
+            r["start_watermark"],
+            r["window_from"],
+            r["window_to"],
+            r["params"] or {},
+            bool(r["has_checkpoint"]),
+        )
+        for r in rows
+    ]
+
+
 @dataclass(frozen=True, slots=True)
 class EnqueueResult:
     job_id: int
@@ -450,7 +478,10 @@ class JobStore:
         """Create a job, or coalesce into the feed's active job in the same lane.
 
         Only an EQUIVALENT request coalesces (same watermark, backfill window, or parity ``params``);
-        another one raises ``ConflictingActiveJobError``. A merge keeps the original requester, and when
+        another one raises ``ConflictingActiveJobError``. The lane's active row is read WITHOUT a
+        lock, so ``existing`` and ``conflict`` answers never wait behind a worker's page; only a
+        merge into a queued row takes the row lock (bounded by ``ENQUEUE_LOCK_TIMEOUT``, re-probing
+        up to ``ENQUEUE_TRIES`` times) and, when the row stays locked, raises ``JobBusyError``. A merge keeps the original requester, and when
         it changes the job (``EnqueueResult.merged_fields``) it appends a 'merge' row to the control
         log in the same transaction (actor = ``requested_by``).
         """
@@ -468,29 +499,26 @@ class JobStore:
             "params": json.dumps(body, sort_keys=True),
         }
         request = EnqueueRequest(kind, start_watermark, window_from, window_to, body)
-        for _ in range(2):  # a concurrent insert can win between the probe and ours
+        busy = False
+        for _ in range(ENQUEUE_TRIES):
+            busy = False
+            # 1. A plain snapshot: never waits for a worker's row lock.
             active = (await self.conn.execute(_ACTIVE_IN_LANE, sql_params)).mappings().all()
-            decision = plan_enqueue(
-                [
-                    ActiveJob(
-                        r["job_id"],
-                        r["kind"],
-                        r["status"],
-                        r["start_watermark"],
-                        r["window_from"],
-                        r["window_to"],
-                        r["params"] or {},
-                        bool(r["has_checkpoint"]),
-                    )
-                    for r in active
-                ],
-                request,
-            )
+            decision = plan_enqueue(_active_jobs(active), request)
+            if decision.action == "merge":
+                # 2. Only a merge writes to the row: take its lock (bounded) and plan again on what
+                # is really there (a claim or another merge may have got in first).
+                locked = await self._lock_active(sql_params)
+                if locked is None:
+                    busy = True  # still locked: probe again (the row may have moved on)
+                    continue
+                active = locked
+                decision = plan_enqueue(_active_jobs(active), request)
             if decision.action == "create":
                 inserted = (await self.conn.execute(_INSERT_JOB, sql_params)).scalar_one_or_none()
                 if inserted is not None:
                     return EnqueueResult(int(inserted), True, False, "queued")
-                continue
+                continue  # a concurrent insert won: the unique index says so; probe again
             assert decision.job_id is not None  # noqa: S101
             if decision.action == "conflict":
                 raise ConflictingActiveJobError(
@@ -509,7 +537,27 @@ class JobStore:
                 return EnqueueResult(decision.job_id, False, True, "queued", changed)
             status = next(r["status"] for r in active if r["job_id"] == decision.job_id)
             return EnqueueResult(decision.job_id, False, True, str(status))
+        if busy:
+            raise JobBusyError("the feed's queued job is busy; retry")
         raise IntegrityError("enqueue", {}, Exception("could not enqueue after retry"))
+
+    async def _lock_active(self, sql_params: dict[str, Any]) -> Sequence[Any] | None:
+        """The lane's active row, locked, waiting at most ``ENQUEUE_LOCK_TIMEOUT``; None when it
+        timed out. The timeout is transaction-local and restored afterwards (the rest of the caller's
+        transaction keeps its own); it runs in a savepoint, so the transaction stays usable."""
+        previous = (await self.conn.execute(_GET_LOCK_TIMEOUT)).scalar_one()
+        try:
+            async with self.conn.begin_nested():
+                await self.conn.execute(_SET_LOCK_TIMEOUT, {"value": ENQUEUE_LOCK_TIMEOUT})
+                rows = (
+                    (await self.conn.execute(_ACTIVE_IN_LANE_LOCKED, sql_params)).mappings().all()
+                )
+        except DBAPIError as exc:
+            if _is_lock_timeout(exc):
+                return None  # the savepoint's rollback also undid the SET LOCAL
+            raise
+        await self.conn.execute(_SET_LOCK_TIMEOUT, {"value": previous})
+        return rows
 
     # ---- worker ------------------------------------------------------------------------------
 

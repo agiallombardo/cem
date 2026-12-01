@@ -163,15 +163,77 @@ by `(created_at DESC, job_id DESC)`, diffs by `(diff_kind, parity_diff_id)`, con
 FIRST page (default limit) with `next_cursor`: a client that wants the whole history must follow `next_cursor`.
 
 **Errors.** Every failure is `{"error": {"code", "message", "request_id"}}`. A 422 `validation_error` adds `fields` (the
-paths of the failing request fields, never their values; `message` names each one with its rule); `invalid_cursor` has `fields` (the cursor parameter) but its `message` names no rule; `invalid_job_request` has a `message` only, no `fields`. 409 `conflicting_active_job` adds `active_job_id`. Other
+paths of the failing request fields, never their values; `message` names each one with its rule; at most 20 are listed, each path clipped to 100 characters, and `message` ends `(and N more)` when there were more); `invalid_cursor` has `fields` (the cursor parameter) but its `message` names no rule; `invalid_job_request` has a `message` only, no `fields`. 409 `conflicting_active_job` adds `active_job_id`. Other
 409 codes: `invalid_job_state`, `job_busy`, `feed_disabled`, `shadow_purged`, `shadow_not_ready`.
 `POST /ingest/jobs` answers 409 `feed_disabled` for a feed that is switched off or retired (no worker would
 ever claim the job); a feed paused until a time (`paused_until`) accepts it, and the job waits queued until
 the pause ends. A parity side that is not a registered feed is 404 `feed_not_registered`.
 `job_busy` is transient: a worker's page transaction holds the job's row, so a pause, resume or cancel could
-not take it. The call is retried for about 6 seconds (3 tries) before it gives up; the answer is 409
+not take it. `POST /ingest/jobs` can answer it too, only when it must merge into a *queued* job whose row
+stays locked for about 2 seconds; an answer that needs no write (a running or paused equivalent job: 200
+`coalesced`, or a different request: 409 `conflicting_active_job`) never waits behind a worker. The call is retried for about 6 seconds (3 tries) before it gives up; the answer is 409
 `job_busy` with a `Retry-After` header, and the request may simply be sent again. Only the last try writes
 a `refused` row to the control log.
+
+**Other statuses, limits and what to do.**
+
+| Status / code | Meaning | What to do |
+|---|---|---|
+| 400 `actor_required`, `invalid_actor` | `X-CEM-Actor` missing or malformed on a write | Fix the header; do not retry as is |
+| 400 `bad_request` | A body the JSON parser cannot read at all: invalid UTF-8, nesting thousands deep, a number of thousands of digits. Ordinary invalid JSON is a 422 | Fix the body; do not retry as is |
+| 401 `unauthorized` / 403 `forbidden_scope` | No or wrong key / a `read` key on a write | Fix the credentials |
+| 404 | `job_not_found`, `parity_not_found`, `feed_not_registered` | Do not retry |
+| 405 `method_not_allowed` | `Allow` lists every method of the path | Use one of them |
+| 409 `conflicting_active_job`, `invalid_job_state`, `feed_disabled`, `shadow_purged`, `shadow_not_ready` | The request conflicts with the current state | Do not retry as is; read the state first |
+| 409 `job_busy` | A worker holds the row (transient) | Retry after `Retry-After` (5 s) |
+| 413 `payload_too_large` | The request body is over **1 MiB**; nothing was read or done | Send less |
+| 422 `validation_error`, `invalid_cursor`, `invalid_job_request` | The request is not valid | Fix the request; do not retry as is |
+| 500 `internal_error`, `database_error` | A fault on our side | Report the `request_id`; retry only an idempotent call |
+| 503 `database_unavailable`, `not_ready` | The database is unreachable or timed out (`/health/ready` gives up after 5 s) | Retry after `Retry-After` (5 s) with the same request |
+
+A write that got no answer (a timeout, a dropped connection, a 5xx) may or may not have been applied.
+Each write route's answer is read in the same transaction as the change, so a 503 or 500 means the change
+was **not** committed, except when the connection was lost while the commit was being acknowledged.
+Recipe: **pause, resume and cancel** (a job or a feed) are safe to send again: they only move to the
+requested state, so a repeat is a no-op (200) or a 409 `invalid_job_state`. **`POST /ingest/jobs` is the
+exception.** While the job it started is still active, a repeat returns that same job (200, `coalesced`);
+once that job has ended, the identical request starts a **new** job (a whole new pass over the source).
+So after a timeout, `GET /ingest/jobs?source_system=...&entity=...&status=queued` (and `running`, `paused`)
+first, and send the start again only if no job of yours is there. The API takes no `Idempotency-Key` yet.
+There is no per-key rate limit in the API itself: apply one at the TLS proxy, which should also cap the
+request size (the API refuses a body over 1 MiB with 413 regardless).
+
+**Compatibility.** `/api/v1` changes only additively: new routes, new optional request fields, new
+response fields, new enum values (a feed's `last_run_status` gained `stopped` this way) and new error codes.
+Readers must ignore unknown response fields and accept unknown enum values and codes. A removal, a rename or a changed meaning would
+be a new version (`/api/v2`) served beside this one.
+
+### Examples
+
+```bash
+API=http://127.0.0.1:8000/api/v1   # cem serve; behind TLS in a real deployment
+KEY=<secret>                        # a CEM_API_KEYS secret
+OP=(-H "Authorization: Bearer $KEY" -H "X-CEM-Actor: alice")   # reads need only the Authorization header
+
+curl $API/health/live
+curl $API/health/ready
+curl "${OP[@]}" "$API/customers/lookup?key=ACME-001"
+curl "${OP[@]}" $API/feeds/health
+curl "${OP[@]}" $API/feeds/late
+curl "${OP[@]}" -X POST $API/feeds/salesforce/account/pause -H 'Content-Type: application/json' -d '{"until": "2030-01-01T00:00:00Z"}'
+curl "${OP[@]}" -X POST $API/feeds/salesforce/account/resume
+curl "${OP[@]}" -X POST $API/ingest/jobs -H 'Content-Type: application/json' -d '{"kind": "manual", "source_system": "salesforce", "entity": "account"}'
+curl "${OP[@]}" "$API/ingest/jobs?status=running&limit=20"       # then &cursor=<next_cursor>
+curl "${OP[@]}" $API/ingest/jobs/42
+curl "${OP[@]}" $API/ingest/jobs/42/parity
+curl "${OP[@]}" "$API/ingest/jobs/42/controls?limit=100"          # needs an operate key
+curl "${OP[@]}" -X POST $API/ingest/jobs/42/pause
+curl "${OP[@]}" -X POST $API/ingest/jobs/42/resume
+curl "${OP[@]}" -X POST $API/ingest/jobs/42/cancel
+curl "${OP[@]}" $API/ingest/status
+curl "${OP[@]}" $API/ingest/parity/7
+curl "${OP[@]}" "$API/ingest/parity/7/diffs?kind=hash_differs&limit=100"
+```
 
 ## Ingestion
 

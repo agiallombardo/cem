@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import MutableMapping
+from collections.abc import Awaitable, Callable, MutableMapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -85,6 +85,12 @@ class ParitySpec:
     key_map: str | None = None
 
 
+#: Reads the API's model of a job on the caller's connection (inside the transaction).
+JobReader = Callable[[AsyncConnection, int], Awaitable[Any]]
+#: The same for a feed's state (no id: the feed is the one the call named).
+FeedReader = Callable[[AsyncConnection], Awaitable[Any]]
+
+
 @dataclass(frozen=True, slots=True)
 class StartResult:
     job_id: int
@@ -93,12 +99,17 @@ class StartResult:
     coalesced: bool
     #: Names (never values) of the queued job's fields a coalescing request changed.
     merged_fields: tuple[str, ...] = ()
+    #: What ``read_job`` returned, read in the transaction that made the change.
+    job: Any = None
 
 
-def _clip(value: object) -> str:
+def clip(value: object) -> str:
     """A caller-supplied value for an error message: never echoed in full."""
     shown = str(value)
     return shown if len(shown) <= MAX_NAME_LENGTH else shown[:MAX_NAME_LENGTH] + "..."
+
+
+_clip = clip
 
 
 def check_text(label: str, value: str | None, limit: int = MAX_NAME_LENGTH) -> None:
@@ -118,15 +129,15 @@ async def _resolve_side(conn: AsyncConnection, spec: SideSpec) -> Side:
     if spec.shadow_job_id is not None:
         row = (await conn.execute(_SHADOW_JOB, {"job_id": spec.shadow_job_id})).one_or_none()
         if row is None:
-            raise InvalidJobRequestError(f"job {spec.shadow_job_id} is not a shadow job")
+            raise InvalidJobRequestError(f"job {_clip(spec.shadow_job_id)} is not a shadow job")
         if row[3] != "succeeded":
             raise ShadowNotReadyError(
-                f"shadow job {spec.shadow_job_id} is {row[3]}; compare against it once it has succeeded"
+                f"shadow job {_clip(spec.shadow_job_id)} is {row[3]}; compare against it once it has succeeded"
             )
         if row[2] is not None or row[4] is not None:
             when = row[2] or row[4]
             raise ShadowPurgedError(
-                f"shadow job {spec.shadow_job_id} was purged on {when:%Y-%m-%d} (retention); "
+                f"shadow job {_clip(spec.shadow_job_id)} was purged on {when:%Y-%m-%d} (retention); "
                 "run a new shadow job to compare against"
             )
         return Side(int(row[0]), str(row[1]), spec.shadow_job_id)
@@ -250,6 +261,7 @@ async def start_job(
     max_attempts: int | None = None,
     parity: ParitySpec | None = None,
     wide_event: MutableMapping[str, Any] | None = None,
+    read_job: JobReader | None = None,
 ) -> StartResult:
     """Enqueue a manual / backfill / shadow / parity job.
 
@@ -265,6 +277,11 @@ async def start_job(
     For a parity job the top-level feed is the LEFT side's feed: a current-state left side must be
     that feed, and a shadow left side must be a shadow job of that feed (422 otherwise), so the job
     is queued, coalesced and listed in the lane of the feed it really reads.
+
+    ``read_job`` (the API's read model) runs in the SAME transaction on the job the call created or
+    coalesced into, and its result comes back as ``StartResult.job``: a failure of that read rolls
+    the whole call back (nothing is done that the caller was not told of), and a read after the
+    commit can no longer fail for work that succeeded.
 
     A merge that changes a queued job emits the ``job_control`` audit event (``merge``) and, when
     ``wide_event`` is given (the API's ``request_log``), sets its ``audit_event_id`` there.
@@ -340,6 +357,7 @@ async def start_job(
             await ParityStore(conn).create_run(
                 result.job_id, left, right, parity.compare_mode, parity.key_map
             )
+        view = await read_job(conn, result.job_id) if read_job is not None else None
     # The request -> job link: request_id rides on the log line, never on ingest_job.params (params
     # are compared for coalescing).
     log.info(
@@ -358,7 +376,12 @@ async def start_job(
             changed_fields=list(result.merged_fields),
         )  # fmt: skip
     return StartResult(
-        result.job_id, result.status, result.created, result.coalesced, tuple(result.merged_fields)
+        result.job_id,
+        result.status,
+        result.created,
+        result.coalesced,
+        tuple(result.merged_fields),
+        view,
     )
 
 
@@ -400,6 +423,20 @@ async def control_job(
     *,
     wide_event: MutableMapping[str, Any] | None = None,
 ) -> JobRow:
+    """Pause / resume / cancel (see ``control_job_view``); returns the job's row."""
+    job, _ = await control_job_view(engine, actor, job_id, action, wide_event=wide_event)
+    return job
+
+
+async def control_job_view(
+    engine: AsyncEngine,
+    actor: str,
+    job_id: int,
+    action: ControlAction,
+    *,
+    wide_event: MutableMapping[str, Any] | None = None,
+    read_job: JobReader | None = None,
+) -> tuple[JobRow, Any]:
     """Pause / resume / cancel. A running job is asked, not stopped: it honours the request
     between pages (so its status stays 'running' until it checkpoints and stops).
 
@@ -408,12 +445,19 @@ async def control_job(
     ``job_busy``, transient: the caller may try again later).
 
     Emits the ``job_control`` audit event (what was asked and what came of it, never who) and, when
-    ``wide_event`` is given, sets its ``audit_event_id`` there."""
+    ``wide_event`` is given, sets its ``audit_event_id`` there.
+
+    ``read_job`` runs in the same transaction, after the change and only when it succeeded (a
+    refusal's log row still commits and the error is raised after it); its result is the second
+    element of the answer."""
+    view: Any = None
     for attempt in range(1, CONTROL_TRIES + 1):
         last = attempt == CONTROL_TRIES
         try:
             async with transaction(engine, actor) as conn:
                 result = await JobStore(conn).control(job_id, action, actor, record_busy=last)
+                if read_job is not None and result.error is None and result.job is not None:
+                    view = await read_job(conn, job_id)
         except Exception as exc:
             _audit_control(
                 action, job_id, "failure", wide_event,
@@ -430,18 +474,25 @@ async def control_job(
         raise result.error
     if result.job is None:
         _audit_control(action, job_id, "refused", wide_event, error_code=JobNotFoundError.code)
-        raise JobNotFoundError(f"job {job_id} not found")
+        raise JobNotFoundError(f"job {_clip(job_id)} not found")
     _audit_control(action, job_id, result.outcome, wide_event)
-    return result.job
+    return result.job, view
 
 
 async def pause_feed(
-    engine: AsyncEngine, actor: str, source_system: str, entity: str, until: datetime | None
-) -> None:
+    engine: AsyncEngine,
+    actor: str,
+    source_system: str,
+    entity: str,
+    until: datetime | None,
+    read_state: FeedReader | None = None,
+) -> Any:
     """Without ``until``: switch the feed off (``is_enabled = false``). With it: ``paused_until``,
     which must carry a UTC offset and lie in the future, at most 3650 days (about 10 years) ahead
     (the API's own rule, enforced here so the CLI agrees with it: a past or naive time would
-    silently pause nothing)."""
+    silently pause nothing).
+
+    ``read_state`` runs in the same transaction after the change; its result is returned."""
     check_text("source_system", source_system)
     check_text("entity", entity)
     if until is not None:
@@ -458,13 +509,26 @@ async def pause_feed(
             _PAUSE_FEED, {"code": source_system, "entity": entity, "until": until}
         )
         if result.rowcount == 0:
-            raise FeedNotRegisteredError(f"no landing.feed row for {source_system}/{entity}")
+            raise FeedNotRegisteredError(
+                f"no landing.feed row for {_clip(source_system)}/{_clip(entity)}"
+            )
+        return await read_state(conn) if read_state is not None else None
 
 
-async def resume_feed(engine: AsyncEngine, actor: str, source_system: str, entity: str) -> None:
+async def resume_feed(
+    engine: AsyncEngine,
+    actor: str,
+    source_system: str,
+    entity: str,
+    read_state: FeedReader | None = None,
+) -> Any:
+    """Re-enable the feed and clear ``paused_until``; ``read_state`` as in ``pause_feed``."""
     check_text("source_system", source_system)
     check_text("entity", entity)
     async with transaction(engine, actor) as conn:
         result = await conn.execute(_RESUME_FEED, {"code": source_system, "entity": entity})
         if result.rowcount == 0:
-            raise FeedNotRegisteredError(f"no landing.feed row for {source_system}/{entity}")
+            raise FeedNotRegisteredError(
+                f"no landing.feed row for {_clip(source_system)}/{_clip(entity)}"
+            )
+        return await read_state(conn) if read_state is not None else None

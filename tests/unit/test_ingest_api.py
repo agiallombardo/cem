@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from fastapi.testclient import TestClient
 
+from cem.schemas.ingest import JobOut
 from cem.schemas.pagination import decode_diff_cursor, decode_job_cursor, encode_cursor
 from tests.conftest import READ_KEY, FakeEngine, auth
 
@@ -487,7 +488,7 @@ def test_the_control_routes_answer_a_busy_job_with_409_job_busy_and_retry_after(
     async def busy(engine: object, actor: str, job_id: int, action: str, **kw: object) -> None:
         raise JobBusyError("job is busy; retry")
 
-    monkeypatch.setattr(service, "control_job", busy)
+    monkeypatch.setattr(service, "control_job_view", busy)
     for verb in ("pause", "resume", "cancel"):
         r = client.post(f"{JOBS}/5/{verb}", headers=auth(actor="jane"))
         assert r.status_code == 409 and r.json()["error"]["code"] == "job_busy", verb
@@ -498,7 +499,7 @@ def test_the_control_routes_answer_a_busy_job_with_409_job_busy_and_retry_after(
     async def invalid(engine: object, actor: str, job_id: int, action: str, **kw: object) -> None:
         raise InvalidJobStateError("job is succeeded")
 
-    monkeypatch.setattr(service, "control_job", invalid)
+    monkeypatch.setattr(service, "control_job_view", invalid)
     r = client.post(f"{JOBS}/5/pause", headers=auth(actor="jane"))
     assert r.json()["error"]["code"] == "invalid_job_state" and "Retry-After" not in r.headers
 
@@ -614,7 +615,8 @@ def _fake_start(monkeypatch: pytest.MonkeyPatch, merged: tuple[str, ...]) -> dic
 
     async def fake(engine: object, actor: str, **kw: object) -> service.StartResult:
         seen.update(kw)
-        return service.StartResult(7, "queued", False, True, merged)
+        job = JobOut.model_validate(_job_row(7))
+        return service.StartResult(7, "queued", False, True, merged, job)
 
     monkeypatch.setattr(service, "start_job", fake)
     return seen

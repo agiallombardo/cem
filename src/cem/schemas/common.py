@@ -7,7 +7,11 @@ from pydantic import BaseModel, Field
 
 class ErrorBody(BaseModel):
     code: str = Field(description="Stable machine-readable error code.", examples=["not_found"])
-    message: str = Field(description="Human-readable explanation. Never echoes request input.")
+    message: str = Field(
+        description="Human-readable explanation. Names fields and rules, and may repeat a short "
+        "(clipped to 100 characters) identifier from the request such as a feed name or job id; "
+        "never any other request value (no body text, no watermark, no secret)."
+    )
     request_id: str | None = Field(
         None, description="Value of the X-Request-ID response header, for log correlation."
     )
@@ -34,7 +38,11 @@ class HealthStatus(BaseModel):
 
 
 _DESCRIPTIONS: dict[int, str] = {
-    400: "Bad request: X-CEM-Actor missing (actor_required) or malformed (invalid_actor)",
+    400: (
+        "Bad request: X-CEM-Actor missing (actor_required) or malformed (invalid_actor), or a "
+        "body the JSON parser cannot read at all (bad_request: invalid UTF-8, nesting thousands "
+        "deep, a number of thousands of digits). Ordinary invalid JSON is a 422"
+    ),
     401: "Missing or invalid API key (unauthorized)",
     403: "The API key has the read scope only; this call needs operate (forbidden_scope)",
     404: "Not found",
@@ -46,8 +54,9 @@ _DESCRIPTIONS: dict[int, str] = {
         "cursor parameter, `message` no rule. invalid_job_request: `message` only, no `fields`. "
         "None contains a value"
     ),
+    413: "The request body is larger than 1 MiB (payload_too_large); nothing was read or done",
     500: "Unexpected server error (internal_error, database_error)",
-    503: "The database is unavailable (database_unavailable)",
+    503: "The database is unavailable (database_unavailable); retry after the Retry-After header",
 }
 
 
@@ -62,6 +71,13 @@ def errors(*codes: int, **descriptions: str) -> dict[int | str, dict[str, Any]]:
             "model": ErrorResponse,
             "description": descriptions.get(f"s{code}", _DESCRIPTIONS[code]),
         }
+        if code == 503:
+            out[code]["headers"] = {
+                "Retry-After": {
+                    "description": "Seconds to wait before trying again.",
+                    "schema": {"type": "integer", "minimum": 0},
+                }
+            }
     return out
 
 

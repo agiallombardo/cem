@@ -193,7 +193,11 @@ class JobCreate(BaseModel):
         examples=["2026-02-01T00:00:00Z"],
     )
     priority: int | None = Field(
-        None, ge=0, le=32767, description="Higher runs first. Capped by the server."
+        None,
+        ge=0,
+        le=32767,
+        description="Higher runs first. A value above the server's cap is refused (422 "
+        "invalid_job_request), not lowered to it.",
     )
     parity: ParityIn | None = Field(None, description="Required for, and only for, parity jobs.")
 
