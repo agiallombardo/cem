@@ -562,6 +562,45 @@ async def test_defer_requeues_with_a_delay_and_counts_no_attempt(
             )
 
 
+async def test_a_repeated_defer_is_a_no_op(engine: AsyncEngine, quiet_queue: None) -> None:
+    """The worker retries a failed defer once: if the first one had committed (a lost
+    acknowledgement) the second matches nothing: not_before, last_error and the control log are
+    unchanged, and a pending request is honoured once."""
+    feed = await register_feed(engine)
+    job = (await _enqueue(engine, feed)).job_id
+    await _claim(engine, "w1")
+    await _control(engine, job, "pause")  # a pending request, honoured by the defer itself
+    async with transaction(engine, "w") as conn:
+        await JobStore(conn).defer(job, "w1", 600, "first")
+    before = await _row(engine, job)
+
+    async def honoured() -> int:
+        async with transaction(engine, "t") as conn:
+            return int(
+                (
+                    await conn.execute(
+                        text(
+                            "SELECT count(*) FROM landing.ingest_job_control "
+                            "WHERE job_id = :j AND outcome = 'honoured'"
+                        ),
+                        {"j": job},
+                    )
+                ).scalar_one()
+            )
+
+    assert (before["status"], before["last_error"]) == ("paused", "first")
+    assert await honoured() == 1
+    async with transaction(engine, "w") as conn:
+        await JobStore(conn).defer(job, "w1", 900, "second")
+    after = await _row(engine, job)
+    assert (after["status"], after["last_error"], after["not_before"]) == (
+        "paused",
+        "first",
+        before["not_before"],
+    )
+    assert await honoured() == 1
+
+
 @pytest.mark.parametrize(("action", "status"), [("pause", "paused"), ("cancel", "cancelled")])
 async def test_requeue_applies_a_pending_control_request(
     engine: AsyncEngine, quiet_queue: None, action: str, status: str

@@ -479,3 +479,49 @@ async def test_purge_refuses_to_run_outside_read_committed(engine: AsyncEngine) 
         )
         == 2
     )
+
+
+# ---- a committed lease renewal is reported (LEASE_RENEWED) ----------------------------------------
+
+
+async def test_a_committed_lease_renewal_is_reported_after_the_commit(
+    engine: AsyncEngine, quiet_queue: None
+) -> None:
+    """Renewal due: the observer is called once, after the commit (the renewed lease is visible to
+    another connection) and with an age >= 0."""
+    job = await _claimed_job(engine)
+    await _set_lease(engine, job, 1)  # due at once (half of the lease is gone)
+    pre, _, _ = await _lease(engine, job)
+    ages: list[float] = []
+    token = store_module.LEASE_RENEWED.set(ages.append)
+    try:
+        async with sql_unit_of_work(engine)("worker:w1") as store:
+            assert await _gate(store, "page", job) == "continue"
+            await asyncio.sleep(0.6)
+            assert ages == []  # not before the commit
+        assert len(ages) == 1 and ages[0] >= 0.0
+        assert (await _lease(engine, job))[0] > pre  # committed by the time it was reported
+    finally:
+        store_module.LEASE_RENEWED.reset(token)
+
+
+async def test_no_report_when_the_renewal_is_not_due_or_the_unit_fails(
+    engine: AsyncEngine, quiet_queue: None
+) -> None:
+    job = await _claimed_job(engine)
+    await _set_lease(engine, job, 3600)  # not due
+    ages: list[float] = []
+    token = store_module.LEASE_RENEWED.set(ages.append)
+    try:
+        async with sql_unit_of_work(engine)("worker:w1") as store:
+            assert await _gate(store, "page", job) == "continue"
+        assert ages == []
+        await _set_lease(engine, job, 1)  # due, but the unit raises: rolled back, nothing reported
+        with pytest.raises(RuntimeError, match="boom"):
+            async with sql_unit_of_work(engine)("worker:w1") as store:
+                assert await _gate(store, "page", job) == "continue"
+                await asyncio.sleep(0.6)
+                raise RuntimeError("boom")
+        assert ages == []
+    finally:
+        store_module.LEASE_RENEWED.reset(token)
