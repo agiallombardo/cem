@@ -106,7 +106,7 @@ def test_a_provider_429_after_a_takeover_sets_unknown_because_forget_matches_not
     assert row(c)["owner"] == "B" and row(c)["state"] == "in_progress"  # rowcount 0 and still mine: step 3 sets `unknown`, it does not touch nothing
     assert settle(c, "unknown", "B") == 1 and row(c)["state"] == "unknown"
     assert run(c, "claim", me="C", now=501, hash="different") == 0 and row(c)["request_hash"] == "h1"  # the intent survives
-    assert "Delete only if attempts=1 and every attempt of this executor ended in a definite non-execution (connect failure, or a 401/429 refusal); if any attempt could have executed (timeout, 5xx, unreadable 2xx, crash) set `unknown`; an internal retry after a could-have-executed attempt counts as that attempt." in DOC
+    assert "Delete only if attempts=1 and every attempt of this executor ended in a definite non-execution (connect failure, or a 401/429 refusal); if any attempt could have executed (timeout, 5xx, unreadable 2xx, crash) set `unknown`; an internal retry after a could-have-executed attempt counts as that attempt; otherwise, unless the last outcome is `done` or `failed`, set `unknown`." in DOC
     assert "Rowcount 0 from `forget`: re-read the owner; still mine: `unknown`; else as for any other rowcount 0." in DOC
 
 

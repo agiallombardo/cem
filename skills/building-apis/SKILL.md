@@ -118,7 +118,7 @@ Generate the reference from the spec.
 
 ## 7. Verify (run it, don't read it)
 
-Per mode: **server** lint, then the probes. **Connector, webhooks, GraphQL**: the Tests list in [connectors.md](references/connectors.md) (`httpx.MockTransport`), [webhooks.md](references/webhooks.md), [graphql.md](references/graphql.md). **Live API** also `oasdiff breaking old.json new.json`; for every operation secured in **old.json** (list from the old spec): no credential gives 401; a valid credential lacking a required scope gives 403 where a scope is required. Run `oasdiff changelog old.json new.json` and treat any `api-security-*`/`api-global-security-*` entry as a failure unless deliberately announced.
+Per mode: **server** lint, then the probes. **Connector, webhooks, GraphQL**: the Tests list in [connectors.md](references/connectors.md) (`httpx.MockTransport`), [webhooks.md](references/webhooks.md), [graphql.md](references/graphql.md). **Live API** also `oasdiff breaking old.json new.json`; for every operation secured in **old.json or new.json** (if the old spec declares none, the protected routes from the code), except ones removed on purpose or whose security includes `{}`: no credential gives 401; a credential holding every scope except a required one gives 403 (scopes from the code or contract table when the spec has none). Run `oasdiff changelog old.json new.json` and treat any `api-security-*`/`api-global-security-*` entry as a failure unless deliberately announced.
 
 Lint the generated spec (`<skill-dir>` holds this SKILL.md):
 
@@ -134,11 +134,11 @@ python3 -I <skill-dir>/scripts/openapi_lint.py openapi.json --strict
 
 Input: 3.0 or 3.1 JSON (YAML without aliases if PyYAML is installed). FastAPI dump (`<app>` is the FastAPI object, not an ASGI wrapper): `python -c "import json, <module>; print(json.dumps(<module>.<app>.openapi()))" > openapi.json`.
 
-Then turn this probe list into tests. It is for new endpoints; on a live one assert legacy behaviour is unchanged (evolution.md) wherever a probe would change it:
-- Two tenants x every route; viewer role x every write.
+Turn this list into tests. Authorization, tenant, concurrency/money-effect and crash (500) probes apply to every endpoint, live included: a failure is a hole (evolution.md, Security and safety fixes). Strictness and shape probes (JSON numbers, naive time, unknown field, content type, caps, error shape, required key) assert legacy behaviour on a live endpoint:
+- Two tenants x every route; viewer role x every write; no credential x every secured route: 401.
 - Same key twice; same key, different body; 8 concurrent identical requests; concurrent state changes (overpay, double-ship).
 - Page through with equal sort keys and inserts mid-walk; tampered, empty and foreign cursors; every list capped and paginated.
-- A JSON decimal amount, a fractional minor-unit amount and a naive time are rejected.
+- A JSON number for a decimal amount, a fractional minor-unit amount and a naive time are rejected.
 - `NaN`, `1e400`, a 400-digit number, NUL, `"\ud800"`, a 1 MB string, an unknown field, wrong content type.
 - Non-ASCII API key header (`hmac.compare_digest` on `str` raises `TypeError`; compare bytes).
 - Every error status returns the same required members, framework 404/405/413/422/500 included; a timeout on an outbound write calls the provider once.

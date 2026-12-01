@@ -95,8 +95,9 @@ async def raw_body(request: Request) -> bytes:
 def request_digest(raw: bytes) -> str:
     """sha256 of the body as sent, canonical JSON (sorted keys, no whitespace), computed after validation. Key order and whitespace do not matter;
     "5" and "5.00" are different requests (a retry resends the same bytes); a new model default never changes it; every field type works.
-    Secrets in the body are hashed too: use a keyed HMAC if it holds any."""
-    sent = json.loads(raw, parse_float=str, parse_int=str)  # numbers stay text: no precision loss, no exponent expansion
+    Secrets in the body are hashed too: use a keyed HMAC if it holds any. JSON bodies only: a form or binary route hashes its own bytes or fields."""
+    num = lambda s: {"\u0000num": s}  # numbers stay text, tagged so 1 and "1" differ: no precision loss, no exponent expansion
+    sent = json.loads(raw, parse_float=num, parse_int=num) if raw.strip() else None  # no body hashes as null
     return hashlib.sha256(json.dumps(sent, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 @app.post("/payments", status_code=201, response_model=PaymentOut, responses=errors(400, 401, 403, 413, 422))
@@ -134,7 +135,7 @@ def decode(cursor: str, scope: list) -> int:
 
 @app.get("/payments", response_model=Page, responses=errors(400, 401, 403, 413))
 def list_payments(t: Annotated[str, Depends(require("payments:read"))], q: Annotated[ListQuery, Query()]):
-    scope = [t, "id", q.currency]  # bound to tenant, sort, filters, not limit
+    scope = [t, "payments", "id", q.currency]  # bound to tenant, list, sort, filters, not limit
     after = 0 if q.cursor is None else decode(q.cursor, scope)  # "" is a bad cursor, not page 1
     # real: WHERE tenant_id=? AND id>? [AND currency=?] ORDER BY id LIMIT limit+1; indexes (tenant_id, id) and (tenant_id, currency, id)
     rows = list(itertools.islice((p for o, p in PAYMENTS if o == t and p.id > after and q.currency in (None, p.currency)), q.limit + 1))

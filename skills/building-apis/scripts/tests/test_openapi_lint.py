@@ -833,6 +833,17 @@ def test_an_ignore_beside_a_ref_security_scheme_is_honoured_and_a_dangling_one_i
     assert [(f[1], f[2]) for f in run(s)] == [("unresolved-ref", "components/securitySchemes/k")]
 
 
+def test_example_data_links_by_ref_and_cyclic_refs():
+    s = resp_spec({"$ref": "#L"}, "3.1.0")
+    s["components"]["examples"] = {"E": {"value": {"$anchor": "L", "type": "object"}}}
+    assert pairs(s) == [(E, "unresolved-ref")]  # an anchor in example data is no site
+    s = resp_spec(OBJ, "3.1.0")
+    s["paths"]["/a"]["get"]["responses"]["200"]["links"] = {"l": {"$ref": "#/components/links/L"}}
+    s["components"]["links"] = {"L": {"operationId": "x", "parameters": {"q": {"$ref": "literal"}}}}
+    assert pairs(s) == []  # a Link reached by $ref has data parameters too
+    assert set(pairs(resp_spec(ref("A"), schemas={"A": ref("A")}))) == {(E, "unresolved-ref")}  # a cycle is skipped, not "no schema"
+
+
 def test_components_callbacks_are_not_walked_but_schemas_are():
     s = spec()
     s["components"]["callbacks"] = {"cb": {"$ref": "#/nope"}}

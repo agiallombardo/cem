@@ -153,7 +153,7 @@ def test_paging_walks_every_row_once(c):
     assert "tenant-a" not in base64.urlsafe_b64decode(page["next_cursor"]).decode()  # a hash of the scope, not the scope
 
 
-H = X.digest_of(["tenant-a", "id", None])
+H = X.digest_of(["tenant-a", "payments", "id", None])
 
 
 @pytest.mark.parametrize("cursor", ["NQ==", b64(None), b64(True), b64(1.5), b64("ab"), b64({"a": 1, "b": 2}), b64([1]), "", "!!", "é",
@@ -187,6 +187,7 @@ def test_non_ascii_key_is_401_not_500(c):
 
 def test_a_valid_cursor_for_this_scope_works(c):
     post(c)
+    assert c.get("/payments", params={"cursor": b64([0, X.digest_of(["tenant-a", "orders", "id", None])])}, headers=A).status_code == 400  # another list's scope
     assert c.get("/payments", params={"cursor": b64([0, H])}, headers=A).json()["items"][0]["id"] == 1
     assert c.get("/payments", params={"cursor": b64([2**63 - 1, H])}, headers=A).json() == {"items": [], "next_cursor": None}  # the int64 bound is inclusive
 
@@ -407,6 +408,20 @@ def test_huge_numbers_and_any_field_type_hash_cheaply_and_differ():
     assert time.monotonic() - t < 0.5
     d = lambda **kw: X.request_digest(json.dumps(kw).encode())
     assert d(rate="0.001") != d(rate="0.004") and d(cb="https://a.example/x") != d(cb="https://b.example/x") and d(at="01:02:03") != d(at="01:02:04")
+
+
+def test_a_number_differs_from_its_text_and_no_body_hashes_as_null(c):
+    from fastapi import Depends
+    assert X.request_digest(b'{"n": 1}') != X.request_digest(b'{"n": "1"}') and X.request_digest(b'{"n": 1.5}') != X.request_digest(b'{"n": "1.5"}')
+    n = len(X.app.router.routes)
+
+    @X.app.post("/capture")
+    def capture(raw: bytes = Depends(X.raw_body)):
+        return {"digest": X.request_digest(raw)}
+    try:
+        assert c.post("/capture").json() == {"digest": X.request_digest(b"null")} and c.post("/capture", content=b" \n").status_code == 200
+    finally:
+        del X.app.router.routes[n:]
 
 
 def test_http_url_time_and_decimal_fields_do_not_500(c):

@@ -107,7 +107,7 @@ def schema_state(raw):  # 'bad' (false, a string...), 'ok' (something constrains
             elif not isinstance(x, dict) and x is not True: flags.add("bad" if strict else "")  # noqa: E701
             elif isinstance(x, dict) and (id(x), strict) not in seen:
                 seen.add((id(x), strict))
-                if "$ref" in x: todo.append((lookup(x["$ref"]), strict))  # noqa: E701
+                if "$ref" in x: todo.append((lookup(x["$ref"]), strict)); flags.add("skip") if res(x) is MISSING else 0  # noqa: E701,E702
                 if "$ref" in x and not V31: continue  # noqa: E701
                 if not all(k in ANNOTATIONS or k == "$ref" or str(k).startswith("x-") or (k in COMPOSE and isinstance(x[k], list)) for k in x): flags.add("ok")  # noqa: E701
                 todo += [(b, strict and k == "allOf") for k in COMPOSE for b in lst(x.get(k))]
@@ -238,7 +238,7 @@ def scan(doc, r):
             k = str(k)
             sub = k if ctx == "document" else k.upper() + ctx[3:] if ctx[:4] == "ANY " and k in METHODS else ctx  # keeps the method
             if names is None:
-                if k.startswith("x-") or k in DATA or k in ("webhooks", "callbacks"):
+                if k.startswith("x-") or k in DATA or k in ("webhooks", "callbacks") or (k == "parameters" and isinstance(v, dict) and ("operationId" in n or "operationRef" in n)):  # a Link's are data
                     continue
                 if k == "examples":  # a map of Example Objects (their `value` is data); in 3.1 schemas a list of data
                     todo += [(ctx, {a: b for a, b in e.items() if a not in ("value", "externalValue")}, None) for e in d(v).values() if isinstance(e, dict)]
@@ -274,7 +274,7 @@ def lint(doc):
         n, names = todo.pop()
         if isinstance(n, dict) and names is None and isinstance(n.get("$anchor"), str): ANCHORS.setdefault(n["$anchor"], n)  # noqa: E701
         todo += reversed([(v, k if (names is None and k in NAMEMAPS or names == "components") and isinstance(v, dict) else None) for k, v in d(n).items()
-                          if not (names is None and (k in DATA or k == "examples") or names in (None, "paths", "components") and str(k).startswith("x-"))] + [(v, None) for v in lst(n)])
+                          if not (names is None and (k in DATA or k == "examples") or names == "components" and k == "examples" or names in (None, "paths", "components") and str(k).startswith("x-"))] + [(v, None) for v in lst(n)])
     r, nops = Run(), 0
     for path, raw in d(doc.get("paths")).items():
         path, c = str(path), "ANY " + str(path)
