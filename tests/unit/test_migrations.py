@@ -131,6 +131,19 @@ def test_0007_runs_one_file_in_the_alembic_transaction_and_is_forward_only(
         mod.downgrade()
 
 
+def test_0007_blank_key_predicate_is_one_text_in_the_sql_the_code_and_the_readme() -> None:
+    """The index, the migration's UPDATE, the code's ON CONFLICT and prefilter, and the README's pre-flight
+    must say the same thing, or the upsert cannot use the index (SQLSTATE 42P10) or the migration and
+    the code disagree about which rows are keys."""
+    from cem.ingestion.store import OPEN_KEY_PREDICATE
+
+    sql = (REPO / "migrations" / "sql" / "0007_reject_dedupe.sql").read_text(encoding="utf-8")
+    readme = (REPO / "README.md").read_text(encoding="utf-8")
+    assert sql.count(OPEN_KEY_PREDICATE) == 2  # the migration's UPDATE and the index
+    assert readme.count(OPEN_KEY_PREDICATE) == 1  # the pre-flight
+    assert "[[:space:]]" not in OPEN_KEY_PREDICATE  # no locale-dependent class
+
+
 @pytest.mark.parametrize(
     "bad_url", ["mysql://u:PWCANARY@h/d", "postgresql+psycopg://u:PWCANARY@h:notaport/d"]
 )

@@ -21,11 +21,12 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from psycopg.errors import DuplicateTable
-from sqlalchemy import create_engine, make_url, text
+from sqlalchemy import create_engine, event, make_url, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from cem.db.transaction import apply_session_settings, transaction
+from cem.ingestion import store as store_module
 from cem.ingestion.base import Page, SourceRecord, SourceReject
 from cem.ingestion.runner import MAX_SOURCE_KEY_LENGTH, run_loader
 from cem.ingestion.store import LandingStore, Reject, sql_unit_of_work
@@ -641,6 +642,9 @@ def test_the_migration_gives_up_at_once_when_a_writer_holds_the_table() -> None:
             feed = await register_feed(engine)
             holder = await engine.connect()
             await holder.begin()
+            await apply_session_settings(
+                holder, "test"
+            )  # the table's guard wants UTC, from any client
             await holder.execute(
                 text(
                     "INSERT INTO landing.rejected_row (source_system_id, entity, reason) "
@@ -901,8 +905,15 @@ async def test_a_role_with_select_insert_and_update_on_two_columns_can_record_re
 # ---- two jobs at the same moment, in opposite orders ----------------------------------------------
 
 
-async def _together(engine: AsyncEngine, feed: Feed, a: list[Reject], b: list[Reject]) -> None:
-    """Two page transactions of one feed (a delta and a backfill) that start recording together."""
+async def _together(
+    engine: AsyncEngine,
+    feed: Feed,
+    a: list[Reject],
+    b: list[Reject],
+    kinds: tuple[str, str] = ("delta", "delta"),
+) -> None:
+    """Two page transactions of one feed (a delta and a delta, or a delta and a backfill) that start
+    recording together."""
     info = await _feed_info(engine, feed)
     barrier = asyncio.Barrier(2)
 
@@ -912,7 +923,7 @@ async def _together(engine: AsyncEngine, feed: Feed, a: list[Reject], b: list[Re
             await barrier.wait()
             await store.reject(info, batch, items, backfill=kind == "backfill")
 
-    await asyncio.wait_for(asyncio.gather(job(a, "delta"), job(b, "delta")), 60)
+    await asyncio.wait_for(asyncio.gather(job(a, kinds[0]), job(b, kinds[1])), 60)
 
 
 def _both_orders(prefix: str, n: int, pa: str, pb: str) -> tuple[list[Reject], list[Reject]]:
@@ -973,6 +984,15 @@ async def test_the_newer_payload_of_two_jobs_that_first_reject_a_key_together_wi
     )
     rows = await _rows(engine, _REJECTS, s=feed.source_system_id)
     assert [r[2] for r in rows] == [{"v": "new"}]
+
+
+async def test_a_missing_payload_of_the_job_that_lost_the_race_does_not_wipe_the_winners(
+    engine: AsyncEngine,
+) -> None:
+    feed = await register_feed(engine)
+    assert await _race(engine, feed, [Reject("k", "r", '{"v": "kept"}')], [Reject("k", "r", None)])
+    rows = await _rows(engine, _REJECTS, s=feed.source_system_id)
+    assert [r[2] for r in rows] == [{"v": "kept"}]
 
 
 # ---- the migration: groups, blank and oversized keys, NULL payloads, session settings -------------
@@ -1145,3 +1165,408 @@ def test_the_migration_applies_from_a_session_that_is_not_utc_or_iso(
         finally:
             admin.dispose()
     assert rows == [("0007",)]
+
+
+# ---- delta against backfill for real, and a person resolving rejects ------------------------------
+
+
+async def test_a_delta_and_a_backfill_recording_the_same_keys_in_opposite_orders_never_deadlock(
+    engine: AsyncEngine,
+) -> None:
+    feed = await register_feed(engine)
+    seed, _ = _both_orders("bf", 400, '{"v": 0}', "{}")
+    await _reject(engine, feed, seed[:200])  # half of the keys exist already
+    for _ in range(4):
+        a, b = _both_orders("bf", 400, '{"v": "d"}', '{"v": "b"}')
+        await _together(engine, feed, a, b, ("delta", "backfill"))
+        await _together(engine, feed, b, a, ("backfill", "delta"))
+    assert await _open_count(engine, feed) == 400
+
+
+async def _seed_in_random_order(engine: AsyncEngine, feed: Feed, n: int) -> list[str]:
+    keys = [f"key-{i:05d}" for i in range(n)]
+    shuffled = random.Random(5).sample(keys, n)  # noqa: S311  (test data)
+    async with transaction(engine, "test") as conn:
+        for k in shuffled:
+            await conn.execute(
+                text(
+                    "INSERT INTO landing.rejected_row (source_system_id, entity, source_key, reason, "
+                    "payload) VALUES (:s, :e, :k, 'r', '{\"v\": 1}')"
+                ),
+                {"s": feed.source_system_id, "e": feed.entity, "k": k},
+            )
+    return keys
+
+
+async def test_a_resolve_in_progress_does_not_block_an_unchanged_repeat(
+    engine: AsyncEngine,
+) -> None:
+    feed = await register_feed(engine)
+    keys = await _seed_in_random_order(engine, feed, 300)
+    resolver = await engine.connect()
+    await resolver.begin()
+    await apply_session_settings(resolver, "person")
+    await resolver.execute(
+        text("UPDATE landing.rejected_row SET resolved_at = now() WHERE source_system_id = :s"),
+        {"s": feed.source_system_id},
+    )  # uncommitted: every row is locked
+    try:
+        same = [Reject(k, "r", '{"v": 1}') for k in keys]
+        await asyncio.wait_for(_reject(engine, feed, same), 10)  # would wait for the resolver
+        await asyncio.wait_for(_reject(engine, feed, same, backfill=True), 10)
+    finally:
+        await resolver.commit()
+        await resolver.close()
+    assert await _open_count(engine, feed) == 0
+
+
+async def test_a_bulk_resolve_and_an_unchanged_repeat_never_deadlock(engine: AsyncEngine) -> None:
+    feed = await register_feed(engine)
+    barrier = asyncio.Barrier(2)  # reusable: it releases each round
+    info = await _feed_info(engine, feed)
+    for _ in range(5):
+        keys = await _seed_in_random_order(engine, feed, 2000)
+        same = [Reject(k, "r", '{"v": 1}') for k in keys]
+
+        async def loader(same: list[Reject] = same) -> None:
+            async with sql_unit_of_work(engine)("test") as store:
+                batch = await store.start_batch(info, "delta")
+                await barrier.wait()
+                await store.reject(info, batch, same)
+
+        async def resolver() -> None:
+            async with transaction(engine, "person") as conn:
+                await barrier.wait()
+                await conn.execute(
+                    text(
+                        "UPDATE landing.rejected_row SET resolved_at = now() "
+                        "WHERE source_system_id = :s AND resolved_at IS NULL"
+                    ),
+                    {"s": feed.source_system_id},
+                )
+
+        await asyncio.wait_for(asyncio.gather(loader(), resolver()), 60)
+        async with transaction(engine, "test") as conn:  # the next round starts afresh
+            await conn.execute(
+                text("DELETE FROM landing.rejected_row WHERE source_system_id = :s"),
+                {"s": feed.source_system_id},
+            )
+
+
+# ---- the payload is chosen in SQL; statement counts ----------------------------------------------
+
+
+def _count_statements(engine: AsyncEngine) -> list[str]:
+    seen: list[str] = []
+
+    @event.listens_for(engine.sync_engine, "before_cursor_execute")
+    def _log(conn: Any, cursor: Any, statement: str, *rest: Any) -> None:
+        seen.append(statement)
+
+    return seen
+
+
+def _inserts(statements: list[str]) -> int:
+    return sum(1 for s in statements if s.lstrip().startswith("INSERT INTO landing.rejected_row"))
+
+
+async def test_two_thousand_refused_payloads_cost_one_insert_per_slice(engine: AsyncEngine) -> None:
+    feed = await register_feed(engine)
+    refused = '{"v": "bad\\u0000value"}'
+    statements = _count_statements(engine)
+    await _reject(engine, feed, [Reject(f"k{i:04d}", "r", refused) for i in range(2000)])
+    assert _inserts(statements) == 2  # two slices of 1000, and no bisecting at all
+    rows = await _rows(engine, _REJECTS, s=feed.source_system_id)
+    assert len(rows) == 2000 and {r[2] for r in rows} == {None}
+
+
+async def test_a_page_of_one_key_with_thousands_of_payloads_is_bounded(engine: AsyncEngine) -> None:
+    feed = await register_feed(engine)
+    refused = '{"v": "bad\\u0000value"}'
+    payloads = [f'{{"v": {i}}}' for i in range(5000)]
+    statements = _count_statements(engine)
+    await _reject(
+        engine, feed, [Reject("k", "r", p) for p in payloads] + [Reject("k", "r", refused)]
+    )
+    assert _inserts(statements) == 1 and len(statements) < 12
+    rows = await _rows(engine, _REJECTS, s=feed.source_system_id)
+    assert [r[2] for r in rows] == [
+        {"v": 4999}
+    ]  # the last refused: the latest earlier distinct one
+    await _reject(engine, feed, [Reject("j", "r", '{"v": 1}'), Reject("j", "r", refused)] * 2)
+    await _reject(
+        engine, feed, [Reject("i", "r", refused), Reject("i", "r", refused.replace("bad", "worse"))]
+    )
+    rows = await _rows(engine, _REJECTS, s=feed.source_system_id)
+    assert sorted((r[0], r[2]) for r in rows) == [("i", None), ("j", {"v": 1}), ("k", {"v": 4999})]
+
+
+async def test_rows_go_to_the_database_in_slices_of_a_thousand_in_key_order(
+    engine: AsyncEngine,
+) -> None:
+    feed = await register_feed(engine)
+    keys = [f"key-{i:05d}" for i in range(2500)]
+    statements = _count_statements(engine)
+    await _reject(engine, feed, [Reject(k, "r", None) for k in reversed(keys)])
+    assert _inserts(statements) == 3
+    rows = await _rows(engine, _REJECTS, s=feed.source_system_id)
+    assert [r[0] for r in rows] == keys  # ids follow the key order
+
+
+async def test_json_null_is_no_payload(engine: AsyncEngine) -> None:
+    feed = await register_feed(engine)
+    await _reject(engine, feed, [Reject("k", "r", '{"v": 1}'), Reject("n", "r", "null")])
+    await _reject(engine, feed, [Reject("k", "r", "null"), Reject("k2", "r", " null ")])
+    rows = await _rows(engine, _REJECTS, s=feed.source_system_id)
+    assert sorted((r[0], r[2]) for r in rows) == [("k", {"v": 1}), ("k2", None), ("n", None)]
+    count = "SELECT count(*) FROM landing.rejected_row WHERE source_system_id = :s AND payload IS NOT NULL"
+    assert (await _rows(engine, count, s=feed.source_system_id)) == [
+        (1,)
+    ]  # SQL NULL, not JSON null
+
+
+async def test_reasons_with_one_md5_collapse_into_one_reject(
+    engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The index cannot tell them apart: a second row of the call would make the upsert touch one row
+    twice (SQLSTATE 21000)."""
+    monkeypatch.setattr(store_module, "_reason_digest", lambda reason: "same")
+    feed = await register_feed(engine)
+    await _reject(
+        engine,
+        feed,
+        [Reject("k", "first reason", '{"v": 1}'), Reject("k", "second reason", '{"v": 2}')],
+    )
+    rows = await _rows(engine, _REJECTS, s=feed.source_system_id)
+    assert [(r[1], r[2]) for r in rows] == [("first reason", {"v": 2})]
+
+
+# ---- the index may appear or be unusable between and around the checks ---------------------------
+
+
+async def test_a_migration_committed_between_the_index_check_and_the_insert_keeps_the_newer_payload(
+    engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    feed = await register_feed(engine)
+    await _reject(
+        engine, feed, [Reject("k", "r", '{"v": "old"}'), Reject("b", "r", '{"v": "old"}')]
+    )
+    monkeypatch.setattr(store_module, "_INDEX_USABLE", text("SELECT false"))  # the check saw none
+    await _reject(
+        engine, feed, [Reject("k", "r", '{"v": "new"}'), Reject("n", "r", '{"v": "new"}')]
+    )
+    await _reject(
+        engine, feed, [Reject("b", "r", '{"v": "older"}'), Reject("m", "r", None)], backfill=True
+    )
+    rows = await _rows(engine, _REJECTS, s=feed.source_system_id)
+    assert sorted((r[0], r[2]) for r in rows) == [
+        ("b", {"v": "old"}),  # a backfill still never overwrites
+        ("k", {"v": "new"}),
+        ("m", None),
+        ("n", {"v": "new"}),
+    ]
+
+
+async def test_an_invalid_index_counts_as_absent(no_index_engine: AsyncEngine) -> None:
+    engine = no_index_engine
+    feed = await register_feed(engine)
+    async with transaction(engine, "test") as conn:
+        await conn.execute(
+            text(
+                "CREATE UNIQUE INDEX rejected_row_open_key_idx ON landing.rejected_row "
+                "(source_system_id, entity, source_key, md5(reason)) WHERE resolved_at IS NULL"
+            )
+        )
+        # what a failed CREATE INDEX CONCURRENTLY leaves: not valid, not maintained
+        await conn.execute(
+            text(
+                "UPDATE pg_index SET indisvalid = false, indisready = false "
+                "WHERE indexrelid = 'landing.rejected_row_open_key_idx'::regclass"
+            )
+        )
+    for _ in range(2):
+        await _reject(engine, feed, [Reject("k", "r", '{"v": 1}')])
+    assert len(await _rows(engine, _REJECTS, s=feed.source_system_id)) == 2  # plain inserts
+
+
+@pytest.mark.parametrize(
+    ("revision", "kind"),
+    [("0007", "upsert"), ("0007", "backfill"), ("0007", "keyless"), ("0006", "no index")],
+)
+async def test_a_primary_key_collision_with_one_taken_id_raises_and_stores_nothing(
+    revision: str, kind: str
+) -> None:
+    with database(revision) as url:
+        engine = create_async_engine(url, connect_args={"prepare_threshold": None})
+        try:
+            feed = await register_feed(engine)
+            await _reject(engine, feed, [Reject("a", "r", None)])  # takes id 1
+            async with transaction(engine, "test") as conn:
+                await conn.execute(
+                    text(
+                        "ALTER TABLE landing.rejected_row "
+                        "ALTER COLUMN rejected_row_id RESTART WITH 1"
+                    )
+                )  # the next id is the taken one
+            rejects = [Reject(None if kind == "keyless" else "new", "r", '{"v": 1}')]
+            with pytest.raises(IntegrityError, match="rejected_row_pkey"):
+                await _reject(engine, feed, rejects, backfill=kind == "backfill")
+            assert len(await _rows(engine, _REJECTS, s=feed.source_system_id)) == 1
+        finally:
+            await engine.dispose()
+
+
+# ---- what is blank: the same answer in Python and in every locale --------------------------------
+
+
+def _blank_in_python() -> set[int]:
+    return {i for i in range(1, 0x110000) if not 0xD800 <= i <= 0xDFFF and chr(i).strip() == ""}
+
+
+_BLANK_TEST = (
+    "SELECT i FROM generate_series(1, 1114111) i WHERE i NOT BETWEEN 55296 AND 57343 "
+    "AND NOT (chr(i) ~ '{}')"
+)
+
+
+def _blank_class() -> str:
+    """The bracket expression of the predicate (what the code, the index and the README share)."""
+    return store_module.OPEN_KEY_PREDICATE.split("'")[1]
+
+
+async def test_the_blank_rule_is_python_strip_for_every_code_point(engine: AsyncEngine) -> None:
+    rows = await _rows(engine, _BLANK_TEST.format(_blank_class()))
+    assert {int(r[0]) for r in rows} == _blank_in_python()  # type: ignore[call-overload]
+
+
+@pytest.mark.parametrize(
+    "locale",
+    [
+        "LC_COLLATE 'C' LC_CTYPE 'C'",
+        "LOCALE_PROVIDER icu ICU_LOCALE 'en-US'",
+        "LOCALE_PROVIDER builtin BUILTIN_LOCALE 'C.UTF-8'",
+    ],
+)
+def test_the_blank_rule_does_not_depend_on_the_database_locale(locale: str) -> None:
+    name = f"cem_it_{uuid.uuid4().hex[:12]}_test"
+    admin = _admin()
+    try:
+        with admin.connect() as conn:
+            try:
+                conn.execute(
+                    text(f"CREATE DATABASE \"{name}\" TEMPLATE template0 ENCODING 'UTF8' {locale}")
+                )
+            except Exception:
+                pytest.skip("this server cannot create a database with that locale")
+        url = make_url(os.environ["CEM_TEST_DATABASE_URL"]).set(database=name)
+        eng = create_engine(url, connect_args={"prepare_threshold": None})
+        with eng.connect() as conn:
+            found = {int(r[0]) for r in conn.execute(text(_BLANK_TEST.format(_blank_class())))}
+        eng.dispose()
+        assert found == _blank_in_python()
+    finally:
+        with admin.connect() as conn:
+            conn.execute(text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
+        admin.dispose()
+
+
+def test_the_migration_keeps_distinct_rejects_with_any_blank_key_open_in_every_locale() -> None:
+    blanks = [chr(c) for c in (0xA0, 0x1C, 0x85, 0x2007, 0x202F, 0x3000)]
+
+    async def seed(url: str) -> Feed:
+        engine = create_async_engine(url, connect_args={"prepare_threshold": None})
+        try:
+            feed = await register_feed(engine)
+            old = "2026-01-01T00:00:00Z"
+            rows = [(k, "r", old, f'{{"n": {n}}}', None) for k in blanks for n in (1, 2)]
+            rows += [
+                (chr(0x200B), "r", old, '{"n": 1}', None),
+                (chr(0x200B), "r", old, '{"n": 2}', None),
+            ]
+            await _insert_old(engine, _seed_rows(feed, rows))
+            return feed
+        finally:
+            await engine.dispose()
+
+    with database("0006") as url:
+        feed = asyncio.run(seed(url))
+        command.upgrade(_config(url), "0007")
+        rows = _migrate_and_read(
+            url,
+            "SELECT source_key, count(*) FILTER (WHERE resolved_at IS NULL) FROM landing.rejected_row "
+            "WHERE source_system_id = :s GROUP BY 1",
+            s=feed.source_system_id,
+        )
+    assert {r[0]: r[1] for r in rows} == {**{k: 2 for k in blanks}, chr(0x200B): 1}
+
+
+# ---- the migration's donor part ------------------------------------------------------------------
+
+
+def test_the_migration_gives_every_group_its_own_newest_payload_and_batch() -> None:
+    """Two feeds of one source, a third source, two keys, two reasons; the newest row of each group
+    has no payload (SQL NULL, or JSON null for one reason)."""
+
+    async def seed(url: str) -> list[tuple[Feed, int, int]]:
+        engine = create_async_engine(url, connect_args={"prepare_threshold": None})
+        try:
+            a = await register_feed(engine)
+            feeds = [a, await _second_feed(engine, a, "deal"), await register_feed(engine)]
+            out = []
+            for feed in feeds:
+                info = await _feed_info(engine, feed)
+                async with sql_unit_of_work(engine)("test") as store:
+                    old = await store.start_batch(info, "delta")
+                async with sql_unit_of_work(engine)("test") as store:
+                    mid = await store.start_batch(info, "delta")
+                out.append((feed, old, mid))
+                async with transaction(engine, "test") as conn:
+                    for key in ("k1", "k2"):
+                        for reason in ("r1", "r2"):
+                            tag = f"{feed.source_system_id}-{feed.entity}-{key}-{reason}"
+                            await _insert_with_batch(
+                                conn, feed, key, reason, "2026-01-01", f'{{"t": "{tag}-old"}}', old
+                            )
+                            await _insert_with_batch(
+                                conn, feed, key, reason, "2026-01-02", f'{{"t": "{tag}-mid"}}', mid
+                            )
+                            nothing = "null" if reason == "r2" else None
+                            await _insert_with_batch(
+                                conn, feed, key, reason, "2026-01-03", nothing, None
+                            )
+            return out
+        finally:
+            await engine.dispose()
+
+    with database("0006") as url:
+        feeds = asyncio.run(seed(url))
+        command.upgrade(_config(url), "0007")
+        checked = 0
+        for feed, _old, mid in feeds:
+            rows = _migrate_and_read(
+                url,
+                "SELECT source_key, reason, payload, load_batch_id FROM landing.rejected_row "
+                "WHERE source_system_id = :s AND entity = :e AND resolved_at IS NULL ORDER BY 1, 2",
+                s=feed.source_system_id,
+                e=feed.entity,
+            )
+            assert len(rows) == 4
+            for key, reason, payload, batch in rows:
+                tag = f"{feed.source_system_id}-{feed.entity}-{key}-{reason}"
+                assert payload == {"t": f"{tag}-mid"} and batch == mid  # the newest with a payload
+                checked += 1
+    assert checked == 12
+
+
+async def _insert_with_batch(
+    conn: Any, feed: Feed, key: str, reason: str, day: str, payload: str | None, batch: int | None
+) -> None:
+    await conn.execute(
+        text(
+            "INSERT INTO landing.rejected_row (source_system_id, entity, source_key, reason, payload, "
+            "rejected_at, load_batch_id) VALUES (:s, :e, :k, :r, CAST(:p AS jsonb), "
+            "CAST(:at AS timestamptz), :b)"
+        ),
+        {"s": feed.source_system_id, "e": feed.entity, "k": key, "r": reason, "p": payload,
+         "at": day + "T00:00:00Z", "b": batch},
+    )  # fmt: skip

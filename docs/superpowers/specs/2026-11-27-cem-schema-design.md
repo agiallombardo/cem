@@ -786,9 +786,9 @@ cut-over, who curates and load order. Those answers are in 5.1. Five are still o
 5. **What makes a rejected row unique?** *Answered by the owner on 2026-12-01.* An open rejected row (not yet
    resolved, with a usable source key) is the same when it has the same source system, entity, source key and
    reason; the batch does not matter. A repeat adds no row: with a different, non-NULL payload the open row takes
-   the newest payload and batch (its `rejected_at` stays the first-seen time; a NULL payload never replaces a
+   the newest payload and batch (its `rejected_at` stays the first-seen time; a missing payload, or JSON `null`, never replaces a
    stored one; a backfill only adds a reject that is absent), with the same payload no row version is written. A
-   reject without a usable key (NULL, blank, or longer than 2048 bytes) is always recorded. The counters
+   reject without a usable key (NULL, blank by Python's `strip()` rule, or longer than 2048 bytes) is always recorded. The counters
    (`rows_rejected`, `reject_ratio_24h`) still count every refused row. Enforced by migration 0007 (partial unique
    index `rejected_row_open_key_idx`, with `md5(reason)` because reasons are unbounded) and by the loader code,
    which asks whether the index exists and so also works before the migration runs. The migration resolves the
@@ -1021,7 +1021,7 @@ No new tables are needed unless the source brings a new *kind* of thing.
 | Has this source record changed | `landing.source_record_current` primary key (one probe) |
 | Version history of a source record | `source_record_key_idx` |
 | Loader rejects awaiting attention | `rejected_row_open_idx` |
-| Is this reject already open (one open reject per source key and reason) | `rejected_row_open_key_idx` (unique, partial: open rows with a non-blank key of at most 2048 bytes; migration 0007) |
+| Is this reject already open (one open reject per source key and reason) | `rejected_row_open_key_idx` (unique, partial: open rows with a non-blank key of at most 2048 bytes, blank as Python's `strip()` says; migration 0007) |
 | Last success of a feed (feed health) | `load_batch_success_idx` |
 | Rebuild work waiting | `rebuild_queue_open_idx` |
 | Processed queue rows to purge, oldest first | `rebuild_queue_done_idx` |
