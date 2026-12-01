@@ -27,13 +27,28 @@ carries userinfo or a credential-looking query parameter is refused. A response 
 byte limit (``MAX_RESPONSE_BYTES``). An item that cannot be parsed is reported in ``Page.rejects``
 (it lands in ``rejected_row``); it never fails the page.
 
-A loader is STATELESS between pages: the page number is the ``page_token`` and the cursor reached
-is returned in ``Page.watermark``, so a crashed job resumes at the last committed page. The
-watermark never moves for an item dated later than the clock taken BEFORE the request plus
-``MAX_CLOCK_SKEW``: that item is still loaded, but it is ignored for the cursor (never clamped: a
-clamped value would match every later ``updated_since`` and push the cursor past real changes on
-every run). Residual: an item dated 0 to 5 minutes ahead of the fetch can still move the cursor
-ahead of changes stamped in that gap, so those can be skipped, up to 5 minutes per such item.
+A loader is STATELESS between pages: the ``page_token`` is ``"<page>|<iso>"`` (a bare ``"<page>"``
+is still accepted) and the cursor reached is returned in ``Page.watermark``, so a crashed job resumes
+at the last committed page. The ``<iso>`` is the clock read BEFORE the pass's first request; it
+travels in the token, so every page of the pass is capped by the same instant. An item dated after it
+is still loaded but never advances the cursor (never clamped: a clamped value would match every
+later ``updated_since`` and push the cursor past real changes on every run). Without this a change
+made between page 1 and page 3 could move the cursor past a change page 1 had already read.
+
+The cursor stored is the true high-water mark. ONE fixed overlap (``QUERY_OVERLAP``) is subtracted
+when the ``updated_since`` query value is built, never when the cursor is stored, so a late-committed
+item (stamped a little before the cursor) and an item stamped exactly at the cursor against an
+exclusive ``updated_since`` are both asked for again. Replays are free: the hash dedupe skips an
+unchanged row, so the overlap costs reads, not writes. An item that lands later than the overlap
+after its own timestamp can still be missed.
+
+DO NOT USE OFFSET / PAGE-NUMBER PAGING FOR A DELTA LOAD OF A SET THAT IS BEING UPDATED. This template
+pages by number only because its imaginary endpoint is simple. When the source sorts by
+``updated_at`` (or any field that changes), an item updated between two pages moves to the front and
+pushes another item across the page boundary, so that item is never seen in this pass, and it can
+stay unseen run after run. The overlap above does not help. A real loader needs a keyset cursor
+(``updated_at`` plus id after the last item seen) or a snapshot cursor the source holds still for the
+pass, and a ``next_page`` the source stops on only when it is really done.
 
 PII / content rule (spec section 11): strip content and personal data BEFORE returning records.
 Do it with an allow-list (``ALLOWED_FIELDS``), never a deny-list: a new field upstream must not
@@ -51,8 +66,11 @@ import httpx
 
 from cem.config import Settings, get_settings
 from cem.ingestion.base import FetchContext, Loader, Page, SourceRecord, SourceReject
+from cem.ingestion.errors import LoaderConfigError
 from cem.ingestion.registry import register
-from cem.ingestion.session import SourceSession
+from cem.ingestion.session import ResponseError, SourceSession
+
+__all__ = ["ExampleHttpLoader", "LoaderConfigError", "ResponseError"]
 
 #: Only these fields reach CEM. Everything else (notes, descriptions, people) is dropped here.
 ALLOWED_FIELDS = ("name", "status", "updated_at")
@@ -60,10 +78,10 @@ ALLOWED_FIELDS = ("name", "status", "updated_at")
 #: A response bigger than this fails the page (streamed with a byte limit, not read whole first).
 MAX_RESPONSE_BYTES = 20 * 1024 * 1024
 
-#: How far ahead of the fetch time an item's ``updated_at`` may move the watermark (clock skew
-#: between the source and CEM). An item dated later than the pre-request clock + this does not move
-#: the watermark at all (it is loaded, not clamped).
-MAX_CLOCK_SKEW = timedelta(minutes=5)
+#: Subtracted ONCE from the cursor when ``updated_since`` is built (never from the stored cursor).
+#: Covers a late-committed item and an exclusive ``updated_since``; the hash dedupe makes the
+#: re-read free, so a generous value only costs reads.
+QUERY_OVERLAP = timedelta(minutes=5)
 
 #: Longest source key stored (matches the runner's limit).
 _MAX_KEY_LENGTH = 512
@@ -89,14 +107,26 @@ _SECRET_PARAMS = frozenset(
 )
 
 
-class LoaderConfigError(RuntimeError):
-    safe_to_store = True  # our own message, no source values
+class _Overlong:
+    """Stands in for an integer too long for Python to parse (its digit limit): it rejects the item
+    that holds it, where a ``ValueError`` out of ``json.loads`` would fail the whole page."""
 
 
-class ResponseError(RuntimeError):
-    """The endpoint answered with something this loader cannot use (size, JSON, shape)."""
+def _parse_int(text: str) -> int | _Overlong:
+    try:
+        return int(text)
+    except ValueError:
+        return _Overlong()
 
-    safe_to_store = True  # messages name limits and shapes, never content
+
+def _holds_overlong(value: object) -> bool:
+    if isinstance(value, _Overlong):
+        return True
+    if isinstance(value, dict):
+        return any(_holds_overlong(v) for v in value.values())
+    if isinstance(value, list):
+        return any(_holds_overlong(v) for v in value)
+    return False
 
 
 def _max_instant(current: str | None, candidate: datetime | None) -> str | None:
@@ -110,30 +140,42 @@ def _max_instant(current: str | None, candidate: datetime | None) -> str | None:
 async def _get_json(
     session: SourceSession, url: str, params: dict[str, Any], headers: dict[str, str]
 ) -> dict[str, Any]:
-    """GET under the session's concurrency cap and rate limit, reading at most MAX_RESPONSE_BYTES."""
+    """GET under the session's concurrency cap, rate limit and total deadline, reading at most
+    MAX_RESPONSE_BYTES."""
     # copy_merge_params keeps the configured URL's own query string (``params=`` would replace it).
     target = httpx.URL(url).copy_merge_params(params)
-    async with session.semaphore:
-        await session.bucket.acquire()
-        async with session.client.stream("GET", target, headers=headers) as response:
-            response.raise_for_status()
-            declared = response.headers.get("content-length")
-            if declared and declared.isdigit() and int(declared) > MAX_RESPONSE_BYTES:
-                raise ResponseError(f"response is larger than {MAX_RESPONSE_BYTES} bytes")
-            chunks: list[bytes] = []
-            size = 0
-            async for chunk in response.aiter_bytes():
-                size += len(chunk)
-                if size > MAX_RESPONSE_BYTES:
-                    raise ResponseError(f"response is larger than {MAX_RESPONSE_BYTES} bytes")
-                chunks.append(chunk)
+    raw = await session.read_bounded("GET", target, max_bytes=MAX_RESPONSE_BYTES, headers=headers)
     try:
-        body = json.loads(b"".join(chunks))
+        body = json.loads(raw, parse_int=_parse_int)
     except ValueError:
         raise ResponseError("response is not valid JSON") from None
     if not isinstance(body, dict) or not isinstance(body.get("items"), list):
         raise ResponseError("response has no 'items' list")
     return body
+
+
+def _split_token(token: str | None) -> tuple[int, datetime | None]:
+    """``"<page>|<iso>"`` or a bare ``"<page>"`` -> (page, pass-start clock or None)."""
+    if not token:
+        return 1, None
+    page_text, _, stamp = token.partition("|")
+    try:
+        page = int(page_text)
+        started = datetime.fromisoformat(stamp) if stamp else None
+    except ValueError:
+        raise ResponseError("page token is not valid") from None
+    if page < 1 or (started is not None and started.tzinfo is None):
+        raise ResponseError("page token is not valid")
+    return page, started
+
+
+def _since(watermark: str) -> str:
+    """The ``updated_since`` value: the cursor minus the fixed overlap (an unparsable cursor is
+    sent as it is)."""
+    try:
+        return (datetime.fromisoformat(watermark) - QUERY_OVERLAP).isoformat()
+    except (ValueError, OverflowError):
+        return watermark
 
 
 @register
@@ -167,20 +209,27 @@ class ExampleHttpLoader(Loader):
         if token is not None:
             secret = token.get_secret_value() if hasattr(token, "get_secret_value") else str(token)
             if secret:
+                if parts.scheme != "https" and self._settings.environment != "dev":
+                    raise LoaderConfigError(
+                        "CEM_EXAMPLE_HTTP_URL must be https when a token is set "
+                        "(outside CEM_ENVIRONMENT=dev)"
+                    )
                 headers["Authorization"] = f"Bearer {secret}"
         return url, headers
 
     async def fetch_page(self, ctx: FetchContext) -> Page:
         url, headers = self._request_parts()
-        params: dict[str, Any] = {"page": int(ctx.page_token or 1)}
+        page_no, started = _split_token(ctx.page_token)
+        params: dict[str, Any] = {"page": page_no}
         if ctx.window_from is not None and ctx.window_to is not None:
             params["updated_from"] = ctx.window_from.isoformat()
             params["updated_until"] = ctx.window_to.isoformat()
         elif ctx.watermark:
-            params["updated_since"] = ctx.watermark
-        # The clock is read BEFORE the request, and so before any rate-limit wait the session makes
-        # for it: an item stamped after it cannot have been seen as a real change at fetch time.
-        watermark_cap = datetime.now(UTC) + MAX_CLOCK_SKEW
+            params["updated_since"] = _since(ctx.watermark)
+        # The pass-start clock: read BEFORE the pass's first request (so before any rate-limit
+        # wait) and carried in the page token to every later page. An item stamped after it cannot
+        # have been seen as a real change by this pass.
+        pass_start = started or datetime.now(UTC)
         body = await _get_json(ctx.session, url, params, headers)
 
         watermark = ctx.progress_watermark
@@ -198,17 +247,28 @@ class ExampleHttpLoader(Loader):
                         instant = updated.astimezone(UTC)
                     except OverflowError:  # 9999-12-31T23:59:59-05:00 is year 10000 in UTC
                         raise ValueError("updated_at is out of range") from None
-                    if instant > watermark_cap:
+                    if instant > pass_start:
                         instant = None  # loaded, but it must not move the cursor
             except (ValueError, TypeError, KeyError, AttributeError) as exc:
                 rejects.append(SourceReject(self._safe_key(item), self._reason(exc)))
                 continue
             records.append(record)
             watermark = _max_instant(watermark, instant)
-        next_page = body.get("next_page")
+        # The key must be there: a truncated or error body without it is not "end of data" (a full
+        # listing built from this template would read it as a mass deletion). null ends the pass;
+        # anything else must be an integer past the page just read.
+        if "next_page" not in body:
+            raise ResponseError("response has no 'next_page' key")
+        next_page = body["next_page"]
+        if next_page is None:
+            next_token = None
+        elif isinstance(next_page, bool) or not isinstance(next_page, int) or next_page <= page_no:
+            raise ResponseError("response 'next_page' is not an integer past the current page")
+        else:
+            next_token = f"{next_page}|{pass_start.isoformat()}"
         return Page(
             records=records,
-            next_page_token=None if next_page is None else str(next_page),
+            next_page_token=next_token,
             watermark=watermark,
             rejects=rejects,
         )
@@ -240,6 +300,8 @@ class ExampleHttpLoader(Loader):
         if key is None:  # null / bool / object / empty / overlong / NUL id: never stringified
             raise ValueError("item has an invalid id")
         payload = {k: item[k] for k in ALLOWED_FIELDS if k in item}
+        if _holds_overlong(payload):
+            raise ValueError("item has an integer too long to read")
         # Parsed as sent. A timestamp without an offset stays naive on purpose: the runner rejects
         # it to landing.rejected_row. A real loader that knows the source's zone converts it here.
         raw = item.get("updated_at")
