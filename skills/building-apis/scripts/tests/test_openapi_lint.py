@@ -767,3 +767,89 @@ def test_long_ref_chains_and_shared_unions_lint_fast_and_correctly():
     paths = {"/g%d" % i: {"get": get_op(responses={"200": js(ref("U")), **R401})} for i in range(300)}
     assert pairs(spec(paths, schemas=union)) == []
     assert len(L.ARR) == 1  # one is_array answer per schema, not per operation
+
+
+def resp_spec(schema, version="3.0.3", **kw):
+    return spec({"/a": {"get": get_op(responses={"200": js(schema), **R401})}}, openapi=version, **kw)
+
+
+def test_is_array_follows_every_hop_of_a_31_ref_chain_with_siblings():
+    schemas = {"A": {"$ref": "#/components/schemas/B", "type": "array", "items": OBJ}, "B": {}}
+    assert pairs(resp_spec(ref("A"), "3.1.0", schemas=schemas)) == [(E, "bare-array")]
+    assert pairs(resp_spec({**ref("A"), "description": "d"}, "3.1.0", schemas=schemas)) == [(E, "bare-array")]
+
+
+@pytest.mark.parametrize("version", ["3.0.3", "3.1.0"])
+def test_a_false_or_junk_branch_matters_only_at_the_top_or_in_allof_and_not_by_order(version):
+    ok = lambda schema: pairs(resp_spec(schema, version))  # noqa: E731
+    assert ok({"anyOf": [OBJ, False]}) == ok({"anyOf": [False, OBJ]}) == []
+    assert ok({"oneOf": [{"type": "array", "items": OBJ}, False]}) == ok({"oneOf": [False, {"type": "array", "items": OBJ}]}) == [(E, "bare-array")]
+    assert ok({"anyOf": [OBJ, "junk"]}) == ok({"anyOf": ["junk", OBJ]}) == []
+    assert ok({"allOf": [OBJ, False]}) == ok({"allOf": [False, OBJ]}) == [(E, "no-response-schema")]
+    assert ok(False) == [(E, "no-response-schema")]
+
+
+def test_an_anyof_that_is_not_a_list_still_constrains_and_identity_keywords_do_not():
+    assert pairs(resp_spec({"anyOf": "x"})) == []  # a non-list composition keyword is not an annotation
+    for empty in ({"$anchor": "a"}, {"$id": "x"}, {"$schema": "x"}, {"$defs": {"a": OBJ}}, {"definitions": {"a": OBJ}}):
+        assert pairs(resp_spec(empty, "3.1.0")) == [(E, "no-response-schema")], empty
+
+
+def test_anchors_are_found_under_names_and_not_under_data_or_extensions():
+    anchor = {"$anchor": "L", "type": "object"}
+    for where in ({"type": "object", "properties": {"default": anchor}}, {"type": "object", "properties": {"example": anchor, "enum": anchor}}):
+        assert pairs(resp_spec({"$ref": "#L"}, "3.1.0", schemas={"S": where})) == [], where
+    assert pairs(resp_spec({"$ref": "#L"}, "3.1.0", schemas={"default": anchor})) == []
+    s = resp_spec(OBJ, "3.1.0", schemas={"X": {"$ref": "#L"}})
+    s["paths"]["/a"]["get"]["responses"]["default"] = {"description": "d", "content": {"application/json": {"schema": anchor}}}
+    assert pairs(s) == []  # the `default` response is a name
+    s["paths"]["/a"]["get"]["x-data"] = {"s": anchor}
+    s["paths"]["/a"]["get"]["responses"]["default"]["content"]["application/json"]["schema"] = OBJ
+    assert pairs(s) == [(E, "unresolved-ref")]  # an anchor inside an extension is no site
+    assert pairs(resp_spec({"$ref": "#E"}, "3.1.0", schemas={"S": {"examples": [{"$anchor": "E"}]}})) == [(E, "unresolved-ref")]
+
+
+def test_an_operation_under_components_path_items_keeps_its_responses_extensions():
+    ops = {"P": {"get": get_op(responses={"200": js(OBJ), **R401, "x-foo": {"$ref": "http://x/y"}})}}
+    assert pairs(spec(openapi="3.1.0", components={"securitySchemes": spec()["components"]["securitySchemes"], "pathItems": ops})) == []
+    s = spec(openapi="3.1.0")
+    s["components"]["responses"] = {"x-foo": {"$ref": "http://x/y"}}
+    assert pairs(s) == [(E, "unresolved-ref")]  # in components.responses an x- key is a name
+
+
+def test_only_a_links_parameters_are_data():
+    s = resp_spec({"dependentSchemas": {"parameters": {"$ref": "#/nope"}}})
+    assert pairs(s) == [(E, "unresolved-ref")]
+
+
+def test_an_ignore_beside_a_ref_security_scheme_is_honoured_and_a_dangling_one_is_reported_at_its_component():
+    s = spec()
+    s["components"]["securitySchemes"] = {"k": {"$ref": "#/components/securitySchemes/real", "x-lint-ignore": {"key-in-query": "legacy"}},
+                                          "real": {"type": "apiKey", "in": "query", "name": "x"}}
+    assert pairs(s) == []
+    s["components"]["securitySchemes"] = {"k": {"$ref": "#/components/securitySchemes/real", "x-lint-ignore": {"bad-security": "legacy"}}, "real": {"type": "nope"}}
+    assert pairs(s) == []
+    s["components"]["securitySchemes"]["k"] = {"$ref": "#/components/securitySchemes/gone"}
+    assert [(f[1], f[2]) for f in run(s)] == [("unresolved-ref", "components/securitySchemes/k")]
+
+
+def test_components_callbacks_are_not_walked_but_schemas_are():
+    s = spec()
+    s["components"]["callbacks"] = {"cb": {"$ref": "#/nope"}}
+    assert pairs(s) == []
+    s["components"]["schemas"]["S"] = {"$ref": "#/nope"}
+    assert pairs(s) == [(E, "unresolved-ref")]
+
+
+def test_a_multi_hop_dangling_path_item_names_the_hop_that_dangles_and_a_cycle_is_reported_at_the_path():
+    def paths_with(items):
+        s = spec({"/a": {"$ref": "#/components/pathItems/A"}}, openapi="3.1.0")
+        s["components"]["pathItems"] = items
+        return s
+    found = run(paths_with({"A": {"$ref": "#/nope"}}))
+    assert {(f[1], f[2]) for f in found} == {("unresolved-ref", "ANY /a")} and any("'#/nope'" in f[3] for f in found)  # names the hop that dangles
+    cyc = run(paths_with({"A": {"$ref": "#/components/pathItems/A"}}))
+    assert "ANY /a" in {f[2] for f in cyc}  # reported where it is used, not only at the component
+    two = run(paths_with({"A": {"$ref": "#/components/pathItems/B"}, "B": {"$ref": "#/components/pathItems/A"}}))
+    assert any("pathItems/B" in f[3] and f[2] == "ANY /a" for f in two)  # the node that closes the cycle is named
+    assert any("int" in f[3] for f in run(paths_with({"A": {"$ref": 5}})))  # a non-string $ref in a later hop

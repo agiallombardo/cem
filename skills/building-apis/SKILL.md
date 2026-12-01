@@ -59,7 +59,7 @@ Rules tagged ★ are the ones most often missed.
 - A POST whose duplicate costs something *requires* `Idempotency-Key`; missing means 400. Optional means the one client that forgets double-charges. NEW endpoints only; on a live one accept the key now, require it in the next version. Non-blank, at most 128 characters.
 - Claim the key by a unique constraint in the same transaction as the effect. Scope: always the tenant (a constant if single-tenant), plus the principal when ownership is per user; + logical operation (version-independent, so `/v1` and `/v2` share a slot) + resource ids + key.
 - Same key, different request: 422. Same key and request: replay the stored result, rendered in the caller's version (status, body, `Location`). Authorize before replaying. Failures before any effect are not stored; a 409 from live DB state rolls the claim back with it.
-- Hash the canonical *request* after the version transform, not the defaulted model: a new default, or a retry resent in the new version's shape, must not mismatch.
+- Hash the request as sent (canonical JSON: sorted keys, no whitespace), never the defaulted or re-serialised model; behind version transforms hash after the transform.
 - Retention longer than the longest retry path, with a purge job that never deletes unresolved rows.
 - Every outbound effect has three outcomes: success, failure, **unknown**. A timeout, 5xx or unreadable 2xx on a write is unknown. Record intent first, resolve by lookup or the provider's idempotency key, never retry blindly. Never hold a DB transaction or lock across the network call.
 
@@ -71,7 +71,7 @@ Rules tagged ★ are the ones most often missed.
 - Another tenant's resource returns 404, identical to a missing one apart from `request_id`.
 - Write a two-tenant test for every route.
 
-**Lists ★.** Every list is bounded, child collections included. Cursor: opaque, unique tiebreaker, bound to sort *and* filters (mismatch is invalid input), a position and not a security token. `next_cursor` is always present, null at the end.
+**Lists ★.** Every list is bounded, child collections included. Cursor: opaque, unique tiebreaker, bound to the list and sort (a cursor from another list or sort is invalid input), and to the filters too when the position depends on them (a pure (sort key, id) position is valid under any filter of the same list and sort, so rejecting a filter change there is optional); a position, not a security token. `next_cursor` is always present, null at the end.
 
 **Money and time ★.** Decimal string or integer minor units, plus a currency from a real ISO 4217 list (`ZZZ` must fail). Reject JSON numbers for decimal amounts. Times are RFC 3339 with offset; reject naive times, do not assume UTC.
 
@@ -118,7 +118,7 @@ Generate the reference from the spec.
 
 ## 7. Verify (run it, don't read it)
 
-Per mode: **server** lint, then the probes. **Connector, webhooks, GraphQL**: the Tests list in [connectors.md](references/connectors.md) (`httpx.MockTransport`), [webhooks.md](references/webhooks.md), [graphql.md](references/graphql.md). **Live API** also `oasdiff breaking old.json new.json`, and a test calling every secured operation without a credential (401) and with the lowest scope (403); `oasdiff changelog` lists security changes at INFO level, which `breaking` omits.
+Per mode: **server** lint, then the probes. **Connector, webhooks, GraphQL**: the Tests list in [connectors.md](references/connectors.md) (`httpx.MockTransport`), [webhooks.md](references/webhooks.md), [graphql.md](references/graphql.md). **Live API** also `oasdiff breaking old.json new.json`; for every operation secured in **old.json** (list from the old spec): no credential gives 401; a valid credential lacking a required scope gives 403 where a scope is required. Run `oasdiff changelog old.json new.json` and treat any `api-security-*`/`api-global-security-*` entry as a failure unless deliberately announced.
 
 Lint the generated spec (`<skill-dir>` holds this SKILL.md):
 
@@ -134,11 +134,11 @@ python3 -I <skill-dir>/scripts/openapi_lint.py openapi.json --strict
 
 Input: 3.0 or 3.1 JSON (YAML without aliases if PyYAML is installed). FastAPI dump (`<app>` is the FastAPI object, not an ASGI wrapper): `python -c "import json, <module>; print(json.dumps(<module>.<app>.openapi()))" > openapi.json`.
 
-Then turn this probe list into tests:
+Then turn this probe list into tests. It is for new endpoints; on a live one assert legacy behaviour is unchanged (evolution.md) wherever a probe would change it:
 - Two tenants x every route; viewer role x every write.
 - Same key twice; same key, different body; 8 concurrent identical requests; concurrent state changes (overpay, double-ship).
 - Page through with equal sort keys and inserts mid-walk; tampered, empty and foreign cursors; every list capped and paginated.
-- New endpoints; on a live one assert legacy behaviour is unchanged (evolution.md): a JSON number for a decimal amount, or a fractional minor-unit amount, is rejected; a naive time is rejected.
+- A JSON decimal amount, a fractional minor-unit amount and a naive time are rejected.
 - `NaN`, `1e400`, a 400-digit number, NUL, `"\ud800"`, a 1 MB string, an unknown field, wrong content type.
 - Non-ASCII API key header (`hmac.compare_digest` on `str` raises `TypeError`; compare bytes).
 - Every error status returns the same required members, framework 404/405/413/422/500 included; a timeout on an outbound write calls the provider once.

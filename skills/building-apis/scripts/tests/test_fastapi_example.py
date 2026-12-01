@@ -61,11 +61,14 @@ def test_money_output_is_quantized(c):
     assert post(c, {**OK, "amount": "1.5"}).json()["amount"] == "1.50"
 
 
-def test_the_digest_is_over_canonical_values(c):
-    first = post(c, {**OK, "amount": "5"})
-    again = post(c, {**OK, "amount": "5.00"})  # the same payment spelled differently: a replay, not 422
-    assert first.status_code == again.status_code == 201 and again.json() == first.json() and len(X.PAYMENTS) == 1
-    assert post(c, {**OK, "amount": "5.01"}).status_code == 422
+def test_the_digest_is_over_the_request_as_sent(c):
+    first = post(c, {"amount": "5", "currency": "USD", "reference": "r"})
+    reordered = c.post("/payments", content=b'{ "reference": "r",\n "currency":"USD", "amount" : "5" }',  # key order and whitespace
+                       headers={**A, "Idempotency-Key": "k1", "Content-Type": "application/json"})
+    assert reordered.status_code == 201 and reordered.json() == first.json() and len(X.PAYMENTS) == 1
+    for other in ({**OK, "amount": "5.01"}, {**OK, "amount": "5.00"}):  # a different value, and a different spelling: not the same request
+        r = post(c, other)
+        assert r.status_code == 422 and r.json()["code"] == "key_reused"
 
 
 @pytest.mark.parametrize("ref", ["", "   ", "a\x00", "\ud800", "x" * 65])
@@ -361,18 +364,10 @@ def test_one_key_lookup_per_request_and_none_for_an_unparseable_body(c, monkeypa
         assert len(calls) == n, calls
 
 
-def test_a_newly_added_default_keeps_the_digest_and_a_date_field_works():
-    import datetime
-
-    class Newer(X.PaymentIn):  # the next deploy: a new optional field with a default, and a date
-        memo: str | None = None
-        due: datetime.date | None = None
-    old, new = X.request_digest(X.PaymentIn(**OK)), X.request_digest(Newer(**OK))
-    assert old == new  # an in-flight retry still replays
-    dated = X.request_digest(Newer(**OK, due="2030-01-02"))  # not a TypeError: JSON-safe types
-    assert dated != new and dated != X.request_digest(Newer(**OK, due="2030-01-03"))
-    assert X.request_digest(Newer(**{**OK, "memo": "x"})) != new  # a value the caller did send counts
-    assert X.request_digest(X.PaymentIn(**{**OK, "amount": "5.00"})) == old
+def test_a_digest_takes_bytes_so_a_new_model_default_cannot_change_it():
+    raw = json.dumps(OK).encode()
+    assert X.request_digest(raw) == X.request_digest(json.dumps(OK, indent=2, sort_keys=True).encode())
+    assert X.request_digest(raw) != X.request_digest(json.dumps({**OK, "memo": "x"}).encode())
 
 
 def test_reqid_snippet_gives_one_header_equal_to_the_body_id(c):
@@ -404,34 +399,33 @@ def test_an_id_seeded_by_an_outer_layer_is_the_one_in_the_body_and_header(c):
     assert r.status_code == 404 and r.json()["request_id"] == "outer-1" and r.headers.get_list("x-request-id") == ["outer-1"]
 
 
-def digest_of_model(model_src, **kw):
-    ns = {"X": X}
-    exec("import datetime\nfrom pydantic import SecretStr, Field\n" + model_src, ns)
-    return X.request_digest(ns["M"](**OK, **kw))
+def test_huge_numbers_and_any_field_type_hash_cheaply_and_differ():
+    import time
+    t = time.monotonic()
+    for body in (b'{"rate": "1E+100000000"}', b'{"rate": 1E+100000000}', b'{"n": ' + b"9" * 5000 + b"}", b'{"n": 1e999}'):
+        assert len(X.request_digest(body)) == 64
+    assert time.monotonic() - t < 0.5
+    d = lambda **kw: X.request_digest(json.dumps(kw).encode())
+    assert d(rate="0.001") != d(rate="0.004") and d(cb="https://a.example/x") != d(cb="https://b.example/x") and d(at="01:02:03") != d(at="01:02:04")
 
 
-MONEY2 = "class M(X.PaymentIn):\n    fee: X.Money\n"
+def test_http_url_time_and_decimal_fields_do_not_500(c):
+    import datetime
+    from decimal import Decimal
+    from fastapi import Depends
+    from pydantic import BaseModel, HttpUrl
+    n = len(X.app.router.routes)
 
+    class Wide(BaseModel):
+        rate: Decimal
+        cb: HttpUrl
+        at: datetime.time
 
-def test_every_money_field_is_quantised_a_secret_counts_and_so_does_an_excluded_field():
-    assert digest_of_model(MONEY2, fee="1") == digest_of_model(MONEY2, fee="1.00") != digest_of_model(MONEY2, fee="1.01")
-    secret = "class M(X.PaymentIn):\n    card: SecretStr\n"
-    assert digest_of_model(secret, card="tok_A") != digest_of_model(secret, card="tok_B") and digest_of_model(secret, card="tok_A") == digest_of_model(secret, card="tok_A")
-    hidden = "class M(X.PaymentIn):\n    payee: str = Field(exclude=True)\n"
-    assert digest_of_model(hidden, payee="a") != digest_of_model(hidden, payee="b")
-    kinds = "class M(X.PaymentIn):\n    due: datetime.datetime\n    u: X.uuid.UUID\n    e: X.Currency\n"
-    assert digest_of_model(kinds, due="2030-01-02T03:04:05Z", u=str(uuid.UUID(int=1)), e="USD") != digest_of_model(kinds, due="2030-01-02T03:04:06Z", u=str(uuid.UUID(int=1)), e="USD")
-
-
-def test_the_digest_of_a_set_does_not_depend_on_the_hash_seed():
-    code = ("import sys; sys.path.insert(0, %r)\nimport fastapi_example as X\n"
-            "class M(X.PaymentIn):\n    tags: set[str]\n"
-            "print(X.request_digest(M(amount='5', currency='USD', reference='r', tags={'alpha', 'beta', 'gamma', 'delta', 'eps'})))" % str(REFS))
-    import os
-    outs = {subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env={**os.environ, "PYTHONHASHSEED": seed}, check=True).stdout for seed in ("1", "2", "3")}
-    assert len(outs) == 1, outs
-
-
-def test_a_value_with_no_canonical_form_fails_loudly():
-    with pytest.raises(TypeError):
-        X.canon(object())
+    @X.app.post("/wide")
+    def wide(body: Wide, raw: bytes = Depends(X.raw_body)):
+        return {"digest": X.request_digest(raw)}
+    try:
+        send = lambda rate: c.post("/wide", json={"rate": rate, "cb": "https://a.example/x", "at": "01:02:03"}).json()["digest"]
+        assert send("0.001") != send("0.004") and send("0.001") == send("0.001")
+    finally:
+        del X.app.router.routes[n:]

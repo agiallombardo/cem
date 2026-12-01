@@ -35,9 +35,9 @@ SELECT tenant_id, principal, operation, key, state, lease_until FROM idempotency
 
 - **Scope**: as SKILL.md (`principal` is `''` unless ownership is per user); the operation is logical (`orders.pay:42`, not URL or version), so `/v1` and `/v2` share a row, stored version-neutral and rendered per caller version.
 - Authenticate and authorize before the store. Pass `tenant` and `principal` (from the credential) to `do_effect`. Before replaying, check the stored resource is visible to this caller; otherwise 404.
-- `request_hash`: sha256 of the canonical request (quantised decimals) *after* the version transform, without newly added defaults: a `/v1` retry resent as `/v2` matches.
+- `request_hash`: sha256 of the request as sent (canonical JSON: sorted keys, no whitespace), never the defaulted or re-serialised model; behind version transforms hash after the transform.
 - Provider key: `sha256(json.dumps([tenant, principal, operation, key]))`.
-- Purge only `done` and `failed` rows past `expires_at`. Never purge `in_progress`, `unknown` or `parked`: alert on them and finish recovery inside the provider's key retention (often 24 h), or a late retry double-charges.
+- Purge in bounded batches, only `done` and `failed` rows past `expires_at`. Never purge `in_progress`, `unknown` or `parked`: alert on them and finish recovery inside the provider's key retention (often 24 h), or a late retry double-charges.
 
 **(a) Effect is DB-only: one transaction.**
 
@@ -83,7 +83,7 @@ UPDATE idempotency SET state='in_progress', owner=:me, attempts=attempts + 1, le
 -- finish: fenced (failed, unknown, parked: same WHERE, other SET; done and failed restart retention)
 UPDATE idempotency SET state='done', status=:s, headers=:h, body=:b, expires_at=:now + :retention
  WHERE tenant_id=:t AND principal=:p AND operation=:op AND key=:k AND owner=:me AND state='in_progress';
--- forget: fenced, first executor only; nothing was sent
+-- forget: fenced, first executor only; nothing was executed
 DELETE FROM idempotency
  WHERE tenant_id=:t AND principal=:p AND operation=:op AND key=:k AND owner=:me AND state='in_progress' AND attempts=1;
 -- resolve: a human settles a parked row
@@ -93,7 +93,7 @@ UPDATE idempotency SET state=:s2, status=:s, headers=:h, body=:b, expires_at=:no
 
 1. Claim and commit, with `lease_until` longer than the call timeout. On rowcount 0, **read**: no row: claim again, bounded. A different `request_hash` is 422 (first); `done` or `failed` replays; `in_progress` or `unknown` within the lease, or `parked`, is 409 + `Retry-After`; past the lease, takeover.
 2. Call the provider with the derived key, outside any transaction or lock.
-3. **Every** later transition is `WHERE <pk> AND owner=:me AND state='in_progress'`: `done`, `failed` (a definite decline), `unknown` (timeout, 5xx, crash: keep the row), `parked`, or the delete when nothing was executed (a connect failure, our own 401/429 from the provider). Any of these deletes only if `attempts=1` and no attempt of this executor could have reached the provider; otherwise it sets `unknown`. Rowcount 0 from `forget`: re-read the owner; if still mine, set `unknown`; else touch nothing. Any other rowcount 0: the lease was taken over; touch nothing, re-read and apply step 1, but replay only `done` or `failed`, else 409 + `Retry-After`; no row is 409, never a new claim (this executor may have sent).
+3. **Every** later transition is `WHERE <pk> AND owner=:me AND state='in_progress'`: `done`, `failed` (a definite decline), `unknown` (timeout, 5xx, crash: keep the row), `parked`, or the delete. Delete only if attempts=1 and every attempt of this executor ended in a definite non-execution (connect failure, or a 401/429 refusal); if any attempt could have executed (timeout, 5xx, unreadable 2xx, crash) set `unknown`; an internal retry after a could-have-executed attempt counts as that attempt. Rowcount 0 from `forget`: re-read the owner; still mine: `unknown`; else as for any other rowcount 0. Any other rowcount 0: the lease was taken over; touch nothing, re-read and apply step 1, but replay only `done` or `failed`, else 409 + `Retry-After`; no row is 409, never a new claim (this executor may have sent).
 4. Takeover sets `in_progress`, the new `owner`, `attempts + 1`; rowcount 0: another retry won, 409.
 5. Recovery resolves by **lookup** at the provider or its key, never a blind re-execute. "Not found" does not prove the original is not in flight: re-send only with the same derived key. No lookup and no key, or a lookup but no key still "not found" after the provider's settle window: `parked` for a human.
 
@@ -124,7 +124,7 @@ UNION ALL SELECT id, sort FROM (SELECT id, sort FROM items WHERE tenant_id=:t AN
 ORDER BY sort, id DESC LIMIT 50;
 ```
 
-- NULL sort values need a position the cursor can encode: `NULLS LAST` is Postgres-only; elsewhere use a NOT NULL key. The cursor carries the sort key at *full precision*, the tiebreaker id and a hash of sort + filters.
+- NULL sort values need a position the cursor can encode: `NULLS LAST` is Postgres-only; elsewhere use a NOT NULL key. The cursor carries the sort key at *full precision*, the tiebreaker id and a hash of list + sort (+ filters when the position depends on them; a pure (sort key, id) position is valid under any filter, so rejecting a filter change is optional).
 - A mutable sort key skips or repeats rows changed mid-walk: say so, or use an immutable key. Totals are opt-in, estimable. `limit` above max: reject or clamp, documented. Bulk reads: export job.
 
 ## Concurrency and caching

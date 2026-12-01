@@ -106,8 +106,18 @@ def test_a_provider_429_after_a_takeover_sets_unknown_because_forget_matches_not
     assert row(c)["owner"] == "B" and row(c)["state"] == "in_progress"  # rowcount 0 and still mine: step 3 sets `unknown`, it does not touch nothing
     assert settle(c, "unknown", "B") == 1 and row(c)["state"] == "unknown"
     assert run(c, "claim", me="C", now=501, hash="different") == 0 and row(c)["request_hash"] == "h1"  # the intent survives
-    assert "Any of these deletes only if `attempts=1` and no attempt of this executor could have reached the provider; otherwise it sets `unknown`." in DOC
-    assert "Rowcount 0 from `forget`: re-read the owner; if still mine, set `unknown`; else touch nothing." in DOC
+    assert "Delete only if attempts=1 and every attempt of this executor ended in a definite non-execution (connect failure, or a 401/429 refusal); if any attempt could have executed (timeout, 5xx, unreadable 2xx, crash) set `unknown`; an internal retry after a could-have-executed attempt counts as that attempt." in DOC
+    assert "Rowcount 0 from `forget`: re-read the owner; still mine: `unknown`; else as for any other rowcount 0." in DOC
+
+
+def test_a_single_429_deletes_but_a_timeout_then_429_keeps_the_intent():
+    c = db()
+    assert run(c, "claim", me="A", now=100) == 1
+    assert run(c, "forget", me="A") == 1 and row(c) is None  # attempts=1, the only attempt was refused: nothing was executed
+    assert run(c, "claim", me="A", now=100) == 1
+    assert settle(c, "unknown", "A") == 1  # a timeout may have executed: the executor sets `unknown`, so a later 429 cannot delete
+    assert run(c, "forget", me="A") == 0 and row(c)["state"] == "unknown"
+    assert "nothing was executed\nDELETE" in DOC and "Purge in bounded batches" in DOC
 
 
 def test_done_and_resolve_restart_retention():

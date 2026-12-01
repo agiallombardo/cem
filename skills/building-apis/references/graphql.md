@@ -9,7 +9,7 @@ Everything in [SKILL.md](../SKILL.md) still applies: contract table per operatio
 - Nullability is a promise. Make a field non-null only if it can never fail to resolve; one failing non-null field nulls its parent.
 - Mutations take one `input` and return a payload with the object and typed user errors (`errors: [{code, field, message}]`). Use the top-level `errors` array only for unexpected failures.
 - Mutations that cost something take an idempotency key argument and follow the SKILL.md retry rules.
-- Lists are connections (`edges`, `node`, `cursor`, `pageInfo`) with `first` capped and a cursor bound to sort and filters.
+- Lists are connections (`edges`, `node`, `cursor`, `pageInfo`) with `first` capped and a cursor bound to list and sort (and to filters when the position depends on them).
 
 ## Resolvers
 
