@@ -15,6 +15,8 @@ from tests.integration.test_upgrade_rev10_db import README, connect, one
 
 SESSION = "SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'"
 STEP2 = "GRANT UPDATE (created_at) ON core.customer TO <role>;"
+# the README's least-privilege alternative to ticket_read: the columns the triggers of 0007 read of core.ticket
+SIX_COLS = "ticket_id, migrated_from_ticket_id, chain_root_ticket_id, chain_depth, opened_at, source_identity_id"
 
 
 @dataclass(frozen=True)
@@ -26,6 +28,7 @@ class Stmt:
     prep: tuple[
         str, ...
     ] = ()  # run as the admin, in the same transaction, right before the statement
+    short_ok: bool = False  # passes at head with the writer's ``short`` groups too (its path never reaches the missing read)
 
 
 @dataclass
@@ -45,6 +48,9 @@ class Writer:
     keep: dict[str, str] = field(
         default_factory=dict
     )  # "<priv> ON <object>" -> why revoking it changes no statement
+    short: list[str] | None = (
+        None  # README groups the OLD text named (a subset of ``before``): the statements must be refused with only these
+    )
 
 
 # ---- the README ------------------------------------------------------------------------------------------------
@@ -101,7 +107,14 @@ def helper_rows(url: str) -> dict[str, int]:
         c.execute(SESSION)  # type: ignore[arg-type]
         c.execute("SELECT set_config('cem.actor', 'g', true)")
         c.execute("INSERT INTO core.team (code, name) VALUES ('g_team', 'G'), ('g_team2', 'G2')")
-        c.execute("INSERT INTO core.customer (display_name) VALUES ('G A'), ('G B')")
+        c.execute(
+            "INSERT INTO core.customer (display_name) VALUES ('G A'), ('G B'), ('G C'), ('G D')"
+        )
+        # a customer under another one: merging the parent into the child puts the survivor below the duplicate
+        c.execute(
+            "UPDATE core.customer SET source_parent_customer_id = (SELECT customer_id FROM core.customer WHERE display_name = 'G C') "
+            "WHERE display_name = 'G D'"
+        )
         # a customer with an identity, so that merging it into Child Co changes cut-over windows
         c.execute(
             "INSERT INTO core.source_identity (source_system_id, entity_kind, source_key, source_name) "
@@ -129,6 +142,21 @@ def helper_rows(url: str) -> dict[str, int]:
         c.execute(
             "INSERT INTO core.ticket (source_system_id, source_key, opened_at) "
             "SELECT source_system_id, 'G-DEL', '2026-05-07' FROM core.source_system WHERE code = 's_new'"
+        )
+        # migration chains for the writers with column-level rights: a ticket in a chain makes the triggers of 0007 read
+        # core.ticket (an unchained one does not): roots in s_old, hops in s_new (the hop to delete, a chain to delete whole,
+        # two roots that later tickets continue)
+        c.execute(
+            "INSERT INTO core.ticket (source_system_id, source_key, opened_at) "
+            "SELECT source_system_id, k, '2026-04-01' FROM core.source_system, "
+            "unnest(ARRAY['G-RA', 'G-RB', 'G-RC', 'G-RD']) k WHERE code = 's_old'"
+        )
+        c.execute(
+            "INSERT INTO core.ticket (source_system_id, source_key, opened_at, source_identity_id, migrated_from_ticket_id) "
+            "SELECT n.source_system_id, 'G-H' || right(r.source_key, 1), '2026-04-02', i.source_identity_id, r.ticket_id "
+            "FROM core.source_system n, core.ticket r, core.source_identity i "
+            "WHERE n.code = 's_new' AND r.source_key IN ('G-RA', 'G-RB') "
+            "AND i.source_system_id = n.source_system_id AND i.source_key = 'A1'"
         )
         c.execute(
             "INSERT INTO core.alert (received_at, source_system_id, source_key) "
@@ -194,12 +222,20 @@ def helper_rows(url: str) -> dict[str, int]:
             "t100": q("SELECT ticket_id FROM core.ticket WHERE source_key = 'T-100'"),
             "t200": q("SELECT ticket_id FROM core.ticket WHERE source_key = 'T-200'"),
             "tdel": q("SELECT ticket_id FROM core.ticket WHERE source_key = 'G-DEL'"),
+            "ra": q("SELECT ticket_id FROM core.ticket WHERE source_key = 'G-RA'"),
+            "rb": q("SELECT ticket_id FROM core.ticket WHERE source_key = 'G-RB'"),
+            "rc": q("SELECT ticket_id FROM core.ticket WHERE source_key = 'G-RC'"),
+            "rd": q("SELECT ticket_id FROM core.ticket WHERE source_key = 'G-RD'"),
+            "ha": q("SELECT ticket_id FROM core.ticket WHERE source_key = 'G-HA'"),
+            "hb": q("SELECT ticket_id FROM core.ticket WHERE source_key = 'G-HB'"),
             "al1": q("SELECT alert_id FROM core.alert WHERE source_key = 'AL-1'"),
             "aldel": q("SELECT alert_id FROM core.alert WHERE source_key = 'G-ALDEL'"),
             "aldel2": q("SELECT alert_id FROM core.alert WHERE source_key = 'G-ALDEL2'"),
             "pol": q("SELECT sla_policy_id FROM core.sla_policy WHERE name = 'g seed pol'"),
             "lpA": q(cust.format("G A")),
             "lpB": q(cust.format("G B")),
+            "lpC": q(cust.format("G C")),
+            "lpD": q(cust.format("G D")),
             "prop": q(
                 "SELECT identity_link_id FROM core.identity_link WHERE link_status = 'proposed' ORDER BY 1 LIMIT 1"
             ),
@@ -256,12 +292,20 @@ ID_KEYS = [
     "t100",
     "t200",
     "tdel",
+    "ra",
+    "rb",
+    "rc",
+    "rd",
+    "ha",
+    "hb",
     "al1",
     "aldel",
     "aldel2",
     "pol",
     "lpA",
     "lpB",
+    "lpC",
+    "lpD",
     "prop",
     "linkend",
     "child",
@@ -287,6 +331,11 @@ ID_KEYS = [
 ]
 
 Q = "SELECT, INSERT ON summary.rebuild_queue"
+# the queue at 0006 with column-level rights only (0007 also reads queued_xid, which does not exist at 0006)
+QCOLS = [
+    "SELECT (scope, source_identity_id, customer_id, from_day, requested_at, processed_at) ON summary.rebuild_queue",
+    "INSERT (scope, source_identity_id, customer_id, from_day, reason) ON summary.rebuild_queue",
+]
 ALL4 = "SELECT, INSERT, UPDATE, DELETE"
 CORE = "USAGE ON SCHEMA core"
 FIN = "USAGE ON SCHEMA fin"
@@ -320,11 +369,12 @@ def writers(i: dict[str, int]) -> list[Writer]:
                 ),
             ],
             [CORE, f"{ALL4} ON core.ticket"],
-            ["queue"],
+            ["queue", "ticket_read"],
         ),
         # Roles that update tickets with COLUMN-level rights. The update branch of core.queue_ticket_rebuild reads
         # core.ticket itself (for every update, bookkeeping columns included), which 0006's trigger did not: such a role
-        # needs table-level SELECT on core.ticket (group ticket_read), whatever it holds already.
+        # needs table-level SELECT on core.ticket (group ticket_read), or the six columns of the group ticket_read_cols (writer
+        # ticket_six_cols), whatever it holds already.
         Writer(  # SELECT (ticket_id) only, to find the row
             "ticket_col_status",
             ("core.ticket",),
@@ -372,7 +422,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
             [CORE, "SELECT (ticket_id) ON core.ticket", "UPDATE (source_url) ON core.ticket"],
             ["ticket_read"],
         ),
-        Writer(  # a ticket that continues a migration chain queued its rebuild at 0006 already: nothing new
+        Writer(  # a chained insert with table-level SELECT and the queue, which this writer held at 0006: nothing new
             "ticket_chain",
             ("core.ticket",),
             [
@@ -685,24 +735,121 @@ def writers(i: dict[str, int]) -> list[Writer]:
                 "INSERT ON fin.audit_log",
             ],
         ),
-        Writer(  # inserts and deletes of tickets need the queue only: no read of core.ticket
-            "ticket_col_dml",
+        # Inserts and deletes of tickets read core.ticket as the caller when the ticket is in a migration chain (README
+        # "Grants": ticket_read), which the 0006 triggers did not; an unchained row never reaches the read, so these roles
+        # pass with the queue only on unchained rows (``short_ok``) and are refused on chained ones. ``short`` is what the
+        # old text named (the queue only): the tests refuse it where it is not enough.
+        Writer(  # an ordinary chained insert needs the chain columns and opened_at at 0006 already
+            "ticket_col_ins",
             ("core.ticket",),
             [
                 ins(
                     "core.ticket",
-                    "source_system_id, source_key, source_identity_id, opened_at",
-                    f"{i['sid_new']}, 'G-3', {i['ident']}, '2026-05-06'",
+                    "source_system_id, source_key, source_identity_id, opened_at, migrated_from_ticket_id",
+                    f"{i['sid_new']}, 'G-C1', {i['ident']}, '2026-05-08', {i['rc']}",
                 ),
-                Stmt(f"DELETE FROM core.ticket WHERE ticket_id = {i['tdel']}"),
+                Stmt(
+                    "INSERT INTO core.ticket (source_system_id, source_key, source_identity_id, opened_at, "
+                    f"migrated_from_ticket_id) VALUES ({i['sid_new']}, 'G-C2', {i['ident']}, '2026-05-09', {i['rd']})"
+                ),
+                # an unchained row never reaches the read: nothing new (why a quick test passes)
+                Stmt(
+                    "INSERT INTO core.ticket (source_system_id, source_key, source_identity_id, opened_at) "
+                    f"VALUES ({i['sid_new']}, 'G-3', {i['ident']}, '2026-05-06')",
+                    new=False,
+                ),
             ],
             [
                 CORE,
-                "INSERT (source_system_id, source_key, source_identity_id, opened_at) ON core.ticket",
-                "DELETE ON core.ticket",
-                "SELECT (ticket_id) ON core.ticket",
+                SUMMARY,
+                "INSERT (source_system_id, source_key, source_identity_id, opened_at, migrated_from_ticket_id) ON core.ticket",
+                "SELECT (ticket_id, chain_root_ticket_id, chain_depth, opened_at) ON core.ticket",
+                Q,
             ],
-            ["queue"],
+            ["queue", "ticket_read"],
+        ),
+        Writer(  # a chained insert in audit mode: the 0006 trigger skipped audit-mode rows, the head trigger does not
+            "ticket_col_ins_audit",
+            ("core.ticket",),
+            [
+                ins(
+                    "core.ticket",
+                    "source_system_id, source_key, source_identity_id, opened_at, migrated_from_ticket_id, is_audit_mode",
+                    f"{i['sid_new']}, 'G-C3', {i['ident']}, '2026-05-08', {i['rc']}, true",
+                ),
+            ],
+            [
+                CORE,
+                "INSERT (source_system_id, source_key, source_identity_id, opened_at, migrated_from_ticket_id, "
+                "is_audit_mode) ON core.ticket",
+                "SELECT (ticket_id, chain_root_ticket_id, chain_depth) ON core.ticket",
+            ],
+            ["queue", "ticket_read"],
+        ),
+        Writer(  # deletes with DELETE and the key column to find the row: a chained leaf, a whole chain, an unchained row
+            "ticket_col_del",
+            ("core.ticket",),
+            [
+                Stmt(f"DELETE FROM core.ticket WHERE ticket_id = {i['ha']}"),
+                Stmt(f"DELETE FROM core.ticket WHERE ticket_id IN ({i['rb']}, {i['hb']})"),
+                Stmt(f"DELETE FROM core.ticket WHERE ticket_id = {i['tdel']}", short_ok=True),
+            ],
+            [CORE, "DELETE ON core.ticket", "SELECT (ticket_id) ON core.ticket"],
+            ["queue", "ticket_read"],
+            short=["queue"],
+        ),
+        Writer(  # DELETE and no SELECT: the shape that reads nothing at 0006
+            "ticket_del_only",
+            ("core.ticket",),
+            [
+                Stmt(
+                    "DELETE FROM core.ticket",
+                    prep=("DELETE FROM core.ticket_sla_result",),
+                )
+            ],
+            [CORE, "DELETE ON core.ticket"],
+            ["queue", "ticket_read"],
+            short=["queue"],
+        ),
+        # The README's group ticket_read_cols (the six columns the triggers read, instead of ticket_read): one role for every
+        # shape, chained or not: updates, inserts (audit mode too) and deletes. It holds the queue and the columns that 0006 reads.
+        Writer(
+            "ticket_six_cols",
+            ("core.ticket",),
+            [
+                ins(
+                    "core.ticket",
+                    "source_system_id, source_key, source_identity_id, opened_at, migrated_from_ticket_id",
+                    f"{i['sid_new']}, 'G-C4', {i['ident']}, '2026-05-08', {i['rc']}",
+                ),
+                Stmt(
+                    "INSERT INTO core.ticket (source_system_id, source_key, source_identity_id, opened_at, "
+                    f"migrated_from_ticket_id, is_audit_mode) VALUES ({i['sid_new']}, 'G-C5', {i['ident']}, "
+                    f"'2026-05-09', {i['rd']}, true)"
+                ),
+                Stmt(
+                    f"UPDATE core.ticket SET resolved_at = '2026-05-10' WHERE ticket_id = {i['t200']}"
+                ),
+                Stmt(
+                    f"UPDATE core.ticket SET resolved_at = '2026-05-10' WHERE ticket_id = {i['t300']}"
+                ),
+                Stmt(
+                    f"UPDATE core.ticket SET source_url = 'https://new.example/g6' WHERE ticket_id = {i['t200']}"
+                ),
+                Stmt(f"DELETE FROM core.ticket WHERE ticket_id = {i['ha']}"),
+                Stmt(f"DELETE FROM core.ticket WHERE ticket_id IN ({i['rb']}, {i['hb']})"),
+            ],
+            [
+                CORE,
+                SUMMARY,
+                "INSERT (source_system_id, source_key, source_identity_id, opened_at, migrated_from_ticket_id, "
+                "is_audit_mode) ON core.ticket",
+                "UPDATE (resolved_at, source_url) ON core.ticket",
+                "DELETE ON core.ticket",
+                "SELECT (ticket_id, chain_root_ticket_id, chain_depth, opened_at) ON core.ticket",
+                Q,
+            ],
+            ["queue", "ticket_read_cols"],
         ),
         # The same shapes with column-level rights for the other writers: none of them reads its own table in a way 0006
         # did not, so each passes with the groups the README names for it (and the exclusions of the derived-needs test
@@ -1027,6 +1174,181 @@ def writers(i: dict[str, int]) -> list[Writer]:
                 )
             ],
             [CORE, SUMMARY, "INSERT ON core.sold_line", "SELECT ON core.deal", Q],
+        ),
+        # Column-level rights at 0006 where the README says "nothing new" for a table table-level: 0007 reads the queue's new
+        # column queued_xid, so a writer whose rights on summary.rebuild_queue are column-level needs the group queue as well,
+        # and a role with column-level UPDATE on core.customer that merges needs merge_cols (the function now writes
+        # parent_override_origin). Found by taking each statement's minimum rights at 0006 one privilege at a time.
+        Writer(
+            "customer_merge_col",
+            ("core.customer",),
+            [
+                Stmt(f"SELECT core.merge_customer({i['lpA']}, {i['child']}, 'g')"),
+                Stmt(f"SELECT core.merge_customer({i['lpC']}, {i['lpD']}, 'g')"),
+            ],
+            [
+                CORE,
+                SUMMARY,
+                "INSERT ON core.audit_log",
+                "INSERT (scope, source_identity_id, customer_id, reason) ON summary.rebuild_queue",
+                "SELECT ON core.customer",
+                "UPDATE (source_parent_customer_id, parent_is_overridden, override_parent_customer_id, "
+                "merged_into_customer_id) ON core.customer",
+                "SELECT (source_identity_id, customer_id, confidence, link_status, valid_to) ON core.identity_link",
+                "INSERT (source_identity_id, customer_id, match_method, confidence, link_status, valid_from, "
+                "decided_by, decided_at, note) ON core.identity_link",
+                "UPDATE (valid_to) ON core.identity_link",
+            ],
+            ["queue", "cutover_read", "merge_cols"],
+            ["cutover_new"],
+        ),
+        Writer(
+            "deal_qcols",
+            ("core.deal",),
+            [Stmt(f"UPDATE core.deal SET norm_stage = 'lost' WHERE deal_id = {i['deal']}")],
+            [
+                CORE,
+                SUMMARY,
+                *QCOLS,
+                "SELECT (deal_id) ON core.deal",
+                "UPDATE (norm_stage) ON core.deal",
+            ],
+            ["queue"],
+        ),
+        Writer(
+            "sold_line_qcols",
+            ("core.sold_line",),
+            [
+                ins(
+                    "core.sold_line",
+                    "deal_id, source_system_id, source_key, sku_id, quantity, unit_code",
+                    f"{i['deal']}, {i['sid_crm']}, 'L-G5', {i['sku']}, 1, 'endpoint'",
+                )
+            ],
+            [
+                CORE,
+                SUMMARY,
+                *QCOLS,
+                "SELECT (deal_id, source_identity_id) ON core.deal",
+                "INSERT (deal_id, source_system_id, source_key, sku_id, quantity, unit_code) ON core.sold_line",
+            ],
+            ["queue"],
+        ),
+        Writer(
+            "sku_qcols",
+            ("core.sku",),
+            [Stmt(f"UPDATE core.sku SET is_ignored = true WHERE sku_id = {i['sku']}")],
+            [
+                CORE,
+                SUMMARY,
+                *QCOLS,
+                "SELECT (sku_id) ON core.sku",
+                "UPDATE (is_ignored) ON core.sku",
+            ],
+            ["audit_core", "queue"],
+        ),
+        Writer(
+            "measure_definition_qcols",
+            ("core.measure_definition",),
+            [
+                ins(
+                    "core.measure_definition",
+                    "code, name, measure_kind, source_system_id",
+                    f"'g_m3', 'G', 'usage', {i['sid_crm']}",
+                )
+            ],
+            [
+                CORE,
+                SUMMARY,
+                *QCOLS,
+                "INSERT (code, name, measure_kind, source_system_id) ON core.measure_definition",
+            ],
+            ["audit_core", "queue"],
+        ),
+        Writer(
+            "unit_conversion_qcols",
+            ("core.unit_conversion",),
+            [
+                Stmt(
+                    "UPDATE core.unit_conversion SET factor = 5 WHERE from_unit_code = 'server' AND to_unit_code = 'endpoint'"
+                )
+            ],
+            [
+                CORE,
+                SUMMARY,
+                *QCOLS,
+                "SELECT (from_unit_code, to_unit_code) ON core.unit_conversion",
+                "UPDATE (factor) ON core.unit_conversion",
+            ],
+            ["audit_core", "queue"],
+        ),
+        Writer(
+            "allocation_qcols",
+            ("core.identity_allocation",),
+            [
+                Stmt(
+                    f"UPDATE core.identity_allocation SET share = 0.5 WHERE identity_allocation_id = {i['alloc']}"
+                )
+            ],
+            [
+                CORE,
+                SUMMARY,
+                "INSERT ON core.audit_log",
+                *QCOLS,
+                "SELECT (identity_allocation_id, source_identity_id, share, valid_from, valid_to) "
+                "ON core.identity_allocation",
+                "UPDATE (share) ON core.identity_allocation",
+            ],
+            ["queue"],
+        ),
+        Writer(
+            "sku_offering_map_qcols",
+            ("core.sku_offering_map",),
+            [
+                Stmt(
+                    f"UPDATE core.sku_offering_map SET note = 'n' WHERE sku_offering_map_id = {i['map']}"
+                )
+            ],
+            [
+                CORE,
+                SUMMARY,
+                "INSERT ON core.audit_log",
+                *QCOLS,
+                "SELECT (sku_offering_map_id) ON core.sku_offering_map",
+                "UPDATE (note) ON core.sku_offering_map",
+            ],
+            ["queue"],
+        ),
+        Writer(
+            "source_cutover_qcols",
+            ("core.source_cutover",),
+            [
+                Stmt(
+                    f"UPDATE core.source_cutover SET cutover_at = '2026-03-02' WHERE source_cutover_id = {i['cut_t']}"
+                ),
+                ins(
+                    "core.source_cutover",
+                    cutover_cols,
+                    f"{i['sid_old']}, {i['sid_crm']}, 'measure', NULL, '2026-05-01', 'g'",
+                ),
+                ins(
+                    "core.source_cutover",
+                    cutover_cols,
+                    f"{i['sid_old']}, {i['sid_crm']}, 'ticket', {i['child']}, '2026-05-02', 'g'",
+                ),
+            ],
+            [
+                CORE,
+                SUMMARY,
+                "INSERT ON core.audit_log",
+                *QCOLS,
+                "SELECT ON summary.day_state",
+                "SELECT (source_cutover_id) ON core.source_cutover",
+                "UPDATE (cutover_at) ON core.source_cutover",
+                f"INSERT ({cutover_cols}) ON core.source_cutover",
+            ],
+            ["cutover_read", "queue"],
+            ["cutover_new"],
         ),
         # the jobs: the functions exist only at head, the groups are made for them (README "Grants")
         Writer(

@@ -143,11 +143,19 @@
 -- derive the list from the catalog and run the README's statements; the README does not derive anything). Groups (a
 -- holder keeps what it holds): queue = USAGE on schema summary + SELECT, INSERT on summary.rebuild_queue (writers of
 -- core.ticket: insert, delete, update of a column that counts; core.alert and its partitions; core.ticket_sla_result;
--- core.identity_link, core.customer; a core.source_cutover writer held both at 0006 already and needs only cutover_read);
--- ticket_read = SELECT ON core.ticket, table level, for EVERY role that updates core.ticket, whichever column
--- (source_url and the other bookkeeping columns included) and whatever it holds: the update branch of
--- core.queue_ticket_rebuild reads core.ticket, which 0006's trigger did not, so a role with UPDATE and no SELECT, or
--- with column-level SELECT only, fails with 42501 from the file's commit on; sla_result = SELECT on core.ticket
+-- core.identity_link, core.customer; a core.source_cutover writer held both at 0006 already and needs only cutover_read when those rights are table-level);
+-- ticket_read = SELECT ON core.ticket, table level, for EVERY role that writes core.ticket (insert, update or delete),
+-- whichever column and whatever it holds: the update branch of core.queue_ticket_rebuild always reads core.ticket, and
+-- its insert and delete branches read it for a ticket in a migration chain (core.ticket_chain_start and
+-- core.ticket_chain_identities); 0006's triggers did not, and an unchained ticket never reaches the read, so a quick
+-- test can pass while a chained one fails with 42501 from the file's commit on; ticket_read_cols = SELECT on the six
+-- columns ticket_id, migrated_from_ticket_id, chain_root_ticket_id, chain_depth, opened_at, source_identity_id of
+-- core.ticket, for a ticket writer that must stay column-restricted, instead of ticket_read (leaving out any one of them
+-- fails some statement); merge_cols = UPDATE (parent_override_origin) on core.customer, for a role with column-level
+-- UPDATE that calls core.merge_customer() (the function now writes that column; a role with table-level UPDATE needs
+-- nothing); the writers that queue rebuild rows and held "nothing new" at table level on summary.rebuild_queue (core.deal,
+-- sold_line, sku, measure_definition, unit_conversion, identity_allocation, sku_offering_map, source_cutover) need queue
+-- when they hold only column-level rights on the queue (0007 reads its new column queued_xid); sla_result = SELECT on core.ticket
 -- (SLA-result writers); cutover_read = SELECT on core.customer,
 -- core.identity_link, core.source_cutover, core.ticket and summary.day_state (link, customer and cut-over writers);
 -- audit_core = INSERT on core.audit_log (writers of core.assignee, sku, measure_definition, shared_key_rule,
@@ -159,8 +167,8 @@
 -- INSERT, DELETE on core.cutover_refresh_request and cutover_refresh_xact, SELECT, INSERT, UPDATE, DELETE on
 -- core.cutover_identity_window and SELECT on core.v_cutover_pair and v_cutover_window_expected (link, customer and
 -- cut-over writers); job_refresh, job_purge and job_claim for the roles that call core.refresh_cutover_windows(),
--- summary.purge_rebuild_queue() and summary.claim_rebuild(). core.deal and core.sold_line writers, and fin.cost_entry
--- writers with table-level SELECT, need nothing new. Ready statements and what a holder of each group can forge: README "Grants" (never UPDATE or DELETE on
+-- summary.purge_rebuild_queue() and summary.claim_rebuild(). core.deal and core.sold_line writers with table-level rights on
+-- summary.rebuild_queue, and fin.cost_entry writers with table-level SELECT, need nothing new. Ready statements and what a holder of each group can forge: README "Grants" (never UPDATE or DELETE on
 -- summary.rebuild_queue for a writer, never on the audit logs; grant only to trusted roles). The new views, and
 -- core.v_deal_review, v_deal_offering and summary.v_rebuild_pending (dropped and created again), have no grant; every
 -- other relation keeps its grants. The new functions, and the six-argument core.deal_quantity, carry PostgreSQL's

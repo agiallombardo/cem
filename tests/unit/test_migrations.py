@@ -825,7 +825,7 @@ def test_0007_readme_prints_the_seven_index_statements_the_wrapper_builds() -> N
 
 def test_0007_the_grant_groups_are_named_alike_in_the_readme_runbook_and_the_sql_header() -> None:
     """One reader must not miss a group: every README group is in the SQL header, every group made before the upgrade is in
-    runbook step 3, and ticket_read is stated where a ticket updater looks (step 3, the table, the header)."""
+    runbook step 3, and ticket_read is stated where a ticket writer looks (step 3, the table, the header)."""
     import re
 
     readme = (REPO / "README.md").read_text(encoding="utf-8")
@@ -839,14 +839,24 @@ def test_0007_the_grant_groups_are_named_alike_in_the_readme_runbook_and_the_sql
         assert re.search(rf"\b{group}\b", header), f"{group} is not in the SQL header"
         if group not in after:
             assert f"`{group}`" in step3, f"{group} is not in runbook step 3"
-    assert "Every role that updates `core.ticket` needs `SELECT` on `core.ticket`" in step3
+    assert (
+        "Every role that writes `core.ticket` (insert, update or delete) needs `SELECT` on `core.ticket`"
+        in step3
+    )
+    assert (
+        "| `core.ticket`: inserts, deletes, updates of a column that counts | `queue`, `ticket_read` "
+        in readme
+    )
+    assert (
+        "-- group ticket_read_cols:" in readme and "ticket_read_cols = SELECT on the six" in header
+    )
     assert "| `core.ticket`: updates of any other column" in readme
     assert (
         "`ticket_read`"
         in readme.split("| `core.ticket`: updates of any other column")[1].split("\n")[0]
     )
     assert (
-        "ticket_read = SELECT ON core.ticket, table level, for EVERY role that updates core.ticket"
+        "ticket_read = SELECT ON core.ticket, table level, for EVERY role that writes core.ticket"
         in header
     )
     # core.source_cutover writers: cutover_read before the upgrade (they held the queue rights at 0006), cutover_new after it

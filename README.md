@@ -675,15 +675,23 @@ every lock and the re-run rules. The file commits before the last steps, so a fa
 1. Back up, or note a point-in-time-restore point. Going back is a forward fix only.
 2. For every role that writes links or inserts child customers: `GRANT UPDATE (created_at) ON core.customer TO <role>;`
    (column level, never table level; design section 12). It works at 0006, so do it before the upgrade.
-3. Make the grants that already work at 0006: the groups `queue`, `ticket_read`, `sla_result`, `cutover_read`, `audit_core`,
+3. Make the grants that already work at 0006: the groups `queue`, `ticket_read`, `ticket_read_cols`, `merge_cols`, `sla_result`, `cutover_read`, `audit_core`,
    `audit_fin` and `cost_entry_read` of "Grants", for the writers each one names (the objects exist before the upgrade; what a
    holder of each group can do is described under "Grants": grant them to those writers only). Without them the writers of
    tickets, alerts, SLA results, links, customers, cut-overs and of the audited tables fail with `permission denied` from the
-   moment the file commits. **Every role that updates `core.ticket` needs `SELECT` on `core.ticket` (group `ticket_read`),
-   whichever column it updates (a bookkeeping column such as `source_url` too) and whatever else it holds: the update trigger
-   reads `core.ticket`, which the 0006 trigger did not, so a role with `UPDATE` and no `SELECT`, or with `SELECT` on some
-   columns only, is refused with `42501` from the commit on. A role that reads `fin.cost_entry` by columns only and inserts
-   superseding entries needs `cost_entry_read`.**
+   moment the file commits. **Every role that writes `core.ticket` (insert, update or delete) needs `SELECT` on `core.ticket` (group `ticket_read`), whichever
+   column it changes (a bookkeeping column such as `source_url` too) and whatever else it holds. Roles that insert, delete, or
+   update a column that counts also need `queue`; a role that updates other columns needs `ticket_read` only. Why: the
+   triggers of 0007 read `core.ticket` as the caller when a ticket is in a migration chain (and the update trigger always
+   does); the 0006 triggers did not, and a ticket outside a chain never reaches the read, so a quick test with unchained
+   tickets can pass and a chained one fail with `42501` from the commit on. `ticket_read` is table-level `SELECT`. A role
+   that must stay column-restricted takes the group `ticket_read_cols` instead: `SELECT` on the six columns `ticket_id`,
+   `migrated_from_ticket_id`, `chain_root_ticket_id`, `chain_depth`, `opened_at` and `source_identity_id` (tested for updates,
+   deletes and inserts of chained tickets; leaving out any one of them fails some statement). A role that reads `fin.cost_entry` by columns only and inserts
+   superseding entries needs `cost_entry_read`. A role with column-level rights that calls `core.merge_customer()` needs `merge_cols`,
+   and a writer of `core.deal`, `core.sold_line`, `core.sku`, `core.measure_definition`, `core.unit_conversion`, `core.identity_allocation`,
+   `core.sku_offering_map` or `core.source_cutover` that holds only column-level rights on `summary.rebuild_queue` needs `queue`
+   (details under "Grants").**
 4. List and keep what the upgrade resets. Save the output of all four queries (psql `\o`, or copy it): step 11 sets it again. With `quote_all_identifiers = on`
    (a database or role default) the names print quoted, and the queries list the same rows.
    - Options of the views (`CREATE OR REPLACE VIEW` clears them):
@@ -938,29 +946,40 @@ statements.
 
 | Writer of | Before the upgrade | After it |
 | --- | --- | --- |
-| `core.ticket`: inserts and deletes | `queue` | |
-| `core.ticket`: updates of a column that counts | `queue`, `ticket_read` | |
-| `core.ticket`: updates of any other column (`source_url` and the other bookkeeping columns) | `ticket_read` | |
+| `core.ticket`: inserts, deletes, updates of a column that counts | `queue`, `ticket_read` (or `ticket_read_cols` for a role that must stay column-restricted) | |
+| `core.ticket`: updates of any other column (`source_url` and the other bookkeeping columns) | `ticket_read` (or `ticket_read_cols`) | |
 | `core.alert` and its partitions: inserts, deletes, updates of a column that counts (a role that writes only a partition needs the same, nothing on `core.alert`) | `queue` | |
 | `core.ticket_sla_result` | `queue`, `sla_result` | |
 | `core.identity_link` (confirmed links, status changes, ending a link) | `queue`, `cutover_read`, and `GRANT UPDATE (created_at) ON core.customer` (runbook step 2) | `cutover_new` |
-| `core.customer` (parent change, merge; a rename needs nothing new) | `queue`, `cutover_read` | `cutover_new` |
+| `core.customer` (parent change, merge; a rename needs nothing new; `merge_cols` too for a role with column-level `UPDATE` that calls `core.merge_customer()`) | `queue`, `cutover_read` | `cutover_new` |
 | `core.source_cutover` | `cutover_read` | `cutover_new` |
 | `core.assignee`, `sku`, `measure_definition`, `shared_key_rule`, `sla_policy`, `unit_conversion`, `identity_xref` | `audit_core` | |
 | `fin.fx_rate`, `fin.sold_line_price` | `audit_fin` | |
 | `fin.cost_entry` (a superseding insert needs `UPDATE (is_superseded)` on the table, as at 0006), with `SELECT` on the table | nothing new | |
 | `fin.cost_entry`, a superseding insert, with column-level `SELECT` only | `cost_entry_read` | |
-| `core.deal`, `core.sold_line` | nothing new | |
+| `core.deal`, `core.sold_line` | nothing new (a writer with column-level rights on `summary.rebuild_queue`: `queue`) | |
 | the role that runs `core.refresh_cutover_windows()` | | `job_refresh` |
 | the role that runs `summary.purge_rebuild_queue()` | | `job_purge` |
 | the role that runs `summary.claim_rebuild()` (the rebuild job) | | `job_claim` |
+
+Two notes for roles with column-level rights. The rows that say "nothing new" for a writer that queues rebuild rows (`core.deal`,
+`core.sold_line`, `core.sku`, `core.measure_definition`, `core.unit_conversion`, `core.identity_allocation`,
+`core.sku_offering_map`, and the `core.source_cutover` row, which names `cutover_read` only) assume that the writer holds `SELECT`
+and `INSERT` on `summary.rebuild_queue` at table level, as the group `queue` does: 0007 reads the new column `queued_xid` of the
+queue, so a writer that holds column-level rights on the queue (the columns of 0006) needs `queue` as well. A role with
+column-level `UPDATE` on `core.customer` that calls `core.merge_customer()` needs group `merge_cols`, because the function now also
+writes `parent_override_origin`; a role with table-level `UPDATE` needs nothing for it.
 
 ```sql
 -- group queue: the rebuild queue (before 0007; a writer that held INSERT and USAGE at 0006 only gains SELECT)
 GRANT USAGE ON SCHEMA summary TO <role>;
 GRANT SELECT, INSERT ON summary.rebuild_queue TO <role>;
--- group ticket_read: every role that updates core.ticket, any column: the update trigger reads the table (before 0007)
+-- group ticket_read: every role that writes core.ticket (insert, update, delete), any column: the triggers read the table of a chained ticket, the update trigger always (before 0007)
 GRANT SELECT ON core.ticket TO <role>;
+-- group ticket_read_cols: the least-privilege form of ticket_read: the columns of core.ticket that the triggers read (before 0007)
+GRANT SELECT (ticket_id, migrated_from_ticket_id, chain_root_ticket_id, chain_depth, opened_at, source_identity_id) ON core.ticket TO <role>;
+-- group merge_cols: a role with column-level UPDATE on core.customer that calls core.merge_customer(): the function now writes this column (before 0007)
+GRANT UPDATE (parent_override_origin) ON core.customer TO <role>;
 -- group sla_result: what the SLA-result trigger reads, in addition (before 0007)
 GRANT SELECT ON core.ticket TO <role>;
 -- group cutover_read: what the cut-over refresh reads (before 0007)
@@ -995,6 +1014,8 @@ nobody sees), **and never `UPDATE` or `DELETE` on `core.audit_log` or `fin.audit
 
 - `queue`: can read every queued identity and customer and add rebuild rows (extra work for the rebuild job, nothing hidden).
 - `ticket_read`, `sla_result`: read every column of every ticket (both are `SELECT` on `core.ticket`; grant to roles that already write tickets or SLA results).
+- `ticket_read_cols`: reads six columns of every ticket (key, migration link, chain root and depth, open time, identity), nothing else.
+- `merge_cols`: can set the override origin (`steward` or `merge`) of any customer.
 - `cost_entry_read`: reads two flag columns of the cost entries, nothing else.
 - `audit_core`, `audit_fin`: can insert audit rows with any table name, row key and actor (a forged audit entry). Grant them
   to the roles that write the audited tables only.

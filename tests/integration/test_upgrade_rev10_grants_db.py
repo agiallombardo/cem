@@ -29,6 +29,7 @@ from tests.integration.grant_analysis import Catalog, new_needs
 from tests.integration.grant_writers import (
     ID_KEYS,
     SESSION,
+    SIX_COLS,
     STEP2,
     Stmt,
     Writer,
@@ -115,12 +116,20 @@ EXCLUDED: list[tuple[str, tuple[str, ...], str]] = [
 ]
 
 
-def _documented(w: Writer, table: str) -> set[str]:
-    """The names a writer holds or the README gives it. A writer's own table counts only when a README group names it: a
-    table-level right on the table it writes (an ALL4 base) must not hide a read that 0006 did not make (the update
-    trigger of core.ticket reads core.ticket), because a role with column-level rights holds no such right."""
+def _documented(w: Writer, table: str, *, own: bool = False) -> set[str]:
+    """The names a writer holds or the README gives it. A right on the table it writes counts only when a README group
+    names the table (a table-level right of the base rights on it must not hide a read that 0006 did not make: the update
+    trigger of core.ticket reads core.ticket, and a role with column-level rights holds no such right). With ``own`` (the
+    per-writer check of that read) it also counts when the writer holds table-level SELECT in its base rights: column-level
+    rights on the table do not count."""
     groups = readme_groups()
     names = body_names(w.base) - {table}
+    if own and any(
+        priv == "SELECT" and obj == table
+        for body in w.base
+        for priv, obj in privileges(f"GRANT {body} TO <role>;")
+    ):
+        names.add(table)
     for group in (*w.before, *w.after):
         names |= names_of(groups[group])
     if w.step2:
@@ -175,6 +184,23 @@ def test_every_new_need_of_a_writer_is_a_documented_privilege_or_an_explained_ex
         if left:
             missing.append(f"{table}: {sorted(left)}")
     assert missing == [], f"new needs that no README group and no exclusion covers: {missing}"
+    # The pooled check above lets one writer's group hide another's need. The read of a writer's OWN table is checked per
+    # writer: every writer of a table whose triggers read it (core.ticket reads core.ticket) holds it by table-level SELECT
+    # or a README group (ticket_read, ticket_read_cols), or the table has an exclusion for it.
+    own: list[str] = []
+    for table, names in sorted(new.items()):
+        if table not in names or any(
+            fnmatch.fnmatch(table, p) and table in e for p, e, _r in EXCLUDED
+        ):
+            continue
+        own += [
+            f"{w.name} ({table})"
+            for w in by_table.get(table, [])
+            if table not in _documented(w, table, own=True)
+        ]
+    assert own == [], (
+        f"writers that read their own table at head and document no right to read it: {own}"
+    )
     stale = [e[:2] for e in EXCLUDED if e[:2] not in used]
     assert stale == [], f"exclusions that match no new need any more: {stale}"
     # every table the analysis lists has a writer in this test or an exclusion line for all of it
@@ -265,7 +291,7 @@ class World:
     url6: str  # at 0006, rows made, base rights and the before groups granted
     urlh: str  # at head, the after groups granted
     ws: list[Writer]
-    roles: dict[str, dict[str, str]]  # writer -> {"bare", "pre", "full"} -> role name
+    roles: dict[str, dict[str, str]]  # writer -> {"bare", "pre", "short", "full"} -> role name
 
 
 @pytest.fixture(scope="module")
@@ -280,7 +306,10 @@ def world() -> Iterator[World]:
             roles: dict[str, dict[str, str]] = {}
             with connect(url6) as c:
                 for w in ws:
-                    roles[w.name] = {k: f"g_{w.name}_{k}_{tag}" for k in ("bare", "pre", "full")}
+                    roles[w.name] = {
+                        k: f"g_{w.name}_{k}_{tag}"
+                        for k in ("bare", "pre", "full", *(("short",) if w.short else ()))
+                    }
                     for role in roles[w.name].values():
                         c.execute(f'CREATE ROLE "{role}" NOLOGIN')  # type: ignore[arg-type]
                         created.append(role)
@@ -288,7 +317,9 @@ def world() -> Iterator[World]:
             for w in ws:
                 for kind, role in roles[w.name].items():
                     grant_bodies(url6, role, w.base)
-                    if kind != "bare":
+                    if kind == "short":
+                        grant_groups(url6, role, w.short or [], step2=w.step2)
+                    elif kind != "bare":
                         grant_groups(url6, role, w.before, step2=w.step2)
             with clone_of(url6) as urlh:
                 upgrade(urlh)
@@ -356,6 +387,53 @@ def test_at_head_a_writer_without_the_new_grants_is_refused_where_the_readme_say
                     assert _code(pre) == "42501", (w.name, "pre", stmt.sql, pre)
                 else:
                     assert pre is None, (w.name, "pre", stmt.sql, pre)
+
+
+def test_at_head_the_old_text_is_refused_for_chained_tickets_and_passes_for_unchained_ones(
+    world: World,
+) -> None:
+    """Writers of core.ticket that held the queue only (what the README once said for inserts and deletes): a ticket in a
+    migration chain makes the trigger read core.ticket, so they are refused with 42501, with the groups that the README
+    names now they pass; an unchained ticket never reaches the read and passes either way (why a quick test hides it)."""
+    shorts = [w for w in world.ws if w.short]
+    assert {w.name for w in shorts} == {"ticket_col_del", "ticket_del_only"}
+    for w in shorts:
+        for stmt in w.statements:
+            short = run_as(world.urlh, world.roles[w.name]["short"], stmt)
+            pre = run_as(world.urlh, world.roles[w.name]["pre"], stmt)
+            assert pre is None, (w.name, "pre", stmt.sql, pre)
+            if stmt.short_ok:
+                assert short is None, (w.name, "short, unchained", stmt.sql, short)
+            else:
+                assert _code(short) == "42501", (w.name, "short", stmt.sql, short)
+
+
+def test_the_readme_group_ticket_read_cols_is_the_six_columns() -> None:
+    assert readme_groups()["ticket_read_cols"] == [
+        f"GRANT SELECT ({SIX_COLS}) ON core.ticket TO <role>;"
+    ]
+
+
+def test_at_head_each_of_the_six_columns_is_needed(world: World) -> None:
+    """The README says that leaving out any one of the six columns of ticket_read_cols fails some statement: the writer that
+    holds them (with the queue) is refused, for each column, with that column revoked."""
+    w = next(w for w in world.ws if "ticket_read_cols" in w.before)
+    role = world.roles[w.name]["pre"]
+    for column in SIX_COLS.split(", "):
+        refused = [
+            s.sql
+            for s in w.statements
+            if _code(
+                run_as(
+                    world.urlh,
+                    role,
+                    s,
+                    revoke=(f'REVOKE SELECT ({column}) ON core.ticket FROM "{role}"',),
+                )
+            )
+            == "42501"
+        ]
+        assert refused, f"{column} is not needed by any statement"
 
 
 def test_at_head_with_the_groups_a_real_commit_passes_and_without_them_is_refused(
