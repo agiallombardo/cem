@@ -233,10 +233,15 @@ the open page rolls back, the batch is closed and the job is released at once (b
 counted) to resume from its checkpoint. If the release itself fails, the lease expires and the job is reclaimed.
 A job still not done a lease (`CEM_INGEST_LEASE_S`) after that cancel (its close hangs) is cancelled again, and again
 every further lease (a `shutdown_job_recancelled` warning with its `job_id`; a job fenced as lost is left to the
-heartbeat's own `lost_job_recancelled`); a close shorter than a lease is never interrupted, so the process cannot be
-held for ever by one job. The same applies when the bundle itself is cancelled. The scheduler honours SIGTERM the
-same way: a tick still running gets the grace and is then cancelled (not an error, no maintenance is started after
-it), `--once` does not start its inline maintenance once stopped, and that maintenance is cancelled at once. `CEM_INGEST_HEARTBEAT_S` must be at most `CEM_INGEST_LEASE_S / 3`. Loaders that declare the same `bundle_key` share one
+heartbeat's own `lost_job_recancelled`, and a job fenced as lost is not cancelled by the grace pass either); a close
+shorter than a lease is never interrupted, so the process cannot be held for ever by one job. The same applies when the
+bundle itself is cancelled (a second cancel is forwarded to the jobs, never abandoned). The release after the cancel is
+bounded to half a lease and is always awaited to its end (a failure is one `job_release_failed`). The worst-case exit
+after SIGTERM is the grace plus one lease (a hung close) plus half a lease (the release), plus the driver's own drain;
+a hung claim delays it by up to half a lease. The scheduler honours SIGTERM the same way: a tick still running gets the
+grace and is then cancelled (not an error, whatever the cancel surfaces as; no maintenance is started after it), and is
+cancelled again each lease while it is not done; `--once` does not start its inline maintenance once stopped, and that
+maintenance is cancelled at once. A cancel that did not come from stop is never taken for a clean stop. `CEM_INGEST_HEARTBEAT_S` must be at most `CEM_INGEST_LEASE_S / 3`. Loaders that declare the same `bundle_key` share one
 HTTP client (auth, connection pool); a loader without one gets its own. `cem ingest worker --concurrency N` runs N bundles at once.
 Free places of a bundle are refilled when a job ends and every `CEM_INGEST_POLL_S` while places are free, through
 the same global, priority-ordered claim a new bundle uses (any source system, after reclaiming expired leases; never
@@ -252,7 +257,8 @@ lease, so a job claimed since keeps running at no attempt. A bundle never runs o
 bounded to half a lease: a hung one is a failed one (`claim_failed`, `job_release_failed`), so a slot cannot stall behind it;
 if the claim had in fact committed, its rows wait for their lease and cost an attempt, like any lost acknowledgement. A refill
 that keeps failing is logged once at ERROR with a traceback, then at WARNING (`repeat=true`, `failing_for_s`), and at ERROR
-again after every 15 minutes of failure. A shadow run whose partition lock times out behind a running
+again after every 15 minutes of failure; this needs working heartbeats: while they fail the refill is suspended
+(`refill_suspended`, `heartbeat_failed` each beat, `lease_expired_unrenewed`) and no claim is attempted. A shadow run whose partition lock times out behind a running
 purge (`DETACH ... CONCURRENTLY` waits for old snapshots, without a time limit) is deferred: requeued with a
 backoff delay that grows with the job's consecutive deferrals (counted per worker process, a restart resets it; capped
 at `CEM_INGEST_RETRY_MAX_S`; logged at ERROR once the delays the worker imposed add up to more than an hour: a pause, or a

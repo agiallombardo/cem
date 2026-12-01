@@ -26,7 +26,8 @@
   duplicate claim are bounded to half a lease: a hung one is a failed one (a heartbeat is at most a
   third of a lease, so what the claim took still gets a renewal); if it had committed, its rows
   wait for their lease and cost an attempt, like any lost acknowledgement. A refill that keeps
-  failing is ERROR (traceback) at first, WARNING for repeats, ERROR again every ``REFILL_ALERT_S``.
+  failing is ERROR (traceback) at first, WARNING for repeats, ERROR again every ``REFILL_ALERT_S``
+  (while heartbeats work: with failing ones the refill is suspended, ``refill_suspended``).
 * A failed run is retried with exponential backoff + jitter (``not_before``) until ``max_attempts``
   failed attempts. An attempt is counted when a run ends in error or a lease is reclaimed (a crash);
   claiming, pause/resume, shutdown release, a switched-off feed and a deferral (a shadow run whose
@@ -55,13 +56,16 @@
 * Shutdown: when ``stop`` is set, no new bundle is claimed, claimed-but-unstarted jobs are
   requeued, and running jobs get ``ingest_shutdown_grace_s`` to finish before being cancelled; one
   still not done a lease later (its close hung) is cancelled again, and again every lease
-  (``shutdown_job_recancelled``; a job fenced as lost is left to the heartbeat), also when the
-  bundle itself is cancelled, so no job holds the process for ever. A
+  (``shutdown_job_recancelled``; a job fenced as lost is left to the heartbeat, also by the grace
+  pass), also when the bundle itself is cancelled (a second cancel is forwarded to the jobs), so no
+  job holds the process for ever. Worst case after ``stop``: the grace + one lease (a hung close) +
+  half a lease (the release), plus the driver's drain; a hung claim adds up to half a lease. A
   cancelled job's open page rolls back (the checkpoint is the last committed page) and the runner
   closes its load batch while unwinding; the worker then releases the job (owner-fenced, no attempt)
   and, in the same transaction, closes any load batch of the job still 'running' ('stopped', 'worker
-  shutdown': the runner's own close can fail or be cut short), so it is claimable at once. If that
-  release fails, the lease expires and the next claim reclaims it.
+  shutdown': the runner's own close can fail or be cut short), so it is claimable at once. The
+  release is bounded to half a lease and always awaited to its end (a re-cancel never abandons it);
+  if it fails (``job_release_failed``), the lease expires and the next claim reclaims it.
 """
 
 from __future__ import annotations
@@ -369,9 +373,10 @@ class Worker:
         never interrupted."""
         await stop.wait()
         await asyncio.sleep(self.settings.ingest_shutdown_grace_s)
-        for job_id in list(tasks):
-            self._cancel(tasks, job_id)
         active = active if active is not None else {}
+        for job_id in list(tasks):
+            if (job_id, active.get(job_id)) not in self._lost:
+                self._cancel(tasks, job_id)
         while True:
             await asyncio.sleep(self.settings.ingest_lease_s)
             for job_id, task in list(tasks.items()):
@@ -526,11 +531,11 @@ class Worker:
                 claimed_at = self._clock()  # the new leases start after this
                 live_ids = sorted(set(active) | {i for i, t in tasks.items() if not t.done()})
                 more = []
+                duplicates = []
                 for j in await self._refill(owner, free, live_ids, refill_state):
                     live = tasks.get(j.job_id)
                     if j.job_id in active or (live is not None and not live.done()):
-                        # Never two runs of one job: hand the claim back (no attempt).
-                        await self._release_duplicate(owner, j)
+                        duplicates.append(j)
                     else:
                         more.append(j)
                 if more:
@@ -549,32 +554,69 @@ class Worker:
                     )
                     for j in more:
                         spawn(j)
+                # Never two runs of one job: hand a duplicate claim back (no attempt), after the
+                # fresh ones run (the hand-back may take up to half a lease).
+                for j in duplicates:
+                    await self._release_duplicate(owner, j)
         finally:
-            try:
-                # The bundle itself was cancelled: cancel its jobs too, and again each lease while
-                # one is still running (its close hung), so the bundle cannot outlive them for ever.
-                pending = set(running)
-                for task in pending:
-                    task.cancel()
-                while pending:
+            await self._wind_down(owner, running, tasks, active, beat, guard)
+
+    async def _wind_down(
+        self,
+        owner: str,
+        running: set[asyncio.Task[None]],
+        tasks: dict[int, asyncio.Task[None]],
+        active: dict[int, int],
+        beat: asyncio.Task[None],
+        guard: asyncio.Task[None] | None,
+    ) -> None:
+        """The bundle ends (or was cancelled): cancel its jobs, and again each lease while one is
+        still running (its close hung), so the bundle cannot outlive them for ever, then stop the
+        heartbeat and the shutdown guard. A cancel of the bundle itself landing meanwhile is
+        remembered, forwarded to the jobs again, and re-raised at the end: it never abandons a
+        running job. A job fenced as lost is left to the heartbeat while it is alive."""
+        if guard is not None:
+            guard.cancel()  # its timers must not run next to this loop's
+        outer = False
+
+        def cancel_pending(pending: set[asyncio.Task[None]], warn: bool) -> None:
+            names = {t: i for i, t in tasks.items()}
+            for task in pending:
+                job_id = names.get(task, 0)
+                if not beat.done() and (job_id, active.get(job_id)) in self._lost:
+                    continue
+                if warn:
+                    self._warn_recancelled(owner, job_id)
+                task.cancel()
+
+        try:
+            pending = set(running)
+            cancel_pending(pending, warn=False)
+            while pending:
+                try:
                     done, pending = await asyncio.wait(
                         pending, timeout=self.settings.ingest_lease_s
                     )
-                    for task in done:
-                        if not task.cancelled():
-                            task.exception()  # retrieved: _run_one already logged it
-                    names = {t: i for i, t in tasks.items()}
-                    for task in pending:
-                        self._warn_recancelled(owner, names.get(task, 0))
-                        task.cancel()
+                except asyncio.CancelledError:
+                    outer = True
+                    cancel_pending(pending, warn=False)
+                    continue
+                for task in done:
+                    if not task.cancelled():
+                        task.exception()  # retrieved: _run_one already logged it
+                cancel_pending(pending, warn=True)
+        finally:
+            helpers = [t for t in (beat, guard) if t is not None]
+            for t in helpers:
+                t.cancel()
+            try:
+                await asyncio.wait(helpers)  # an outer cancel here propagates: they are cancelled
             finally:
-                for t in (beat, guard):
-                    if t is not None:
-                        t.cancel()
-                for t in (beat, guard):
-                    if t is not None:
-                        with suppress(asyncio.CancelledError):
-                            await t
+                for t in helpers:
+                    if t.done() and not t.cancelled():
+                        t.exception()  # retrieved
+        if outer:
+            raise asyncio.CancelledError
 
     async def _release_duplicate(self, owner: str, job: JobRow) -> None:
         """A claim returned a job id this bundle is still running (the claim excludes live ids, so
@@ -745,23 +787,42 @@ class Worker:
         log.info("job_released", reason=reason)
 
     async def _release_after_cancel(self, owner: str, job: JobRow) -> None:
-        """Best effort, shielded from a second cancel: on failure the lease expires and the next
-        claim reclaims the job from its checkpoint, as it always did."""
+        """Best effort, and never abandoned: the release runs as a task of its own that is awaited to
+        its end even if this one is cancelled again meanwhile (the cancel of the run is re-raised by
+        the caller, so nothing is lost). It is bounded to half a lease and logs its own failure; on
+        failure the lease expires and the next claim reclaims the job from its checkpoint."""
+        task = asyncio.create_task(self._release_quietly(owner, job))
         try:
-            await asyncio.shield(self._release_quietly(owner, job))
-        except Exception as exc:
-            log.error(
-                "job_release_failed",
-                reason="shutdown_cancelled",
-                **error_fields(exc, error_code="job_release_failed"),
-                exc_info=exc,
-            )
+            while not task.done():
+                with suppress(asyncio.CancelledError):  # a second cancel never abandons the release
+                    await asyncio.wait({task})
+        finally:
+            if task.done() and not task.cancelled():
+                task.exception()  # retrieved: _release_quietly logged it
 
     async def _release_quietly(self, owner: str, job: JobRow) -> None:
-        async with self._jobs(owner) as store:
-            # One transaction: release the job and close any load batch still 'running'.
-            await store.release_after_cancel(job.job_id, owner)
-        log.info("job_released", reason="shutdown_cancelled")
+        try:
+            async with (
+                asyncio.timeout(self.settings.ingest_lease_s / 2),
+                self._jobs(owner) as store,
+            ):
+                # One transaction: release the job and close any load batch still 'running'.
+                await store.release_after_cancel(job.job_id, owner)
+            log.info("job_released", reason="shutdown_cancelled")
+        except Exception as exc:
+            self._log_release_failed(exc)
+        except asyncio.CancelledError as exc:  # the event loop is being torn down
+            self._log_release_failed(exc)
+            raise
+
+    @staticmethod
+    def _log_release_failed(exc: BaseException) -> None:
+        log.error(
+            "job_release_failed",
+            reason="shutdown_cancelled",
+            **error_fields(exc, error_code="job_release_failed"),
+            exc_info=exc,
+        )
 
     async def _defer(self, owner: str, job: JobRow, error: str | None, out: _JobOutcome) -> None:
         """The run could not start and the job is not at fault (a purge holds its shadow partition's
