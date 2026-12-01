@@ -6,6 +6,7 @@ import time
 import weakref
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -209,16 +210,30 @@ def mark_gated(conn: AsyncConnection, job_id: int, owner: str, due_in_s: float =
     _GATED[conn] = (job_id, owner, time.monotonic() + max(0.0, due_in_s))
 
 
-async def renew_gated_lease(conn: AsyncConnection) -> None:
+#: Called by ``sql_unit_of_work`` after a unit COMMITTED a lease renewal, with the age in seconds of
+#: the instant just before the renewing UPDATE (``time.monotonic()`` based): the worker takes it as
+#: proof the lease was alive then. A ContextVar, so each job's task has its own. Not called when the
+#: unit did not renew (lease not due) or did not commit. Must not raise (the worker's is a dict write).
+LEASE_RENEWED: ContextVar[Callable[[float], None] | None] = ContextVar(
+    "cem_lease_renewed", default=None
+)
+
+
+async def renew_gated_lease(conn: AsyncConnection) -> float | None:
     """Renew, when due, the lease of the job this transaction's gate holds (call before commit).
-    Due = half of the lease was gone at the gate, or the unit has run long enough to get there."""
+    Due = half of the lease was gone at the gate, or the unit has run long enough to get there.
+    Returns the ``time.monotonic()`` taken just before the UPDATE when it matched the row, else
+    None (nothing due, or the row is no longer ours)."""
     gated = _GATED.pop(conn, None)
-    if gated is not None and time.monotonic() >= gated[2]:
-        job_id, owner = gated[0], gated[1]
-        await conn.execute(
-            _JOB_LEASE_RENEW_AT_END,
-            {"job_id": job_id, "owner": owner, "lease_s": float(get_settings().ingest_lease_s)},
-        )
+    if gated is None or time.monotonic() < gated[2]:
+        return None
+    job_id, owner = gated[0], gated[1]
+    at = time.monotonic()
+    result = await conn.execute(
+        _JOB_LEASE_RENEW_AT_END,
+        {"job_id": job_id, "owner": owner, "lease_s": float(get_settings().ingest_lease_s)},
+    )
+    return at if result.rowcount == 1 else None
 
 
 _LINK_BATCH = text(
@@ -903,6 +918,9 @@ class LandingStore:
 #: / ``job_control`` with an owner) is renewed only when the unit ends through ``renew_gated_lease``
 #: (``sql_unit_of_work`` calls it just before the commit). A custom unit of work must do the same, or
 #: a worker writing pages back to back would never renew its lease (the heartbeat skips the locked row).
+#: It should also call ``LEASE_RENEWED`` (if set) after a commit that renewed, with the age
+#: ``renew_gated_lease`` returned: that commit is proof of the lease to the worker's fence; one that
+#: does not just gives the worker no extra proof.
 UnitOfWork = Callable[[str], AbstractAsyncContextManager[LandingStore]]
 
 
@@ -913,6 +931,10 @@ def sql_unit_of_work(engine: AsyncEngine) -> UnitOfWork:
     async def uow(actor: str) -> AsyncIterator[LandingStore]:
         async with transaction(engine, actor) as conn:
             yield LandingStore(conn)
-            await renew_gated_lease(conn)  # end of the unit, before the commit
+            renewed_at = await renew_gated_lease(conn)  # end of the unit, before the commit
+        # Committed: only now is the renewal proof (a commit that raises reports nothing).
+        observer = LEASE_RENEWED.get()
+        if renewed_at is not None and observer is not None:
+            observer(time.monotonic() - renewed_at)
 
     return uow

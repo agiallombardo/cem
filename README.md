@@ -267,7 +267,9 @@ heartbeat interval plus up to about 10 s of psycopg cancel/drain on a dead conne
 A job whose lease could not be renewed is cancelled as lost and left out of later renewals; if it is still not done a lease after
 that (its close hangs) it is cancelled again, and again every further lease (a `lost_job_recancelled` warning with its `job_id`).
 When every running job is lost the beat is still an empty round trip to the database, and it counts as proof the
-database is reachable only if it succeeds. A job whose lease expires (crashed worker) is reclaimed. A failed run is requeued with exponential backoff and jitter
+database is reachable only if it succeeds. A job's lease also counts as proven when one of its units committed after
+renewing it (a gated page commit), so a job that keeps writing pages is not fenced for failing heartbeats; a unit that
+commits without renewing (the lease was not due) proves nothing. A job whose lease expires (crashed worker) is reclaimed. A failed run is requeued with exponential backoff and jitter
 (`CEM_INGEST_RETRY_BASE_S`, capped at `CEM_INGEST_RETRY_MAX_S`) until `CEM_INGEST_MAX_ATTEMPTS` (the default
 for every job, however it was started), then it is `failed`. Terminal states (succeeded, failed, cancelled) are final.
 
@@ -290,7 +292,23 @@ source system code, `max_concurrency` and `rate_per_s`) overrides them per sourc
 Run more workers and the source sees the sum; size each as limit / processes.
 On SIGTERM a worker lets running jobs finish their current page for `CEM_INGEST_SHUTDOWN_GRACE_S`, then cancels them;
 the open page rolls back, the batch is closed and the job is released at once (back to `queued`, no attempt
-counted) to resume from its checkpoint. If the release itself fails, the lease expires and the job is reclaimed. `CEM_INGEST_HEARTBEAT_S` must be at most `CEM_INGEST_LEASE_S / 3`. Loaders that declare the same `bundle_key` share one
+counted) to resume from its checkpoint. If the release itself fails, the lease expires and the job is reclaimed.
+A job still not done a lease (`CEM_INGEST_LEASE_S`) after that cancel (its close hangs) is cancelled again, and again
+every further lease (a `shutdown_job_recancelled` warning with its `job_id`). A job fenced as lost is left to the
+heartbeat's own `lost_job_recancelled` (also by the grace pass) only while the heartbeat is alive. A close shorter than a
+lease is not interrupted by the shutdown guard (the heartbeat's fence and a cancel of the whole bundle can still cut a
+job), so one job cannot hold the process for ever. The same applies when the bundle itself is cancelled (a second cancel
+is forwarded to the jobs and to the heartbeat, never abandoned), and `--concurrency N` waits for every slot to end
+(cancelling the others when one fails, re-cancelling each lease) before the pool is closed. The release after the cancel is
+bounded to half a lease, cancelled again each lease past that, and always awaited to its end (a failure is one
+`job_release_failed`). The worst-case exit after SIGTERM is the grace plus one lease for each cancel a close swallows
+(the lost-job re-cancels run on the heartbeat's clock, one lease apart, and duplicate hand-backs of a refill add up to
+half a lease each), plus half a lease for the release and the driver's own drain; a hung claim delays it by up to half
+a lease. A helper of a bundle (heartbeat, shutdown guard) that died of an exception is logged once
+(`bundle_helper_crashed`, value-free). The scheduler honours SIGTERM the same way: a tick still running gets the
+grace and is then cancelled (not an error, whatever the cancel surfaces as; no maintenance is started after it), and is
+cancelled again each lease while it is not done; `--once` does not start its inline maintenance once stopped, and that
+maintenance is cancelled at once. A cancel that did not come from stop is never taken for a clean stop. `CEM_INGEST_HEARTBEAT_S` must be at most `CEM_INGEST_LEASE_S / 3`. Loaders that declare the same `bundle_key` share one
 HTTP client (auth, connection pool); a loader without one gets its own. `cem ingest worker --concurrency N` runs N bundles at once.
 Free places of a bundle are refilled when a job ends and every `CEM_INGEST_POLL_S` while places are free, through
 the same global, priority-ordered claim a new bundle uses (any source system, after reclaiming expired leases; never
@@ -302,10 +320,17 @@ A job already fenced as lost is not heartbeated again while it unwinds, and a be
 Its reclaim and claim skip only the jobs the bundle is still running (a job whose lease lapsed mid-fetch is left to
 the heartbeat, never claimed a second time); a row the slot abandoned (a crashed or lost job, a failed release) is
 reclaimed once its lease expires. A heartbeat failure cancels only a job whose lease was not proven (claimed or renewed) for a whole
-lease, so a job claimed since keeps running at no attempt. A bundle never runs one job twice. A shadow run whose partition lock times out behind a running
+lease, so a job claimed since keeps running at no attempt. A bundle never runs one job twice. A claim (a new bundle's, a refill's) and the hand-back of a duplicate claim are
+bounded to half a lease: a hung one is a failed one (`claim_failed`, `job_release_failed`), so a slot cannot stall behind it;
+if the claim had in fact committed, its rows wait for their lease and cost an attempt, like any lost acknowledgement. A refill
+that keeps failing is logged once at ERROR with a traceback, then at WARNING (`repeat=true`, `failing_for_s`), and at ERROR
+again after every 15 minutes of failure; this needs working heartbeats: while they fail the refill is suspended
+(`refill_suspended`, `heartbeat_failed` each beat, `lease_expired_unrenewed`) and no claim is attempted. A shadow run whose partition lock times out behind a running
 purge (`DETACH ... CONCURRENTLY` waits for old snapshots, without a time limit) is deferred: requeued with a
 backoff delay that grows with the job's consecutive deferrals (counted per worker process, a restart resets it; capped
-at `CEM_INGEST_RETRY_MAX_S`; logged at ERROR after an hour in total) and **no attempt counted**, so a long purge only delays shadow jobs. A
+at `CEM_INGEST_RETRY_MAX_S`; logged at ERROR once the delays the worker imposed add up to more than an hour: a pause, or a
+wait for a place, between deferrals does not count) and **no attempt counted**, so a long purge only delays shadow jobs. A deferral
+that fails to commit is tried once more (`job_defer_retried`); it is safe because the write is owner-fenced. A
 shutdown or cancel closes a load batch `stopped`, not `failed`, so it does not count as a failed run; a run
 that fails and is requeued (or ends failed) also closes any batch of the job still `running`.
 
@@ -534,11 +559,20 @@ one-line JSON events (`CEM_LOG_JSON=false` for a console renderer) with `timesta
   `authorization`, `api_key(s)`, `cookie`, `database_url`) and any string shaped like `name:scope:secret` or a bearer
   token. `tests/unit/test_log_canary.py` runs a real uvicorn server and asserts no canary secret reaches the output.
 - **Worker and purge events an operator should watch** (all value-free): `load_deferred` (a run's partition lock timed
-  out behind a purge; no attempt counted), `job_deferred` (the requeue after it; ERROR once a job has been deferred for
-  more than an hour in total), `job_claimed_twice` (WARNING: the spawn guard caught a claim of a job this bundle is
-  still running and handed it back; no attempt), `claim_failed` (repeats of a refill failure are WARNING with
-  `repeat=true`, no traceback), `lease_expired_unrenewed` and `lease_not_renewed`, `refill_suspended` (WARNING: the refill is skipped because the heartbeat is
-  failing), and from the scheduler `feed_held_off` and the `held_off` count on `scheduler_tick`.
+  out behind a purge; no attempt counted), `job_deferred` (the requeue after it; ERROR once the delays imposed on a job
+  add up to more than an hour; a pause or a wait for a place between deferrals does not count), `job_defer_retried`
+  (WARNING: the deferral's write failed and is tried once more), `job_claimed_twice` (WARNING: the spawn guard caught a claim of a job this bundle is
+  still running and handed it back; no attempt), `claim_failed` (a claim that failed or timed out; repeats of a refill
+  failure are WARNING with `repeat=true` and `failing_for_s`, no traceback, and ERROR again every 15 minutes),
+  `heartbeat_failed` (WARNING: a renewal failed or timed out), `lease_expired_unrenewed` and `lease_not_renewed`,
+  `lost_job_recancelled` and `shutdown_job_recancelled` (WARNING: a job whose close hung is cancelled again after a lease,
+  by the heartbeat or by the shutdown), `job_release_failed` (ERROR: a release failed; the lease expires and the job is
+  reclaimed), `job_crashed` (ERROR: the worker's own bookkeeping for a job failed; the lease expires and the job is
+  reclaimed), `refill_suspended` (WARNING: the refill is skipped because the heartbeat is failing), and from the
+  scheduler `feed_held_off` and the `held_off` count on `scheduler_tick`, `scheduler_maintenance_failed` (ERROR: a
+  purge step failed; retried on the next pass), `shadow_job_purged` (`job_id`, `partition_state`, and `previous_state`
+  only when a concurrent purger moved the job on) and `shadow_detach_handled_elsewhere` (INFO: our detach failed but
+  another purger had handled the job; `error_type` and `sqlstate`, the latter null when the error carries none).
 - `/api/v1/health/ready` logs only when readiness changes (healthy to unhealthy and back), not on every probe.
 
 ## Local development
