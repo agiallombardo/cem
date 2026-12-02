@@ -634,7 +634,7 @@ Prerequisites: [uv](https://docs.astral.sh/uv/), Python 3.12+, and podman or doc
 cp .env.example .env     # then edit: UNCOMMENT and set CEM_API_KEYS (empty = every call is refused)
 make install             # uv sync
 make db-up               # start PostgreSQL 17 on localhost:5432 (user, password and database: cem)
-make db-migrate          # uv run cem db upgrade
+make db-migrate          # uv run cem db upgrade (head; for a fresh dev database, never a deployed hub)
 make serve               # uv run cem serve  (http://127.0.0.1:8000/docs)
 make lint                # ruff check + ruff format --check
 make format              # ruff check --fix + ruff format
@@ -657,6 +657,7 @@ every migration to it and drop it at the end. `make test-integration` sets it to
 **Migrations.** `uv run cem db upgrade [REVISION]` (default `head`) runs Alembic against `CEM_DATABASE_URL`, using the
 `alembic.ini` next to the package (never one in the current directory).
 Deploy a migration before the worker and scheduler code that uses it (0007 is the exception: code first). See "Deploying migrations".
+On a deployed hub name the target revision: 0007 and 0008 each have their own runbook, so never cross them with a bare `cem db upgrade`.
 
 ### Deploying migrations
 
@@ -673,14 +674,14 @@ Deploy a migration before the worker and scheduler code that uses it (0007 is th
   `load_batch_running_idx` and `load_batch_failed_idx` with `CREATE INDEX CONCURRENTLY`, then validates its CHECKs. Both run
   in autocommit on the server's default timeouts (no session-level `SET`, which a transaction-mode pooler does not keep).
   Neither blocks writers, but the index build waits for every transaction older than its snapshot, database-wide: run
-  `cem db upgrade` in a quiet window. If it is interrupted, a re-run is safe (an invalid leftover index is dropped and rebuilt).
+  `uv run cem db upgrade 0003` in a quiet window. If it is interrupted, a re-run is safe (an invalid leftover index is dropped and rebuilt).
 - **0003 validation step.** The CHECKs are the widened status set and `load_batch_check` / `load_batch_check1`
   (`finished_at` is NULL exactly while running, and never before `started_at`). One `ALTER TABLE ... VALIDATE CONSTRAINT`
   statement validates all three (one lock, one scan of `load_batch`) and fails if an older row breaks one of the two.
   - Pre-flight, on the database before you upgrade (it should return no row):
     `SELECT load_batch_id, status, started_at, finished_at FROM landing.load_batch WHERE (status = 'running') <> (finished_at IS NULL) OR finished_at < started_at;`
   - If validation fails, the CLI prints `database_error: IntegrityError [<sqlstate>] <constraint>` naming the check.
-    Fix the rows that query returns, then re-run `cem db upgrade`: that is safe.
+    Fix the rows that query returns, then re-run `uv run cem db upgrade 0003`: that is safe.
   - Until then Alembic stays at 0002, and the new checks are already enforced on every new or updated row.
   - Every writer of `load_batch` must satisfy both checks once the file has committed.
 - **0007 (reject dedupe): code first. Do these six steps in order.**
@@ -728,7 +729,7 @@ Deploy a migration before the worker and scheduler code that uses it (0007 is th
     before the drop fails once (42P10), is retried. An invalid or differently defined index of that name fails the
     page (`RejectIndexUnusableError`, 42P10) until dropped and rebuilt (above).
 - **A hub whose baseline was loaded with psql** (not through Alembic) has no `alembic_version` row: mark it
-  with `uv run alembic stamp 0001` once (from the repository root, `CEM_DATABASE_URL` set; a bad one prints `FAILED: invalid configuration: ...`), then `cem db upgrade` applies 0002 onwards.
+  with `uv run alembic stamp 0001` once (from the repository root, `CEM_DATABASE_URL` set; a bad one prints `FAILED: invalid configuration: ...`), then `uv run cem db upgrade 0006`, then the 0007 runbook, then the 0008 runbook ("Migration 0008"). A bare `cem db upgrade` here would run 0003, 0007 and 0008 in one call without their runbooks.
 
 #### Migration 0008: schema revision 10
 
@@ -901,7 +902,7 @@ locks several of the tables in another order than the file, and `core.lookup_by_
 the file's transaction is rolled back, or the reader's query fails. Both are safe to retry. Stop such readers.
 
 **Failure states.** A run that started below 0007 may have committed 0007 already: read `SELECT version_num FROM alembic_version;`
-to see where it stopped (`0007` committed: continue with this runbook; below `0007`: the 0007 rows apply). The CLI output does
+to see where it stopped (below `0007`: see the 0007 runbook, step 4; `0007` committed: if 0007 was not done through its runbook (an accidental bare upgrade from 0006), do its steps 1, 2, 5 and 6 now, stopping or replacing the old workers first, then continue with this runbook; version `0007` can also mean half state A or B of this file, see the two bullets below, and in half state B the capture of step 4 may be lost: restore view options, grants and trigger modes from the backup's catalog). The CLI output does
 not say which revision failed. In order: pre-flight; `identity_link_open_proposal_uq` (`CREATE UNIQUE INDEX CONCURRENTLY`, first,
 because the new `core.merge_customer` needs it); the file (one transaction); the other indexes (`CONCURRENTLY`;
 `rebuild_queue_scope_day_idx` first, it serves the trigger probes while the others are rebuilt) and one
@@ -950,12 +951,12 @@ dropped and built again. Everything is re-runnable.
   CREATE INDEX CONCURRENTLY load_batch_success_idx ON landing.load_batch (source_system_id, entity, finished_at DESC NULLS LAST) WHERE status = 'succeeded';
   ```
 
-**What the CLI prints.** Each run is `uv run cem db upgrade` (`CEM_ENVIRONMENT=dev`). A structured log line precedes only the
+**What the CLI prints.** Each run is `uv run cem db upgrade 0008` (`CEM_ENVIRONMENT=dev`); if `alembic_version` is below 0007, the error is 0007's: see the 0007 runbook, step 4. A structured log line precedes only the
 `database_*` errors.
 
 | Printed on stderr | Exit | What it means and what to do |
 | --- | --- | --- |
-| `error: migration_error: 0008 pre-flight: core.ticket.source_url: 1 row(s) are not an http(s) URL; see README 'Deploying migrations'` | 2 | A pre-flight check found rows. Fix the rows it names and run again. On a first run nothing of 0008 has changed; on a re-run after half state A or B the earlier run's changes (the unique index, the file) stay, only this run changed nothing. A re-run runs the checks again. |
+| `error: migration_error: 0008 pre-flight: core.ticket.source_url: 1 row(s) are not an http(s) URL; see README 'Deploying migrations'` | 2 | A pre-flight check found rows. Fix the rows it names and run again. On a first run nothing of 0008 has changed; on a re-run after half state A or B the earlier run's changes (the unique index, the file) stay, only this run changed nothing of 0008. A re-run runs the checks again. |
 | `error: migration_error: 0008 pre-flight: 2 object(s) depend on objects 0008 drops: view public.v_x, function public.f(); see README 'Deploying migrations'` | 2 | Objects of yours depend on a view or function the file drops (see "Pre-flight", last item). Drop them, run the upgrade, create them again. Up to ten names, then `and N more`. |
 | `error: migration_error: 0008: index summary.rebuild_queue_done_idx is being built by another session; run one upgrade at a time` | 2 | Another upgrade (or a session building that index) is running. Wait until it ends, then run again. |
 | `error: migration_error: 0008: the version is no longer 0007 (another upgrade finished); nothing was changed by this run` | 2 | Another upgrade stamped 0008 while this one waited. Check `SELECT version_num FROM alembic_version;`: at 0008 there is nothing to do. |
@@ -968,7 +969,7 @@ dropped and built again. Everything is re-runnable.
 | `error: database_unavailable: QueryCanceled` | 3 | **In the SQL file**: a statement was cancelled, normally by a `statement_timeout` that is the role's or the database's default (a lock wait counts against it: with 2 s it ends before the file's 5 s lock timeout). Half state A. Remove the timeout for the upgrade (see below), run again promptly. |
 | `error: database_unavailable: OperationalError` | 3 | **Every other step**: the unique-index build before the file, the file's first statement (the lock on the version row), the index builds, `VALIDATE`, the final check's lock on the version row. Read the log line's `root_error_type`: `DeadlockDetected` (two upgrades at once), `LockNotAvailable` (another session holds the version row, i.e. another upgrade; the wait ends after 5 s), `QueryCanceled` (`statement_timeout`, see below), otherwise the connection (the class names it). State: unique-index build, nothing of 0008 changed (an invalid leftover index is dropped); version-row lock at the file's start, half state A; index builds, `VALIDATE`, final check, half state B. Run `cem db upgrade` again once (after overlapping upgrades, check the indexes first, see "Failure states"). |
 | `error: database_error: DependentObjectsStillExist [2BP01]` | 1 | An object of yours that depends on a dropped view or function appeared after the pre-flight. The file rolled back (half state A at most). Drop the object (see "Pre-flight", last item), run again. |
-| `error: database_error: IntegrityError [23505] identity_link_open_proposal_uq` | 1 | A duplicate open proposal appeared after the pre-flight. Nothing else has changed. Fix it (see "Pre-flight"), run again. |
+| `error: database_error: IntegrityError [23505] identity_link_open_proposal_uq` | 1 | A duplicate open proposal appeared after the pre-flight. Nothing else of 0008 has changed. Fix it (see "Pre-flight"), run again. |
 | `error: database_error: UniqueViolation [23505] cutover_identity_window_pkey` | 1 | **In the SQL file** (half state A). A chain of more than 40 customers on `COALESCE(merged_into_customer_id, parent_customer_id)` (a long chain of merges; the pre-flight lists loops of up to 41 customers only): the window views follow 40 levels, so a customer-scoped cut-over row near the bottom and one near the top reach the same identity through two tops and compute two windows for it. Delete the customer-scoped `core.source_cutover` rows of that family that sit more than 40 levels below its top (add them again once the chain is shorter), run again. |
 | `error: database_error: IntegrityError [23514] ticket_source_url_check` | 1 | `VALIDATE` found a row that appeared after the pre-flight. The file is committed. Fix the row, run again. |
 

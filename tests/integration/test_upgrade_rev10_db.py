@@ -248,6 +248,49 @@ def test_one_upgrade_from_0006_to_head_runs_0007_then_0008() -> None:
         assert open_dups == 1
 
 
+def test_a_combined_run_that_fails_in_0008_keeps_0007_and_finishes_on_the_next_run() -> None:
+    """A bare upgrade from 0006 whose 0008 pre-flight refuses a row: 0007 committed on its own (one transaction
+    per migration), the version reads 0007, and the next run goes on to 0008."""
+    with throwaway_database() as url:
+        upgrade(url, "0006")
+        with connect(url) as conn:
+            conn.execute(SEED.read_text(encoding="utf-8"))  # type: ignore[arg-type]
+            system_id = one(conn, "SELECT min(source_system_id) FROM core.source_system")
+            for _ in range(3):
+                conn.execute(
+                    "INSERT INTO landing.rejected_row (source_system_id, entity, source_key, reason) "
+                    "VALUES (%s, 'account', 'dup', 'r')",
+                    (system_id,),
+                )
+            conn.execute(
+                "UPDATE core.ticket SET source_url = 'ftp://host/x' WHERE source_key = 'T-100'"
+            )
+        with pytest.raises(CommandError, match=r"0008 pre-flight: core\.ticket\.source_url"):
+            upgrade(url, "head")
+        assert revision_of(url) == "0007"
+        with connect(url) as conn:
+            index_valid = one(
+                conn,
+                "SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+                "WHERE c.relname = 'rejected_row_open_key_idx'",
+            )
+            open_dups = one(
+                conn,
+                "SELECT count(*) FROM landing.rejected_row "
+                "WHERE source_key = 'dup' AND resolved_at IS NULL",
+            )
+        assert index_valid is True
+        assert open_dups == 1
+        assert _no_0008_object(url)
+        with connect(url) as conn:
+            conn.execute(
+                "UPDATE core.ticket SET source_url = 'https://old.example/T-100' "
+                "WHERE source_key = 'T-100'"
+            )
+        upgrade(url, "head")
+        assert revision_of(url) == "0008"
+
+
 def test_existing_rows_are_untouched(upgraded: Upgraded) -> None:
     assert upgraded.after["dumps"] == upgraded.before["dumps"]
 

@@ -1119,6 +1119,41 @@ def test_readme_0008_runbook_needs_0007_and_upgrades_to_0008() -> None:
     before_steps = section[: section.index("**Runbook.**")]
     assert "SELECT version_num FROM alembic_version;" in before_steps
     assert "`0007`" in before_steps and "uv run cem db upgrade 0007" in before_steps
-    assert "run one upgrade at a time" in section.lower()
     assert "`uv run cem db upgrade 0008`" in section
     assert "`uv run cem db upgrade`." not in section
+
+
+_BARE_UPGRADE = re.compile(r"(?:uv run )?cem db upgrade(?! +(?:0\d{3}|head)\b)(?![\w-])")
+
+
+def test_readme_names_the_revision_wherever_a_bare_upgrade_could_cross_0007_or_0008() -> None:
+    """A bare ``cem db upgrade`` runs to head: from below 0007 it would run 0007 and 0008 without their
+    runbooks. The 0008 failure rows (database at 0007, so head is 0008) are the only place a bare re-run is right."""
+    readme = (REPO / "README.md").read_text(encoding="utf-8")
+    parts = {
+        "0003 bullets": _readme_section(
+            readme, "- **0003 index step.**", "- **0007 (reject dedupe): code first."
+        ),
+        "0007 runbook": _readme_section(
+            readme, "- **0007 (reject dedupe): code first.", "- **A hub whose baseline"
+        ),
+        "psql baseline": _readme_section(readme, "- **A hub whose baseline", "#### Migration 0008"),
+        "0008 runbook": _readme_section(readme, "**Runbook.**", "**Locks and duration.**"),
+        "0008 CLI intro": _readme_section(
+            readme, "**What the CLI prints.**", "| Printed on stderr"
+        ),
+    }
+    for name, text in parts.items():
+        # the sentences that forbid the bare form or only describe it are the allowed mentions
+        text = text.replace("(not a bare `cem db upgrade`:", "(not a bare form:")
+        text = text.replace("A bare `cem db upgrade` here", "A bare form here")
+        text = text.replace(
+            "`cem db upgrade` will not rebuild it", "an upgrade will not rebuild it"
+        )
+        bare = [m.group(0) for m in _BARE_UPGRADE.finditer(text)]
+        assert bare == [], (name, bare)
+    assert "uv run cem db upgrade 0006" in parts["psql baseline"]
+    assert "uv run cem db upgrade 0003" in parts["0003 bullets"]
+    assert "run one upgrade at a time" in parts["0008 runbook"].lower()
+    assert "see the 0007 runbook, step 4" in parts["0008 CLI intro"]
+    assert "never cross them with a bare" in readme
