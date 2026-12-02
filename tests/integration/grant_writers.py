@@ -9,7 +9,7 @@ needs a group at head (``new``) or nothing new. The rows the statements point at
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from tests.integration.test_upgrade_rev10_db import README, connect, one
 
@@ -98,6 +98,57 @@ def body_names(bodies: list[str]) -> set[str]:
     return out
 
 
+def _tables_of(cell: str) -> set[str]:
+    """The tables a README cell names in backticks: ``core.a``, ``b`` (a bare name takes the schema before it)."""
+    out: set[str] = set()
+    schema = ""
+    for token in re.findall(r"`([^`]+)`", cell):
+        if re.fullmatch(r"(core|fin)\.[a-z_]+", token):
+            schema = token.split(".")[0]
+            out.add(token)
+        elif schema and re.fullmatch(r"[a-z_]+", token):
+            out.add(f"{schema}.{token}")
+    return out
+
+
+def readme_queue_lists() -> dict[str, set[str]]:
+    """What the text says about the writers whose rights on summary.rebuild_queue may be column-level, parsed from it:
+
+    ``step3``, ``note``, ``header``: the lists of tables in runbook step 3, in the note under the grants table and in the SQL
+    header; ``rows``: the tables of the grants-table rows that say "(see the note)"; ``demanding``: the tables of the rows
+    that demand the group ``queue`` outright."""
+    readme = README.read_text(encoding="utf-8")
+    step3 = readme.split("\n3. Make the grants that already work at 0006")[1].split("\n4. ")[0]
+    sentence = re.search(r"a writer of (.*?) that does not hold table-level", step3, re.S)
+    note = re.search(r'The rows marked "see the note" \((.*?)\)', readme, re.S)
+    sql = README.parent / "migrations" / "sql" / "0007_schema_rev10.sql"
+    header = sql.read_text(encoding="utf-8").split(
+        "SET TRANSACTION ISOLATION LEVEL READ COMMITTED;"
+    )[0]
+    in_header = re.search(
+        r"a writer of (core\..*?) that does not hold table-level SELECT", header, re.S
+    )
+    assert sentence and note and in_header, "a list of tables is missing from the text"
+    rows: set[str] = set()
+    demanding: set[str] = set()
+    table = readme.split("| Writer of | Before the upgrade | After it |")[1].split("\n\n")[0]
+    for line in table.splitlines():
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) != 3:
+            continue
+        if "(see the note)" in cells[1]:
+            rows |= _tables_of(cells[0])
+        elif "`queue`" in cells[1]:
+            demanding |= _tables_of(cells[0])
+    return {
+        "step3": set(re.findall(r"`(core\.\w+)`", sentence.group(1))),
+        "note": set(re.findall(r"`(core\.\w+)`", note.group(1))),
+        "header": set(re.findall(r"\bcore\.[a-z_]+", in_header.group(1))),
+        "rows": rows,
+        "demanding": demanding,
+    }
+
+
 # ---- the rows the statements point at ---------------------------------------------------------------------------
 
 
@@ -179,6 +230,17 @@ def helper_rows(url: str) -> dict[str, int]:
             "INSERT INTO core.sku_offering_map (sku_id, offering_id, quantity_rule, decided_by) "
             "SELECT k.sku_id, min(o.offering_id), 'inherit', 'g' FROM core.sku k, core.offering o "
             "WHERE k.sku_code = 'SKU-1' GROUP BY k.sku_id"
+        )
+        # overrides of a deal's offerings for the writers below to change, delete and add (the primary key is deal + offering:
+        # two more offerings, one row on the seeded offering to change, one on g_off2 to delete, g_off3 to insert)
+        c.execute(
+            "INSERT INTO core.offering (product_family_id, code, name) "
+            "SELECT min(product_family_id), v, 'G' FROM core.product_family, (VALUES ('g_off2'), ('g_off3')) x(v) GROUP BY v"
+        )
+        c.execute(
+            "INSERT INTO core.deal_offering_override (deal_id, offering_id, mode, decided_by) "
+            "SELECT d.deal_id, o.offering_id, 'sum', 'g' FROM core.deal d, core.offering o "
+            "WHERE d.source_key = 'D-1' AND o.code IN ('off', 'g_off2')"
         )
         # cut-over rows to change, for everyone and for one customer (Child Co), on pairs the seed does not use:
         # (s_crm -> s_new) rows to re-point and delete, (s_old -> s_new) a ticket row of one customer
@@ -263,6 +325,8 @@ def helper_rows(url: str) -> dict[str, int]:
             "alloc": q("SELECT min(identity_allocation_id) FROM core.identity_allocation"),
             "map": q("SELECT min(sku_offering_map_id) FROM core.sku_offering_map"),
             "offering": q("SELECT min(offering_id) FROM core.offering"),
+            "off2": q("SELECT offering_id FROM core.offering WHERE code = 'g_off2'"),
+            "off3": q("SELECT offering_id FROM core.offering WHERE code = 'g_off3'"),
             "ce2": q(
                 "SELECT cost_entry_id FROM fin.cost_entry WHERE submission_id = '00000000-0000-0000-0000-000000000002'"
             ),
@@ -327,6 +391,8 @@ ID_KEYS = [
     "alloc",
     "map",
     "offering",
+    "off2",
+    "off3",
     "ce2",
 ]
 
@@ -335,6 +401,12 @@ Q = "SELECT, INSERT ON summary.rebuild_queue"
 QCOLS = [
     "SELECT (scope, source_identity_id, customer_id, from_day, requested_at, processed_at) ON summary.rebuild_queue",
     "INSERT (scope, source_identity_id, customer_id, from_day, reason) ON summary.rebuild_queue",
+]
+OVERRIDE_RIGHTS = [
+    "INSERT (deal_id, offering_id, mode, decided_by) ON core.deal_offering_override",
+    "SELECT (deal_id, offering_id) ON core.deal_offering_override",
+    "UPDATE (note) ON core.deal_offering_override",
+    "DELETE ON core.deal_offering_override",
 ]
 ALL4 = "SELECT, INSERT, UPDATE, DELETE"
 CORE = "USAGE ON SCHEMA core"
@@ -348,8 +420,29 @@ def writers(i: dict[str, int]) -> list[Writer]:
     def ins(table: str, cols: str, vals: str, new: bool = True) -> Stmt:
         return Stmt(f"INSERT INTO {table} ({cols}) VALUES ({vals})", new)
 
+    def override(new: bool) -> list[Stmt]:
+        # insert, update and delete of an override, and an update that changes no row (the statement trigger still fires)
+        table = "core.deal_offering_override"
+        return [
+            ins(
+                table,
+                "deal_id, offering_id, mode, decided_by",
+                f"{i['deal']}, {i['off3']}, 'sum', 'g'",
+                new,
+            ),
+            Stmt(
+                f"UPDATE {table} SET note = 'n' WHERE deal_id = {i['deal']} AND offering_id = {i['offering']}",
+                new,
+            ),
+            Stmt(f"UPDATE {table} SET note = 'n' WHERE deal_id = -1", new),
+            Stmt(
+                f"DELETE FROM {table} WHERE deal_id = {i['deal']} AND offering_id = {i['off2']}",
+                new,
+            ),
+        ]
+
     cutover_cols = "legacy_source_system_id, successor_source_system_id, entity, customer_id, cutover_at, decided_by"
-    return [
+    ws = [
         Writer(
             "ticket",
             ("core.ticket",),
@@ -785,6 +878,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
                 "SELECT (ticket_id, chain_root_ticket_id, chain_depth) ON core.ticket",
             ],
             ["queue", "ticket_read"],
+            short=["queue"],
         ),
         Writer(  # deletes with DELETE and the key column to find the row: a chained leaf, a whole chain, an unchained row
             "ticket_col_del",
@@ -1094,6 +1188,12 @@ def writers(i: dict[str, int]) -> list[Writer]:
                 "DELETE ON core.sku_offering_map",
             ],
         ),
+        Writer(  # nothing new at table-level rights on the queue: the three statements, as at 0006
+            "deal_offering_override_col",
+            ("core.deal_offering_override",),
+            override(new=False),
+            [CORE, SUMMARY, "INSERT ON core.audit_log", Q, *OVERRIDE_RIGHTS],
+        ),
         Writer(
             "deal_col",
             ("core.deal",),
@@ -1213,6 +1313,13 @@ def writers(i: dict[str, int]) -> list[Writer]:
                 "SELECT (deal_id) ON core.deal",
                 "UPDATE (norm_stage) ON core.deal",
             ],
+            ["queue"],
+        ),
+        Writer(  # the same statements with column-level rights on the queue: refused at head without queue
+            "deal_offering_override_qcols",
+            ("core.deal_offering_override",),
+            override(new=True),
+            [CORE, SUMMARY, "INSERT ON core.audit_log", *QCOLS, *OVERRIDE_RIGHTS],
             ["queue"],
         ),
         Writer(
@@ -1379,3 +1486,17 @@ def writers(i: dict[str, int]) -> list[Writer]:
             at_0006=False,
         ),
     ]
+    # The README's smaller grant instead of queue, possible after the upgrade only (group queue_xid): every writer with
+    # column-level rights on the queue, again, with the groups it needs but the queue. Not accounted per table (``tables``).
+    ws += [
+        replace(
+            w,
+            name=w.name.replace("_qcols", "_xid"),
+            tables=(),
+            before=[g for g in w.before if g != "queue"],
+            after=[*w.after, "queue_xid"],
+        )
+        for w in ws
+        if w.name.endswith("_qcols")
+    ]
+    return ws

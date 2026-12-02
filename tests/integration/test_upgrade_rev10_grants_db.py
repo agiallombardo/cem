@@ -25,7 +25,7 @@ import pytest
 from sqlalchemy import create_engine, make_url, text
 
 from tests.integration.conftest import throwaway_database
-from tests.integration.grant_analysis import Catalog, new_needs
+from tests.integration.grant_analysis import Catalog, new_needs, queue_tables
 from tests.integration.grant_writers import (
     ID_KEYS,
     SESSION,
@@ -38,6 +38,7 @@ from tests.integration.grant_writers import (
     names_of,
     privileges,
     readme_groups,
+    readme_queue_lists,
     writers,
 )
 from tests.integration.test_upgrade_rev10_db import (
@@ -51,64 +52,73 @@ from tests.integration.test_upgrade_rev10_db import (
 pytestmark = pytest.mark.integration
 
 # ---- what the derived needs are compared with -------------------------------------------------------------------------
-# (table pattern, names, reason): relations and schemas that head's triggers of the table name, that the writer does NOT
-# need, with the reason. A line that no longer matches anything fails the test (it would hide a later omission).
-EXCLUDED: list[tuple[str, tuple[str, ...], str]] = [
+# (tables, names, reason): relations and schemas that head's triggers of the tables name, that the writer does NOT need, with
+# the reason. The tables are named one by one (``core.alert_20??`` for the partitions, which the clock makes): a pattern that
+# also matches a table the reason does not cover would hide a later omission there. A line or a table that no longer matches
+# anything fails the test.
+EXCLUDED: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
     (
-        "core.alert_20??",
+        ("core.alert_20??",),
         ("core.alert",),
         "the partition's trigger names core.alert only as the literal 'core.alert'::regclass, to list its columns; "
         "nothing reads the parent (writer alert_partition passes without any right on it)",
     ),
     (
-        "core.alert",
+        ("core.alert",),
         ("core.alert",),
         "core.queue_alert_rebuild names core.alert only as the literal 'core.alert'::regclass (core.row_compare_sql lists "
         "its columns from pg_attribute) and reads the transition tables, not the table (writers alert_col and "
         "alert_partition_col, with column-level rights and no SELECT on the columns they change, pass)",
     ),
     (
-        "core.ticket_sla_result",
+        ("core.ticket_sla_result",),
         ("core.ticket_sla_result",),
         "core.queue_ticket_sla_rebuild names core.ticket_sla_result only as the literal 'core.ticket_sla_result'::regclass "
         "and reads the transition tables (writer ticket_sla_result_col, with column-level rights, passes)",
     ),
     (
-        "core.*",
+        (
+            "core.assignee",
+            "core.identity_xref",
+            "core.measure_definition",
+            "core.shared_key_rule",
+            "core.sku",
+            "core.sla_policy",
+            "core.unit_conversion",
+        ),
         ("fin.audit_log", "schema fin"),
-        "core.audit_row inserts into fin.audit_log only when TG_TABLE_SCHEMA = 'fin' (writers assignee, sku, ... pass "
-        "without USAGE on fin)",
+        "core.audit_row inserts into fin.audit_log only when TG_TABLE_SCHEMA = 'fin' (the writers of these tables, with "
+        "audit_core, pass without USAGE on fin)",
     ),
     (
-        "fin.*",
+        ("fin.fx_rate", "fin.sold_line_price"),
         ("core.audit_log", "schema core"),
         "core.audit_row inserts into core.audit_log only for a table that is not in fin (writers fx_rate, "
         "sold_line_price pass without USAGE on core)",
     ),
     (
-        "core.*",
+        (
+            "core.deal",
+            "core.deal_offering_override",
+            "core.identity_allocation",
+            "core.measure_definition",
+            "core.sku",
+            "core.sku_offering_map",
+            "core.sold_line",
+            "core.unit_conversion",
+        ),
         ("core.source_cutover",),
-        "core.queue_rebuild names core.source_cutover only in its branch for TG_TABLE_NAME = 'source_cutover' (writers "
-        "deal, sold_line, sku, measure_definition and unit_conversion pass without it)",
+        "core.queue_rebuild names core.source_cutover only in its branch for TG_TABLE_NAME = 'source_cutover' (the writers of "
+        "these tables pass without it; core.customer, core.identity_link and core.source_cutover reach it through the "
+        "cut-over refresh and have it in cutover_read)",
     ),
     (
-        "core.deal*",
-        ("schema summary", "summary.rebuild_queue"),
-        "core.queue_rebuild from the deal triggers: unchanged WHEN, queued at 0006 as well (writers deal, sold_line "
-        "pass with the 0006 rights)",
-    ),
-    (
-        "core.cutover_refresh_request",
+        ("core.cutover_refresh_request", "core.cutover_refresh_xact"),
         ("*",),
         "nobody writes it but the triggers of the cut-over writers: everything its triggers reach is in their groups",
     ),
     (
-        "core.cutover_refresh_xact",
-        ("*",),
-        "nobody writes it but the triggers of the cut-over writers: everything its triggers reach is in their groups",
-    ),
-    (
-        "summary.rebuild_queue",
+        ("summary.rebuild_queue",),
         ("*",),
         "written by the queue triggers and the jobs only (groups queue, job_purge, job_claim): its own guards reach "
         "nothing else",
@@ -138,6 +148,16 @@ def _documented(w: Writer, table: str, *, own: bool = False) -> set[str]:
 
 
 ALERT_PARTITION = re.compile(r"core\.alert_\d{4}")
+
+
+def _exclusions(table: str) -> list[tuple[str, tuple[str, ...], str]]:
+    """The exclusions that name ``table``, as (the pattern that matched, names, reason)."""
+    return [
+        (pattern, names, reason)
+        for tables, names, reason in EXCLUDED
+        for pattern in tables
+        if fnmatch.fnmatch(table, pattern)
+    ]
 
 
 def _writer_tables(ws: list[Writer], catalog: Catalog) -> dict[str, list[Writer]]:
@@ -175,12 +195,11 @@ def test_every_new_need_of_a_writer_is_a_documented_privilege_or_an_explained_ex
         for w in by_table.get(table, []):
             documented |= _documented(w, table)
         left = set(names) - documented
-        for pattern, excluded, _reason in EXCLUDED:
-            if fnmatch.fnmatch(table, pattern):
-                hit = left if excluded == ("*",) else left & set(excluded)
-                if hit:
-                    used.add((pattern, excluded))
-                left -= hit
+        for pattern, excluded, _reason in _exclusions(table):
+            hit = left if excluded == ("*",) else left & set(excluded)
+            if hit:
+                used.add((pattern, excluded))
+            left -= hit
         if left:
             missing.append(f"{table}: {sorted(left)}")
     assert missing == [], f"new needs that no README group and no exclusion covers: {missing}"
@@ -189,9 +208,7 @@ def test_every_new_need_of_a_writer_is_a_documented_privilege_or_an_explained_ex
     # or a README group (ticket_read, ticket_read_cols), or the table has an exclusion for it.
     own: list[str] = []
     for table, names in sorted(new.items()):
-        if table not in names or any(
-            fnmatch.fnmatch(table, p) and table in e for p, e, _r in EXCLUDED
-        ):
+        if table not in names or any(table in e for _p, e, _r in _exclusions(table)):
             continue
         own += [
             f"{w.name} ({table})"
@@ -201,12 +218,52 @@ def test_every_new_need_of_a_writer_is_a_documented_privilege_or_an_explained_ex
     assert own == [], (
         f"writers that read their own table at head and document no right to read it: {own}"
     )
-    stale = [e[:2] for e in EXCLUDED if e[:2] not in used]
+    stale = [(pattern, e[1]) for e in EXCLUDED for pattern in e[0] if (pattern, e[1]) not in used]
     assert stale == [], f"exclusions that match no new need any more: {stale}"
     # every table the analysis lists has a writer in this test or an exclusion line for all of it
-    assert not [
-        t for t in new if t not in by_table and not any(fnmatch.fnmatch(t, e[0]) for e in EXCLUDED)
+    assert not [t for t in new if t not in by_table and not _exclusions(t)]
+
+
+# core.cutover_refresh_xact queues rebuild rows (its commit-time trigger runs the refresh) but nobody writes it but the triggers
+# of the cut-over writers (see EXCLUDED): no writer of it exists to need the queue
+TRIGGER_ONLY = {"core.cutover_refresh_xact"}
+
+
+def test_the_tables_that_queue_rebuild_rows_are_all_in_the_readme_lists_and_have_a_writer() -> None:
+    """0007 reads the new column queued_xid of the rebuild queue for every trigger that queues a row: a writer with
+    column-level rights on the queue (the columns of 0006) is refused where it passed. The set of tables is derived from
+    the catalog at head (every trigger function that reaches an INSERT into the queue, through the functions it calls, not
+    only core.queue_rebuild) and compared with the text: tables that demand the group queue outright are in the grants
+    table; every other one is in each of three lists (runbook step 3, the note, the SQL header) and in the rows marked "see
+    the note", and has a writer with column-level rights (``*_qcols``) in grant_writers."""
+    with throwaway_database() as url:
+        upgrade(url)
+        with connect(url) as conn:
+            head = Catalog.read(conn)
+    # a partition is written as its parent: core.alert_2026 is core.alert
+    derived = {re.sub(r"^(core\.alert)_\d{4}$", r"\1", t) for t in queue_tables(head)}
+    assert derived >= TRIGGER_ONLY
+    for table in TRIGGER_ONLY:
+        assert any(table in tables and "*" in names for tables, names, _r in EXCLUDED), table
+    listed = readme_queue_lists()
+    outright = listed["demanding"]
+    column_level = derived - TRIGGER_ONLY - outright
+    assert column_level, "no table with column-level queue rights found"
+    # (a) every table is covered: by a row that demands queue outright, or by the lists
+    assert derived - TRIGGER_ONLY <= outright | listed["rows"], sorted(
+        derived - TRIGGER_ONLY - outright - listed["rows"]
+    )
+    # (b) the three lists and the rows are the same set, and it is the derived set without the tables that demand queue outright
+    for name in ("step3", "note", "header", "rows"):
+        assert listed[name] == column_level, (name, sorted(listed[name] ^ column_level))
+    # (c) every table has a writer with column-level rights on the queue
+    ws = writers(dict.fromkeys(ID_KEYS, 1))
+    unwritten = [
+        t
+        for t in sorted(column_level)
+        if not any(w.name.endswith("_qcols") and t in w.tables for w in ws)
     ]
+    assert unwritten == [], f"no *_qcols writer for: {unwritten}"
 
 
 # ---- the writers, as roles --------------------------------------------------------------------------------------------
@@ -396,7 +453,7 @@ def test_at_head_the_old_text_is_refused_for_chained_tickets_and_passes_for_unch
     migration chain makes the trigger read core.ticket, so they are refused with 42501, with the groups that the README
     names now they pass; an unchained ticket never reaches the read and passes either way (why a quick test hides it)."""
     shorts = [w for w in world.ws if w.short]
-    assert {w.name for w in shorts} == {"ticket_col_del", "ticket_del_only"}
+    assert {w.name for w in shorts} == {"ticket_col_del", "ticket_del_only", "ticket_col_ins_audit"}
     for w in shorts:
         for stmt in w.statements:
             short = run_as(world.urlh, world.roles[w.name]["short"], stmt)

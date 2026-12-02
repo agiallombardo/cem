@@ -833,7 +833,7 @@ def test_0007_the_grant_groups_are_named_alike_in_the_readme_runbook_and_the_sql
     header = header.split("SET TRANSACTION ISOLATION LEVEL READ COMMITTED;")[0]
     groups = re.findall(r"(?m)^-- group (\w+):", readme)
     assert groups, "no README groups found"
-    after = {"cutover_new", "job_refresh", "job_purge", "job_claim"}
+    after = {"cutover_new", "job_refresh", "job_purge", "job_claim", "queue_xid"}
     step3 = readme.split("\n3. Make the grants that already work at 0006")[1].split("\n4. ")[0]
     for group in groups:
         assert re.search(rf"\b{group}\b", header), f"{group} is not in the SQL header"
@@ -860,7 +860,10 @@ def test_0007_the_grant_groups_are_named_alike_in_the_readme_runbook_and_the_sql
         in header
     )
     # core.source_cutover writers: cutover_read before the upgrade (they held the queue rights at 0006), cutover_new after it
-    assert "| `core.source_cutover` | `cutover_read` | `cutover_new` |" in readme
+    assert (
+        "| `core.source_cutover` | `cutover_read`, and `queue` for a writer that does not hold table-level `SELECT` "
+        "on `summary.rebuild_queue` (see the note) | `cutover_new` |" in readme
+    )
     assert (
         "a core.source_cutover writer held both at 0006 already and needs only cutover_read"
         in header
@@ -868,3 +871,73 @@ def test_0007_the_grant_groups_are_named_alike_in_the_readme_runbook_and_the_sql
     # the tests derive the list from the catalog, the README and the header say so
     assert "the integration tests\n-- derive the list from the catalog" in header
     assert "The integration tests derive the list from the catalog" in readme
+
+
+def _flat(text: str) -> str:
+    """Prose as one line: comment markers, backticks and line breaks removed (README and SQL header say it alike)."""
+    import re
+
+    text = re.sub(r"(?m)^--[ ]?", "", text).replace("`", "")
+    return re.sub(r"\s+", " ", text)
+
+
+def test_0007_the_column_level_queue_text_is_the_same_in_the_readme_and_the_sql_header() -> None:
+    """The tables and the condition of the column-level rights on summary.rebuild_queue, the way out after the upgrade, the
+    consequence of merge_cols and the wording of the 0006 triggers: each is stated alike in the README and the SQL header, so
+    that a change of one is a failing test."""
+    from tests.integration.grant_writers import readme_queue_lists
+
+    readme_raw = (REPO / "README.md").read_text(encoding="utf-8")
+    sql_raw = (REPO / "migrations" / "sql" / "0007_schema_rev10.sql").read_text(encoding="utf-8")
+    readme = _flat(readme_raw)
+    header = _flat(sql_raw.split("SET TRANSACTION ISOLATION LEVEL READ COMMITTED;")[0])
+    # the tables: step 3, the note, the SQL header and the rows of the grants table are one set (of nine tables)
+    lists = readme_queue_lists()
+    tables = lists["step3"]
+    assert len(tables) == 9
+    assert lists["note"] == lists["header"] == lists["rows"] == tables
+    assert readme.count("nine tables") >= 3 and "nine tables" in header
+    assert "for the writers of those nine tables (tested for each)" in readme
+    assert (
+        "those of the nine tables of the last sentence of runbook step 3 by a writer without table-level SELECT "
+        "on summary.rebuild_queue" in readme
+    )
+    assert "core.deal_offering_override" in tables and not tables & lists["demanding"]
+    # the condition, word for word in both (the old wording named column-level rights, which is not the condition)
+    condition = "does not hold table-level SELECT on summary.rebuild_queue"
+    assert readme.count(condition) >= 4 and condition in header
+    for text in (readme, header):
+        assert "holds only column-level rights" not in text
+    assert "column-level SELECT on the columns of 0006 is not enough" in readme
+    assert "column-level SELECT on the columns of 0006 is not enough" in header
+    assert "INSERT on the columns of 0006 is enough for the insert" in header
+    assert "table-level SELECT with INSERT on the columns of 0006 passes" in readme
+    # the alternative after the upgrade: the statement, that it is after only, and that writes fail until it is made
+    group = "GRANT SELECT (queued_xid) ON summary.rebuild_queue TO <role>;"
+    assert f"{group}\n```" in readme_raw and "-- group queue_xid:" in readme_raw
+    assert "queue_xid = SELECT (queued_xid) on summary.rebuild_queue" in header
+    for text in (readme, header):
+        assert "from the file's commit until it is made" in text
+        assert "queue before the upgrade is the normal way" in text
+    assert "the column does not exist before it" in readme
+    assert "the column is new" in header
+    # merge_cols: a holder who sets origin merge makes a steward's override give way
+    assert (
+        "A holder who sets merge on a steward's parent override makes it give way: at the next Salesforce parent change of "
+        "that customer the override is dropped" in readme
+    )
+    # the 0006 triggers read less (they did not read nothing)
+    assert (
+        "the 0006 triggers read less of it (nothing on a delete, fewer columns on an insert or update)"
+        in readme
+    )
+    assert (
+        "0006's triggers read less of it (nothing on a delete, fewer columns on an insert or update)"
+        in header
+    )
+    assert "triggers did not, and" not in readme and "triggers did not, and" not in header
+    # the 42501 list names the column-level cases, in step 3, in half state B and in the header
+    assert "so do the writers with column-level rights only: on summary.rebuild_queue" in readme
+    for text in (readme, header):
+        assert "core.merge_customer() with column-level UPDATE on core.customer" in text
+        assert "superseding cost entries with column-level SELECT" in text

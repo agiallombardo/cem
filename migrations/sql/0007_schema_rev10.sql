@@ -129,7 +129,9 @@
 -- refused: stop merges and run the upgrade again promptly. Half state B (the file committed, an index or VALIDATE
 -- failed): revision 10 code is in place and the NOT VALID checks guard every new or updated row. Writes by a role
 -- that lacks the grants below fail with "permission denied" from the file's commit on: those of ticket, alert,
--- SLA-result, assignee, sku and the other audited-table writers unless the "before" groups were made, and those of
+-- SLA-result, assignee, sku and the other audited-table writers, those of the nine tables named below (core.deal ...
+-- core.unit_conversion) by a writer without table-level SELECT on summary.rebuild_queue, core.merge_customer() with
+-- column-level UPDATE on core.customer and superseding cost entries with column-level SELECT, unless the "before" groups were made, and those of
 -- link, customer and cut-over writers also until the "cutover_new" group is made (their triggers write the new tables
 -- as the caller). Run the upgrade again; if it stays stuck after the file, make the "cutover_new" group right away. Run
 -- one upgrade at a time: the file's transaction and the final check lock the
@@ -147,15 +149,16 @@
 -- ticket_read = SELECT ON core.ticket, table level, for EVERY role that writes core.ticket (insert, update or delete),
 -- whichever column and whatever it holds: the update branch of core.queue_ticket_rebuild always reads core.ticket, and
 -- its insert and delete branches read it for a ticket in a migration chain (core.ticket_chain_start and
--- core.ticket_chain_identities); 0006's triggers did not, and an unchained ticket never reaches the read, so a quick
+-- core.ticket_chain_identities); 0006's triggers read less of it (nothing on a delete, fewer columns on an insert or update), and an unchained ticket never reaches the read, so a quick
 -- test can pass while a chained one fails with 42501 from the file's commit on; ticket_read_cols = SELECT on the six
 -- columns ticket_id, migrated_from_ticket_id, chain_root_ticket_id, chain_depth, opened_at, source_identity_id of
 -- core.ticket, for a ticket writer that must stay column-restricted, instead of ticket_read (leaving out any one of them
 -- fails some statement); merge_cols = UPDATE (parent_override_origin) on core.customer, for a role with column-level
 -- UPDATE that calls core.merge_customer() (the function now writes that column; a role with table-level UPDATE needs
--- nothing); the writers that queue rebuild rows and held "nothing new" at table level on summary.rebuild_queue (core.deal,
--- sold_line, sku, measure_definition, unit_conversion, identity_allocation, sku_offering_map, source_cutover) need queue
--- when they hold only column-level rights on the queue (0007 reads its new column queued_xid); sla_result = SELECT on core.ticket
+-- nothing); a writer of core.deal, core.deal_offering_override, core.identity_allocation, core.measure_definition, core.sku,
+-- core.sku_offering_map, core.sold_line, core.source_cutover or core.unit_conversion that does not hold table-level SELECT
+-- on summary.rebuild_queue (column-level SELECT on the columns of 0006 is not enough) needs queue (0007 reads the new column
+-- queued_xid; INSERT on the columns of 0006 is enough for the insert); sla_result = SELECT on core.ticket
 -- (SLA-result writers); cutover_read = SELECT on core.customer,
 -- core.identity_link, core.source_cutover, core.ticket and summary.day_state (link, customer and cut-over writers);
 -- audit_core = INSERT on core.audit_log (writers of core.assignee, sku, measure_definition, shared_key_rule,
@@ -167,8 +170,11 @@
 -- INSERT, DELETE on core.cutover_refresh_request and cutover_refresh_xact, SELECT, INSERT, UPDATE, DELETE on
 -- core.cutover_identity_window and SELECT on core.v_cutover_pair and v_cutover_window_expected (link, customer and
 -- cut-over writers); job_refresh, job_purge and job_claim for the roles that call core.refresh_cutover_windows(),
--- summary.purge_rebuild_queue() and summary.claim_rebuild(). core.deal and core.sold_line writers with table-level rights on
--- summary.rebuild_queue, and fin.cost_entry writers with table-level SELECT, need nothing new. Ready statements and what a holder of each group can forge: README "Grants" (never UPDATE or DELETE on
+-- summary.purge_rebuild_queue() and summary.claim_rebuild(); queue_xid = SELECT (queued_xid) on summary.rebuild_queue,
+-- instead of queue for a writer of the nine tables above (it cannot be made before the upgrade: the column is new, so
+-- those writers fail with "permission denied" from the file's commit until it is made, and queue before the upgrade is the
+-- normal way). The writers of those nine tables that hold table-level SELECT on summary.rebuild_queue need nothing new for
+-- the queue (audit_core, cutover_read and cutover_new as listed), nor do fin.cost_entry writers with table-level SELECT. Ready statements and what a holder of each group can forge: README "Grants" (never UPDATE or DELETE on
 -- summary.rebuild_queue for a writer, never on the audit logs; grant only to trusted roles). The new views, and
 -- core.v_deal_review, v_deal_offering and summary.v_rebuild_pending (dropped and created again), have no grant; every
 -- other relation keeps its grants. The new functions, and the six-argument core.deal_quantity, carry PostgreSQL's

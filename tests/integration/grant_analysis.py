@@ -23,6 +23,7 @@ schema of that difference is either in a documented README group of that writer 
 
 from __future__ import annotations
 
+import dataclasses
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -178,3 +179,18 @@ def new_needs(old: Catalog, head: Catalog) -> dict[str, set[str]]:
         if new:
             result[table] = new
     return result
+
+
+QUEUE = "summary.rebuild_queue"
+
+
+def queue_tables(cat: Catalog) -> set[str]:
+    """Tables with a trigger that inserts into ``summary.rebuild_queue``, directly or through the functions it calls
+    (whatever the trigger function is: ``core.queue_rebuild``, ``queue_ticket_rebuild``, ``cutover_refresh_at_commit``, ...).
+    Only the functions are followed, not the triggers of the tables they write: a table counts for its own triggers."""
+    found: set[str] = set()
+    for table, functions in cat.triggers.items():
+        alone = dataclasses.replace(cat, triggers={table: functions})
+        if "INSERT" in needs(alone, table).relations.get(QUEUE, set()):
+            found.add(table)
+    return found
