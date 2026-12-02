@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import time
 import weakref
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
@@ -13,7 +14,7 @@ from decimal import Decimal
 from typing import Any, NamedTuple
 
 from sqlalchemy import text
-from sqlalchemy.exc import DataError, IntegrityError
+from sqlalchemy.exc import DataError, DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from cem.config import get_settings
@@ -249,17 +250,79 @@ _END_JOB = text(
     "THEN clock_timestamp() END "
     "WHERE job_id = :job_id AND lease_owner = :owner AND status = 'running'"
 )
-_INSERT_REJECT = text(
-    "INSERT INTO landing.rejected_row (source_system_id, entity, source_key, load_batch_id, "
-    "reason, payload, rejected_at) "
-    "VALUES (:ssid, :entity, :source_key, :batch_id, :reason, CAST(:payload AS jsonb), :now)"
+# Recording rejects (LandingStore.reject). An OPEN reject (resolved_at IS NULL) of a source system,
+# entity, key and reason is ONE row (migration 0007's partial unique index rejected_row_open_key_idx);
+# a bad item re-read on every run stays one row. The code is deployed BEFORE the migration, so
+# reject() asks whether a valid unique index of that name exists (once per call) and picks:
+#   _INSERT_PLAIN    no index (and every row without a usable key): a plain INSERT, as before this
+#                    change: no lookup, no refresh, no ON CONFLICT, so a primary-key collision raises.
+#                    If the migration commits between the check and the insert, the insert fails on
+#                    the index (a UniqueViolation naming it) and the same rows go through the upsert.
+#   _UPSERT_REJECTS  index present: rows not yet there as an unchanged open reject are inserted, in
+#                    (key, reason) order, with ON CONFLICT on the index's own columns and predicate.
+#                    A repeat with another, non-NULL payload refreshes payload and load_batch_id
+#                    (rejected_at stays the first-seen time); a NULL payload never overwrites. The
+#                    NOT EXISTS prefilter skips an open reject that already holds the payload, so an
+#                    unchanged repeat touches and locks nothing (a person resolving it does not block
+#                    the loader). The prefilter is limited to the slice's own keys (ANY(:keys)), so with
+#                    no statistics the planner cannot join the slice with every open row of the feed.
+#                    The inferred target means a primary-key collision raises.
+#   _INSERT_REJECTS_KEEP  the same for a backfill, which only adds what is absent: an older version
+#                    never replaces the open reject's newer payload.
+# The payload is chosen in SQL: the last one if jsonb accepts it (pg_input_is_valid), else the latest
+# earlier distinct one, else none; JSON null counts as none. So a refused payload costs nothing extra;
+# only an error the database raises for a payload anyway (stack depth) bisects the slice and stores
+# the single row without payload. The key-usable predicate below is the index's, spelled out once:
+# whitespace is exactly the characters of Python's str.strip(), independent of the locale.
+OPEN_KEY_PREDICATE = (
+    r"source_key ~ '[^\u0009-\u000d\u001c-\u001f\u0020\u0085\u00a0\u1680\u2000-\u200a"
+    r"\u2028\u2029\u202f\u205f\u3000]' AND octet_length(source_key) <= 2048"
 )
-_INSERT_REJECTS = text(
-    "INSERT INTO landing.rejected_row (source_system_id, entity, source_key, load_batch_id, "
+_INDEX_USABLE = text(
+    "SELECT EXISTS (SELECT 1 FROM pg_index i WHERE i.indexrelid = "
+    "to_regclass('landing.rejected_row_open_key_idx') AND i.indisvalid AND i.indisunique)"
+)
+_INCOMING_ROWS = (
+    "(SELECT t.k, t.r, t.n, COALESCE("
+    "CASE WHEN pg_input_is_valid(t.p, 'jsonb') THEN CAST(t.p AS jsonb) END, "
+    "CASE WHEN pg_input_is_valid(t.q, 'jsonb') THEN CAST(t.q AS jsonb) END) AS p "
+    "FROM unnest(CAST(:keys AS text[]), CAST(:reasons AS text[]), CAST(:payloads AS text[]), "
+    "CAST(:earlier AS text[])) WITH ORDINALITY AS t(k, r, p, q, n)) s"
+)
+_INSERT_HEAD = (
+    "INSERT INTO landing.rejected_row (source_system_id, entity, source_key, load_batch_id, "  # noqa: S608
     "reason, payload, rejected_at) "
-    "SELECT :ssid, :entity, t.k, :batch_id, t.r, CAST(t.p AS jsonb), :now "
-    "FROM unnest(CAST(:keys AS text[]), CAST(:reasons AS text[]), CAST(:payloads AS text[])) "
-    "AS t(k, r, p)"
+    "SELECT :ssid, :entity, s.k, :batch_id, s.r, s.p, :now FROM " + _INCOMING_ROWS
+)
+_OPEN_MATCH = (
+    "SELECT 1 FROM landing.rejected_row r WHERE r.source_system_id = :ssid AND r.entity = :entity "  # noqa: S608
+    "AND r.resolved_at IS NULL AND r.source_key = s.k AND "
+    "r.source_key = ANY(CAST(:keys AS text[])) AND "  # the plan may not scan the feed's open rows
+    + OPEN_KEY_PREDICATE.replace("source_key", "r.source_key")
+    + " AND md5(r.reason) = md5(s.r) AND r.reason = s.r"
+)
+_OPEN_KEY_TARGET = (
+    " ON CONFLICT (source_system_id, entity, source_key, md5(reason)) "
+    "WHERE resolved_at IS NULL AND " + OPEN_KEY_PREDICATE
+)
+_INSERT_PLAIN = text(_INSERT_HEAD + " ORDER BY s.n")
+_UPSERT_REJECTS = text(
+    _INSERT_HEAD
+    + " WHERE NOT EXISTS ("
+    + _OPEN_MATCH
+    + " AND (s.p IS NULL OR r.payload = s.p)) ORDER BY s.n"
+    + _OPEN_KEY_TARGET
+    + " DO UPDATE SET payload = EXCLUDED.payload, load_batch_id = EXCLUDED.load_batch_id "
+    "WHERE EXCLUDED.payload IS NOT NULL AND rejected_row.reason = EXCLUDED.reason "
+    "AND rejected_row.payload IS DISTINCT FROM EXCLUDED.payload"
+)
+_INSERT_REJECTS_KEEP = text(
+    _INSERT_HEAD
+    + " WHERE NOT EXISTS ("
+    + _OPEN_MATCH
+    + ") ORDER BY s.n"
+    + _OPEN_KEY_TARGET
+    + " DO NOTHING"
 )
 _FC_BEGIN = text(
     "INSERT INTO landing.full_compare_state (job_id) VALUES (:job_id) ON CONFLICT (job_id) DO NOTHING"
@@ -424,6 +487,62 @@ class Reject:
     reason: str
     payload_json: str | None
     sqlstate: str | None = None  # set when the database refused the row (systemic-error check)
+
+
+#: The longest key (in UTF-8 bytes) migration 0007's unique index takes; a longer one is recorded as
+#: a row of its own (the runner clips keys to 512 characters, 2048 bytes, so none reaches this).
+MAX_INDEXED_KEY_BYTES = 2048
+#: Rows of one reject() call go to the database in slices of this many, in order.
+REJECT_SLICE = 1000
+#: ... or until their payload texts add up to this many characters (a message of 1 GB fails).
+REJECT_SLICE_BYTES = 64_000_000
+OPEN_KEY_INDEX = "rejected_row_open_key_idx"
+
+
+class RejectIndexUnusableError(RuntimeError):
+    """``rejected_row_open_key_idx`` exists but ON CONFLICT cannot use it: drop it and rebuild."""
+
+    safe_to_store = True  # fixed text, no source values: the job's last_error shows it
+    retryable = False  # it stays broken until an operator drops and rebuilds the index
+
+
+@dataclass(slots=True)
+class _Pending:
+    """A reject on its way to the database: its payload candidates (the last one given for the key
+    and reason, and the latest earlier distinct one; the database takes the first it can store)."""
+
+    key: str | None
+    reason: str
+    payload: str | None
+    earlier: str | None = None
+
+
+def _usable_payload(payload: str | None) -> str | None:
+    """The payload text to send, or None: JSON null is no payload, and a text a text column cannot
+    carry (a NUL, a lone surrogate) is none either; jsonb's own refusals are decided in SQL."""
+    if payload is None or payload.strip() == "null":
+        return None
+    if "\x00" in payload or not is_utf8_encodable(payload):
+        return None
+    return payload
+
+
+def _reason_digest(reason: str) -> str:
+    """What the unique index sees of a reason (md5), so that reasons it cannot tell apart collapse."""
+    return hashlib.md5(reason.encode(), usedforsecurity=False).hexdigest()
+
+
+def _is_payload_error(exc: BaseException) -> bool:
+    """An error the database raises for a payload value (as opposed to a collision or anything else,
+    which must surface): bad value, text it cannot encode, JSON nested beyond the stack depth."""
+    return isinstance(exc, DataError | UnicodeEncodeError) or sqlstate_of(exc) == "54001"
+
+
+def _is_open_key_violation(exc: BaseException) -> bool:
+    diag = getattr(getattr(exc, "orig", None), "diag", None)
+    return (
+        isinstance(exc, IntegrityError) and getattr(diag, "constraint_name", None) == OPEN_KEY_INDEX
+    )
 
 
 # A full_compare sweep only marks keys last received before the run began. ``started_at`` is the
@@ -858,61 +977,125 @@ class LandingStore:
         """Feeds with ``lands_in = 'core'``: the loader's own core writer, same transaction."""
         return await loader.load_core(self.conn, [r.record for r in rows])
 
-    async def reject(self, feed: FeedInfo, batch_id: int, rejects: Sequence[Reject]) -> None:
-        """Record rows nobody could place, in ONE multi-row insert (its own savepoint). Only if that
-        insert fails (a payload jsonb refuses) does it retry row by row, then without the payload.
+    async def reject(
+        self, feed: FeedInfo, batch_id: int, rejects: Sequence[Reject], *, backfill: bool = False
+    ) -> None:
+        """Record rows nobody could place. Call it ONCE per page (a page's chunk rejects and its
+        ``page.rejects``): rows go in (key, reason) order, in slices, which keeps the delta and
+        backfill lanes of one feed from deadlocking on each other. (A bulk resolve of rejects by
+        a person can still deadlock with a loader that CHANGES the rows it locks; README gives the
+        ordered statement.)
 
-        A source key with a NUL character or a lone surrogate (not valid UTF-8) is stored as NULL
-        (text columns cannot hold either) and both are dropped from the reason, so a rejected row can
-        always be recorded."""
+        With migration 0007's index an OPEN reject of the same source system, entity, key and reason
+        is not added again: a different, non-NULL payload refreshes it (a backfill never does: it
+        only adds what is absent), the same one writes nothing and locks nothing, a NULL payload
+        never overwrites. A reject without a usable key (NULL, blank, NUL or lone surrogate, which
+        text columns cannot hold, or longer than the index takes) is always recorded as its own row.
+        Without the index (the code is deployed first) rows are inserted as before. Per key and
+        reason only the last two distinct payloads are kept, and the database takes the last that
+        jsonb accepts.
+
+        A key with a NUL or a lone surrogate (not valid UTF-8) is stored as NULL, a blank key
+        (nothing but whitespace) too, and both are dropped from the reason."""
         if not rejects:
             return
-        clean = [
-            Reject(
-                None
-                if (
-                    r.source_key is not None
-                    and ("\x00" in r.source_key or not is_utf8_encodable(r.source_key))
-                )
-                else r.source_key,
-                utf8_safe(r.reason),
-                r.payload_json,
-            )
-            for r in rejects
-        ]
+        keyed: dict[tuple[str, str], _Pending] = {}  # (key, md5 of the reason): what the index sees
+        keyless: list[_Pending] = []
+        for r in rejects:
+            key = r.source_key
+            if key is not None and ("\x00" in key or not is_utf8_encodable(key) or not key.strip()):
+                key = None
+            reason = utf8_safe(r.reason)
+            payload = _usable_payload(r.payload_json)
+            if key is None or len(key.encode()) > MAX_INDEXED_KEY_BYTES:
+                keyless.append(_Pending(key, reason, payload))
+                continue
+            entry = keyed.setdefault((key, _reason_digest(reason)), _Pending(key, reason, payload))
+            if payload is not None and payload != entry.payload:
+                entry.earlier, entry.payload = entry.payload, payload  # the last one wins
+        pending = sorted(keyed.values(), key=lambda e: (e.key or "", e.reason))
         base = {
             "ssid": feed.source_system_id,
             "entity": feed.entity,
             "batch_id": batch_id,
             "now": datetime.now(UTC),
         }
+        if pending:
+            indexed = _INSERT_REJECTS_KEEP if backfill else _UPSERT_REJECTS
+            if (await self.conn.execute(_INDEX_USABLE)).scalar_one():
+                # A DROP INDEX between this check and the statement fails the page once (42P10,
+                # retried by the run); it is the documented forward fix, not a routine event.
+                await self._record_rejects(indexed, base, pending)
+            else:
+                try:
+                    await self._record_rejects(_INSERT_PLAIN, base, pending)
+                except IntegrityError as exc:
+                    if not _is_open_key_violation(exc):
+                        raise
+                    if not (await self.conn.execute(_INDEX_USABLE)).scalar_one():
+                        # the index exists and is enforced, but cannot be used by ON CONFLICT
+                        # (invalid but ready, e.g. left by a failed CREATE INDEX CONCURRENTLY)
+                        raise RejectIndexUnusableError(
+                            f"landing.{OPEN_KEY_INDEX} exists but is invalid or still being built concurrently: "
+                            f"DROP INDEX landing.{OPEN_KEY_INDEX}, then run "
+                            "migrations/sql/0007_reject_dedupe.sql by hand (README, 'Deploying migrations')"
+                        ) from exc
+                    # 0007 committed between the check and the insert: same rows, indexed rules
+                    await self._record_rejects(indexed, base, pending)
+        if keyless:
+            await self._record_rejects(_INSERT_PLAIN, base, keyless)
+
+    async def _record_rejects(
+        self, statement: Any, base: Mapping[str, Any], items: Sequence[_Pending]
+    ) -> None:
+        """Send ``items`` in order, REJECT_SLICE rows or REJECT_SLICE_BYTES of payload at a time."""
+        start = size = 0
+        for i, item in enumerate(items):
+            weight = len(item.payload or "") + len(item.earlier or "")
+            if i > start and (i - start == REJECT_SLICE or size + weight > REJECT_SLICE_BYTES):
+                await self._record_slice(statement, base, items[start:i])
+                start, size = i, 0
+            size += weight
+        await self._record_slice(statement, base, items[start:])
+
+    async def _record_slice(
+        self,
+        statement: Any,
+        base: Mapping[str, Any],
+        items: Sequence[_Pending],
+        *,
+        stage: int = 0,
+    ) -> None:
+        """One statement for ``items`` in one savepoint. Only an error raised for a payload value
+        splits them in halves (order kept) and goes on; a single row that still fails is stored with
+        its earlier payload, then without any (``stage`` 1 and 2). Anything else (a collision, the
+        UTC guard) raises."""
         try:
             async with self.savepoint():
                 await self.conn.execute(
-                    _INSERT_REJECTS,
+                    statement,
                     {
                         **base,
-                        "keys": [r.source_key for r in clean],
-                        "reasons": [r.reason for r in clean],
-                        "payloads": [r.payload_json for r in clean],
+                        "keys": [i.key for i in items],
+                        "reasons": [i.reason for i in items],
+                        "payloads": [
+                            i.payload if stage == 0 else i.earlier if stage == 1 else None
+                            for i in items
+                        ],
+                        "earlier": [i.earlier if stage == 0 else None for i in items],
                     },
                 )
-            return
-        except (*ROW_ERRORS, UnicodeEncodeError):
-            pass
-        for item in clean:
-            params = {
-                **base,
-                "source_key": item.source_key,
-                "reason": item.reason,
-                "payload": item.payload_json,
-            }
-            try:
-                async with self.savepoint():
-                    await self.conn.execute(_INSERT_REJECT, params)
-            except (*ROW_ERRORS, UnicodeEncodeError):
-                async with self.savepoint():
-                    await self.conn.execute(_INSERT_REJECT, {**params, "payload": None})
+        except (DBAPIError, UnicodeEncodeError) as exc:
+            if stage == 2 or not _is_payload_error(exc):
+                raise
+            if len(items) == 1:
+                await self._record_slice(
+                    statement, base, items, stage=1 if stage == 0 and items[0].earlier else 2
+                )
+                return
+            mid = len(items) // 2
+            await self._record_slice(statement, base, items[:mid], stage=stage)
+            await self._record_slice(statement, base, items[mid:], stage=stage)
 
 
 #: ``uow(actor)``: one transaction yielding a store. Contract: a gated lease (``LandingStore.job_gate``
