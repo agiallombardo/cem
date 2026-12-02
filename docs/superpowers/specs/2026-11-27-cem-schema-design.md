@@ -205,7 +205,7 @@ Three were considered.
 
 **Migrations**
 
-- The database migrations in `migrations/` live in the API project, not in this repository, and are owned by it. Migration 0001 is the reviewed baseline, which is revision 7 of this schema. Each later revision of the schema ships as a new migration numbered 0008 or higher, in the order the API project assigns; the numbers 0002 to 0007 are the API project's own and are not revisions of this schema (migration 0003, approved by the owner on 2026-11-28, was folded into the file at revision 9). Revision numbers and migration numbers are two separate sequences: revision 10 is not migration 0010. The schema file is the target state those migrations converge to.
+- The database migrations are in `migrations/` in this repository (`migrations/sql/*.sql`, applied by Alembic revisions in `migrations/versions`). Migration 0001 is the reviewed baseline, which is revision 7 of this schema. Migration 0008 takes a database at 0007 to revision 10, the file as it is now; the numbers 0002 to 0007 are the ingest service's own and are not revisions of this schema (migration 0003, approved by the owner on 2026-11-28, was folded into the file at revision 9). Revision numbers and migration numbers are two separate sequences: revision 10 is not migration 0010. The schema file is the target state those migrations converge to. A database built by the migrations differs from the file in a few deliberate places only: the `load_batch` indexes of 0003, the partial unique index `rejected_row_open_key_idx` of 0007 (reject dedupe, an ingest-service index), the `COALESCE` form of `landing.v_feed_health`, the `RANGE` filter of `core.v_partition_horizon` (the LIST-partitioned `landing.shadow_record` is not listed), the position of `summary.rebuild_queue.queued_xid` (last column), the ingest tables, and the rows of `core.audit_log`: the draft's own seeds of `core.unit_conversion` pass its audit triggers and leave 2 rows there, a migrated database has none (its seeds came in before the triggers). `tests/integration/test_schema_rev10_db.py` compares the migrated catalog with the file and proves it; `tests/schema/run_migrated.sh` runs the regression scripts against a migrated database.
 
 ### 5.2 Calls made on your behalf — check these
 
@@ -1158,13 +1158,14 @@ tested with 4,000 per-family rows). The step count per alert is still a guess. `
 
 ## 12. Migration plan
 
-The schema file is the target state. The database migrations are in `migrations/` in the API project, which owns them;
-this repository has no such directory. Migration 0001 is the reviewed baseline, which is revision 7 of this schema.
-Each later revision ships as a new migration numbered 0008 or higher, in the order the API project assigns, and the
-migrations together converge to the file. The numbers 0002 to 0007 are
-the API project's own and are not revisions of this schema. Migration 0003 (the `stopped` load status and the rule
+The schema file is the target state. The database migrations are in `migrations/` in this repository. Migration 0001 is the
+reviewed baseline, which is revision 7 of this schema. Migration 0008 (`migrations/sql/0008_schema_rev10.sql` and its
+Alembic wrapper) takes a database at 0007 to revision 10; the migrations together converge to the file, except for the
+deliberate differences listed under "Migrations" in section 5.1 (the catalog test proves it). The numbers 0002 to 0007 are
+the ingest service's own and are not revisions of this schema. Migration 0003 (the `stopped` load status and the rule
 that a backfill is not a feed's last success) is folded into the file as of revision 9. Revision numbers and migration
-numbers are two separate sequences.
+numbers are two separate sequences. How to deploy 0008 (pre-flight, locks, grants, schedules) is in the README, "Deploying
+migrations".
 
 **What revision 10 drops or redefines, for the migration writer** (against revision 9 as pushed at `c314beb`; `CREATE OR REPLACE`
 covers the functions listed as redefined, everything else needs an explicit statement; the cut-over request tables are empty

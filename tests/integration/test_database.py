@@ -145,22 +145,6 @@ async def test_views_and_lookup_are_queryable(engine: AsyncEngine) -> None:
 
 # ---- search paths (cold review round 1, R1; the check of tests/schema/round5_paths.sql S1) -----
 
-# Baseline (0001, deployed, never edited) plpgsql functions that do not pin their search path yet.
-# Main's schema draft revision 8 pins them; they ship with migration 0007 (cut-over windows and the
-# search-path pins), which is not part of this branch. Remove each name here when 0007 lands.
-_BASELINE_UNPINNED_UNTIL_0007 = frozenset(
-    {
-        # plpgsql
-        "core.analyze_partitioned_parents", "core.audit_row", "core.customer_hierarchy_guard",
-        "core.cutover_window", "core.ensure_year_partitions", "core.identity_allocation_share_check",
-        "core.identity_link_history_guard", "core.merge_customer", "core.merge_guard",
-        "core.queue_rebuild", "core.refuse_truncate", "core.reject_cycle",
-        "core.require_utc_session", "core.set_updated_at", "core.ticket_propagate_chain",
-        "core.ticket_set_chain", "core.touch_updated_at", "fin.cost_entry_guard",
-        # sql (not inlined ones: revision 8 pins them)
-        "core.ticket_chain_head", "core.ticket_chain_start", "core.ticket_effective_parent",
-    }
-)  # fmt: skip
 # SQL functions that stay unpinned on purpose: a SET clause stops inlining. Each qualifies the
 # objects it uses. The core ones are the baseline's (round5_paths.sql); the landing one is 0004's.
 _INLINED_SQL_FUNCTIONS = frozenset(
@@ -184,7 +168,7 @@ async def test_every_function_pins_its_search_path_except_known_exceptions(
 ) -> None:
     """Every plpgsql function of core, fin, landing and summary carries SET search_path =
     pg_catalog, pg_temp (so a caller's search_path cannot redirect it to a planted object). The
-    only exceptions are listed above: baseline functions fixed by 0007, and inlined SQL functions."""
+    only exceptions are the inlined SQL functions listed above."""
     async with transaction(engine, "test") as conn:
         plpgsql = {r[0] for r in (await conn.execute(_UNPINNED, {"lang": "plpgsql"})).all()}
         sql = {r[0] for r in (await conn.execute(_UNPINNED, {"lang": "sql"})).all()}
@@ -197,24 +181,29 @@ async def test_every_function_pins_its_search_path_except_known_exceptions(
                 {"names": sorted(_INLINED_SQL_FUNCTIONS)},
             )
         ).scalar_one()
-    assert plpgsql - _BASELINE_UNPINNED_UNTIL_0007 == set()
+    assert plpgsql == set()
     assert not any(name.startswith("landing.") for name in plpgsql)  # every ingest function pinned
-    assert sql - _INLINED_SQL_FUNCTIONS - _BASELINE_UNPINNED_UNTIL_0007 == set()
+    assert sql - _INLINED_SQL_FUNCTIONS == set()
     assert inlined_with_set == 0  # an inlined function with a SET clause would no longer inline
 
 
 async def test_not_valid_checks_were_validated_after_their_migration_committed(
     engine: AsyncEngine,
 ) -> None:
-    """R2: 0003 and 0005 add their CHECK NOT VALID and VALIDATE it in an autocommit step after the
-    migration's own transaction committed; the end state is a validated constraint."""
+    """R2: 0003, 0005 and 0008 add their CHECKs NOT VALID and VALIDATE them in an autocommit step after
+    the migration's own transaction committed; the end state is a validated constraint (0008's URL
+    checks on a partitioned table are validated on every partition too)."""
     async with transaction(engine, "test") as conn:
         rows = dict(
             (
                 await conn.execute(
                     text(
-                        "SELECT conname, convalidated FROM pg_constraint WHERE conname IN "
-                        "('load_batch_status_check', 'ingest_job_shadow_purge_started_at_check')"
+                        "SELECT conname, bool_and(convalidated) FROM pg_constraint WHERE conname IN "
+                        "('load_batch_status_check', 'ingest_job_shadow_purge_started_at_check', "
+                        "'ticket_source_url_check', 'alert_source_url_check', "
+                        "'journey_event_source_url_check', 'rebuild_queue_scope_check', "
+                        "'rebuild_queue_check', 'rebuild_queue_check1') "
+                        "GROUP BY conname"
                     )
                 )
             ).all()
@@ -222,6 +211,12 @@ async def test_not_valid_checks_were_validated_after_their_migration_committed(
     assert rows == {
         "load_batch_status_check": True,
         "ingest_job_shadow_purge_started_at_check": True,
+        "ticket_source_url_check": True,
+        "alert_source_url_check": True,
+        "journey_event_source_url_check": True,
+        "rebuild_queue_scope_check": True,
+        "rebuild_queue_check": True,
+        "rebuild_queue_check1": True,
     }
 
 

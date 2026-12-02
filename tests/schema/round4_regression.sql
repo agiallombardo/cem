@@ -432,7 +432,10 @@ INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, c
 \echo '== S7 EXPECT: core.analyze_partitioned_parents() analyzes the five partitioned parents, so the planner has statistics for them'
 INSERT INTO core.alert (received_at, source_system_id, source_key, norm_severity) SELECT '2026-03-01'::timestamptz + g * interval '1 hour', :al, 'a' || g, 'low' FROM generate_series(1, 50) g;
 SELECT count(*) = 0 AS ok_no_stats_before FROM pg_stats WHERE schemaname = 'core' AND tablename = 'alert';
-SELECT core.analyze_partitioned_parents() = 5 AS ok_five_parents;
+-- The draft has five partitioned parents. A database built by the migrations also has landing.shadow_record (the ingest tables, a
+-- deliberate difference, partitioned by LIST): exactly that one is added to the five, nothing else.
+SELECT core.analyze_partitioned_parents() = 5 + (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                                                 WHERE n.nspname = 'landing' AND c.relname = 'shadow_record' AND c.relkind = 'p') AS ok_five_parents;
 SELECT count(*) > 0 AS ok_stats_on_the_parent FROM pg_stats WHERE schemaname = 'core' AND tablename = 'alert';
 ROLLBACK;
 \echo

@@ -65,7 +65,9 @@ WHERE n.nspname IN ('core', 'fin', 'landing', 'summary') AND l.lanname = 'sql' A
   AND NOT (COALESCE(p.proconfig, ARRAY[]::text[]) @> ARRAY['search_path=pg_catalog, pg_temp'])
   AND (n.nspname || '.' || p.proname) NOT IN ('core.utc_today', 'core.sf_id18', 'core.deal_quantity',
                                               'core.sold_line_offering_as_of', 'core.sold_quantity_as_of',
-                                              'core.lookup_by_any_id');
+                                              'core.lookup_by_any_id',
+                                              -- migration 0004 inlines it on purpose (empty-payload hash constant)
+                                              'landing.empty_payload_hash');
 \echo 'EXPECT the inlined functions really inline (no SET clause on them; the scalar ones fold into the query, the set-returning ones expand to table scans)'
 SELECT count(*) = 0 AS ok_inlined_functions_carry_no_set_clause
 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
