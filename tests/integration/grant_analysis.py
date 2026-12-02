@@ -23,7 +23,6 @@ schema of that difference is either in a documented README group of that writer 
 
 from __future__ import annotations
 
-import dataclasses
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -185,12 +184,9 @@ QUEUE = "summary.rebuild_queue"
 
 
 def queue_tables(cat: Catalog) -> set[str]:
-    """Tables with a trigger that inserts into ``summary.rebuild_queue``, directly or through the functions it calls
-    (whatever the trigger function is: ``core.queue_rebuild``, ``queue_ticket_rebuild``, ``cutover_refresh_at_commit``, ...).
-    Only the functions are followed, not the triggers of the tables they write: a table counts for its own triggers."""
-    found: set[str] = set()
-    for table, functions in cat.triggers.items():
-        alone = dataclasses.replace(cat, triggers={table: functions})
-        if "INSERT" in needs(alone, table).relations.get(QUEUE, set()):
-            found.add(table)
-    return found
+    """Tables whose triggers insert into ``summary.rebuild_queue``, directly, through the functions they call, or through the
+    triggers of a table those functions write (the full ``needs``: ``core.queue_rebuild``, ``queue_ticket_rebuild``,
+    ``cutover_refresh_at_commit``, and the tables that reach them only by writing ``core.cutover_refresh_request``)."""
+    return {
+        table for table in cat.triggers if "INSERT" in needs(cat, table).relations.get(QUEUE, set())
+    }

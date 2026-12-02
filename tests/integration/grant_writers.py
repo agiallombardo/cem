@@ -51,6 +51,11 @@ class Writer:
     short: list[str] | None = (
         None  # README groups the OLD text named (a subset of ``before``): the statements must be refused with only these
     )
+    variant: str = (
+        ""  # "xid" or "tsel": another way to hold the queue rights of a ``*_qcols`` twin; its 0006 rights are the twin's or
+        # more, so the tests at 0006 (which the twin runs) skip it
+    )
+    refused: bool = False  # refused at head with every group of ``before`` and ``after`` (the README says it needs ``queue``)
 
 
 # ---- the README ------------------------------------------------------------------------------------------------
@@ -98,11 +103,16 @@ def body_names(bodies: list[str]) -> set[str]:
     return out
 
 
+_TABLE_LIST = re.compile(r"`[^`]+`(?:(?:, | and |, and )`[^`]+`)*")
+
+
 def _tables_of(cell: str) -> set[str]:
-    """The tables a README cell names in backticks: ``core.a``, ``b`` (a bare name takes the schema before it)."""
+    """The tables a README cell names in its leading list of backticked names: ``core.a``, ``b`` (a bare name takes the
+    schema before it). Only that list counts, not what the rest of the cell says (a group such as ``merge_cols``, a function)."""
+    lead = _TABLE_LIST.match(cell)
     out: set[str] = set()
     schema = ""
-    for token in re.findall(r"`([^`]+)`", cell):
+    for token in re.findall(r"`([^`]+)`", lead.group(0) if lead else ""):
         if re.fullmatch(r"(core|fin)\.[a-z_]+", token):
             schema = token.split(".")[0]
             out.add(token)
@@ -112,15 +122,16 @@ def _tables_of(cell: str) -> set[str]:
 
 
 def readme_queue_lists() -> dict[str, set[str]]:
-    """What the text says about the writers whose rights on summary.rebuild_queue may be column-level, parsed from it:
+    """What the text says about the writers whose rights on summary.rebuild_queue may be narrower, parsed from it:
 
-    ``step3``, ``note``, ``header``: the lists of tables in runbook step 3, in the note under the grants table and in the SQL
-    header; ``rows``: the tables of the grants-table rows that say "(see the note)"; ``demanding``: the tables of the rows
-    that demand the group ``queue`` outright."""
+    ``step3``, ``header``: the lists of tables (nine) in runbook step 3 and in the SQL header; ``note``: the list of the first
+    note under the grants table (the eight tables without core.source_cutover); ``rows``: the tables of the grants-table rows
+    that say "(see the first note)"; ``cutover``: those of the row that says "(see the second note)"; ``demanding``: the
+    tables of the rows that demand the group ``queue`` outright."""
     readme = README.read_text(encoding="utf-8")
     step3 = readme.split("\n3. Make the grants that already work at 0006")[1].split("\n4. ")[0]
     sentence = re.search(r"a writer of (.*?) that does not hold table-level", step3, re.S)
-    note = re.search(r'The rows marked "see the note" \((.*?)\)', readme, re.S)
+    note = re.search(r'The rows marked "see the first note" \((.*?)\)', readme, re.S)
     sql = README.parent / "migrations" / "sql" / "0007_schema_rev10.sql"
     header = sql.read_text(encoding="utf-8").split(
         "SET TRANSACTION ISOLATION LEVEL READ COMMITTED;"
@@ -130,14 +141,17 @@ def readme_queue_lists() -> dict[str, set[str]]:
     )
     assert sentence and note and in_header, "a list of tables is missing from the text"
     rows: set[str] = set()
+    cutover: set[str] = set()
     demanding: set[str] = set()
     table = readme.split("| Writer of | Before the upgrade | After it |")[1].split("\n\n")[0]
     for line in table.splitlines():
         cells = [c.strip() for c in line.strip().strip("|").split("|")]
         if len(cells) != 3:
             continue
-        if "(see the note)" in cells[1]:
+        if "(see the first note)" in cells[1]:
             rows |= _tables_of(cells[0])
+        elif "(see the second note)" in cells[1]:
+            cutover |= _tables_of(cells[0])
         elif "`queue`" in cells[1]:
             demanding |= _tables_of(cells[0])
     return {
@@ -145,6 +159,7 @@ def readme_queue_lists() -> dict[str, set[str]]:
         "note": set(re.findall(r"`(core\.\w+)`", note.group(1))),
         "header": set(re.findall(r"\bcore\.[a-z_]+", in_header.group(1))),
         "rows": rows,
+        "cutover": cutover,
         "demanding": demanding,
     }
 
@@ -397,11 +412,48 @@ ID_KEYS = [
 ]
 
 Q = "SELECT, INSERT ON summary.rebuild_queue"
-# the queue at 0006 with column-level rights only (0007 also reads queued_xid, which does not exist at 0006)
-QCOLS = [
-    "SELECT (scope, source_identity_id, customer_id, from_day, requested_at, processed_at) ON summary.rebuild_queue",
-    "INSERT (scope, source_identity_id, customer_id, from_day, reason) ON summary.rebuild_queue",
-]
+# The rights on the queue that each ``*_qcols`` writer needs AT 0006, column by column: (SELECT columns, INSERT columns).
+# Derived by removing one column at a time, on a 0006 database, while all the writer's statements still passed (the test
+# ``test_at_0006_each_queue_column_of_a_qcols_writer_is_needed`` re-checks that removing any one more fails). Nothing here
+# is wider than 0006 needed: QCOLS (every column of the queue at 0006) once hid that core.source_cutover reads and inserts
+# source_identity_id only at head.
+QMIN: dict[str, tuple[list[str], list[str]]] = {
+    "deal_qcols": (
+        ["scope", "source_identity_id", "requested_at", "processed_at"],
+        ["scope", "source_identity_id", "reason"],
+    ),
+    "deal_offering_override_qcols": (
+        ["scope", "requested_at", "processed_at"],
+        ["scope", "reason"],
+    ),
+    "sold_line_qcols": (
+        ["scope", "source_identity_id", "requested_at", "processed_at"],
+        ["scope", "source_identity_id", "reason"],
+    ),
+    "sku_qcols": (["scope", "requested_at", "processed_at"], ["scope", "reason"]),
+    "measure_definition_qcols": (["scope", "requested_at", "processed_at"], ["scope", "reason"]),
+    "unit_conversion_qcols": (["scope", "requested_at", "processed_at"], ["scope", "reason"]),
+    "allocation_qcols": (
+        ["scope", "source_identity_id", "requested_at", "processed_at"],
+        ["scope", "source_identity_id", "reason"],
+    ),
+    "sku_offering_map_qcols": (["scope", "requested_at", "processed_at"], ["scope", "reason"]),
+    "source_cutover_qcols": (
+        ["scope", "from_day", "processed_at"],
+        ["scope", "from_day", "reason"],
+    ),
+}
+
+
+def qmin(name: str) -> list[str]:
+    """The exact column rights on the queue of the writer ``name`` at 0006 (see ``QMIN``)."""
+    sel, ins = QMIN[name]
+    return [
+        f"SELECT ({', '.join(sel)}) ON summary.rebuild_queue",
+        f"INSERT ({', '.join(ins)}) ON summary.rebuild_queue",
+    ]
+
+
 OVERRIDE_RIGHTS = [
     "INSERT (deal_id, offering_id, mode, decided_by) ON core.deal_offering_override",
     "SELECT (deal_id, offering_id) ON core.deal_offering_override",
@@ -1309,7 +1361,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
             [
                 CORE,
                 SUMMARY,
-                *QCOLS,
+                *qmin("deal_qcols"),
                 "SELECT (deal_id) ON core.deal",
                 "UPDATE (norm_stage) ON core.deal",
             ],
@@ -1319,7 +1371,13 @@ def writers(i: dict[str, int]) -> list[Writer]:
             "deal_offering_override_qcols",
             ("core.deal_offering_override",),
             override(new=True),
-            [CORE, SUMMARY, "INSERT ON core.audit_log", *QCOLS, *OVERRIDE_RIGHTS],
+            [
+                CORE,
+                SUMMARY,
+                "INSERT ON core.audit_log",
+                *qmin("deal_offering_override_qcols"),
+                *OVERRIDE_RIGHTS,
+            ],
             ["queue"],
         ),
         Writer(
@@ -1335,7 +1393,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
             [
                 CORE,
                 SUMMARY,
-                *QCOLS,
+                *qmin("sold_line_qcols"),
                 "SELECT (deal_id, source_identity_id) ON core.deal",
                 "INSERT (deal_id, source_system_id, source_key, sku_id, quantity, unit_code) ON core.sold_line",
             ],
@@ -1348,7 +1406,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
             [
                 CORE,
                 SUMMARY,
-                *QCOLS,
+                *qmin("sku_qcols"),
                 "SELECT (sku_id) ON core.sku",
                 "UPDATE (is_ignored) ON core.sku",
             ],
@@ -1367,7 +1425,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
             [
                 CORE,
                 SUMMARY,
-                *QCOLS,
+                *qmin("measure_definition_qcols"),
                 "INSERT (code, name, measure_kind, source_system_id) ON core.measure_definition",
             ],
             ["audit_core", "queue"],
@@ -1383,7 +1441,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
             [
                 CORE,
                 SUMMARY,
-                *QCOLS,
+                *qmin("unit_conversion_qcols"),
                 "SELECT (from_unit_code, to_unit_code) ON core.unit_conversion",
                 "UPDATE (factor) ON core.unit_conversion",
             ],
@@ -1401,7 +1459,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
                 CORE,
                 SUMMARY,
                 "INSERT ON core.audit_log",
-                *QCOLS,
+                *qmin("allocation_qcols"),
                 "SELECT (identity_allocation_id, source_identity_id, share, valid_from, valid_to) "
                 "ON core.identity_allocation",
                 "UPDATE (share) ON core.identity_allocation",
@@ -1420,7 +1478,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
                 CORE,
                 SUMMARY,
                 "INSERT ON core.audit_log",
-                *QCOLS,
+                *qmin("sku_offering_map_qcols"),
                 "SELECT (sku_offering_map_id) ON core.sku_offering_map",
                 "UPDATE (note) ON core.sku_offering_map",
             ],
@@ -1448,7 +1506,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
                 CORE,
                 SUMMARY,
                 "INSERT ON core.audit_log",
-                *QCOLS,
+                *qmin("source_cutover_qcols"),
                 "SELECT ON summary.day_state",
                 "SELECT (source_cutover_id) ON core.source_cutover",
                 "UPDATE (cutover_at) ON core.source_cutover",
@@ -1486,17 +1544,65 @@ def writers(i: dict[str, int]) -> list[Writer]:
             at_0006=False,
         ),
     ]
-    # The README's smaller grant instead of queue, possible after the upgrade only (group queue_xid): every writer with
-    # column-level rights on the queue, again, with the groups it needs but the queue. Not accounted per table (``tables``).
-    ws += [
-        replace(
-            w,
-            name=w.name.replace("_qcols", "_xid"),
-            tables=(),
-            before=[g for g in w.before if g != "queue"],
-            after=[*w.after, "queue_xid"],
+    # The other ways to hold the queue rights, for every writer with column-level rights on the queue (``*_qcols``: the
+    # exact rights 0006 needed, ``QMIN``). Not accounted per table (``tables``); the 0006 tests run on the twin.
+    # * "xid": the columns of 0006 and, after the upgrade, the README's smaller grant instead of queue (group queue_xid);
+    # * "tsel": table-level SELECT on the queue and INSERT on the columns of 0006 only, no group queue (a writer that
+    #   holds that: the README says what it needs); the groups but queue stay.
+    # core.source_cutover is refused at head in both: its cut-over refresh at commit also inserts and reads
+    # source_identity_id (core.queue_identity_days), which its 0006 path never touched; "tsel_sid" is the same with INSERT
+    # on that column, which passes (the cause).
+    variants: list[Writer] = []
+    for w in ws:
+        if not w.name.endswith("_qcols"):
+            continue
+        ins = QMIN[w.name][1]
+        rest = [b for b in w.base if "ON summary.rebuild_queue" not in b]
+        before = [g for g in w.before if g != "queue"]
+        cutover = "source_cutover" in w.name
+        variants.append(
+            replace(
+                w,
+                name=w.name.replace("_qcols", "_xid"),
+                tables=(),
+                before=before,
+                after=[*w.after, "queue_xid"],
+                variant="xid",
+                refused=cutover,
+            )
         )
-        for w in ws
-        if w.name.endswith("_qcols")
-    ]
+        tsel_base = [
+            *rest,
+            "SELECT ON summary.rebuild_queue",
+            f"INSERT ({', '.join(ins)}) ON summary.rebuild_queue",
+        ]
+        needs_group = bool(before) or bool(w.after)
+        variants.append(
+            replace(
+                w,
+                name=w.name.replace("_qcols", "_tsel"),
+                tables=(),
+                base=tsel_base,
+                before=before,
+                statements=[replace(st, new=needs_group) for st in w.statements],
+                variant="tsel",
+                refused=cutover,
+            )
+        )
+        if cutover:
+            variants.append(
+                replace(
+                    w,
+                    name="source_cutover_tsel_sid",
+                    tables=(),
+                    base=[
+                        *rest,
+                        "SELECT ON summary.rebuild_queue",
+                        f"INSERT ({', '.join([*ins, 'source_identity_id'])}) ON summary.rebuild_queue",
+                    ],
+                    before=before,
+                    variant="tsel",
+                )
+            )
+    ws += variants
     return ws

@@ -130,10 +130,11 @@
 -- failed): revision 10 code is in place and the NOT VALID checks guard every new or updated row. Writes by a role
 -- that lacks the grants below fail with "permission denied" from the file's commit on: those of ticket, alert,
 -- SLA-result, assignee, sku and the other audited-table writers, those of the nine tables named below (core.deal ...
--- core.unit_conversion) by a writer without table-level SELECT on summary.rebuild_queue, core.merge_customer() with
+-- core.unit_conversion) by a writer whose rights on summary.rebuild_queue are narrower than stated below, core.merge_customer() with
 -- column-level UPDATE on core.customer and superseding cost entries with column-level SELECT, unless the "before" groups were made, and those of
 -- link, customer and cut-over writers also until the "cutover_new" group is made (their triggers write the new tables
--- as the caller). Run the upgrade again; if it stays stuck after the file, make the "cutover_new" group right away. Run
+-- as the caller). Run the upgrade again; if it stays stuck after the file, make the "cutover_new" group right away, and the group
+-- "queue_xid" for the writers given it instead of "queue". Run
 -- one upgrade at a time: the file's transaction and the final check lock the
 -- alembic_version row first and stop with "the version is no longer 0006" when another upgrade has finished; two
 -- that overlap otherwise stop with "being built by another session", a deadlock or "0007 is not complete" (a re-run
@@ -158,7 +159,10 @@
 -- nothing); a writer of core.deal, core.deal_offering_override, core.identity_allocation, core.measure_definition, core.sku,
 -- core.sku_offering_map, core.sold_line, core.source_cutover or core.unit_conversion that does not hold table-level SELECT
 -- on summary.rebuild_queue (column-level SELECT on the columns of 0006 is not enough) needs queue (0007 reads the new column
--- queued_xid; INSERT on the columns of 0006 is enough for the insert); sla_result = SELECT on core.ticket
+-- queued_xid; for the eight tables but core.source_cutover, INSERT on the columns of 0006 is enough for the insert);
+-- a core.source_cutover writer needs queue unless it holds table-level SELECT and INSERT on the queue: a cut-over edit runs
+-- the cut-over refresh at commit as the caller, which inserts and reads source_identity_id of the queue (a column its 0006
+-- triggers never touched), so table-level SELECT with INSERT only on the columns its 0006 trigger wrote (scope, from_day, reason) is refused, and so is queue_xid; sla_result = SELECT on core.ticket
 -- (SLA-result writers); cutover_read = SELECT on core.customer,
 -- core.identity_link, core.source_cutover, core.ticket and summary.day_state (link, customer and cut-over writers);
 -- audit_core = INSERT on core.audit_log (writers of core.assignee, sku, measure_definition, shared_key_rule,
@@ -171,10 +175,11 @@
 -- core.cutover_identity_window and SELECT on core.v_cutover_pair and v_cutover_window_expected (link, customer and
 -- cut-over writers); job_refresh, job_purge and job_claim for the roles that call core.refresh_cutover_windows(),
 -- summary.purge_rebuild_queue() and summary.claim_rebuild(); queue_xid = SELECT (queued_xid) on summary.rebuild_queue,
--- instead of queue for a writer of the nine tables above (it cannot be made before the upgrade: the column is new, so
--- those writers fail with "permission denied" from the file's commit until it is made, and queue before the upgrade is the
--- normal way). The writers of those nine tables that hold table-level SELECT on summary.rebuild_queue need nothing new for
--- the queue (audit_core, cutover_read and cutover_new as listed), nor do fin.cost_entry writers with table-level SELECT. Ready statements and what a holder of each group can forge: README "Grants" (never UPDATE or DELETE on
+-- instead of queue for a writer of the nine tables above but core.source_cutover (it cannot be made before the upgrade: the
+-- column is new, so those writers fail with "permission denied" from the file's commit until it is made, and queue before
+-- the upgrade is the normal way). The writers of those eight tables that hold table-level SELECT on summary.rebuild_queue need
+-- nothing new for the queue (audit_core as listed), nor do fin.cost_entry writers with table-level SELECT, nor a
+-- core.source_cutover writer with table-level SELECT and INSERT on it (cutover_read and cutover_new as listed). Ready statements and what a holder of each group can forge: README "Grants" (never UPDATE or DELETE on
 -- summary.rebuild_queue for a writer, never on the audit logs; grant only to trusted roles). The new views, and
 -- core.v_deal_review, v_deal_offering and summary.v_rebuild_pending (dropped and created again), have no grant; every
 -- other relation keeps its grants. The new functions, and the six-argument core.deal_quantity, carry PostgreSQL's

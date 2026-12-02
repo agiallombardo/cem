@@ -861,8 +861,8 @@ def test_0007_the_grant_groups_are_named_alike_in_the_readme_runbook_and_the_sql
     )
     # core.source_cutover writers: cutover_read before the upgrade (they held the queue rights at 0006), cutover_new after it
     assert (
-        "| `core.source_cutover` | `cutover_read`, and `queue` for a writer that does not hold table-level `SELECT` "
-        "on `summary.rebuild_queue` (see the note) | `cutover_new` |" in readme
+        "| `core.source_cutover` | `cutover_read`, and `queue` unless the writer holds table-level `SELECT` and `INSERT` "
+        "on `summary.rebuild_queue` (see the second note) | `cutover_new` |" in readme
     )
     assert (
         "a core.source_cutover writer held both at 0006 already and needs only cutover_read"
@@ -882,36 +882,75 @@ def _flat(text: str) -> str:
 
 
 def test_0007_the_column_level_queue_text_is_the_same_in_the_readme_and_the_sql_header() -> None:
-    """The tables and the condition of the column-level rights on summary.rebuild_queue, the way out after the upgrade, the
-    consequence of merge_cols and the wording of the 0006 triggers: each is stated alike in the README and the SQL header, so
-    that a change of one is a failing test."""
+    """The tables and the condition of the narrower rights on summary.rebuild_queue, the exception of core.source_cutover, the
+    way out after the upgrade, the consequences of merge_cols and the wording of the 0006 triggers: each is stated alike in
+    the README and the SQL header, so that a change of one is a failing test."""
     from tests.integration.grant_writers import readme_queue_lists
 
     readme_raw = (REPO / "README.md").read_text(encoding="utf-8")
     sql_raw = (REPO / "migrations" / "sql" / "0007_schema_rev10.sql").read_text(encoding="utf-8")
     readme = _flat(readme_raw)
     header = _flat(sql_raw.split("SET TRANSACTION ISOLATION LEVEL READ COMMITTED;")[0])
-    # the tables: step 3, the note, the SQL header and the rows of the grants table are one set (of nine tables)
+    # the tables: step 3 and the SQL header list nine; the first note and its rows are the eight without core.source_cutover
     lists = readme_queue_lists()
     tables = lists["step3"]
     assert len(tables) == 9
-    assert lists["note"] == lists["header"] == lists["rows"] == tables
-    assert readme.count("nine tables") >= 3 and "nine tables" in header
-    assert "for the writers of those nine tables (tested for each)" in readme
-    assert (
-        "those of the nine tables of the last sentence of runbook step 3 by a writer without table-level SELECT "
-        "on summary.rebuild_queue" in readme
-    )
+    assert lists["header"] == tables
+    assert lists["note"] == lists["rows"] == tables - {"core.source_cutover"}
+    assert lists["cutover"] == {"core.source_cutover"}
+    assert readme.count("nine tables") >= 2 and "nine tables" in header
     assert "core.deal_offering_override" in tables and not tables & lists["demanding"]
-    # the condition, word for word in both (the old wording named column-level rights, which is not the condition)
+    # the cells name tables only: a group or a function in a cell is not read as one
+    assert "core.merge_cols" not in lists["demanding"] | lists["rows"] and all(
+        t.startswith(("core.", "fin.")) for t in lists["demanding"]
+    )
+    # the condition for the eight tables, word for word in both (the old wording named column-level rights)
     condition = "does not hold table-level SELECT on summary.rebuild_queue"
-    assert readme.count(condition) >= 4 and condition in header
+    assert readme.count(condition) == 3 and condition in header
     for text in (readme, header):
         assert "holds only column-level rights" not in text
     assert "column-level SELECT on the columns of 0006 is not enough" in readme
     assert "column-level SELECT on the columns of 0006 is not enough" in header
-    assert "INSERT on the columns of 0006 is enough for the insert" in header
-    assert "table-level SELECT with INSERT on the columns of 0006 passes" in readme
+    assert (
+        "for the eight tables but core.source_cutover, INSERT on the columns of 0006 is enough"
+        in header
+    )
+    assert (
+        "Table-level SELECT with INSERT on the columns of 0006 is enough for these eight tables"
+        in readme
+    )
+    # core.source_cutover is the exception, at every site: the row, the note, step 3, step 11 and the header
+    assert (
+        "a core.source_cutover writer needs queue unless it holds table-level SELECT and INSERT on the queue"
+        in header
+    )
+    assert (
+        "table-level SELECT with INSERT only on the columns its 0006 trigger wrote (scope, from_day, reason) is refused, and so is queue_xid"
+        in header
+    )
+    assert (
+        "a core.source_cutover writer needs queue unless it holds table-level SELECT and INSERT on it, and queue_xid is "
+        "not enough for it" in readme
+    )
+    assert (
+        "the refresh inserts and reads source_identity_id of the queue, which the 0006 triggers of this table never touched"
+        in readme
+    )
+    assert (
+        "A writer needs queue (table-level SELECT and INSERT) unless it holds those already: table-level SELECT with "
+        "INSERT only on the columns its 0006 trigger wrote (scope, from_day, reason) is refused, and so is queue_xid"
+        in readme
+    )
+    assert "core.source_cutover excepted, that you give it instead of queue" in readme
+    assert "core.source_cutover (the second note) is the exception" in readme
+    assert (
+        "-- group queue_xid: instead of queue for a writer of the eight tables of the first note that holds no "
+        "table-level SELECT on the queue" in readme_raw
+    )
+    assert "(after 0007; not enough for core.source_cutover)" in readme_raw
+    for text in (readme, header):
+        assert "needs nothing new for the queue (audit_core, cutover_read" not in text
+    assert "(see the note)" not in readme and "(see the second note)" in readme
     # the alternative after the upgrade: the statement, that it is after only, and that writes fail until it is made
     group = "GRANT SELECT (queued_xid) ON summary.rebuild_queue TO <role>;"
     assert f"{group}\n```" in readme_raw and "-- group queue_xid:" in readme_raw
@@ -921,10 +960,27 @@ def test_0007_the_column_level_queue_text_is_the_same_in_the_readme_and_the_sql_
         assert "queue before the upgrade is the normal way" in text
     assert "the column does not exist before it" in readme
     assert "the column is new" in header
-    # merge_cols: a holder who sets origin merge makes a steward's override give way
+    assert (
+        "for the writers of the eight tables of the first note (tested for each), not for core.source_cutover"
+        in readme
+    )
+    # half state B and the SQL header: make queue_xid right away for the writers given it instead of queue
+    assert (
+        "make the cutover_new group right away, and the group queue_xid for the writers you give it instead of queue"
+        in readme
+    )
+    assert (
+        'make the "cutover_new" group right away, and the group "queue_xid" for the writers given it instead of "queue"'
+        in sql_raw.replace("\n-- ", " ")
+    )
+    # merge_cols: a holder who sets origin merge makes a steward's override give way; and the reverse
     assert (
         "A holder who sets merge on a steward's parent override makes it give way: at the next Salesforce parent change of "
         "that customer the override is dropped" in readme
+    )
+    assert (
+        "A holder who sets steward on a merge-origin override makes it stay: later Salesforce parent changes of that "
+        "customer no longer drop it" in readme
     )
     # the 0006 triggers read less (they did not read nothing)
     assert (
@@ -936,8 +992,28 @@ def test_0007_the_column_level_queue_text_is_the_same_in_the_readme_and_the_sql_
         in header
     )
     assert "triggers did not, and" not in readme and "triggers did not, and" not in header
-    # the 42501 list names the column-level cases, in step 3, in half state B and in the header
-    assert "so do the writers with column-level rights only: on summary.rebuild_queue" in readme
+    # the 42501 list: step 3, half state B and the header name the narrower rights, not "column-level rights only"
+    for text in (readme, header):
+        assert "writers with column-level rights only" not in text
+        assert "column-level rights only: on summary.rebuild_queue" not in text
+        assert "on summary.rebuild_queue are narrower than" in text
+    assert (
+        "so do the writers of the tables of the last sentence of this step whose rights on summary.rebuild_queue are "
+        "narrower than that sentence says" in readme
+    )
+    assert (
+        "by a writer whose rights on summary.rebuild_queue are narrower than that sentence says"
+        in readme
+    )
+    assert (
+        "by a writer whose rights on summary.rebuild_queue are narrower than stated below" in header
+    )
+    assert (
+        "nor a core.source_cutover writer with table-level SELECT and INSERT on it (cutover_read and cutover_new as listed)"
+        in header
+    )
     for text in (readme, header):
         assert "core.merge_customer() with column-level UPDATE on core.customer" in text
-        assert "superseding cost entries with column-level SELECT" in text
+        assert "superseding cost entries with column-level SELECT" in text or (
+            "superseding entries with column-level SELECT on fin.cost_entry" in text
+        )

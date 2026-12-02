@@ -28,6 +28,7 @@ from tests.integration.conftest import throwaway_database
 from tests.integration.grant_analysis import Catalog, new_needs, queue_tables
 from tests.integration.grant_writers import (
     ID_KEYS,
+    QMIN,
     SESSION,
     SIX_COLS,
     STEP2,
@@ -173,8 +174,9 @@ def _writer_tables(ws: list[Writer], catalog: Catalog) -> dict[str, list[Writer]
     return by_table
 
 
-def test_every_new_need_of_a_writer_is_a_documented_privilege_or_an_explained_exclusion() -> None:
-    ws = writers(dict.fromkeys(ID_KEYS, 1))
+@pytest.fixture(scope="module")
+def catalogs() -> tuple[Catalog, Catalog]:
+    """The catalog at 0006 and at head, read once for the tests that compare them (or read head only)."""
     with throwaway_database() as url:
         upgrade(url, "0006")
         with connect(url) as conn:
@@ -185,6 +187,14 @@ def test_every_new_need_of_a_writer_is_a_documented_privilege_or_an_explained_ex
         upgrade(url)
         with connect(url) as conn:
             head = Catalog.read(conn)
+    return old, head
+
+
+def test_every_new_need_of_a_writer_is_a_documented_privilege_or_an_explained_exclusion(
+    catalogs: tuple[Catalog, Catalog],
+) -> None:
+    ws = writers(dict.fromkeys(ID_KEYS, 1))
+    old, head = catalogs
     assert "core.alert_2029" in head.base_tables()
     by_table = _writer_tables(ws, head)
     new = new_needs(old, head)
@@ -224,22 +234,22 @@ def test_every_new_need_of_a_writer_is_a_documented_privilege_or_an_explained_ex
     assert not [t for t in new if t not in by_table and not _exclusions(t)]
 
 
-# core.cutover_refresh_xact queues rebuild rows (its commit-time trigger runs the refresh) but nobody writes it but the triggers
-# of the cut-over writers (see EXCLUDED): no writer of it exists to need the queue
-TRIGGER_ONLY = {"core.cutover_refresh_xact"}
+# core.cutover_refresh_xact queues rebuild rows (its commit-time trigger runs the refresh) and core.cutover_refresh_request
+# reaches the queue through the triggers of the table it writes, but nobody writes either but the triggers of the cut-over
+# writers (see EXCLUDED): no writer of them exists to need the queue
+TRIGGER_ONLY = {"core.cutover_refresh_xact", "core.cutover_refresh_request"}
 
 
-def test_the_tables_that_queue_rebuild_rows_are_all_in_the_readme_lists_and_have_a_writer() -> None:
+def test_the_tables_that_queue_rebuild_rows_are_all_in_the_readme_lists_and_have_a_writer(
+    catalogs: tuple[Catalog, Catalog],
+) -> None:
     """0007 reads the new column queued_xid of the rebuild queue for every trigger that queues a row: a writer with
     column-level rights on the queue (the columns of 0006) is refused where it passed. The set of tables is derived from
     the catalog at head (every trigger function that reaches an INSERT into the queue, through the functions it calls, not
     only core.queue_rebuild) and compared with the text: tables that demand the group queue outright are in the grants
-    table; every other one is in each of three lists (runbook step 3, the note, the SQL header) and in the rows marked "see
-    the note", and has a writer with column-level rights (``*_qcols``) in grant_writers."""
-    with throwaway_database() as url:
-        upgrade(url)
-        with connect(url) as conn:
-            head = Catalog.read(conn)
+    table; every other one is in the lists (runbook step 3, the first note, the SQL header) and in the rows marked "see
+    the first note" or "see the second note" (core.source_cutover), and has a writer with column-level rights (``*_qcols``) in grant_writers."""
+    _old, head = catalogs
     # a partition is written as its parent: core.alert_2026 is core.alert
     derived = {re.sub(r"^(core\.alert)_\d{4}$", r"\1", t) for t in queue_tables(head)}
     assert derived >= TRIGGER_ONLY
@@ -247,15 +257,23 @@ def test_the_tables_that_queue_rebuild_rows_are_all_in_the_readme_lists_and_have
         assert any(table in tables and "*" in names for tables, names, _r in EXCLUDED), table
     listed = readme_queue_lists()
     outright = listed["demanding"]
+    # the tables the rows are parsed for are real tables (a group name in a cell is not one)
+    real = {re.sub(r"^(core\.alert)_\d{4}$", r"\1", t) for t in head.base_tables()}
+    for name in ("rows", "cutover", "demanding"):
+        assert listed[name] <= real, (name, sorted(listed[name] - real))
     column_level = derived - TRIGGER_ONLY - outright
     assert column_level, "no table with column-level queue rights found"
     # (a) every table is covered: by a row that demands queue outright, or by the lists
-    assert derived - TRIGGER_ONLY <= outright | listed["rows"], sorted(
-        derived - TRIGGER_ONLY - outright - listed["rows"]
+    assert derived - TRIGGER_ONLY <= outright | listed["rows"] | listed["cutover"], sorted(
+        derived - TRIGGER_ONLY - outright - listed["rows"] - listed["cutover"]
     )
-    # (b) the three lists and the rows are the same set, and it is the derived set without the tables that demand queue outright
-    for name in ("step3", "note", "header", "rows"):
+    # (b) runbook step 3 and the SQL header list the nine tables; the first note and its rows are those but core.source_cutover
+    # (its row says "see the second note"); together they are the derived set without the tables that demand queue outright
+    assert listed["cutover"] == {"core.source_cutover"}
+    for name in ("step3", "header"):
         assert listed[name] == column_level, (name, sorted(listed[name] ^ column_level))
+    for name in ("note", "rows"):
+        assert listed[name] == column_level - listed["cutover"], (name, sorted(listed[name]))
     # (c) every table has a writer with column-level rights on the queue
     ws = writers(dict.fromkeys(ID_KEYS, 1))
     unwritten = [
@@ -396,7 +414,7 @@ def _code(err: psycopg.Error | None) -> str | None:
 
 def test_at_0006_every_writer_passes_with_the_base_rights_only(world: World) -> None:
     for w in world.ws:
-        if not w.at_0006:
+        if not w.at_0006 or w.variant:
             continue
         for stmt in w.statements:
             for kind in ("bare", "pre"):
@@ -411,7 +429,7 @@ def test_at_0006_every_writer_passes_with_the_base_rights_only(world: World) -> 
 def test_at_0006_every_base_privilege_is_needed(world: World) -> None:
     unused: list[str] = []
     for w in world.ws:
-        if not w.at_0006:
+        if not w.at_0006 or w.variant:
             continue
         role = world.roles[w.name]["bare"]
         for body in w.base:
@@ -430,6 +448,8 @@ def test_at_head_a_writer_without_the_new_grants_is_refused_where_the_readme_say
     world: World,
 ) -> None:
     for w in world.ws:
+        if w.refused:
+            continue  # refused even with the groups: test_at_head_a_source_cutover_writer_without_queue_is_refused
         for stmt in w.statements:
             bare = run_as(world.urlh, world.roles[w.name]["bare"], stmt)
             pre = run_as(world.urlh, world.roles[w.name]["pre"], stmt)
@@ -465,6 +485,44 @@ def test_at_head_the_old_text_is_refused_for_chained_tickets_and_passes_for_unch
                 assert _code(short) == "42501", (w.name, "short", stmt.sql, short)
 
 
+def test_at_0006_each_queue_column_of_a_qcols_writer_is_needed(world: World) -> None:
+    """QMIN is the exact set of column rights on the queue that 0006 needed: with any one more column removed, some
+    statement of the writer is refused at 0006 (so it is the same set that the README's table-level and queue_xid variants
+    are measured against). The statements pass with the whole set (test_at_0006_every_writer_passes_with_the_base_rights_only)."""
+    checked = 0
+    for w in world.ws:
+        if not w.name.endswith("_qcols"):
+            continue
+        sel, ins = QMIN[w.name]
+        role = world.roles[w.name]["bare"]
+        for priv, columns in (("SELECT", sel), ("INSERT", ins)):
+            for column in columns:
+                revoke = f'REVOKE {priv} ({column}) ON summary.rebuild_queue FROM "{role}"'
+                refused = [
+                    s.sql
+                    for s in w.statements
+                    if run_as(world.url6, role, s, revoke=(revoke,)) is not None
+                ]
+                assert refused, f"{w.name}: {priv} ({column}) on the queue is not needed at 0006"
+                checked += 1
+    assert checked == sum(len(a) + len(b) for a, b in QMIN.values())
+
+
+def test_at_head_a_source_cutover_writer_without_queue_is_refused(world: World) -> None:
+    """core.source_cutover is the exception to "nothing new" for the writers that hold the queue rights of 0006: a cut-over
+    edit runs the cut-over refresh at commit as the caller, and core.queue_identity_days inserts and reads source_identity_id
+    of the queue, which the 0006 path never touched. Neither table-level SELECT with INSERT on the columns of 0006 nor
+    queue_xid is enough (refused with 42501 on the statements that move windows, with every other group made); the same with
+    SELECT and INSERT on source_identity_id, or the group queue (writer source_cutover_qcols), passes."""
+    refused = [w for w in world.ws if w.refused]
+    assert {w.name for w in refused} == {"source_cutover_xid", "source_cutover_tsel"}
+    for w in refused:
+        codes = {_code(run_as(world.urlh, world.roles[w.name]["full"], s)) for s in w.statements}
+        assert "42501" in codes, (w.name, codes)
+        assert codes <= {None, "42501"}, (w.name, codes)
+    assert any(w.name == "source_cutover_tsel_sid" for w in world.ws)
+
+
 def test_the_readme_group_ticket_read_cols_is_the_six_columns() -> None:
     assert readme_groups()["ticket_read_cols"] == [
         f"GRANT SELECT ({SIX_COLS}) ON core.ticket TO <role>;"
@@ -497,6 +555,8 @@ def test_at_head_with_the_groups_a_real_commit_passes_and_without_them_is_refuse
     world: World,
 ) -> None:
     for w in world.ws:
+        if w.refused:
+            continue
         with clone_of(world.urlh) as copy:
             for stmt in w.statements:
                 bare = run_as(copy, world.roles[w.name]["bare"], stmt, commit=True)
@@ -512,6 +572,8 @@ def test_at_head_with_the_groups_a_real_commit_passes_and_without_them_is_refuse
 def test_at_head_every_documented_privilege_is_needed(world: World) -> None:
     unused: list[str] = []
     for w in world.ws:
+        if w.refused:
+            continue
         role = world.roles[w.name]["full"]
         held = {pair for body in w.base for pair in privileges(f"GRANT {body} TO <role>;")}
         groups = readme_groups()

@@ -679,9 +679,9 @@ every lock and the re-run rules. The file commits before the last steps, so a fa
    `audit_fin` and `cost_entry_read` of "Grants", for the writers each one names (the objects exist before the upgrade; what a
    holder of each group can do is described under "Grants": grant them to those writers only). Without them the writers of
    tickets, alerts, SLA results, links, customers, cut-overs and of the audited tables fail with `permission denied` from the
-   moment the file commits, and so do the writers with column-level rights only: on `summary.rebuild_queue` (the tables of the
-   last sentence of this step), on `core.customer` (calls of `core.merge_customer()`) and on `fin.cost_entry` (superseding
-   entries). **Every role that writes `core.ticket` (insert, update or delete) needs `SELECT` on `core.ticket` (group `ticket_read`), whichever
+   moment the file commits, and so do the writers of the tables of the last sentence of this step whose rights on
+   `summary.rebuild_queue` are narrower than that sentence says, calls of `core.merge_customer()` with column-level `UPDATE` on
+   `core.customer`, and superseding entries with column-level `SELECT` on `fin.cost_entry`. **Every role that writes `core.ticket` (insert, update or delete) needs `SELECT` on `core.ticket` (group `ticket_read`), whichever
    column it changes (a bookkeeping column such as `source_url` too) and whatever else it holds. Roles that insert, delete, or
    update a column that counts also need `queue`; a role that updates other columns needs `ticket_read` only. Why: the
    triggers of 0007 read `core.ticket` as the caller when a ticket is in a migration chain (and the update trigger always
@@ -693,8 +693,9 @@ every lock and the re-run rules. The file commits before the last steps, so a fa
    superseding entries needs `cost_entry_read`. A role with column-level rights that calls `core.merge_customer()` needs `merge_cols`,
    and a writer of `core.deal`, `core.deal_offering_override`, `core.identity_allocation`, `core.measure_definition`, `core.sku`,
    `core.sku_offering_map`, `core.sold_line`, `core.source_cutover` or `core.unit_conversion` that does not hold table-level `SELECT`
-   on `summary.rebuild_queue` (column-level `SELECT` on the columns of 0006 is not enough) needs `queue`
-   (details, and a smaller grant that is possible only after the upgrade, under "Grants").**
+   on `summary.rebuild_queue` (column-level `SELECT` on the columns of 0006 is not enough) needs `queue`; a `core.source_cutover`
+   writer needs `queue` unless it holds table-level `SELECT` and `INSERT` on it, and `queue_xid` is not enough for it (details, and a
+   smaller grant for the other eight that is possible only after the upgrade, under "Grants").**
 4. List and keep what the upgrade resets. Save the output of all four queries (psql `\o`, or copy it): step 11 sets it again. With `quote_all_identifiers = on`
    (a database or role default) the names print quoted, and the queries list the same rows.
    - Options of the views (`CREATE OR REPLACE VIEW` clears them):
@@ -727,7 +728,7 @@ every lock and the re-run rules. The file commits before the last steps, so a fa
     "What the CLI prints", fix the cause and run it again.
 11. Run the infrastructure's grants, the `cutover_new` group of "Grants" for the writers of links, customers and
     cut-overs and the job groups (`job_refresh`, `job_purge`, `job_claim`) for the roles that run those jobs (their objects
-    exist only now), and `queue_xid` for a writer of the nine tables of step 3 that you chose to give it instead of `queue`, then set again what step 4 listed: the options of the views (`ALTER VIEW <view> SET (<option> = <value>)`),
+    exist only now), and `queue_xid` for a writer of the nine tables of step 3, `core.source_cutover` excepted, that you give it instead of `queue`, then set again what step 4 listed: the options of the views (`ALTER VIEW <view> SET (<option> = <value>)`),
     the grants and column grants, comments, `INSTEAD OF` triggers, rules and column defaults of the three views, the `REVOKE` on
     `core.deal_quantity` (the new six-argument one: `REVOKE EXECUTE ON FUNCTION core.deal_quantity(text,numeric,numeric,numeric,numeric,numeric) FROM PUBLIC;`
     if the old one had it) and the firing mode of every trigger it listed (`ALTER TABLE <table> DISABLE TRIGGER <name>`,
@@ -842,11 +843,11 @@ dropped and built again. Everything is re-runnable.
   Alembic stays at 0006, revision-10 code is in place and the new checks guard every new or updated row. **From the file's commit
   on, writes by roles that lack the grants of "Grants" fail with `permission denied`**: those of tickets, alerts, SLA results,
   links, customers, cut-overs and of the audited tables, those of the nine tables of the last sentence of runbook step 3 by a writer
-  without table-level `SELECT` on `summary.rebuild_queue`, `core.merge_customer()` with column-level `UPDATE` on `core.customer`
+  whose rights on `summary.rebuild_queue` are narrower than that sentence says, `core.merge_customer()` with column-level `UPDATE` on `core.customer`
   and superseding cost entries with column-level `SELECT`, unless the groups of runbook step 3 were made, and those of links,
   customers and cut-overs also until the `cutover_new` group is made (their triggers write the new cut-over tables as the
-  caller). Run `cem db upgrade` again. If it stays stuck, make the `cutover_new` group right away; it is made once more after
-  0007 only if a role was missed. A re-run runs the pre-flight again, which can stop it (see the table) although the file's
+  caller). Run `cem db upgrade` again. If it stays stuck, make the `cutover_new` group right away, and the group `queue_xid` for the
+  writers you give it instead of `queue`; both are made once more after 0007 only if a role was missed. A re-run runs the pre-flight again, which can stop it (see the table) although the file's
   changes stay.
 - Two upgrades at once: the file's transaction and the final check lock the `alembic_version` row first (waiting at most 5 s)
   and stop with "the version is no longer 0006" when the other upgrade stamped 0007 meanwhile; the second one normally also
@@ -957,29 +958,33 @@ statements.
 | `core.ticket_sla_result` | `queue`, `sla_result` | |
 | `core.identity_link` (confirmed links, status changes, ending a link) | `queue`, `cutover_read`, and `GRANT UPDATE (created_at) ON core.customer` (runbook step 2) | `cutover_new` |
 | `core.customer` (parent change, merge; a rename needs nothing new; `merge_cols` too for a role with column-level `UPDATE` that calls `core.merge_customer()`) | `queue`, `cutover_read` | `cutover_new` |
-| `core.source_cutover` | `cutover_read`, and `queue` for a writer that does not hold table-level `SELECT` on `summary.rebuild_queue` (see the note) | `cutover_new` |
+| `core.source_cutover` | `cutover_read`, and `queue` unless the writer holds table-level `SELECT` and `INSERT` on `summary.rebuild_queue` (see the second note) | `cutover_new` |
 | `core.assignee`, `shared_key_rule`, `sla_policy`, `identity_xref` | `audit_core` | |
-| `core.sku`, `measure_definition`, `unit_conversion` | `audit_core`, and `queue` for a writer that does not hold table-level `SELECT` on `summary.rebuild_queue` (see the note) | |
+| `core.sku`, `measure_definition`, `unit_conversion` | `audit_core`, and `queue` for a writer that does not hold table-level `SELECT` on `summary.rebuild_queue` (see the first note) | |
 | `fin.fx_rate`, `fin.sold_line_price` | `audit_fin` | |
 | `fin.cost_entry` (a superseding insert needs `UPDATE (is_superseded)` on the table, as at 0006), with `SELECT` on the table | nothing new | |
 | `fin.cost_entry`, a superseding insert, with column-level `SELECT` only | `cost_entry_read` | |
-| `core.deal`, `core.deal_offering_override`, `core.identity_allocation`, `core.sku_offering_map`, `core.sold_line` | nothing new, but `queue` for a writer that does not hold table-level `SELECT` on `summary.rebuild_queue` (see the note) | |
+| `core.deal`, `core.deal_offering_override`, `core.identity_allocation`, `core.sku_offering_map`, `core.sold_line` | nothing new, but `queue` for a writer that does not hold table-level `SELECT` on `summary.rebuild_queue` (see the first note) | |
 | the role that runs `core.refresh_cutover_windows()` | | `job_refresh` |
 | the role that runs `summary.purge_rebuild_queue()` | | `job_purge` |
 | the role that runs `summary.claim_rebuild()` (the rebuild job) | | `job_claim` |
 
 Notes for roles with column-level rights.
 
-- The rows marked "see the note" (`core.deal`, `core.deal_offering_override`, `core.identity_allocation`, `core.measure_definition`,
-  `core.sku`, `core.sku_offering_map`, `core.sold_line`, `core.source_cutover` and `core.unit_conversion`) name what a writer needs
-  that holds table-level `SELECT` on `summary.rebuild_queue` (nothing, `audit_core`, or `cutover_read` and later `cutover_new`, as in
-  the row), as the group `queue` gives it. 0007 reads the new column `queued_xid` of the queue, and a writer that does not hold
-  table-level `SELECT` on it needs `queue` as well: column-level `SELECT` on the columns of 0006 does not include `queued_xid`,
-  whatever the writer holds for `INSERT` (table-level `SELECT` with `INSERT` on the columns of 0006 passes).
+- The rows marked "see the first note" (`core.deal`, `core.deal_offering_override`, `core.identity_allocation`, `core.measure_definition`,
+  `core.sku`, `core.sku_offering_map`, `core.sold_line` and `core.unit_conversion`) say what a writer needs when it holds
+  table-level `SELECT` on `summary.rebuild_queue` (as the group `queue` gives it): nothing new, or `audit_core`, as in the row. A writer
+  without table-level `SELECT` on the queue needs `queue` as well, because 0007 reads the new column `queued_xid` of the queue and
+  column-level `SELECT` on the columns of 0006 does not include it. Table-level `SELECT` with `INSERT` on the columns of 0006 is
+  enough for these eight tables.
+- `core.source_cutover` (the second note) is the exception: a cut-over edit runs the cut-over refresh when it commits, as the caller,
+  and the refresh inserts and reads `source_identity_id` of the queue, which the 0006 triggers of this table never touched. A
+  writer needs `queue` (table-level `SELECT` and `INSERT`) unless it holds those already: table-level `SELECT` with `INSERT` only on the
+  columns its 0006 trigger wrote (`scope`, `from_day`, `reason`) is refused, and so is `queue_xid`.
 - A smaller grant is possible only after the upgrade, because the column does not exist before it: `SELECT (queued_xid)` on
-  the queue (group `queue_xid`) instead of `queue` for the writers of those nine tables (tested for each).
-  Writes of those writers fail with `permission denied` from the file's commit until it is made, so `queue` before the upgrade is
-  the normal way.
+  the queue (group `queue_xid`) instead of `queue` for the writers of the eight tables of the first note (tested for each), not for
+  `core.source_cutover`. Writes of those writers fail with `permission denied` from the file's commit until it is made, so `queue`
+  before the upgrade is the normal way.
 - A role with column-level `UPDATE` on `core.customer` that calls `core.merge_customer()` needs group `merge_cols`, because the
   function now also writes `parent_override_origin`; a role with table-level `UPDATE` needs nothing for it.
 
@@ -1018,7 +1023,7 @@ GRANT SELECT, DELETE ON summary.rebuild_queue TO <role>;
 -- group job_claim: the role that calls summary.claim_rebuild() (after 0007)
 GRANT USAGE ON SCHEMA summary TO <role>;
 GRANT SELECT, UPDATE (processed_at) ON summary.rebuild_queue TO <role>;
--- group queue_xid: instead of queue for a writer of the nine tables of the note that holds the column rights of 0006 on the queue: the column it reads (after 0007)
+-- group queue_xid: instead of queue for a writer of the eight tables of the first note that holds no table-level SELECT on the queue: the column it reads (after 0007; not enough for core.source_cutover)
 GRANT SELECT (queued_xid) ON summary.rebuild_queue TO <role>;
 ```
 
@@ -1033,7 +1038,8 @@ nobody sees), **and never `UPDATE` or `DELETE` on `core.audit_log` or `fin.audit
 - `ticket_read_cols`: reads six columns of every ticket (key, migration link, chain root and depth, open time, identity), nothing else.
 - `merge_cols`: can set the override origin (`steward` or `merge`) of any customer. A holder who sets `merge` on a steward's parent
   override makes it give way: at the next Salesforce parent change of that customer the override is dropped and the parent
-  becomes Salesforce's again.
+  becomes Salesforce's again. A holder who sets `steward` on a merge-origin override makes it stay: later Salesforce parent
+  changes of that customer no longer drop it.
 - `cost_entry_read`: reads two flag columns of the cost entries, nothing else.
 - `audit_core`, `audit_fin`: can insert audit rows with any table name, row key and actor (a forged audit entry). Grant them
   to the roles that write the audited tables only.
