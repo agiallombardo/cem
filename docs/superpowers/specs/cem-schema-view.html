@@ -949,7 +949,6 @@ return renderCards(rows);</pre></div></div>
         <li><b>Churn scoring.</b> The owner will define the method later; the risk tables stay placeholders.</li>
         <li><b>Azure tier.</b> Not yet decided. The built-in pooler is not offered on the Burstable tier, and managed-identity sign-in through it needs testing on the real server.</li>
         <li><b>Past ownership.</b> Past quantities and rollups follow an identity&rsquo;s latest customer, not its owner on that day. That is right when a wrong match is corrected, but a divestiture would also move all past history to the new owner. Should the two cases be told apart?</li>
-        <li><b>Rejected rows on a retry.</b> A retried load batch can record a rejected row twice, because a rejected row has no natural key, and a loader that re-reads an overlap of recent changes (the template loader does, 5 minutes) records a rejected item again on every run while its cursor stands still. What makes a rejected row unique (an index on feed, source key and reason would also allow skipping a repeat)?</li>
         <li><b>Audit logs.</b> Rows in the audit logs can be edited or deleted one at a time; only TRUNCATE is refused. Should they be locked down in the schema, or by grants?</li>
       </ol>
       <p class="foot">Source: design document and draft SQL, revision 10 (2026-11-27), plus the ingest service schema. Structure is read from the applied schema and purposes from the SQL comments; the <span class="num" id="ft-t">74</span> tables and <span class="num" id="ft-v">50</span> views are counted from it. The data ingestion and API sections are read from the service code.</p>
@@ -1013,7 +1012,7 @@ return renderCards(rows);</pre></div></div>
     "landing.source_cursor": "Where each feed left off.",
     "landing.source_record_current": "Latest known version of each record: one probe answers whether it has changed.",
     "landing.source_record": "One row per changed version of a source record, kept permanently. Partitioned by year.",
-    "landing.rejected_row": "Rows a loader could not place, such as no partition for their year. Never silent.",
+    "landing.rejected_row": "Rows a loader could not place, such as no partition for their year. Never silent. One open row per feed, source key and reason: a repeat only refreshes a changed payload; a reject without a key is always recorded. Run counters count every refusal.",
     "summary.ticket_daily": "Daily ticket totals per source identity. The customer is resolved when read.",
     "summary.alert_daily": "Daily alert totals per source identity. The customer is resolved when read.",
     "summary.alert_step_daily": "Per-job and per-rule automation totals by day.",

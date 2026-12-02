@@ -43,7 +43,8 @@ stored, so a late-committed item (stamped a little before the cursor) and an ite
 the cursor against an exclusive ``updated_since`` are both asked for again. It has a cost: the hash
 dedupe skips an unchanged row's new version, but the window is re-read and its unchanged rows are
 locked and logged by the upsert on every run, and a rejected item inside it is rejected again on
-every run while the cursor stands still. An item that lands later than the overlap after its own
+every run while the cursor stands still: it adds no row to ``rejected_row`` (the open one for that key and reason stays), but
+each run counts it in ``rows_rejected``. An item that lands later than the overlap after its own
 timestamp can still be missed.
 
 DO NOT USE OFFSET / PAGE-NUMBER PAGING FOR A DELTA LOAD OF A SET THAT IS BEING UPDATED. This template
@@ -207,7 +208,8 @@ class ExampleHttpLoader(Loader):
     #: Subtracted ONCE from the cursor when ``updated_since`` is built (never from the stored
     #: cursor). Covers a late-committed item and an exclusive ``updated_since``. It is NOT free:
     #: every run re-reads this window and re-writes (locks) its unchanged rows, and an item in it
-    #: that is rejected is rejected again on every run while the cursor stands still. A loader whose
+    #: that is rejected is rejected again on every run while the cursor stands still (it adds no row to
+    #: ``rejected_row`` while the first is open, but every run counts it). A loader whose
     #: source has an inclusive ``updated_since`` and commits in order sets it to ``timedelta(0)``.
     query_overlap: ClassVar[timedelta] = QUERY_OVERLAP
 
