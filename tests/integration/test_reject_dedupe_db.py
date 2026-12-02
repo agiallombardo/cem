@@ -30,7 +30,13 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from cem.db.transaction import apply_session_settings, transaction
 from cem.ingestion import store as store_module
 from cem.ingestion.base import Page, SourceRecord, SourceReject
-from cem.ingestion.runner import MAX_SOURCE_KEY_LENGTH, _clip_key, run_loader
+from cem.ingestion.runner import (
+    MAX_SOURCE_KEY_LENGTH,
+    _clip_key,
+    _is_retryable,
+    describe_error,
+    run_loader,
+)
 from cem.ingestion.store import LandingStore, Reject, sql_unit_of_work
 from tests.integration.conftest import (
     REPO_ROOT,
@@ -1740,8 +1746,11 @@ async def test_an_invalid_but_enforced_index_is_reported(no_index_engine: AsyncE
             )
         )
     await _reject(engine, feed, [Reject("k", "r", '{"v": 1}')])
-    with pytest.raises(store_module.RejectIndexUnusableError, match="DROP INDEX"):
+    with pytest.raises(store_module.RejectIndexUnusableError, match="DROP INDEX") as caught:
         await _reject(engine, feed, [Reject("k", "r", '{"v": 1}')])
+    assert "DROP INDEX" in describe_error(caught.value)  # what the job's last_error shows
+    assert "still being built concurrently" in str(caught.value)
+    assert _is_retryable(caught.value) is False
 
 
 # ---- the migration: the kept row is the only one that takes a payload; the old-clip step ----------
@@ -1781,6 +1790,9 @@ def test_the_migration_only_fills_the_kept_row_not_older_rows_without_a_payload(
 
 
 #: Step 6 of the README: old-form clipped keys (511 characters and an ellipsis) that a new-form row replaced.
+OLD_CLIP_SETTINGS = (
+    "SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; SET LOCAL enable_nestloop = off;"
+)
 OLD_CLIP_RESOLVE = (
     "UPDATE landing.rejected_row SET resolved_at = now() WHERE rejected_row_id IN ("
     "SELECT o.rejected_row_id FROM landing.rejected_row o WHERE o.resolved_at IS NULL "
@@ -1794,7 +1806,8 @@ OLD_CLIP_RESOLVE = (
 
 def test_the_readme_old_clip_step_resolves_only_replaced_old_form_rows() -> None:
     readme = "".join((Path(REPO_ROOT) / "README.md").read_text(encoding="utf-8").split())
-    assert "".join(OLD_CLIP_RESOLVE.split()) in readme  # the statement the README shows
+    shown = "BEGIN;" + OLD_CLIP_SETTINGS + OLD_CLIP_RESOLVE + ";COMMIT;"
+    assert "".join(shown.split()) in readme  # the block the README shows
 
     async def scenario(url: str) -> list[tuple[object, ...]]:
         engine = create_async_engine(url, connect_args={"prepare_threshold": None})
@@ -1807,7 +1820,8 @@ def test_the_readme_old_clip_step_resolves_only_replaced_old_form_rows() -> None
             for key in (old_form, unreplaced_old, "Loading…", "Acme holdings…", new_form):
                 await _reject(engine, feed, [Reject(key, "r", None)])
             async with transaction(engine, "test") as conn:
-                await conn.execute(text("SET timezone = 'UTC'"))
+                for setting in OLD_CLIP_SETTINGS.rstrip(";").split(";"):
+                    await conn.execute(text(setting))
                 result = await conn.execute(text(OLD_CLIP_RESOLVE))
                 assert result.rowcount == 1
             return await _rows(
@@ -1823,3 +1837,60 @@ def test_the_readme_old_clip_step_resolves_only_replaced_old_form_rows() -> None
         rows = asyncio.run(scenario(url))
     # old form replaced: resolved; never re-rejected old form, ordinary keys and the new form: open
     assert [r[2] for r in rows] == [False, True, True, True, True]
+
+
+def _plan_has_nested_loop(plan: dict[str, Any]) -> bool:
+    return plan.get("Node Type") == "Nested Loop" or any(
+        _plan_has_nested_loop(child) for child in plan.get("Plans", [])
+    )
+
+
+@pytest.mark.parametrize("analyzed", [False, True])
+async def test_the_readme_old_clip_step_is_linear_in_the_open_keys(
+    engine: AsyncEngine, analyzed: bool
+) -> None:
+    """2,000 replaced and 2,000 unreplaced old-form keys among ordinary open rows. Planned with a
+    nested loop (what the planner picks from its 0.5 percent guess for the 512-character test, with
+    or without statistics) every old-form key meets every 512-character open key: hours at 5,000
+    each. The step must plan a hash join and finish in batches: 1000, 1000, 0."""
+    feed = await register_feed(engine)
+    async with transaction(engine, "test") as conn:
+        await conn.execute(
+            text("ALTER TABLE landing.rejected_row SET (autovacuum_enabled = false)")
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO landing.rejected_row (source_system_id, entity, source_key, reason) "
+                "SELECT :s, :e, 'open-' || g, 'r' FROM generate_series(1, 20000) g"
+            ),
+            {"s": feed.source_system_id, "e": feed.entity},
+        )
+        long_key = "lpad(g::text, 8, '0') || repeat('p', 600)"
+        for key, last in (  # the old form of 4,000 keys; the new form of the first 2,000
+            ("left(" + long_key + ", 511) || '…'", 4000),
+            ("left(" + long_key + ", 478) || '…#' || md5(g::text)", 2000),
+        ):
+            insert = (
+                "INSERT INTO landing.rejected_row (source_system_id, entity, source_key, reason) "  # noqa: S608
+                "SELECT :s, :e, " + key + ", 'r' FROM generate_series(1, :last) g"
+            )
+            await conn.execute(
+                text(insert), {"s": feed.source_system_id, "e": feed.entity, "last": last}
+            )
+        if analyzed:
+            await conn.execute(text("ANALYZE landing.rejected_row"))
+    settings = OLD_CLIP_SETTINGS.rstrip(";").split(";")
+
+    async def run(statement: str) -> Any:
+        async with transaction(engine, "test") as conn:
+            for setting in settings:
+                await conn.execute(text(setting))
+            return await conn.execute(text(statement))
+
+    async with transaction(engine, "test") as conn:
+        for setting in settings:
+            await conn.execute(text(setting))
+        raw = (await conn.execute(text("EXPLAIN (FORMAT JSON) " + OLD_CLIP_RESOLVE))).scalar_one()
+    plan = (raw if isinstance(raw, list) else json.loads(raw))[0]["Plan"]
+    assert not _plan_has_nested_loop(plan), json.dumps(plan)[:3000]
+    assert [(await run(OLD_CLIP_RESOLVE)).rowcount for _ in range(3)] == [1000, 1000, 0]

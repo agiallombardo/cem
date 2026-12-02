@@ -16,6 +16,7 @@ from cem.ingestion.base import Page, SourceRecord, SourceReject
 from cem.ingestion.errors import FeedDisabledError, FeedNotRegisteredError, InvalidJobRequestError
 from cem.ingestion.hashing import payload_hash
 from cem.ingestion.runner import (
+    _is_retryable,
     control_verdict,
     describe_error,
     prepare_row,
@@ -23,7 +24,7 @@ from cem.ingestion.runner import (
     run_job,
     run_loader,
 )
-from cem.ingestion.store import Checkpoint, FeedInfo
+from cem.ingestion.store import Checkpoint, FeedInfo, RejectIndexUnusableError
 from tests.unit.fakes import (
     CORE,
     DAY,
@@ -199,6 +200,15 @@ async def test_page_larger_than_batch_size_is_split_inside_one_transaction() -> 
     result = await run(world, PagedLoader([[rec(str(i)) for i in range(5)]]), batch_size=2)
     assert result.rows_changed == 5
     assert world.tx_count == 3  # start, ONE page transaction, finish
+
+
+def test_an_unusable_reject_index_reaches_the_operator_and_is_not_retried() -> None:
+    err = RejectIndexUnusableError(
+        "landing.rejected_row_open_key_idx exists but is invalid: DROP INDEX x"
+    )
+    assert describe_error(err) == f"RejectIndexUnusableError: {err}"
+    assert "DROP INDEX" in describe_error(err)
+    assert _is_retryable(err) is False
 
 
 def test_describe_error_is_single_line_truncated_and_uses_orig() -> None:

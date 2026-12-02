@@ -688,19 +688,19 @@ Deploy a migration before the worker and scheduler code that uses it (0007 is th
      WHERE resolved_at IS NULL AND source_key ~ '[^\u0009-\u000d\u001c-\u001f\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]' AND octet_length(source_key) <= 2048 GROUP BY 1, 2, 3, 4 HAVING count(*) > 1;`
   4. **Upgrade:** `uv run cem db upgrade`. A lock wait over 5 s fails it with `error: database_unavailable:
      LockNotAvailable` (exit 3): nothing was applied, re-run in a quiet window. An entity name over about 600 bytes
-     fails it with `database_unavailable: ProgramLimitExceeded`, also exit 3, not retryable: shorten the name first.
+     with an open reject of a very long key fails it with `ProgramLimitExceeded` (exit 3, not retryable): resolve those first.
   5. **`VACUUM (ANALYZE) landing.rejected_row`** (the resolved extras are new row versions).
   6. **After the last old worker is gone**, resolve old-form clipped keys (511 characters and `…`) that a new-form row
-     of the same feed and reason replaced (re-run until it updates nothing; other keys ending in `…` stay open):
+     of the same feed and reason replaced (re-run until it updates nothing; other keys ending in `…` stay open; `enable_nestloop` keeps it linear):
      ```sql
-     SET timezone = 'UTC'; SET datestyle = 'ISO, MDY';
+     BEGIN; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; SET LOCAL enable_nestloop = off;
      UPDATE landing.rejected_row SET resolved_at = now() WHERE rejected_row_id IN (
        SELECT o.rejected_row_id FROM landing.rejected_row o WHERE o.resolved_at IS NULL
        AND char_length(o.source_key) = 512 AND right(o.source_key, 1) = '…' AND EXISTS (
          SELECT 1 FROM landing.rejected_row n WHERE n.source_system_id = o.source_system_id
          AND n.entity = o.entity AND n.reason = o.reason AND n.resolved_at IS NULL
          AND char_length(n.source_key) = 512 AND left(n.source_key, 480) = left(o.source_key, 478) || '…#')
-       ORDER BY o.source_key COLLATE "C", o.reason COLLATE "C" LIMIT 1000 FOR UPDATE OF o);
+       ORDER BY o.source_key COLLATE "C", o.reason COLLATE "C" LIMIT 1000 FOR UPDATE OF o); COMMIT;
      ```
   - What it does, in one transaction that cannot half-apply (details in the SQL header): resolves
     (`resolved_at = now()`, one value, the only mark of them) every open reject except the newest of its source system,
@@ -713,13 +713,13 @@ Deploy a migration before the worker and scheduler code that uses it (0007 is th
     there). Not `CREATE INDEX CONCURRENTLY`: that fails on a duplicate arriving while it runs.
   - Recording 1, 50 and 500 rejects over 200,000 open ones takes about 1.3, 2.5 and 12 ms (8 ms if nothing changes).
     The check for rejects already open is bounded by the page's keys, but without current statistics it reads the
-    feed's open rows once per 1,000-reject slice: 60,000 new rejects over 60,000 open rows take 2 s (0.9 s without
-    the check), over 200,000 open rows 3.4 s.
+    feed's open rows once per 1,000-reject slice (cost grows with page size x open rows): 60,000 new rejects over
+    60,000 open rows take 2 s (0.9 s without the check), over 200,000 open rows 4-5 s (about 1 s); step 5 removes it.
   - Way back: `DROP INDEX landing.rejected_row_open_key_idx;` lets older code run again (the new code runs without
-    it) but dedupe is off; `cem db upgrade` will not rebuild it (stamped 0007): run `psql "$DATABASE_URL" -v
+    it) but dedupe is off; `cem db upgrade` will not rebuild it (stamped 0007): run `psql "${CEM_DATABASE_URL/+psycopg/}" -v
     ON_ERROR_STOP=1 -1 -f migrations/sql/0007_reject_dedupe.sql` (non-zero exit on failure). A page that checked just
     before the drop fails once (42P10), is retried. An invalid or differently defined index of that name fails the
-    page (`RejectIndexUnusableError`, 42P10) until dropped.
+    page (`RejectIndexUnusableError`, 42P10) until dropped and rebuilt (above).
 - **A hub whose baseline was loaded with psql** (not through Alembic) has no `alembic_version` row: mark it
   with `uv run alembic stamp 0001` once (from the repository root, `CEM_DATABASE_URL` set; a bad one prints `FAILED: invalid configuration: ...`), then `cem db upgrade` applies 0002 onwards.
 

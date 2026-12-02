@@ -20,7 +20,7 @@
 -- run again (and the new code runs without it), at the price that dedupe is off and duplicates
 -- accumulate. `cem db upgrade` will NOT rebuild it (the database stays stamped 0007): to restore
 -- it, resolve the extras and build the index by running this file's SQL by hand
--- (psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -1 -f migrations/sql/0007_reject_dedupe.sql: the exit
+-- (psql "${CEM_DATABASE_URL/+psycopg/}" -v ON_ERROR_STOP=1 -1 -f migrations/sql/0007_reject_dedupe.sql: the exit
 -- code is non-zero if it fails). A page that checked the index just before the drop fails once
 -- (SQLSTATE 42P10) and is retried. An index of this name that is invalid or defined differently
 -- (for example left by a failed CREATE INDEX CONCURRENTLY) cannot be used by the code's ON CONFLICT:

@@ -502,6 +502,9 @@ OPEN_KEY_INDEX = "rejected_row_open_key_idx"
 class RejectIndexUnusableError(RuntimeError):
     """``rejected_row_open_key_idx`` exists but ON CONFLICT cannot use it: drop it and rebuild."""
 
+    safe_to_store = True  # fixed text, no source values: the job's last_error shows it
+    retryable = False  # it stays broken until an operator drops and rebuilds the index
+
 
 @dataclass(slots=True)
 class _Pending:
@@ -1033,7 +1036,7 @@ class LandingStore:
                         # the index exists and is enforced, but cannot be used by ON CONFLICT
                         # (invalid but ready, e.g. left by a failed CREATE INDEX CONCURRENTLY)
                         raise RejectIndexUnusableError(
-                            f"landing.{OPEN_KEY_INDEX} exists but is invalid or not unique: "
+                            f"landing.{OPEN_KEY_INDEX} exists but is invalid or still being built concurrently: "
                             f"DROP INDEX landing.{OPEN_KEY_INDEX}, then run "
                             "migrations/sql/0007_reject_dedupe.sql by hand (README, 'Deploying migrations')"
                         ) from exc
