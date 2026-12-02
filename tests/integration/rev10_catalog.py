@@ -230,6 +230,8 @@ EXTRA_INDEXES = (
     "landing.load_batch.load_batch_last_success_idx",
     "landing.load_batch.load_batch_running_idx",
 )
+# Migration 0007 (reject dedupe): an ingest-service index on landing.rejected_row, not in the draft, kept on purpose.
+REJECT_DEDUPE_INDEXES = ("landing.rejected_row.rejected_row_open_key_idx",)
 # The two views the migration changes on purpose. The draft's CREATE VIEW text with these substitutions,
 # (old text, new text, how many times old occurs), is what the migrated view must equal. Not allowlisted:
 # any other change to either view fails the comparison.
@@ -312,6 +314,11 @@ def _allowlist() -> dict[str, tuple[_Matcher, str]]:
         rules[f"0003 index {idx}"] = (
             lambda kind, key, i=idx: kind == "index" and key == i,
             "kept from 0003",
+        )
+    for idx in REJECT_DEDUPE_INDEXES:
+        rules[f"0007 index {idx}"] = (
+            lambda kind, key, i=idx: kind == "index" and key == i,
+            "kept from 0007 (reject dedupe, an ingest-service index)",
         )
     for table in COLUMN_ORDER_TABLES:
         rules[f"column order {table}"] = (
