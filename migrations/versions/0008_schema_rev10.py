@@ -1,17 +1,17 @@
 """Hub schema revision 10 (2026-11-27 draft): cut-over windows, per-statement rebuild queue, http(s) URL checks.
 
-Executes migrations/sql/0007_schema_rev10.sql as raw SQL, in this order: (1) read-only pre-flight, (2) the
+Executes migrations/sql/0008_schema_rev10.sql as raw SQL, in this order: (1) read-only pre-flight, (2) the
 unique index the new core.merge_customer infers with ON CONFLICT (CONCURRENTLY, before the file commits),
 (3) the file, (4) the remaining indexes (CONCURRENTLY) and one VALIDATE per table, all in autocommit after the
 file's transaction committed, (5) in the transaction that stamps the version: every index and constraint is
-checked, and a missing one raises, so that Alembic stays at 0006 and a re-run repairs it. Run ONE upgrade at a
+checked, and a missing one raises, so that Alembic stays at 0007 and a re-run repairs it. Run ONE upgrade at a
 time: the file's transaction and the final check lock the alembic_version row first and refuse to go on when the version
-is no longer 0006 (another upgrade finished, or whatever the table holds then), and an index that an earlier run left
-behind is dropped only while the version is 0006. See the header of the SQL file for what changes, the locks and the re-run
+is no longer 0007 (another upgrade finished, or whatever the table holds then), and an index that an earlier run left
+behind is dropped only while the version is 0007. See the header of the SQL file for what changes, the locks and the re-run
 rules.
 
-Revision ID: 0007
-Revises: 0006
+Revision ID: 0008
+Revises: 0007
 """
 
 from collections.abc import Sequence
@@ -24,12 +24,12 @@ import sqlalchemy as sa
 from alembic import op
 from alembic.util import CommandError
 
-revision: str = "0007"
-down_revision: str | None = "0006"
+revision: str = "0008"
+down_revision: str | None = "0007"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
-SQL_FILE = Path(__file__).resolve().parent.parent / "sql" / "0007_schema_rev10.sql"
+SQL_FILE = Path(__file__).resolve().parent.parent / "sql" / "0008_schema_rev10.sql"
 
 # Forward-fix policy (README "Deploying migrations"): no downgrade. Take a backup / PITR point before
 # the upgrade; to go back, restore it or ship a new migration that fixes forward.
@@ -108,7 +108,7 @@ DROPPED_FUNCTIONS: tuple[str, ...] = (
 )
 # The dependents the file itself replaces before it drops the objects above (each is one of the file's own views, spelled
 # as the query below spells it; a view the file drops is not listed: its own rule is skipped by the query). The
-# integration test compares this list with the catalog at 0006 and at head, so that it can only ever name the file's own
+# integration test compares this list with the catalog at 0007 and at head, so that it can only ever name the file's own
 # objects and never hides an operator's.
 FILE_DEPENDENTS: tuple[str, ...] = (
     "view core.v_after_cutover_record",
@@ -325,45 +325,45 @@ def _preflight() -> None:
         shown = ", ".join(_safe(d) for d in dependents[:SHOWN_DEPENDENTS])
         more = len(dependents) - SHOWN_DEPENDENTS
         problems.append(
-            f"{len(dependents)} object(s) depend on objects 0007 drops: {shown}"
+            f"{len(dependents)} object(s) depend on objects 0008 drops: {shown}"
             + (f" and {more} more" if more > 0 else "")
         )
     if problems:
         raise CommandError(
-            "0007 pre-flight: " + "; ".join(problems) + "; see README 'Deploying migrations'"
+            "0008 pre-flight: " + "; ".join(problems) + "; see README 'Deploying migrations'"
         )
 
 
 def _version_found(versions: list[str]) -> str:
-    """Why the version is not 0006, for a message: another upgrade finished (the table holds 0007), or what it holds."""
-    if versions == ["0007"]:
+    """Why the version is not 0007, for a message: another upgrade finished (the table holds 0008), or what it holds."""
+    if versions == ["0008"]:
         return "another upgrade finished"
     return "found: " + (", ".join(_safe(v) for v in versions) or "no version row")
 
 
 def _lock_version(bind: Any, tail: str) -> None:
-    """First statements of a transaction that goes on only while the version is 0006: READ COMMITTED (the lock wait must
+    """First statements of a transaction that goes on only while the version is 0007: READ COMMITTED (the lock wait must
     end in a re-read of the row, whatever the database's default isolation is), then the row lock on alembic_version
     (the caller's search_path finds the table, as Alembic itself does; a lock wait ends after 5 s). A second upgrade that
     began earlier waits here for the first one's file or stamp and then sees the version it left."""
     bind.execute(sa.text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
     bind.execute(sa.text("SET LOCAL lock_timeout = '5s'"))
     versions = [r[0] for r in bind.execute(sa.text(VERSION_LOCK_SQL)).fetchall()]
-    if versions != ["0006"]:
+    if versions != ["0007"]:
         raise CommandError(
-            f"0007: the version is no longer 0006 ({_version_found(versions)}); " + tail
+            f"0008: the version is no longer 0007 ({_version_found(versions)}); " + tail
         )
 
 
-def _require_0006(name: str) -> None:
+def _require_0007(name: str) -> None:
     """Right before an index that an earlier run left behind is dropped (autocommit, no lock): the version must still be
-    0006. A second upgrade that began late and found a leftover (another upgrade's index being built, or one that is
-    valid already) would otherwise drop an index of a database that is stamped 0007."""
+    0007. A second upgrade that began late and found a leftover (another upgrade's index being built, or one that is
+    valid already) would otherwise drop an index of a database that is stamped 0008."""
     rows = op.get_bind().execute(sa.text("SELECT version_num FROM alembic_version")).fetchall()
     versions = [r[0] for r in rows]
-    if versions != ["0006"]:
+    if versions != ["0007"]:
         raise CommandError(
-            f"0007: the version is no longer 0006 ({_version_found(versions)}); index {name} was not dropped"
+            f"0008: the version is no longer 0007 ({_version_found(versions)}); index {name} was not dropped"
         )
 
 
@@ -394,10 +394,10 @@ def _build_index(spec: IndexSpec) -> None:
         valid, indexdef, building = state
         if building:
             raise CommandError(
-                f"0007: index {name} is being built by another session; run one upgrade at a time"
+                f"0008: index {name} is being built by another session; run one upgrade at a time"
             )
         if not valid or _unqualified(indexdef) != _unqualified(spec.indexdef):
-            _require_0006(name)
+            _require_0007(name)
             op.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {name}")
     try:
         op.execute(
@@ -410,13 +410,13 @@ def _build_index(spec: IndexSpec) -> None:
         with suppress(Exception):
             state = _index_state(spec)
             if state is not None and not state[0] and not state[2]:
-                _require_0006(name)
+                _require_0007(name)
                 op.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {name}")
         raise
 
 
 def _verify() -> None:
-    """Runs in the transaction that stamps the version: raise (Alembic stays at 0006, a re-run repairs) unless
+    """Runs in the transaction that stamps the version: raise (Alembic stays at 0007, a re-run repairs) unless
     every index exists, is valid and has the draft's definition, the old index is gone and every new check is
     validated. The savepoint keeps the pinned search_path out of the version stamp's own statements."""
     bind = op.get_bind()
@@ -452,9 +452,9 @@ def _verify() -> None:
         savepoint.rollback()
     if problems:
         raise CommandError(
-            "0007 is not complete: "
+            "0008 is not complete: "
             + "; ".join(problems)
-            + "; the version stays at 0006, run `cem db upgrade` again"
+            + "; the version stays at 0007, run `cem db upgrade` again"
         )
 
 
@@ -468,9 +468,9 @@ def upgrade() -> None:
     # the first statement): the file must run inside one, its SET LOCAL and the lock block need it.
     raw = op.get_bind().connection.driver_connection
     if raw.autocommit:  # type: ignore[union-attr]
-        raise CommandError("0007: the SQL file would run outside a transaction")
+        raise CommandError("0008: the SQL file would run outside a transaction")
     # The file's transaction starts here: lock the version row first. A second upgrade that passed the steps above while
-    # the first one stamped 0007 stops here, before the file re-adds NOT VALID checks to a stamped database. The file's
+    # the first one stamped 0008 stops here, before the file re-adds NOT VALID checks to a stamped database. The file's
     # own SET TRANSACTION ISOLATION LEVEL READ COMMITTED repeats the level set here, which PostgreSQL allows.
     _lock_version(op.get_bind(), "nothing was changed by this run")
     with raw.cursor() as cur:  # type: ignore[union-attr]

@@ -1,4 +1,4 @@
--- 0007 schema revision 10 — takes a database at 0006 to the hub design revision 10
+-- 0008 schema revision 10 — takes a database at 0007 to the hub design revision 10
 -- (docs/superpowers/specs/2026-11-27-cem-schema-draft.sql). Every changed or new function, view, trigger and
 -- table is the draft's own text (same comments), with CREATE OR REPLACE / IF NOT EXISTS added and the
 -- exceptions listed under "Differs from the draft". Unchanged objects are not repeated; the objects of the
@@ -19,7 +19,7 @@
 --      identity_link_rebuild trigger is replaced by identity_link_rebuild_ins / _upd, and summary.claim_rebuild,
 --      purge_rebuild_queue and the two queue guard triggers are new.
 --   3. http(s) URL CHECKs on nine columns (see the wrapper, URL_COLUMNS).
---   4. Triggers the draft has and 0006 lacks: audit triggers, no-truncate, id-immutable triggers, the UTC guard
+--   4. Triggers the draft has and 0007 lacks: audit triggers, no-truncate, id-immutable triggers, the UTC guard
 --      on the new tables, no_truncate on the landing.source_record partitions and the alert rebuild triggers
 --      on the alert partitions that exist now.
 --   5. Indexes (built by the wrapper): identity_link_open_proposal_uq, source_identity_sfkey_idx,
@@ -58,8 +58,8 @@
 --   * The URL and queue CHECKs (rebuild_queue_scope_check too) are added NOT VALID here and validated by the
 --     wrapper; the draft has them valid.
 --
--- Deploy order: pre-flight and file are one unit (migrations/versions/0007_schema_rev10.py). Deploy the code
--- that uses the new objects after 0007 (README "Deploying migrations"). Once committed, going back is a forward
+-- Deploy order: pre-flight and file are one unit (migrations/versions/0008_schema_rev10.py). Deploy the code
+-- that uses the new objects after 0008 (README "Deploying migrations"). Once committed, going back is a forward
 -- fix only.
 --
 -- Pre-flight (the wrapper, read-only, runs first and again on every re-run): fails with ONE error naming every
@@ -70,7 +70,7 @@
 -- parent_customer_id) (the cut-over window views stop at 40 levels and would compute wrong windows), (v) objects of the
 -- operator's (views, materialized views, functions with a BEGIN ATOMIC body or the row type of a dropped view in their
 -- signature, constraints, defaults, policies, triggers, indexes: pg_depend) depend on a view or function this file drops
--- and does not replace, which would stop the DROP below with 2BP01 every time ("N object(s) depend on objects 0007
+-- and does not replace, which would stop the DROP below with 2BP01 every time ("N object(s) depend on objects 0008
 -- drops: <names>"; the file's own views that read them are left out). Fix those rows and run again. The pre-flight,
 -- and the file below, run with search_path = pg_catalog, pg_temp (SET LOCAL).
 --
@@ -90,7 +90,7 @@
 --      holds a view and waits for a table the next step locks would otherwise deadlock with the DROP VIEW / CREATE
 --      OR REPLACE VIEW further down (the file holds the table locks first, the reader holds the view); with the
 --      views locked first, a reader and the file queue on the same lock in the same order. The order counts the
---      views a view reaches through functions too (at 0006 core.cutover_window(text) reads v_cutover_identity and
+--      views a view reaches through functions too (at 0007 core.cutover_window(text) reads v_cutover_identity and
 --      core.ticket_chain_head(bigint) reads v_ticket_live, at run time, after the reader holds its own view): the
 --      views that call them are locked before the views those read.
 --   2. ACCESS EXCLUSIVE on the tables: core.source_system, source_identity, identity_link, deal, sold_line, ticket,
@@ -123,8 +123,8 @@
 -- grant on those three, and core.v_cutover_identity is dropped.
 --
 -- Not all-or-nothing: the file's transaction commits BEFORE the wrapper's later steps. If a later step fails,
--- Alembic stays at 0006 while the file's objects are already there. Half state A (the unique index was built, the
--- file failed): 0006 plus identity_link_open_proposal_uq. Until the re-run, the old core.merge_customer fails with
+-- Alembic stays at 0007 while the file's objects are already there. Half state A (the unique index was built, the
+-- file failed): 0007 plus identity_link_open_proposal_uq. Until the re-run, the old core.merge_customer fails with
 -- 23505 when both customers hold an open proposal for the same identity, and a loader's duplicate open proposal is
 -- refused: stop merges and run the upgrade again promptly. Half state B (the file committed, an index or VALIDATE
 -- failed): revision 10 code is in place and the NOT VALID checks guard every new or updated row. Writes by a role
@@ -136,17 +136,17 @@
 -- as the caller). Run the upgrade again; if it stays stuck after the file, make the "cutover_new" group right away, and the group
 -- "queue_xid" for the writers given it instead of "queue". Run
 -- one upgrade at a time: the file's transaction and the final check lock the
--- alembic_version row first and stop with "the version is no longer 0006" when another upgrade has finished; two
--- that overlap otherwise stop with "being built by another session", a deadlock or "0007 is not complete" (a re-run
+-- alembic_version row first and stop with "the version is no longer 0007" when another upgrade has finished; two
+-- that overlap otherwise stop with "being built by another session", a deadlock or "0008 is not complete" (a re-run
 -- repairs it); use one login role for all upgrades (an index build by another role is only recognised while the
 -- index is invalid).
 --
 -- Grants. Every trigger below, and every function it calls, runs with the caller's rights, so a least-privilege writer
--- needs more than at 0006: USAGE on schemas and rights on the relations the new triggers touch (the integration tests
+-- needs more than at 0007: USAGE on schemas and rights on the relations the new triggers touch (the integration tests
 -- derive the list from the catalog and run the README's statements; the README does not derive anything). Groups (a
 -- holder keeps what it holds): queue = USAGE on schema summary + SELECT, INSERT on summary.rebuild_queue (writers of
 -- core.ticket: insert, delete, update of a column that counts; core.alert and its partitions; core.ticket_sla_result;
--- core.identity_link, core.customer; a core.source_cutover writer held both at 0006 already and needs only cutover_read when those rights are table-level);
+-- core.identity_link, core.customer; a core.source_cutover writer held both at 0007 already and needs only cutover_read when those rights are table-level);
 -- ticket_read = SELECT ON core.ticket, table level, for EVERY role that writes core.ticket (insert, update or delete),
 -- whichever column and whatever it holds: the update branch of core.queue_ticket_rebuild always reads core.ticket, and
 -- its insert and delete branches read it for a ticket in a migration chain (core.ticket_chain_start and
@@ -158,7 +158,7 @@
 -- UPDATE that calls core.merge_customer() (the function now writes that column; a role with table-level UPDATE needs
 -- nothing); a writer of core.deal, core.deal_offering_override, core.identity_allocation, core.measure_definition, core.sku,
 -- core.sku_offering_map, core.sold_line, core.source_cutover or core.unit_conversion that does not hold table-level SELECT
--- on summary.rebuild_queue (column-level SELECT on the columns of 0006 is not enough) needs queue (0007 reads the new column
+-- on summary.rebuild_queue (column-level SELECT on the columns of 0006 is not enough) needs queue (0008 reads the new column
 -- queued_xid; for the eight tables but core.source_cutover, INSERT on the columns of 0006 is enough for the insert);
 -- a core.source_cutover writer needs queue unless it holds table-level SELECT and INSERT on the queue: a cut-over edit runs
 -- the cut-over refresh at commit as the caller, which inserts and reads source_identity_id of the queue (a column its 0006
@@ -168,9 +168,9 @@
 -- audit_core = INSERT on core.audit_log (writers of core.assignee, sku, measure_definition, shared_key_rule,
 -- sla_policy, unit_conversion, identity_xref); audit_fin = INSERT on fin.audit_log (fin.fx_rate, fin.sold_line_price);
 -- cost_entry_read = SELECT (is_superseded, supersedes_entry_id) on fin.cost_entry (a role that inserts superseding cost
--- entries and holds column-level SELECT only, e.g. SELECT (cost_entry_id) as at 0006: fin.cost_entry_mark_superseded()
+-- entries and holds column-level SELECT only, e.g. SELECT (cost_entry_id) as at 0007: fin.cost_entry_mark_superseded()
 -- and the guard now read both columns; a role with table-level SELECT needs nothing).
--- These objects exist at 0006: make the grants before the upgrade. After it (the objects are new): cutover_new = SELECT,
+-- These objects exist at 0007: make the grants before the upgrade. After it (the objects are new): cutover_new = SELECT,
 -- INSERT, DELETE on core.cutover_refresh_request and cutover_refresh_xact, SELECT, INSERT, UPDATE, DELETE on
 -- core.cutover_identity_window and SELECT on core.v_cutover_pair and v_cutover_window_expected (link, customer and
 -- cut-over writers); job_refresh, job_purge and job_claim for the roles that call core.refresh_cutover_windows(),
@@ -191,7 +191,7 @@
 -- Re-runnable: every statement here is a no-op or a replacement the second time (CREATE OR
 -- REPLACE, IF NOT EXISTS, DROP ... IF EXISTS; the constraint trigger, which has no OR REPLACE, is dropped
 -- and created). The queue rows are converted once (nothing matches the second time), and the rebuild rows at
--- the end are added only while no unprocessed row of the same scope and reason 'migration 0007' exists.
+-- the end are added only while no unprocessed row of the same scope and reason 'migration 0008' exists.
 -- No BEGIN/COMMIT: the wrapper runs this inside Alembic's transaction.
 --
 -- The guards need a UTC session with ISO, MDY dates: set for this transaction first.
@@ -210,7 +210,7 @@ SET LOCAL search_path = pg_catalog, pg_temp;
 -- All locks first, in one fixed order, so a busy object fails this file before it changed anything (the unique
 -- index built before it stays). Views first: every hub view that reaches a view this file replaces, drops or
 -- creates, or a table it locks ACCESS EXCLUSIVE below (through views and through the functions they call, at
--- 0006 and at head; see the header), readers before the views they read. SET SCHEMA to the view's own schema
+-- 0007 and at head; see the header), readers before the views they read. SET SCHEMA to the view's own schema
 -- changes nothing (options, column defaults, grants, comments and dependencies stay; RESET or DROP DEFAULT would
 -- clear an operator's setting on a view this file does not replace) and locks only that view.
 ALTER VIEW IF EXISTS core.v_after_cutover_record SET SCHEMA core;
@@ -288,7 +288,7 @@ UPDATE summary.rebuild_queue SET scope = 'alert_all_day'
  WHERE scope = 'alert_day' AND source_identity_id IS NULL AND customer_id IS NULL;
 
 -- The scope check above and the two below are NOT VALID: VALIDATE runs in
--- migrations/versions/0007_schema_rev10.py (autocommit, after this commits).
+-- migrations/versions/0008_schema_rev10.py (autocommit, after this commits).
 ALTER TABLE summary.rebuild_queue DROP CONSTRAINT IF EXISTS rebuild_queue_check;
 ALTER TABLE summary.rebuild_queue ADD CONSTRAINT rebuild_queue_check
   CHECK (scope NOT IN ('ticket_day', 'alert_day') OR source_identity_id IS NOT NULL) NOT VALID;
@@ -3519,12 +3519,12 @@ END $$;
 DO $$
 BEGIN
   INSERT INTO summary.rebuild_queue (scope, from_day, reason)
-  SELECT m.scope, d.first_day, 'migration 0007'
+  SELECT m.scope, d.first_day, 'migration 0008'
   FROM (VALUES ('ticket_daily', 'ticket_all_day'),
                ('alert_daily', 'alert_all_day'),
                ('customer_offering_daily', 'all_sold')) AS m(summary_table, scope)
   JOIN (SELECT summary_table, min(day) AS first_day
         FROM summary.day_state WHERE status = 'complete' GROUP BY summary_table) d USING (summary_table)
   WHERE NOT EXISTS (SELECT 1 FROM summary.rebuild_queue q
-                    WHERE q.scope = m.scope AND q.reason = 'migration 0007' AND q.processed_at IS NULL);
+                    WHERE q.scope = m.scope AND q.reason = 'migration 0008' AND q.processed_at IS NULL);
 END $$;

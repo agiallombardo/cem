@@ -1,9 +1,9 @@
-"""Migration 0007 and the grants of least-privilege writers: what the README documents is what is needed.
+"""Migration 0008 and the grants of least-privilege writers: what the README documents is what is needed.
 
 The needs are DERIVED, not sampled (``grant_analysis``): every relation and schema that a trigger of a writer's table reaches
-through the functions it calls, at 0006 and at head. What head adds must be a privilege of a documented README group of that
+through the functions it calls, at 0007 and at head. What head adds must be a privilege of a documented README group of that
 writer or an explained exclusion (``EXCLUDED``). The statements of ``grant_writers`` then run as roles that hold exactly the
-documented rights: at 0006 with the base rights, at head without the new grants (refused where the README says so, passing
+documented rights: at 0007 with the base rights, at head without the new grants (refused where the README says so, passing
 where it says "nothing new") and with them, once with the commit-time cut-over refresh forced
 (``SET CONSTRAINTS ALL IMMEDIATE``) and once with a real COMMIT, and every documented privilege is shown to be needed.
 The groups are read from the README, not copied here.
@@ -46,7 +46,7 @@ from tests.integration.test_upgrade_rev10_db import (
     README,
     _readme_index_query,
     connect,
-    seed_0006,
+    seed_0007,
     upgrade,
 )
 
@@ -176,11 +176,11 @@ def _writer_tables(ws: list[Writer], catalog: Catalog) -> dict[str, list[Writer]
 
 @pytest.fixture(scope="module")
 def catalogs() -> tuple[Catalog, Catalog]:
-    """The catalog at 0006 and at head, read once for the tests that compare them (or read head only)."""
+    """The catalog at 0007 and at head, read once for the tests that compare them (or read head only)."""
     with throwaway_database() as url:
-        upgrade(url, "0006")
+        upgrade(url, "0007")
         with connect(url) as conn:
-            # a partition that the clock will make (utc year + 2 at 0006 is not enough on the next 1 January)
+            # a partition that the clock will make (utc year + 2 at 0007 is not enough on the next 1 January)
             conn.execute("SELECT core.ensure_year_partitions('core.alert', 2029, 1)")  # type: ignore[arg-type]
             conn.commit()
             old = Catalog.read(conn)
@@ -243,7 +243,7 @@ TRIGGER_ONLY = {"core.cutover_refresh_xact", "core.cutover_refresh_request"}
 def test_the_tables_that_queue_rebuild_rows_are_all_in_the_readme_lists_and_have_a_writer(
     catalogs: tuple[Catalog, Catalog],
 ) -> None:
-    """0007 reads the new column queued_xid of the rebuild queue for every trigger that queues a row: a writer with
+    """0008 reads the new column queued_xid of the rebuild queue for every trigger that queues a row: a writer with
     column-level rights on the queue (the columns of 0006) is refused where it passed. The set of tables is derived from
     the catalog at head (every trigger function that reaches an INSERT into the queue, through the functions it calls, not
     only core.queue_rebuild) and compared with the text: tables that demand the group queue outright are in the grants
@@ -363,7 +363,7 @@ def revokes(role: str, privilege: str, obj: str) -> str:
 
 @dataclass
 class World:
-    url6: str  # at 0006, rows made, base rights and the before groups granted
+    url6: str  # at 0007, rows made, base rights and the before groups granted
     urlh: str  # at head, the after groups granted
     ws: list[Writer]
     roles: dict[str, dict[str, str]]  # writer -> {"bare", "pre", "short", "full"} -> role name
@@ -375,7 +375,7 @@ def world() -> Iterator[World]:
     created: list[str] = []
     try:
         with throwaway_database() as url6:
-            seed_0006(url6)
+            seed_0007(url6)
             ids = helper_rows(url6)
             ws = writers(ids)
             roles: dict[str, dict[str, str]] = {}
@@ -412,9 +412,9 @@ def _code(err: psycopg.Error | None) -> str | None:
     return None if err is None else err.sqlstate
 
 
-def test_at_0006_every_writer_passes_with_the_base_rights_only(world: World) -> None:
+def test_at_0007_every_writer_passes_with_the_base_rights_only(world: World) -> None:
     for w in world.ws:
-        if not w.at_0006 or w.variant:
+        if not w.at_0007 or w.variant:
             continue
         for stmt in w.statements:
             for kind in ("bare", "pre"):
@@ -426,10 +426,10 @@ def test_at_0006_every_writer_passes_with_the_base_rights_only(world: World) -> 
                 assert err is None, (w.name, "commit", stmt.sql, err)
 
 
-def test_at_0006_every_base_privilege_is_needed(world: World) -> None:
+def test_at_0007_every_base_privilege_is_needed(world: World) -> None:
     unused: list[str] = []
     for w in world.ws:
-        if not w.at_0006 or w.variant:
+        if not w.at_0007 or w.variant:
             continue
         role = world.roles[w.name]["bare"]
         for body in w.base:
@@ -457,7 +457,7 @@ def test_at_head_a_writer_without_the_new_grants_is_refused_where_the_readme_say
             assert full is None, (w.name, "full", stmt.sql, full)
             if not stmt.new:
                 assert bare is None and pre is None, (w.name, "nothing new", stmt.sql, bare, pre)
-            elif w.at_0006:
+            elif w.at_0007:
                 assert _code(bare) == "42501", (w.name, "bare", stmt.sql, bare)
                 # the groups made before the upgrade are not enough where the README names an `after` group
                 if w.after:
@@ -485,10 +485,10 @@ def test_at_head_the_old_text_is_refused_for_chained_tickets_and_passes_for_unch
                 assert _code(short) == "42501", (w.name, "short", stmt.sql, short)
 
 
-def test_at_0006_each_queue_column_of_a_qcols_writer_is_needed(world: World) -> None:
-    """QMIN is the exact set of column rights on the queue that 0006 needed: with any one more column removed, some
-    statement of the writer is refused at 0006 (so it is the same set that the README's table-level and queue_xid variants
-    are measured against). The statements pass with the whole set (test_at_0006_every_writer_passes_with_the_base_rights_only)."""
+def test_at_0007_each_queue_column_of_a_qcols_writer_is_needed(world: World) -> None:
+    """QMIN is the exact set of column rights on the queue that 0007 needed: with any one more column removed, some
+    statement of the writer is refused at 0007 (so it is the same set that the README's table-level and queue_xid variants
+    are measured against). The statements pass with the whole set (test_at_0007_every_writer_passes_with_the_base_rights_only)."""
     checked = 0
     for w in world.ws:
         if not w.name.endswith("_qcols"):
@@ -503,7 +503,7 @@ def test_at_0006_each_queue_column_of_a_qcols_writer_is_needed(world: World) -> 
                     for s in w.statements
                     if run_as(world.url6, role, s, revoke=(revoke,)) is not None
                 ]
-                assert refused, f"{w.name}: {priv} ({column}) on the queue is not needed at 0006"
+                assert refused, f"{w.name}: {priv} ({column}) on the queue is not needed at 0007"
                 checked += 1
     assert checked == sum(len(a) + len(b) for a, b in QMIN.values())
 
@@ -563,7 +563,7 @@ def test_at_head_with_the_groups_a_real_commit_passes_and_without_them_is_refuse
                 if not stmt.new:
                     assert bare is None, (w.name, "bare commit", stmt.sql, bare)
                     continue
-                if w.at_0006:
+                if w.at_0007:
                     assert _code(bare) == "42501", (w.name, "bare commit", stmt.sql, bare)
                 full = run_as(copy, world.roles[w.name]["full"], stmt, commit=True)
                 assert full is None, (w.name, "full commit", stmt.sql, full)
@@ -587,7 +587,7 @@ def test_at_head_every_documented_privilege_is_needed(world: World) -> None:
             documented += privileges(STEP2)
         for priv, obj in dict.fromkeys(documented):
             if (priv, obj) in held:
-                continue  # the 0006 rights already include it: not new
+                continue  # the 0007 rights already include it: not new
             if f"{priv} ON {obj}" in w.keep:
                 continue
             failed = [
@@ -655,7 +655,7 @@ def test_the_step_4_queries_list_the_same_rows_with_quote_all_identifiers_on() -
     a printed schema name with 'core' finds nothing. The four queries compare oids, so they list the same rows (only the
     names are printed quoted)."""
     with throwaway_database() as url:
-        seed_0006(url)
+        seed_0007(url)
         with connect(url) as c:
             for sql in (
                 "ALTER VIEW core.v_ticket_live SET (security_barrier = true)",
@@ -686,7 +686,7 @@ def test_the_step_4_queries_list_the_same_rows_with_quote_all_identifiers_on() -
 
             off = run("off")
             on = run("on")
-            # the pre-flight query as the README prints it (it pins search_path and quoting itself) finds nothing at 0006
+            # the pre-flight query as the README prints it (it pins search_path and quoting itself) finds nothing at 0007
             # under a database default of on, and so does the one for the seven indexes at head (it compares raw names)
             c.execute("SET quote_all_identifiers = on")  # type: ignore[arg-type]
             dependents = README_DEPENDENTS.search(README.read_text(encoding="utf-8"))
@@ -721,7 +721,7 @@ def test_the_runbook_queries_list_what_the_upgrade_resets_and_the_documented_sta
         assert query in text
     role = f"g_reader_{uuid.uuid4().hex[:6]}"
     with throwaway_database() as url:
-        seed_0006(url)
+        seed_0007(url)
         try:
             with connect(url) as c:
                 c.execute(f'CREATE ROLE "{role}"')  # type: ignore[arg-type]

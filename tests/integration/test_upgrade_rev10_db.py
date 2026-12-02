@@ -1,4 +1,4 @@
-"""Migration 0007 on a database that already holds data: conversions, the pre-flight and a failed or re-run upgrade."""
+"""Migration 0008 on a database that already holds data: conversions, the pre-flight and a failed or re-run upgrade."""
 
 from __future__ import annotations
 
@@ -95,21 +95,21 @@ def revision_of(url: str) -> str:
         return str(one(conn, "SELECT version_num FROM alembic_version"))
 
 
-def seed_0006(url: str) -> None:
-    upgrade(url, "0006")
+def seed_0007(url: str) -> None:
+    upgrade(url, "0007")
     with connect(url) as conn:
         conn.execute(SEED.read_text(encoding="utf-8"))  # type: ignore[arg-type]
 
 
 @contextmanager
-def seeded_0006() -> Iterator[str]:
+def seeded_0007() -> Iterator[str]:
     with throwaway_database() as url:
-        seed_0006(url)
+        seed_0007(url)
         yield url
 
 
 def facts(url: str) -> dict[str, Any]:
-    """What the upgrade is compared against: taken at 0006, taken again at head."""
+    """What the upgrade is compared against: taken at 0007, taken again at head."""
     with connect(url) as conn:
         dumps = {
             t: one(
@@ -137,7 +137,7 @@ class Upgraded:
 
 @pytest.fixture(scope="module")
 def upgraded() -> Iterator[Upgraded]:
-    with seeded_0006() as url:
+    with seeded_0007() as url:
         before = facts(url)
         upgrade(url)
         yield Upgraded(url, before, facts(url))
@@ -151,7 +151,7 @@ def test_revision_7_queue_rows_are_converted_and_a_rebuild_is_queued(upgraded: U
         got = rows(
             conn,
             "SELECT reason, scope, source_identity_id IS NULL, from_day::text, processed_at IS NULL "
-            "FROM summary.rebuild_queue WHERE reason LIKE 'seed%' OR reason = 'migration 0007' "
+            "FROM summary.rebuild_queue WHERE reason LIKE 'seed%' OR reason = 'migration 0008' "
             "ORDER BY rebuild_id",
         )
         # the identity of the row that named one
@@ -168,9 +168,9 @@ def test_revision_7_queue_rows_are_converted_and_a_rebuild_is_queued(upgraded: U
         ("seed identity", "identity", False, None, True),
         # one full rebuild per rollup that has a complete day, from its first complete day;
         # 'building' days do not count
-        ("migration 0007", "ticket_all_day", True, "2026-01-03", True),
-        ("migration 0007", "alert_all_day", True, "2026-02-01", True),
-        ("migration 0007", "all_sold", True, "2026-02-10", True),
+        ("migration 0008", "ticket_all_day", True, "2026-01-03", True),
+        ("migration 0008", "alert_all_day", True, "2026-02-01", True),
+        ("migration 0008", "all_sold", True, "2026-02-10", True),
     ]
     assert identity_row == "ticket_day"
 
@@ -345,7 +345,7 @@ def test_the_old_objects_are_gone_and_the_new_deal_quantity_is_the_one_used(
 # ---- C: rows the new checks would refuse ---------------------------------------------------------
 
 
-def _break_0006_rows(url: str) -> None:
+def _break_0007_rows(url: str) -> None:
     with connect(url) as conn:
         begin(conn)
         conn.execute(
@@ -378,7 +378,7 @@ def readme_repair_duplicate_proposals(conn: psycopg.Connection[Any]) -> int:
     return len(groups)
 
 
-def _repair_0006_rows(url: str) -> None:
+def _repair_0007_rows(url: str) -> None:
     with connect(url) as conn:
         begin(conn)
         conn.execute(
@@ -390,7 +390,7 @@ def _repair_0006_rows(url: str) -> None:
         conn.commit()
 
 
-def _no_0007_object(url: str) -> bool:
+def _no_0008_object(url: str) -> bool:
     with connect(url) as conn:
         return bool(
             one(
@@ -404,23 +404,23 @@ def _no_0007_object(url: str) -> bool:
 
 
 def test_the_preflight_reports_every_problem_at_once_and_changes_nothing() -> None:
-    with seeded_0006() as url:
-        _break_0006_rows(url)
+    with seeded_0007() as url:
+        _break_0007_rows(url)
         with pytest.raises(CommandError) as caught:
             upgrade(url)
         message = str(caught.value)
-        assert message.startswith("0007 pre-flight: ")
+        assert message.startswith("0008 pre-flight: ")
         assert "core.ticket.source_url: 1 row(s)" in message
         assert "core.alert.source_url: 1 row(s)" in message
         assert "summary.rebuild_queue: 1 row(s)" in message
         assert "core.identity_link: 2 group(s) of duplicate open proposals" in message
         assert "README 'Deploying migrations'" in message
         assert "SECRETCANARY" not in message
-        assert revision_of(url) == "0006"
-        assert _no_0007_object(url)
-        _repair_0006_rows(url)
-        upgrade(url)
         assert revision_of(url) == "0007"
+        assert _no_0008_object(url)
+        _repair_0007_rows(url)
+        upgrade(url)
+        assert revision_of(url) == "0008"
 
 
 # ---- D: a failure after the file committed, and re-runs ------------------------------------------
@@ -434,7 +434,7 @@ def no_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
 
     def load(dir_: str, filename: str) -> Any:
         module = original(dir_, filename)
-        if filename.startswith("0007_"):
+        if filename.startswith("0008_"):
             module._preflight = lambda: None
         return module
 
@@ -448,7 +448,7 @@ def _equals_a_clean_head(url: str, clean_head_url: str) -> None:
 def test_a_bad_url_fails_validation_after_the_file_committed_and_a_rerun_finishes(
     clean_head_url: str, no_preflight: None
 ) -> None:
-    with seeded_0006() as url:
+    with seeded_0007() as url:
         with connect(url) as conn:
             begin(conn)
             conn.execute(
@@ -457,7 +457,7 @@ def test_a_bad_url_fails_validation_after_the_file_committed_and_a_rerun_finishe
             conn.commit()
         with pytest.raises(Exception, match="ticket_source_url_check"):
             upgrade(url)
-        assert revision_of(url) == "0006"  # alembic stays; the file's objects are there
+        assert revision_of(url) == "0007"  # alembic stays; the file's objects are there
         with connect(url) as conn:
             assert (
                 one(conn, "SELECT to_regclass('core.cutover_identity_window') IS NOT NULL") is True
@@ -473,14 +473,14 @@ def test_a_bad_url_fails_validation_after_the_file_committed_and_a_rerun_finishe
             )
             conn.commit()
         upgrade(url)
-        assert revision_of(url) == "0007"
+        assert revision_of(url) == "0008"
         _equals_a_clean_head(url, clean_head_url)
 
 
 def test_a_duplicate_proposal_fails_the_index_build_and_leaves_no_invalid_index(
     clean_head_url: str, no_preflight: None
 ) -> None:
-    with seeded_0006() as url:
+    with seeded_0007() as url:
         with connect(url) as conn:
             begin(conn)
             conn.execute(
@@ -491,8 +491,8 @@ def test_a_duplicate_proposal_fails_the_index_build_and_leaves_no_invalid_index(
             conn.commit()
         with pytest.raises(Exception, match="could not create unique index"):
             upgrade(url)
-        assert revision_of(url) == "0006"
-        assert _no_0007_object(url)
+        assert revision_of(url) == "0007"
+        assert _no_0008_object(url)
         with connect(url) as conn:
             assert (
                 rows(conn, "SELECT indexrelid::regclass::text FROM pg_index WHERE NOT indisvalid")
@@ -502,14 +502,14 @@ def test_a_duplicate_proposal_fails_the_index_build_and_leaves_no_invalid_index(
             assert readme_repair_duplicate_proposals(conn) == 1
             conn.commit()
         upgrade(url)
-        assert revision_of(url) == "0007"
+        assert revision_of(url) == "0008"
         _equals_a_clean_head(url, clean_head_url)
 
 
 def test_a_lock_held_by_another_session_stops_the_file_before_it_changes_anything(
     clean_head_url: str,
 ) -> None:
-    with seeded_0006() as url:
+    with seeded_0007() as url:
         holder = connect(url)
         try:
             holder.execute(
@@ -520,7 +520,7 @@ def test_a_lock_held_by_another_session_stops_the_file_before_it_changes_anythin
         finally:
             holder.rollback()
             holder.close()
-        assert revision_of(url) == "0006"
+        assert revision_of(url) == "0007"
         with connect(url) as conn:
             assert one(conn, "SELECT to_regclass('core.cutover_identity_window') IS NULL") is True
             assert one(
@@ -529,7 +529,7 @@ def test_a_lock_held_by_another_session_stops_the_file_before_it_changes_anythin
                 "AND attname = 'queued_xid' AND NOT attisdropped)",
             )
         upgrade(url)
-        assert revision_of(url) == "0007"
+        assert revision_of(url) == "0008"
         _equals_a_clean_head(url, clean_head_url)
 
 
@@ -539,13 +539,13 @@ def test_a_failure_inside_the_file_rolls_the_whole_file_back(
     """The file runs in the migration's one transaction: a dependent view that blocks DROP VIEW (no
     CASCADE) stops it halfway, and the column added at its start is gone again. (The pre-flight names such a view
     first, see below: it is replaced here by a no-op, as when the object appears after the pre-flight.)"""
-    with seeded_0006() as url:
+    with seeded_0007() as url:
         with connect(url) as conn:
             conn.execute("CREATE VIEW public.blocker AS SELECT * FROM core.v_deal_offering")
             conn.commit()
         with pytest.raises(psycopg.errors.DependentObjectsStillExist):
             upgrade(url)
-        assert revision_of(url) == "0006"
+        assert revision_of(url) == "0007"
         with connect(url) as conn:
             assert one(
                 conn,
@@ -567,11 +567,11 @@ def test_a_writer_that_arrives_between_the_preflight_and_the_validation_is_caugh
     original = alembic.util.load_python_file
     fired = threading.Event()
 
-    with seeded_0006() as url:
+    with seeded_0007() as url:
 
         def load(dir_: str, filename: str) -> Any:
             module = original(dir_, filename)
-            if filename.startswith("0007_"):
+            if filename.startswith("0008_"):
                 real_preflight = module._preflight
 
                 def preflight_then_write() -> None:
@@ -592,7 +592,7 @@ def test_a_writer_that_arrives_between_the_preflight_and_the_validation_is_caugh
         with pytest.raises(Exception, match="ticket_source_url_check"):
             upgrade(url)
         assert fired.is_set()
-        assert revision_of(url) == "0006"
+        assert revision_of(url) == "0007"
         monkeypatch.undo()
         with connect(url) as conn:
             begin(conn)
@@ -609,8 +609,8 @@ def test_a_writer_that_arrives_between_the_preflight_and_the_validation_is_caugh
 
 def _wrapper() -> Any:
     spec = importlib.util.spec_from_file_location(
-        "mig0007_rev10",
-        Path(__file__).resolve().parents[2] / "migrations/versions/0007_schema_rev10.py",
+        "mig0008_rev10",
+        Path(__file__).resolve().parents[2] / "migrations/versions/0008_schema_rev10.py",
     )
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
@@ -644,20 +644,20 @@ def test_the_windows_are_filled_directly_without_per_identity_rebuild_rows(
 def test_a_rerun_adds_one_rebuild_row_per_scope_at_most_and_changes_no_converted_row(
     clean_head_url: str,
 ) -> None:
-    with seeded_0006() as url:
+    with seeded_0007() as url:
         upgrade(url)
         with connect(url) as conn:
             before = rows(conn, "SELECT r::text FROM summary.rebuild_queue r ORDER BY rebuild_id")
-        command.stamp(alembic_config(url), "0006")
-        assert revision_of(url) == "0006"
-        upgrade(url)  # the file and the index steps run again
+        command.stamp(alembic_config(url), "0007")
         assert revision_of(url) == "0007"
+        upgrade(url)  # the file and the index steps run again
+        assert revision_of(url) == "0008"
         with connect(url) as conn:
             after = rows(conn, "SELECT r::text FROM summary.rebuild_queue r ORDER BY rebuild_id")
             per_scope = rows(
                 conn,
                 "SELECT scope, count(*) FROM summary.rebuild_queue "
-                "WHERE reason = 'migration 0007' AND processed_at IS NULL GROUP BY 1 ORDER BY 1",
+                "WHERE reason = 'migration 0008' AND processed_at IS NULL GROUP BY 1 ORDER BY 1",
             )
             assert rows(conn, "SELECT * FROM core.v_cutover_window_drift") == []
         assert per_scope == [("alert_all_day", 1), ("all_sold", 1), ("ticket_all_day", 1)]
@@ -669,7 +669,7 @@ def test_a_rerun_adds_one_rebuild_row_per_scope_at_most_and_changes_no_converted
 def test_the_preflight_refuses_a_customer_only_day_row_and_ignores_an_ended_duplicate_proposal(
     scope: str,
 ) -> None:
-    with seeded_0006() as url, connect(url) as conn:
+    with seeded_0007() as url, connect(url) as conn:
         begin(conn)
         conn.execute(
             "INSERT INTO summary.rebuild_queue (scope, customer_id, from_day, reason) "
@@ -689,12 +689,12 @@ def test_the_preflight_refuses_a_customer_only_day_row_and_ignores_an_ended_dupl
         message = str(caught.value)
         assert "summary.rebuild_queue: 1 row(s)" in message
         assert "identity_link" not in message
-        assert revision_of(url) == "0006"
+        assert revision_of(url) == "0007"
         begin(conn)
         conn.execute("DELETE FROM summary.rebuild_queue WHERE reason = 'customer only'")
         conn.commit()
         upgrade(url)
-        assert revision_of(url) == "0007"
+        assert revision_of(url) == "0008"
 
 
 def _customer_ids(conn: psycopg.Connection[Any], *names: str) -> list[int]:
@@ -754,7 +754,7 @@ def _make_loop(conn: psycopg.Connection[Any], kind: str) -> int:
 def test_a_customer_loop_stops_the_preflight_and_the_readme_query_and_repair_clear_it(
     kind: str,
 ) -> None:
-    with seeded_0006() as url, connect(url) as conn:
+    with seeded_0007() as url, connect(url) as conn:
         text_ = README.read_text(encoding="utf-8")
         assert README_LOOP_QUERY in text_
         assert README_LOOP_REPAIR_SOURCE in text_
@@ -768,7 +768,7 @@ def test_a_customer_loop_stops_the_preflight_and_the_readme_query_and_repair_cle
             f"core.customer: {size} customer(s) on a loop of merged_into_customer_id / parent_customer_id"
             in str(caught.value)
         )
-        assert revision_of(url) == "0006"
+        assert revision_of(url) == "0007"
         begin(conn)
         # the README: pick a member that is not merged; overridden: clear the override, otherwise clear the source parent
         member = next(m for m in members if m[1] is None)
@@ -777,13 +777,13 @@ def test_a_customer_loop_stops_the_preflight_and_the_readme_query_and_repair_cle
         conn.commit()
         assert rows(conn, README_LOOP_QUERY) == []
         upgrade(url)
-        assert revision_of(url) == "0007"
+        assert revision_of(url) == "0008"
 
 
 def test_the_source_parent_repair_changes_nothing_for_an_overridden_or_a_merged_member() -> None:
     """Why the README says which statement fits which member: the old statement ran and reported UPDATE 1."""
     for kind, column in (("override", 0), ("mixed", 0)):
-        with seeded_0006() as url, connect(url) as conn:
+        with seeded_0007() as url, connect(url) as conn:
             _make_loop(conn, kind)
             members = rows(conn, README_LOOP_QUERY)
             begin(conn)
@@ -797,7 +797,7 @@ def test_the_source_parent_repair_changes_nothing_for_an_overridden_or_a_merged_
 def test_the_loop_walk_is_bounded_and_ends_on_a_long_chain_and_a_loop_of_41() -> None:
     """The walk stops after 41 steps (it holds no path): a chain of 2,000 customers ends, and a loop of 41
     customers is found while one of 42 is beyond the bound."""
-    with seeded_0006() as url, connect(url) as conn:
+    with seeded_0007() as url, connect(url) as conn:
         begin(conn)
         conn.execute("ALTER TABLE core.customer DISABLE TRIGGER USER")
         for loop_size, expected in ((41, 41), (42, 0)):
@@ -827,8 +827,8 @@ def test_the_loop_walk_is_bounded_and_ends_on_a_long_chain_and_a_loop_of_41() ->
 
 
 def test_in_the_half_state_the_old_merge_fails_when_both_customers_hold_the_same_proposal() -> None:
-    """README / header: 0006 plus identity_link_open_proposal_uq (the file has not run yet)."""
-    with seeded_0006() as url, connect(url) as conn:
+    """README / header: 0007 plus identity_link_open_proposal_uq (the file has not run yet)."""
+    with seeded_0007() as url, connect(url) as conn:
         conn.autocommit = True
         conn.execute(
             "CREATE UNIQUE INDEX identity_link_open_proposal_uq ON core.identity_link "
@@ -852,7 +852,7 @@ def test_in_the_half_state_the_old_merge_fails_when_both_customers_hold_the_same
             )
         conn.rollback()
         upgrade(url)  # the re-run of the whole upgrade finishes it
-        assert revision_of(url) == "0007"
+        assert revision_of(url) == "0008"
 
 
 def test_feed_health_counts_only_failures_that_are_not_backfills_and_that_follow_the_last_success(
@@ -923,7 +923,7 @@ def test_a_database_default_isolation_does_not_hide_the_rows_of_the_writers_the_
     pending: list[psycopg.Connection[Any]] = []
     errors: list[BaseException] = []
 
-    with seeded_0006() as url:
+    with seeded_0007() as url:
         with connect(url) as admin:
             admin.autocommit = True
             admin.execute(
@@ -933,7 +933,7 @@ def test_a_database_default_isolation_does_not_hide_the_rows_of_the_writers_the_
 
         def load(dir_: str, filename: str) -> Any:
             module = original(dir_, filename)
-            if filename.startswith("0007_"):
+            if filename.startswith("0008_"):
                 real_build = module._build_index
 
                 def build(spec: Any) -> None:
@@ -981,7 +981,7 @@ def test_a_database_default_isolation_does_not_hide_the_rows_of_the_writers_the_
                 conn.close()
         monkeypatch.undo()
         assert errors == []
-        assert revision_of(url) == "0007"
+        assert revision_of(url) == "0008"
         with connect(url) as conn:
             assert rows(conn, "SELECT * FROM core.v_cutover_window_drift") == []
             assert (
@@ -996,9 +996,9 @@ def test_a_database_default_isolation_does_not_hide_the_rows_of_the_writers_the_
                     conn,
                     "SELECT scope FROM summary.rebuild_queue WHERE reason = 'pending writer'",
                 ) == [("ticket_all_day",)]
-        command.stamp(alembic_config(url), "0006")
+        command.stamp(alembic_config(url), "0007")
         upgrade(url)  # a re-run is not refused
-        assert revision_of(url) == "0007"
+        assert revision_of(url) == "0008"
         with connect(url) as conn:
             assert rows(conn, "SELECT * FROM core.v_cutover_window_drift") == []
         _equals_a_clean_head(url, clean_head_url)
@@ -1012,13 +1012,13 @@ def _dependents_unfiltered() -> str:
     return str(_wrapper().DEPENDENTS_SQL).split(" WHERE dependent <> ALL")[0]
 
 
-def test_the_files_own_dependents_are_exactly_the_expected_list_at_0006_and_at_head(
+def test_the_files_own_dependents_are_exactly_the_expected_list_at_0007_and_at_head(
     clean_head_url: str,
 ) -> None:
-    """The exclusion list names the file's own views and nothing else: at 0006 the dependents of the dropped objects
+    """The exclusion list names the file's own views and nothing else: at 0007 the dependents of the dropped objects
     are exactly that list (so the list cannot hide an object of the operator's), at head they are a subset of it."""
     expected = set(_wrapper().FILE_DEPENDENTS)
-    with seeded_0006() as url, connect(url) as conn:
+    with seeded_0007() as url, connect(url) as conn:
         conn.execute("SET search_path = pg_catalog, pg_temp")
         assert {r[0] for r in rows(conn, _dependents_unfiltered())} == expected
         assert rows(conn, _wrapper().DEPENDENTS_SQL) == []
@@ -1156,28 +1156,28 @@ def test_an_object_that_depends_on_what_the_file_drops_stops_the_preflight_and_n
     kind: str,
 ) -> None:
     create, label, drop = _OPERATOR_OBJECTS[kind]
-    with seeded_0006() as url:
+    with seeded_0007() as url:
         with connect(url) as conn:
             conn.execute(create)  # type: ignore[arg-type]
             conn.commit()
         with pytest.raises(CommandError) as caught:
             upgrade(url)
         message = str(caught.value)
-        assert message.startswith("0007 pre-flight: 1 object(s) depend on objects 0007 drops: ")
+        assert message.startswith("0008 pre-flight: 1 object(s) depend on objects 0008 drops: ")
         assert f"drops: {label}; see README" in message
-        assert revision_of(url) == "0006"
-        assert _no_0007_object(url)  # nothing, not even the unique index, was built
+        assert revision_of(url) == "0007"
+        assert _no_0008_object(url)  # nothing, not even the unique index, was built
         with connect(url) as conn:
             conn.execute(drop)  # type: ignore[arg-type]
             conn.commit()
         upgrade(url)
-        assert revision_of(url) == "0007"
+        assert revision_of(url) == "0008"
 
 
 def test_a_rule_on_a_dropped_view_dies_with_it_and_blocks_nothing() -> None:
     """A rule of the operator's ON a view the file drops (here one that names that view in its own action) is dropped
     with it: it is no dependent. The wrapper's query used to name it as a view."""
-    with seeded_0006() as url:
+    with seeded_0007() as url:
         with connect(url) as conn:
             conn.execute("CREATE TABLE public.op_tbl (scope text)")
             conn.execute(
@@ -1205,7 +1205,7 @@ def test_a_rule_on_a_dropped_view_dies_with_it_and_blocks_nothing() -> None:
             assert rows(conn, _wrapper().DEPENDENTS_SQL) == []
             conn.rollback()
         upgrade(url)
-        assert revision_of(url) == "0007"
+        assert revision_of(url) == "0008"
 
 
 def test_a_rule_of_another_kind_is_named_by_what_it_is_and_the_files_own_view_rule_is_not_named() -> (
@@ -1213,7 +1213,7 @@ def test_a_rule_of_another_kind_is_named_by_what_it_is_and_the_files_own_view_ru
 ):
     """Only a view's `_RETURN` rule is labelled `view x` (and left out when x is one of the file's own views): an
     operator's rule on a table or on one of the file's own views is named as a rule."""
-    with seeded_0006() as url, connect(url) as conn:
+    with seeded_0007() as url, connect(url) as conn:
         conn.execute("CREATE TABLE public.op_tbl (id bigint)")
         conn.execute(
             "CREATE RULE op_on_table AS ON INSERT TO public.op_tbl DO ALSO "
@@ -1248,20 +1248,20 @@ def test_a_database_default_of_quote_all_identifiers_changes_nothing_in_the_upgr
     clean_head_url: str,
 ) -> None:
     """With the default on, the catalog functions quote every name: the pre-flight must still find nothing on a clean
-    0006 (it compares the names of the file's own views), the final check must still accept the indexes, and a re-run
+    0007 (it compares the names of the file's own views), the final check must still accept the indexes, and a re-run
     must not take the quoted definition of an index for another one (it would drop and build it again)."""
-    with seeded_0006() as url:
+    with seeded_0007() as url:
         name = make_url(url).database
         with connect(url) as conn:
             conn.execute(f'ALTER DATABASE "{name}" SET quote_all_identifiers = on')  # type: ignore[arg-type]
             conn.commit()
         upgrade(url)
-        assert revision_of(url) == "0007"
+        assert revision_of(url) == "0008"
         oids = _index_oids(url)
         assert sorted(oids) == sorted(_SEVEN_INDEXES)
-        command.stamp(alembic_config(url), "0006")
+        command.stamp(alembic_config(url), "0007")
         upgrade(url)  # the pre-flight and the index steps run again
-        assert revision_of(url) == "0007"
+        assert revision_of(url) == "0008"
         assert _index_oids(url) == oids  # nothing was dropped and built again
         with connect(url) as conn:
             conn.execute(f'ALTER DATABASE "{name}" RESET quote_all_identifiers')  # type: ignore[arg-type]
@@ -1300,7 +1300,7 @@ def test_the_readme_query_for_the_seven_indexes_returns_seven_valid_rows(
 
 
 def test_the_preflight_caps_the_names_at_ten() -> None:
-    with seeded_0006() as url:
+    with seeded_0007() as url:
         with connect(url) as conn:
             for i in range(12):
                 conn.execute(  # type: ignore[call-overload]
@@ -1310,7 +1310,7 @@ def test_the_preflight_caps_the_names_at_ten() -> None:
         with pytest.raises(CommandError) as caught:
             upgrade(url)
         names = ", ".join(f"view public.op_{i:02d}" for i in range(10))
-        assert f"12 object(s) depend on objects 0007 drops: {names} and 2 more;" in str(
+        assert f"12 object(s) depend on objects 0008 drops: {names} and 2 more;" in str(
             caught.value
         )
 
@@ -1320,30 +1320,30 @@ def test_views_on_objects_the_file_only_replaces_do_not_block_and_a_rerun_report
 ) -> None:
     """A view over core.v_ticket_live (replaced, not dropped) is no dependent in the sense of the pre-flight. A re-run
     of a finished upgrade (the dropped objects are gone, three views were created again) finds nothing either."""
-    with seeded_0006() as url:
+    with seeded_0007() as url:
         with connect(url) as conn:
             conn.execute("CREATE VIEW public.op_live AS SELECT ticket_id FROM core.v_ticket_live")
             conn.commit()
         upgrade(url)
-        assert revision_of(url) == "0007"
+        assert revision_of(url) == "0008"
         with connect(url) as conn:
             assert one(conn, "SELECT to_regclass('public.op_live') IS NOT NULL") is True
             conn.execute("DROP VIEW public.op_live")
             conn.commit()
-        command.stamp(alembic_config(url), "0006")
+        command.stamp(alembic_config(url), "0007")
         upgrade(url)  # the pre-flight runs again at head: nothing to report
-        assert revision_of(url) == "0007"
+        assert revision_of(url) == "0008"
         _equals_a_clean_head(url, clean_head_url)
 
 
 def test_the_preflight_of_a_rerun_at_head_names_an_object_over_a_recreated_view() -> None:
     """At head the file drops core.v_deal_offering and creates it again on a re-run: an object over it blocks too."""
-    with seeded_0006() as url:
+    with seeded_0007() as url:
         upgrade(url)
         with connect(url) as conn:
             conn.execute("CREATE VIEW public.op_obj AS SELECT deal_id FROM core.v_deal_offering")
             conn.commit()
-        command.stamp(alembic_config(url), "0006")
+        command.stamp(alembic_config(url), "0007")
         with pytest.raises(CommandError, match=r"drops: view public\.op_obj; see README"):
             upgrade(url)
 
@@ -1364,7 +1364,7 @@ def test_the_readme_saves_and_drops_a_rule_on_a_dropped_view_that_the_preflight_
             .replace("<rule>", "op_rule")
         )
 
-    with seeded_0006() as url:
+    with seeded_0007() as url:
         with connect(url) as conn:
             conn.execute("CREATE TABLE public.op_tbl (id bigint)")
             conn.execute(
@@ -1383,7 +1383,7 @@ def test_the_readme_saves_and_drops_a_rule_on_a_dropped_view_that_the_preflight_
             conn.execute(fill(README_DROP_RULE))  # type: ignore[arg-type]
             conn.commit()
         upgrade(url)
-        assert revision_of(url) == "0007"
+        assert revision_of(url) == "0008"
 
 
 def _readme_index_statements() -> list[str]:
@@ -1422,10 +1422,10 @@ def _index_facts(conn: psycopg.Connection[Any]) -> dict[str, tuple[str, bool, bo
 def test_the_readme_statements_rebuild_the_seven_indexes_as_the_migration_built_them() -> None:
     """The recovery recipe of "Failure states": drop each index, run its README statement. The result is the migration's
     own index (same definition, valid, unique only for the unique one). A non-unique rebuild is shown by the check query
-    and really breaks core.merge_customer, and a re-run at 0007 does not repair it."""
+    and really breaks core.merge_customer, and a re-run at 0008 does not repair it."""
     statements = _readme_index_statements()
     assert len(statements) == 7
-    with seeded_0006() as url:
+    with seeded_0007() as url:
         upgrade(url)
         with connect(url) as conn:
             want = _index_facts(conn)
@@ -1470,7 +1470,7 @@ def test_the_readme_statements_rebuild_the_seven_indexes_as_the_migration_built_
                     "(SELECT customer_id FROM core.customer WHERE display_name = 'Merge into'), 'test')"
                 )
             conn.rollback()
-        upgrade(url)  # stamped 0007 already: nothing runs, nothing repairs it
+        upgrade(url)  # stamped 0008 already: nothing runs, nothing repairs it
         with connect(url) as conn:
             assert _index_facts(conn)["core.identity_link_open_proposal_uq"][2] is False
             conn.rollback()
@@ -1480,9 +1480,9 @@ def test_the_readme_statements_rebuild_the_seven_indexes_as_the_migration_built_
             assert _index_facts(conn) == want
 
 
-# ---- a version table that is not 0006 or 0007 in the middle of a run -----------------------------------------------
+# ---- a version table that is not 0007 or 0008 in the middle of a run -----------------------------------------------
 
-README_RESTORE_VERSION = "uv run alembic stamp --purge 0006"
+README_RESTORE_VERSION = "uv run alembic stamp --purge 0007"
 
 
 def _break_version(url: str, how: str) -> None:
@@ -1490,7 +1490,7 @@ def _break_version(url: str, how: str) -> None:
         if how == "empty":
             conn.execute("DELETE FROM alembic_version")
         elif how == "two rows":
-            conn.execute("INSERT INTO alembic_version (version_num) VALUES ('0007')")
+            conn.execute("INSERT INTO alembic_version (version_num) VALUES ('0008')")
         else:
             conn.execute("UPDATE alembic_version SET version_num = '0005'")
         conn.commit()
@@ -1505,7 +1505,7 @@ def _tamper_with_the_version(
 
     def load(dir_: str, filename: str) -> Any:
         module = original(dir_, filename)
-        if filename.startswith("0007_"):
+        if filename.startswith("0008_"):
             if step == "A":
                 real_build = module._build_index
 
@@ -1547,39 +1547,39 @@ def _cli(url: str, command_line: str) -> subprocess.CompletedProcess[str]:
     ("how", "found"),
     [
         ("empty", "found: no version row"),
-        ("two rows", "found: 0006, 0007"),
+        ("two rows", "found: 0007, 0008"),
         ("wrong version", "found: 0005"),
     ],
 )
 def test_a_version_table_changed_during_the_run_is_restored_as_the_readme_says(
     monkeypatch: pytest.MonkeyPatch, clean_head_url: str, step: str, how: str, found: str
 ) -> None:
-    """The run started because Alembic read 0006, so the schema is at least 0006 whatever the table holds afterwards:
+    """The run started because Alembic read 0007, so the schema is at least 0007 whatever the table holds afterwards:
     "alembic stamp 0001" (the psql-baseline recipe) is wrong here. The README's own commands repair it."""
     text_ = README.read_text(encoding="utf-8")
     row = next(
         line
         for line in text_.splitlines()
         if line.startswith(
-            "| `error: migration_error: 0007: the version is no longer 0006 (found: 0005)"
+            "| `error: migration_error: 0008: the version is no longer 0007 (found: 0005)"
         )
     )
     assert README_RESTORE_VERSION in row
     assert "Do not stamp `0001`" in row
     assert "A hub whose baseline was loaded with psql" not in row
-    with seeded_0006() as url:
+    with seeded_0007() as url:
         _tamper_with_the_version(monkeypatch, step, url, how)
         tail = "nothing was changed by this run" if step == "A" else "this run stamps nothing"
         with pytest.raises(CommandError) as caught:
             upgrade(url)
-        assert str(caught.value) == f"0007: the version is no longer 0006 ({found}); {tail}"
+        assert str(caught.value) == f"0008: the version is no longer 0007 ({found}); {tail}"
         monkeypatch.undo()
         with connect(url) as conn:
             file_committed = one(
                 conn, "SELECT to_regclass('core.cutover_identity_window') IS NOT NULL"
             )
         assert file_committed is (step == "B")
-        # the psql-baseline recipe fails on a schema that is at 0006 or later
+        # the psql-baseline recipe fails on a schema that is at 0007 or later
         wrong = _cli(url, "uv run alembic stamp --purge 0001")
         assert wrong.returncode == 0, wrong.stderr
         failed = _cli(url, "uv run cem db upgrade")
@@ -1589,8 +1589,8 @@ def test_a_version_table_changed_during_the_run_is_restored_as_the_readme_says(
         # what the README says: restore the single row, run again
         restored = _cli(url, README_RESTORE_VERSION)
         assert restored.returncode == 0, restored.stderr
-        assert revision_of(url) == "0006"
+        assert revision_of(url) == "0007"
         rerun = _cli(url, "uv run cem db upgrade")
         assert rerun.returncode == 0, rerun.stderr
-        assert revision_of(url) == "0007"
+        assert revision_of(url) == "0008"
         _equals_a_clean_head(url, clean_head_url)

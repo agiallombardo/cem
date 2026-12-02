@@ -190,8 +190,8 @@ async def test_every_function_pins_its_search_path_except_known_exceptions(
 async def test_not_valid_checks_were_validated_after_their_migration_committed(
     engine: AsyncEngine,
 ) -> None:
-    """R2: 0003, 0005 and 0007 add their CHECKs NOT VALID and VALIDATE them in an autocommit step after
-    the migration's own transaction committed; the end state is a validated constraint (0007's URL
+    """R2: 0003, 0005 and 0008 add their CHECKs NOT VALID and VALIDATE them in an autocommit step after
+    the migration's own transaction committed; the end state is a validated constraint (0008's URL
     checks on a partitioned table are validated on every partition too)."""
     async with transaction(engine, "test") as conn:
         rows = dict(

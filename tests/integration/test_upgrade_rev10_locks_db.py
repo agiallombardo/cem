@@ -1,4 +1,4 @@
-"""Migration 0007 under concurrency: readers of the replaced views, two upgrades at once, the final check, grants."""
+"""Migration 0008 under concurrency: readers of the replaced views, two upgrades at once, the final check, grants."""
 
 from __future__ import annotations
 
@@ -29,14 +29,14 @@ from tests.integration.test_upgrade_rev10_db import (
     one,
     revision_of,
     rows,
-    seeded_0006,
+    seeded_0007,
     upgrade,
 )
 
 pytestmark = pytest.mark.integration
 
-SQL = Path(REPO_ROOT) / "migrations" / "sql" / "0007_schema_rev10.sql"
-VERSION_FILE = Path(REPO_ROOT) / "migrations" / "versions" / "0007_schema_rev10.py"
+SQL = Path(REPO_ROOT) / "migrations" / "sql" / "0008_schema_rev10.sql"
+VERSION_FILE = Path(REPO_ROOT) / "migrations" / "versions" / "0008_schema_rev10.py"
 # A lock on a view that changes nothing and touches only that view: no option or default is reset, no recursion.
 VIEW_LOCK = re.compile(r"(?m)^ALTER VIEW IF EXISTS (([\w]+)\.[\w]+) SET SCHEMA \2;$")
 # Where the file stops taking locks and starts changing objects.
@@ -56,8 +56,8 @@ READ_VIEWS = (
 )
 
 
-def load_0007() -> ModuleType:
-    spec = importlib.util.spec_from_file_location("mig0007_locks", VERSION_FILE)
+def load_0008() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("mig0008_locks", VERSION_FILE)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -89,15 +89,15 @@ def exclusive_tables() -> set[str]:
 
 
 @contextmanager
-def db_0006() -> Iterator[str]:
+def db_0007() -> Iterator[str]:
     with throwaway_database() as url:
-        command.upgrade(alembic_config(url), "0006")
+        command.upgrade(alembic_config(url), "0007")
         yield url
 
 
 @pytest.fixture(scope="module")
-def url_0006() -> Iterator[str]:
-    with db_0006() as url:
+def url_0007() -> Iterator[str]:
+    with db_0007() as url:
         yield url
 
 
@@ -190,20 +190,20 @@ def _check_order(url: str) -> tuple[set[str], int]:
 
 
 def test_the_view_lock_list_is_every_hub_view_reaching_a_file_view_or_a_locked_table(
-    clean_head_url: str, url_0006: str
+    clean_head_url: str, url_0007: str
 ) -> None:
-    """Starting from ALL hub views, at 0006 and at head: the list equals the union of what is required in
+    """Starting from ALL hub views, at 0007 and at head: the list equals the union of what is required in
     either, every view comes before the views it reads, and every ALTER names a column that exists."""
-    required_0006, pairs_0006 = _check_order(url_0006)
+    required_0007, pairs_0007 = _check_order(url_0007)
     required_head, pairs_head = _check_order(clean_head_url)
-    assert set(view_locks()) == required_0006 | required_head
+    assert set(view_locks()) == required_0007 | required_head
     assert len(view_locks()) == len(set(view_locks()))
     assert file_views() <= set(view_locks())
-    assert pairs_0006 >= 10 and pairs_head >= 10  # the check is not vacuous
+    assert pairs_0007 >= 10 and pairs_head >= 10  # the check is not vacuous
     assert {"core.v_offboarding_gap", "core.v_identity_current", "core.v_unmatched_identity"} <= (
-        required_0006
+        required_0007
     )
-    assert {"landing.v_ingest_status", "core.v_customer_tree"}.isdisjoint(required_0006)
+    assert {"landing.v_ingest_status", "core.v_customer_tree"}.isdisjoint(required_0007)
 
 
 _VIEW_FACTS = """
@@ -223,10 +223,10 @@ ORDER BY 1
 """
 
 
-@pytest.mark.parametrize("at", ["0006", "head"])
+@pytest.mark.parametrize("at", ["0007", "head"])
 def test_the_view_lock_statements_lock_the_listed_views_and_change_nothing(at: str) -> None:
     """ACCESS EXCLUSIVE on the views only (no table, no recursion into what a view reads); at head, where
-    v_cutover_identity is gone, and at 0006, where the new views are not there yet, the statements still run
+    v_cutover_identity is gone, and at 0007, where the new views are not there yet, the statements still run
     (IF EXISTS). They change nothing: options, column defaults, grants, comments, owner, dependencies, definition
     and even the catalog row (ctid, xmin) of every hub view stay, with such settings present on the views."""
     statements = [
@@ -236,7 +236,7 @@ def test_the_view_lock_statements_lock_the_listed_views_and_change_nothing(at: s
     role = f"rev10_viewreader_{uuid.uuid4().hex[:8]}"
     # a database of its own: the settings below leave a trace (a grant materialises the ACL) in what they touch
     with throwaway_database() as url:
-        command.upgrade(alembic_config(url), "0006" if at == "0006" else "head")
+        command.upgrade(alembic_config(url), "0007" if at == "0007" else "head")
         _view_settings_then_locks(url, role, statements)
 
 
@@ -306,7 +306,7 @@ def test_readers_of_the_replaced_views_wait_for_the_file_instead_of_deadlocking_
     rest = SQL_FILE_MARKER + rest
     errors: list[BaseException] = []
     counts: dict[str, int] = {}
-    with seeded_0006() as url:
+    with seeded_0007() as url:
         file_conn = connect(url)
         try:
             file_conn.execute(head)  # type: ignore[arg-type]  # SET LOCALs, the view locks, the table locks
@@ -403,16 +403,16 @@ def _arrival_round(url: str, statements: list[str], at: int, view: str) -> None:
         reader.close()
 
 
-@pytest.mark.parametrize("at_head", [False, True], ids=["0006", "head"])
+@pytest.mark.parametrize("at_head", [False, True], ids=["0007", "head"])
 def test_a_reader_of_any_required_view_arriving_at_any_point_of_the_lock_block_never_deadlocks(
-    at_head: bool, clean_head_url: str, url_0006: str
+    at_head: bool, clean_head_url: str, url_0007: str
 ) -> None:
     """Deterministic: the file's session runs a prefix of its lock block, a reader of one view arrives, the file
     runs the rest. For every view that is required (so the lock list is complete and ordered, not just a list of
     the views the file replaces): the reader arrives before that view's own lock statement (where a wrong order
     makes it hold the view while it waits for one the file holds), in the middle of the view block, and after the
     whole view block."""
-    url = clean_head_url if at_head else url_0006
+    url = clean_head_url if at_head else url_0007
     statements = _lock_statements()
     view_at = {
         m.group(1): i
@@ -435,7 +435,7 @@ def test_readers_polling_the_views_during_the_upgrade_get_no_deadlock_and_the_up
     errors: list[str] = []
     polls = {"n": 0}
 
-    with seeded_0006() as url:
+    with seeded_0007() as url:
 
         def poll(view: str) -> None:
             with connect(url) as conn:
@@ -461,7 +461,7 @@ def test_readers_polling_the_views_during_the_upgrade_get_no_deadlock_and_the_up
                 t.join(30)
         assert errors == []
         assert polls["n"] > 20
-        assert revision_of(url) == "0007"
+        assert revision_of(url) == "0008"
         assert compare(snapshot(libpq_url(clean_head_url)), snapshot(libpq_url(url))) == []
 
 
@@ -475,7 +475,7 @@ _UPGRADE_SCRIPT = (
 
 def indexes_complete(url: str) -> list[str]:
     """What the wrapper's final check demands, read independently: problems, or [] when complete."""
-    mod = load_0007()
+    mod = load_0008()
     problems: list[str] = []
     with connect(url) as conn:
         conn.execute("SET search_path = pg_catalog")
@@ -499,7 +499,7 @@ def indexes_complete(url: str) -> list[str]:
 def test_two_upgrades_started_at_once_never_leave_a_stamped_database_without_its_indexes(
     round_: int, clean_head_url: str
 ) -> None:
-    with seeded_0006() as url:
+    with seeded_0007() as url:
         procs = [
             subprocess.Popen(  # noqa: S603
                 [sys.executable, "-c", _UPGRADE_SCRIPT, url],
@@ -512,12 +512,12 @@ def test_two_upgrades_started_at_once_never_leave_a_stamped_database_without_its
         ]
         outcomes = [(*p.communicate(timeout=240), p.returncode) for p in procs]
         version = revision_of(url)
-        if version == "0007":
+        if version == "0008":
             assert indexes_complete(url) == [], outcomes
         else:
             assert any(code != 0 for _o, _e, code in outcomes)
             upgrade(url)  # a re-run repairs whatever the failed one left
-            assert revision_of(url) == "0007"
+            assert revision_of(url) == "0008"
         assert indexes_complete(url) == []
         assert compare(snapshot(libpq_url(clean_head_url)), snapshot(libpq_url(url))) == []
 
@@ -528,7 +528,7 @@ def _call_build_index(url: str, name: str) -> None:
     from alembic.operations import Operations
     from sqlalchemy import create_engine
 
-    mod = load_0007()
+    mod = load_0008()
     engine = create_engine(url, connect_args={"prepare_threshold": None})
     try:
         with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
@@ -595,7 +595,7 @@ def _foreign_build(url: str) -> Iterator[None]:
 def test_an_index_another_session_is_building_stops_the_wrapper_and_is_left_alone() -> None:
     """A build in flight under the index's name: the wrapper neither drops nor races it."""
     with (
-        seeded_0006() as url,
+        seeded_0007() as url,
         _foreign_build(url),
         pytest.raises(CommandError, match="being built by another session"),
     ):
@@ -609,7 +609,7 @@ def test_an_index_another_login_role_is_building_is_left_alone_too() -> None:
     password = (
         uuid.uuid4().hex
     )  # the role logs in with its own password: the server may demand one (md5 / scram)
-    with seeded_0006() as url:
+    with seeded_0007() as url:
         try:
             with connect(url) as conn:
                 conn.execute(f"CREATE ROLE \"{role}\" LOGIN PASSWORD '{password}'")  # type: ignore[arg-type]
@@ -649,7 +649,7 @@ def test_a_database_default_search_path_neither_rebuilds_an_index_nor_fails_the_
     """pg_get_indexdef spells core.sf_id18 without its schema for a caller that has core on its search_path:
     the build step must still see the index as the draft's (not drop it and build it again), and the final check
     pins search_path and compares exactly."""
-    with seeded_0006() as url:
+    with seeded_0007() as url:
         with connect(url) as admin:
             admin.autocommit = True
             admin.execute(
@@ -657,15 +657,15 @@ def test_a_database_default_search_path_neither_rebuilds_an_index_nor_fails_the_
                 "SET search_path = core, summary, landing, public"
             )
         upgrade(url)
-        assert revision_of(url) == "0007"
+        assert revision_of(url) == "0008"
         with connect(url) as conn:
             before = one(conn, "SELECT 'core.source_identity_sfkey_idx'::regclass::oid::int")
             assert "core.sf_id18" not in one(
                 conn, "SELECT pg_get_indexdef('core.source_identity_sfkey_idx'::regclass)"
             )  # the premise: this caller sees it unqualified
-        command.stamp(alembic_config(url), "0006")
+        command.stamp(alembic_config(url), "0007")
         upgrade(url)
-        assert revision_of(url) == "0007"
+        assert revision_of(url) == "0008"
         with connect(url) as conn:
             assert (
                 one(conn, "SELECT 'core.source_identity_sfkey_idx'::regclass::oid::int") == before
@@ -674,7 +674,7 @@ def test_a_database_default_search_path_neither_rebuilds_an_index_nor_fails_the_
 
 
 def test_a_same_named_index_with_another_definition_is_replaced(clean_head_url: str) -> None:
-    with seeded_0006() as url:
+    with seeded_0007() as url:
         with connect(url) as conn:
             conn.autocommit = True
             # not unique; and another column list
@@ -685,7 +685,7 @@ def test_a_same_named_index_with_another_definition_is_replaced(clean_head_url: 
                 "CREATE INDEX rebuild_queue_scope_day_idx ON summary.rebuild_queue (rebuild_id)"
             )
         upgrade(url)
-        assert revision_of(url) == "0007"
+        assert revision_of(url) == "0008"
         assert indexes_complete(url) == []
         assert compare(snapshot(libpq_url(clean_head_url)), snapshot(libpq_url(url))) == []
 
@@ -698,7 +698,7 @@ def verify_hook(monkeypatch: pytest.MonkeyPatch) -> Callable[[Callable[[], None]
 
     def load(dir_: str, filename: str) -> Any:
         module = original(dir_, filename)
-        if filename.startswith("0007_"):
+        if filename.startswith("0008_"):
             real = module._verify
 
             def verify() -> None:
@@ -745,14 +745,14 @@ def verify_hook(monkeypatch: pytest.MonkeyPatch) -> Callable[[Callable[[], None]
         ),
     ],
 )
-def test_the_final_check_keeps_the_version_at_0006_and_a_rerun_repairs(
+def test_the_final_check_keeps_the_version_at_0007_and_a_rerun_repairs(
     sql: str,
     message: str,
     verify_hook: Callable[[Callable[[], None]], None],
     clean_head_url: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    with seeded_0006() as url:
+    with seeded_0007() as url:
 
         def hook() -> None:
             with connect(url) as other:
@@ -760,13 +760,13 @@ def test_the_final_check_keeps_the_version_at_0006_and_a_rerun_repairs(
                 other.execute(sql)  # type: ignore[arg-type]
 
         verify_hook(hook)
-        with pytest.raises(CommandError, match="0007 is not complete") as caught:
+        with pytest.raises(CommandError, match="0008 is not complete") as caught:
             upgrade(url)
         assert message in str(caught.value)
-        assert revision_of(url) == "0006"
+        assert revision_of(url) == "0007"
         monkeypatch.undo()
         upgrade(url)
-        assert revision_of(url) == "0007"
+        assert revision_of(url) == "0008"
         assert indexes_complete(url) == []
         assert compare(snapshot(libpq_url(clean_head_url)), snapshot(libpq_url(url))) == []
 
@@ -802,7 +802,7 @@ def _upgrade_b(url: str, hook: Callable[[Any], None] | None = None) -> None:
     from alembic.operations import Operations
     from sqlalchemy import create_engine, pool
 
-    module = load_0007()
+    module = load_0008()
     engine = create_engine(url, poolclass=pool.NullPool, connect_args={"prepare_threshold": None})
     try:
         with engine.connect() as conn:
@@ -831,17 +831,17 @@ def _in_thread(
 
 
 B_STOPPED = (
-    "0007: the version is no longer 0006 (another upgrade finished); "
+    "0008: the version is no longer 0007 (another upgrade finished); "
     "nothing was changed by this run"
 )
 
 
-def test_a_second_upgrade_that_wakes_up_after_the_first_stamped_0007_changes_nothing(
+def test_a_second_upgrade_that_wakes_up_after_the_first_stamped_0008_changes_nothing(
     clean_head_url: str,
 ) -> None:
-    """B passes the unique index step and stops (a slow session); A runs the whole upgrade and stamps 0007; B goes on.
+    """B passes the unique index step and stops (a slow session); A runs the whole upgrade and stamps 0008; B goes on.
     Without the version lock B ran the file again (its checks are NOT VALID again) and was killed in VALIDATE: a
-    database stamped 0007 with unvalidated checks. Now B stops before the file."""
+    database stamped 0008 with unvalidated checks. Now B stops before the file."""
     at_index = threading.Event()
     resume = threading.Event()
     errors: dict[str, BaseException] = {}
@@ -858,18 +858,18 @@ def test_a_second_upgrade_that_wakes_up_after_the_first_stamped_0007_changes_not
 
         module._build_index = build
 
-    with seeded_0006() as url:
+    with seeded_0007() as url:
         b = _in_thread("B", errors, lambda: _upgrade_b(url, slow_and_killable))
         try:
             assert at_index.wait(120), errors
             upgrade(url)  # A
-            assert revision_of(url) == "0007"
+            assert revision_of(url) == "0008"
         finally:
             resume.set()
             b.join(120)
         assert isinstance(errors.get("B"), CommandError), errors
         assert str(errors["B"]) == B_STOPPED
-        assert revision_of(url) == "0007"
+        assert revision_of(url) == "0008"
         assert indexes_complete(url) == []  # no unvalidated check at a stamped version
         assert compare(snapshot(libpq_url(clean_head_url)), snapshot(libpq_url(url))) == []
 
@@ -878,16 +878,16 @@ def test_a_second_upgrade_whose_file_committed_before_the_final_check_makes_the_
     monkeypatch: pytest.MonkeyPatch, clean_head_url: str
 ) -> None:
     """B's file commits between A's last VALIDATE and A's final check, and B dies in VALIDATE: A sees B's NOT VALID
-    checks, raises and stays at 0006; a re-run ends right."""
+    checks, raises and stays at 0007; a re-run ends right."""
     original = alembic.util.load_python_file
     errors: dict[str, BaseException] = {}
     ran_b: list[str] = []
 
-    with seeded_0006() as url:
+    with seeded_0007() as url:
 
         def load(dir_: str, filename: str) -> Any:
             module = original(dir_, filename)
-            if filename.startswith("0007_"):
+            if filename.startswith("0008_"):
                 real = module._verify
 
                 def verify() -> None:
@@ -900,15 +900,15 @@ def test_a_second_upgrade_whose_file_committed_before_the_final_check_makes_the_
             return module
 
         monkeypatch.setattr(alembic.util, "load_python_file", load)
-        with pytest.raises(CommandError, match="0007 is not complete") as caught:
+        with pytest.raises(CommandError, match="0008 is not complete") as caught:
             upgrade(url)  # A
         monkeypatch.undo()
         assert ran_b == ["B"]
         assert "is not validated" in str(caught.value)
         assert str(errors["B"]) == "killed in VALIDATE"
-        assert revision_of(url) == "0006"
-        upgrade(url)
         assert revision_of(url) == "0007"
+        upgrade(url)
+        assert revision_of(url) == "0008"
         assert indexes_complete(url) == []
         assert compare(snapshot(libpq_url(clean_head_url)), snapshot(libpq_url(url))) == []
 
@@ -925,7 +925,7 @@ def test_a_second_upgrade_waits_for_the_stamp_and_then_stops_whatever_the_defaul
     b_waits = threading.Event()
     errors: dict[str, BaseException] = {}
 
-    with seeded_0006() as url:
+    with seeded_0007() as url:
         with connect(url) as admin:
             admin.autocommit = True
             admin.execute(
@@ -935,11 +935,11 @@ def test_a_second_upgrade_waits_for_the_stamp_and_then_stops_whatever_the_defaul
 
         def load(dir_: str, filename: str) -> Any:
             module = original(dir_, filename)
-            if filename.startswith("0007_"):
+            if filename.startswith("0008_"):
                 real = module._verify
 
                 def verify() -> None:
-                    real()  # the version row stays locked from here to the commit that stamps 0007
+                    real()  # the version row stays locked from here to the commit that stamps 0008
                     a_holds.set()
                     assert b_waits.wait(120)
 
@@ -974,7 +974,7 @@ def test_a_second_upgrade_waits_for_the_stamp_and_then_stops_whatever_the_defaul
         monkeypatch.undo()
         assert "A" not in errors, errors
         assert str(errors["B"]) == B_STOPPED
-        assert revision_of(url) == "0007"
+        assert revision_of(url) == "0008"
         assert indexes_complete(url) == []
 
 
@@ -987,7 +987,7 @@ def test_only_the_three_recreated_views_lose_a_read_grant() -> None:
         "SELECT c.oid::regclass::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
         "WHERE n.nspname IN ('core', 'fin', 'landing', 'summary') AND c.relkind IN ('r', 'p', 'v')"
     )
-    with seeded_0006() as url:
+    with seeded_0007() as url:
         with connect(url) as conn:
             conn.execute(f'CREATE ROLE "{role}"')  # type: ignore[arg-type]
             for schema in ("core", "fin", "landing", "summary"):
@@ -1012,8 +1012,8 @@ def test_only_the_three_recreated_views_lose_a_read_grant() -> None:
                 conn.execute(f'DROP ROLE "{role}"')  # type: ignore[arg-type]
                 conn.commit()
     assert before - after == {"core.v_cutover_identity"}
-    # relations that exist at 0006 and at head keep their grant, except the three views created again;
-    # relations new in 0007 have none, which is the README's "re-run the grants"
+    # relations that exist at 0007 and at head keep their grant, except the three views created again;
+    # relations new in 0008 have none, which is the README's "re-run the grants"
     assert (lost & before) == {
         "core.v_deal_offering",
         "core.v_deal_review",

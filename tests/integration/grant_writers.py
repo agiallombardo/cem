@@ -1,8 +1,8 @@
-"""The least-privilege writers of the hub and the statements they run, for the grants tests of migration 0007.
+"""The least-privilege writers of the hub and the statements they run, for the grants tests of migration 0008.
 
-A ``Writer`` is a role that writes some tables (and nothing else): ``base`` is what its statements need at 0006 (checked),
+A ``Writer`` is a role that writes some tables (and nothing else): ``base`` is what its statements need at 0007 (checked),
 ``before`` and ``after`` are README groups ("Grants") made before and after the upgrade. Every statement says whether it
-needs a group at head (``new``) or nothing new. The rows the statements point at are made by ``helper_rows`` at 0006.
+needs a group at head (``new``) or nothing new. The rows the statements point at are made by ``helper_rows`` at 0007.
 """
 
 # ruff: noqa: S608  (the statements are test constants with ids of rows the test itself made)
@@ -15,7 +15,7 @@ from tests.integration.test_upgrade_rev10_db import README, connect, one
 
 SESSION = "SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'"
 STEP2 = "GRANT UPDATE (created_at) ON core.customer TO <role>;"
-# the README's least-privilege alternative to ticket_read: the columns the triggers of 0007 read of core.ticket
+# the README's least-privilege alternative to ticket_read: the columns the triggers of 0008 read of core.ticket
 SIX_COLS = "ticket_id, migrated_from_ticket_id, chain_root_ticket_id, chain_depth, opened_at, source_identity_id"
 
 
@@ -23,7 +23,7 @@ SIX_COLS = "ticket_id, migrated_from_ticket_id, chain_root_ticket_id, chain_dept
 class Stmt:
     sql: str
     new: bool = (
-        True  # needs a README group at head (False: nothing new, passes with the 0006 rights)
+        True  # needs a README group at head (False: nothing new, passes with the 0007 rights)
     )
     prep: tuple[
         str, ...
@@ -38,13 +38,13 @@ class Writer:
         str, ...
     ]  # the tables the statements write (the derived needs are accounted per table)
     statements: list[Stmt]
-    base: list[str]  # GRANT bodies at 0006: "USAGE ON SCHEMA core", "SELECT, INSERT ON core.ticket"
+    base: list[str]  # GRANT bodies at 0007: "USAGE ON SCHEMA core", "SELECT, INSERT ON core.ticket"
     before: list[str] = field(default_factory=list)  # README groups made before the upgrade
     after: list[str] = field(
         default_factory=list
     )  # README groups made after it (objects that exist only then)
     step2: bool = False  # runbook step 2: GRANT UPDATE (created_at) ON core.customer (made before)
-    at_0006: bool = True  # False: the statements call objects that exist only at head
+    at_0007: bool = True  # False: the statements call objects that exist only at head
     keep: dict[str, str] = field(
         default_factory=dict
     )  # "<priv> ON <object>" -> why revoking it changes no statement
@@ -52,8 +52,8 @@ class Writer:
         None  # README groups the OLD text named (a subset of ``before``): the statements must be refused with only these
     )
     variant: str = (
-        ""  # "xid" or "tsel": another way to hold the queue rights of a ``*_qcols`` twin; its 0006 rights are the twin's or
-        # more, so the tests at 0006 (which the twin runs) skip it
+        ""  # "xid" or "tsel": another way to hold the queue rights of a ``*_qcols`` twin; its 0007 rights are the twin's or
+        # more, so the tests at 0007 (which the twin runs) skip it
     )
     refused: bool = False  # refused at head with every group of ``before`` and ``after`` (the README says it needs ``queue``)
 
@@ -129,10 +129,10 @@ def readme_queue_lists() -> dict[str, set[str]]:
     that say "(see the first note)"; ``cutover``: those of the row that says "(see the second note)"; ``demanding``: the
     tables of the rows that demand the group ``queue`` outright."""
     readme = README.read_text(encoding="utf-8")
-    step3 = readme.split("\n3. Make the grants that already work at 0006")[1].split("\n4. ")[0]
+    step3 = readme.split("\n3. Make the grants that already work at 0007")[1].split("\n4. ")[0]
     sentence = re.search(r"a writer of (.*?) that does not hold table-level", step3, re.S)
     note = re.search(r'The rows marked "see the first note" \((.*?)\)', readme, re.S)
-    sql = README.parent / "migrations" / "sql" / "0007_schema_rev10.sql"
+    sql = README.parent / "migrations" / "sql" / "0008_schema_rev10.sql"
     header = sql.read_text(encoding="utf-8").split(
         "SET TRANSACTION ISOLATION LEVEL READ COMMITTED;"
     )[0]
@@ -168,7 +168,7 @@ def readme_queue_lists() -> dict[str, set[str]]:
 
 
 def helper_rows(url: str) -> dict[str, int]:
-    """Rows the statements point at, made as the admin and committed at 0006 (the upgrade keeps them)."""
+    """Rows the statements point at, made as the admin and committed at 0007 (the upgrade keeps them)."""
     with connect(url) as c:
         c.execute(SESSION)  # type: ignore[arg-type]
         c.execute("SELECT set_config('cem.actor', 'g', true)")
@@ -209,7 +209,7 @@ def helper_rows(url: str) -> dict[str, int]:
             "INSERT INTO core.ticket (source_system_id, source_key, opened_at) "
             "SELECT source_system_id, 'G-DEL', '2026-05-07' FROM core.source_system WHERE code = 's_new'"
         )
-        # migration chains for the writers with column-level rights: a ticket in a chain makes the triggers of 0007 read
+        # migration chains for the writers with column-level rights: a ticket in a chain makes the triggers of 0008 read
         # core.ticket (an unchained one does not): roots in s_old, hops in s_new (the hop to delete, a chain to delete whole,
         # two roots that later tickets continue)
         c.execute(
@@ -412,10 +412,10 @@ ID_KEYS = [
 ]
 
 Q = "SELECT, INSERT ON summary.rebuild_queue"
-# The rights on the queue that each ``*_qcols`` writer needs AT 0006, column by column: (SELECT columns, INSERT columns).
-# Derived by removing one column at a time, on a 0006 database, while all the writer's statements still passed (the test
-# ``test_at_0006_each_queue_column_of_a_qcols_writer_is_needed`` re-checks that removing any one more fails). Nothing here
-# is wider than 0006 needed: QCOLS (every column of the queue at 0006) once hid that core.source_cutover reads and inserts
+# The rights on the queue that each ``*_qcols`` writer needs AT 0007, column by column: (SELECT columns, INSERT columns).
+# Derived by removing one column at a time, on a 0007 database, while all the writer's statements still passed (the test
+# ``test_at_0007_each_queue_column_of_a_qcols_writer_is_needed`` re-checks that removing any one more fails). Nothing here
+# is wider than 0007 needed: QCOLS (every column of the queue at 0007) once hid that core.source_cutover reads and inserts
 # source_identity_id only at head.
 QMIN: dict[str, tuple[list[str], list[str]]] = {
     "deal_qcols": (
@@ -446,7 +446,7 @@ QMIN: dict[str, tuple[list[str], list[str]]] = {
 
 
 def qmin(name: str) -> list[str]:
-    """The exact column rights on the queue of the writer ``name`` at 0006 (see ``QMIN``)."""
+    """The exact column rights on the queue of the writer ``name`` at 0007 (see ``QMIN``)."""
     sel, ins = QMIN[name]
     return [
         f"SELECT ({', '.join(sel)}) ON summary.rebuild_queue",
@@ -531,7 +531,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
             [CORE, "SELECT (ticket_id) ON core.ticket", "UPDATE (resolved_at) ON core.ticket"],
             ["queue", "ticket_read"],
         ),
-        Writer(  # UPDATE without any SELECT: no WHERE clause, nothing is read at 0006
+        Writer(  # UPDATE without any SELECT: no WHERE clause, nothing is read at 0007
             "ticket_col_nosel",
             ("core.ticket",),
             [Stmt("UPDATE core.ticket SET source_url = 'https://new.example/g2'")],
@@ -567,7 +567,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
             [CORE, "SELECT (ticket_id) ON core.ticket", "UPDATE (source_url) ON core.ticket"],
             ["ticket_read"],
         ),
-        Writer(  # a chained insert with table-level SELECT and the queue, which this writer held at 0006: nothing new
+        Writer(  # a chained insert with table-level SELECT and the queue, which this writer held at 0007: nothing new
             "ticket_chain",
             ("core.ticket",),
             [
@@ -860,7 +860,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
             [FIN, "INSERT ON fin.sold_line_price"],
             ["audit_fin"],
         ),
-        Writer(  # nothing new: the superseding insert needs UPDATE (is_superseded) on fin.cost_entry at 0006 as well
+        Writer(  # nothing new: the superseding insert needs UPDATE (is_superseded) on fin.cost_entry at 0007 as well
             "cost_entry",
             ("fin.cost_entry",),
             [
@@ -884,7 +884,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
         # "Grants": ticket_read), which the 0006 triggers did not; an unchained row never reaches the read, so these roles
         # pass with the queue only on unchained rows (``short_ok``) and are refused on chained ones. ``short`` is what the
         # old text named (the queue only): the tests refuse it where it is not enough.
-        Writer(  # an ordinary chained insert needs the chain columns and opened_at at 0006 already
+        Writer(  # an ordinary chained insert needs the chain columns and opened_at at 0007 already
             "ticket_col_ins",
             ("core.ticket",),
             [
@@ -944,7 +944,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
             ["queue", "ticket_read"],
             short=["queue"],
         ),
-        Writer(  # DELETE and no SELECT: the shape that reads nothing at 0006
+        Writer(  # DELETE and no SELECT: the shape that reads nothing at 0007
             "ticket_del_only",
             ("core.ticket",),
             [
@@ -1240,7 +1240,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
                 "DELETE ON core.sku_offering_map",
             ],
         ),
-        Writer(  # nothing new at table-level rights on the queue: the three statements, as at 0006
+        Writer(  # nothing new at table-level rights on the queue: the three statements, as at 0007
             "deal_offering_override_col",
             ("core.deal_offering_override",),
             override(new=False),
@@ -1303,7 +1303,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
             ],
             ["cost_entry_read"],
         ),
-        Writer(  # nothing new: deal changes that count queued their rebuild at 0006 already
+        Writer(  # nothing new: deal changes that count queued their rebuild at 0007 already
             "deal",
             ("core.deal",),
             [
@@ -1327,10 +1327,10 @@ def writers(i: dict[str, int]) -> list[Writer]:
             ],
             [CORE, SUMMARY, "INSERT ON core.sold_line", "SELECT ON core.deal", Q],
         ),
-        # Column-level rights at 0006 where the README says "nothing new" for a table table-level: 0007 reads the queue's new
+        # Column-level rights at 0007 where the README says "nothing new" for a table table-level: 0008 reads the queue's new
         # column queued_xid, so a writer whose rights on summary.rebuild_queue are column-level needs the group queue as well,
         # and a role with column-level UPDATE on core.customer that merges needs merge_cols (the function now writes
-        # parent_override_origin). Found by taking each statement's minimum rights at 0006 one privilege at a time.
+        # parent_override_origin). Found by taking each statement's minimum rights at 0007 one privilege at a time.
         Writer(
             "customer_merge_col",
             ("core.customer",),
@@ -1523,7 +1523,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
             [],
             [],
             ["job_refresh"],
-            at_0006=False,
+            at_0007=False,
         ),
         Writer(
             "job_purge",
@@ -1532,7 +1532,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
             [],
             [],
             ["job_purge"],
-            at_0006=False,
+            at_0007=False,
         ),
         Writer(
             "job_claim",
@@ -1541,11 +1541,11 @@ def writers(i: dict[str, int]) -> list[Writer]:
             [],
             [],
             ["job_claim"],
-            at_0006=False,
+            at_0007=False,
         ),
     ]
     # The other ways to hold the queue rights, for every writer with column-level rights on the queue (``*_qcols``: the
-    # exact rights 0006 needed, ``QMIN``). Not accounted per table (``tables``); the 0006 tests run on the twin.
+    # exact rights 0007 needed, ``QMIN``). Not accounted per table (``tables``); the 0007 tests run on the twin.
     # * "xid": the columns of 0006 and, after the upgrade, the README's smaller grant instead of queue (group queue_xid);
     # * "tsel": table-level SELECT on the queue and INSERT on the columns of 0006 only, no group queue (a writer that
     #   holds that: the README says what it needs); the groups but queue stay.

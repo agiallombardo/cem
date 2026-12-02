@@ -1,4 +1,4 @@
--- Data for a database at revision 0006 (the upgrade tests of migration 0007). Run in ONE transaction.
+-- Data for a database at revision 0007 (the upgrade tests of migration 0008). Run in ONE transaction.
 -- Customers with a parent / child family and a merged one, systems with a cut-over for everyone and one for a
 -- customer, identities with confirmed links and open proposals, a ticket migration chain, an alert in a partition,
 -- a deal with a sold line, a superseded cost entry, revision-7 queue rows, day_state rows and load batches

@@ -39,7 +39,7 @@ survive there, and every table carries a trigger that refuses writes from a non-
 So:
 
 - Open every transaction with `cem.db.transaction.transaction(engine, actor)`. Its first statement sets
-  `TimeZone = UTC`, `DateStyle = ISO, MDY` (exactly: the hub schema's guard requires it from revision 8, which migration 0007 installs) and `cem.actor` with `set_config(..., true)` (local to the
+  `TimeZone = UTC`, `DateStyle = ISO, MDY` (exactly: the hub schema's guard requires it from revision 8, which migration 0008 installs) and `cem.actor` with `set_config(..., true)` (local to the
   transaction). `cem.actor` is the audit actor read by the audit and cost triggers; an empty actor is an error.
 - A write from a session that is not UTC is refused by the database. Do not bypass the helper.
 - No advisory locks. The pooler does not keep them. Job ownership uses a lease plus `FOR UPDATE SKIP LOCKED`;
@@ -417,7 +417,7 @@ event carries the audit event's `audit_event_id`.
 **Stopped runs and feed health.** A run segment ended by pause or cancel closes its `load_batch` as
 `stopped` (migration 0003): neither a success nor a failure. It can be a feed's last run
 (`last_run_status = stopped`). Feed health counts only non-backfill successes as the feed's last
-success, so a backfill never makes a feed look healthy or late. Since migration 0007 a failed backfill is not a
+success, so a backfill never makes a feed look healthy or late. Since migration 0008 a failed backfill is not a
 failure either: `consecutive_failures` and the `failing` state count scheduled and manual runs only, so
 `/feeds/health` and `/feeds/late` no longer show a feed as failing because of its backfills. Details: [section 9 of the design](docs/superpowers/specs/2026-11-28-ingest-control-schema.md).
 
@@ -639,7 +639,7 @@ Deploy a migration before the worker and scheduler code that uses it. See "Deplo
 
 - **Back up first.** Take a backup or note a point-in-time-restore (PITR) point right before `cem db upgrade`.
 - **Forward-fix only.** Downgrades are not supported (every revision's `downgrade` raises, except 0005's,
-  which only works on a database whose head is 0005: from head, 0007's and 0006's `downgrade` raise first). To go back, restore the backup / PITR point, or ship a new migration
+  which only works on a database whose head is 0005: from head, 0008's, 0007's and 0006's `downgrade` raise first). To go back, restore the backup / PITR point, or ship a new migration
   that fixes forward.
 - **One transaction per migration.** Each revision commits on its own (`migrations/env.py`), so its locks are
   released when it commits; a failure rolls back that revision only, and the ones before it stay applied.
@@ -663,10 +663,10 @@ Deploy a migration before the worker and scheduler code that uses it. See "Deplo
 - **A hub whose baseline was loaded with psql** (not through Alembic) has no `alembic_version` row: mark it
   with `uv run alembic stamp 0001` once (from the repository root, `CEM_DATABASE_URL` set; a bad one prints `FAILED: invalid configuration: ...`), then `cem db upgrade` applies 0002 onwards.
 
-#### Migration 0007: schema revision 10
+#### Migration 0008: schema revision 10
 
-0007 brings the hub to schema revision 10: cut-over windows, a per-statement rebuild queue, http(s) URL checks and the
-triggers the draft has and 0006 lacks. The file is `migrations/sql/0007_schema_rev10.sql`; its header lists every change,
+0008 brings the hub to schema revision 10: cut-over windows, a per-statement rebuild queue, http(s) URL checks and the
+triggers the draft has and 0007 lacks. The file is `migrations/sql/0008_schema_rev10.sql`; its header lists every change,
 every lock and the re-run rules. The file commits before the last steps, so a failed upgrade is not all-or-nothing: see
 "Failure states".
 
@@ -674,8 +674,8 @@ every lock and the re-run rules. The file commits before the last steps, so a fa
 
 1. Back up, or note a point-in-time-restore point. Going back is a forward fix only.
 2. For every role that writes links or inserts child customers: `GRANT UPDATE (created_at) ON core.customer TO <role>;`
-   (column level, never table level; design section 12). It works at 0006, so do it before the upgrade.
-3. Make the grants that already work at 0006: the groups `queue`, `ticket_read`, `ticket_read_cols`, `merge_cols`, `sla_result`, `cutover_read`, `audit_core`,
+   (column level, never table level; design section 12). It works at 0007, so do it before the upgrade.
+3. Make the grants that already work at 0007: the groups `queue`, `ticket_read`, `ticket_read_cols`, `merge_cols`, `sla_result`, `cutover_read`, `audit_core`,
    `audit_fin` and `cost_entry_read` of "Grants", for the writers each one names (the objects exist before the upgrade; what a
    holder of each group can do is described under "Grants": grant them to those writers only). Without them the writers of
    tickets, alerts, SLA results, links, customers, cut-overs and of the audited tables fail with `permission denied` from the
@@ -684,7 +684,7 @@ every lock and the re-run rules. The file commits before the last steps, so a fa
    `core.customer`, and superseding entries with column-level `SELECT` on `fin.cost_entry`. **Every role that writes `core.ticket` (insert, update or delete) needs `SELECT` on `core.ticket` (group `ticket_read`), whichever
    column it changes (a bookkeeping column such as `source_url` too) and whatever else it holds. Roles that insert, delete, or
    update a column that counts also need `queue`; a role that updates other columns needs `ticket_read` only. Why: the
-   triggers of 0007 read `core.ticket` as the caller when a ticket is in a migration chain (and the update trigger always
+   triggers of 0008 read `core.ticket` as the caller when a ticket is in a migration chain (and the update trigger always
    does); the 0006 triggers read less of it (nothing on a delete, fewer columns on an insert or update), and a ticket outside a chain never reaches the read, so a quick test with unchained
    tickets can pass and a chained one fail with `42501` from the commit on. `ticket_read` is table-level `SELECT`. A role
    that must stay column-restricted takes the group `ticket_read_cols` instead: `SELECT` on the six columns `ticket_id`,
@@ -725,7 +725,7 @@ every lock and the re-run rules. The file commits before the last steps, so a fa
    long time, it is waiting for older transactions (any running or idle one, there is no timeout: the query of step 7
    lists them) or for a lock (the file's lock waits end after 5 s with an error). A session that waits for a lock shows here:
    `SELECT pid, pg_blocking_pids(pid) AS blocked_by, wait_event_type, state, left(query, 60) AS query FROM pg_stat_activity WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0;`
-10. Check the version: `SELECT version_num FROM alembic_version;` must return `0007`. If the CLI printed an error, see
+10. Check the version: `SELECT version_num FROM alembic_version;` must return `0008`. If the CLI printed an error, see
     "What the CLI prints", fix the cause and run it again.
 11. Run the infrastructure's grants, the `cutover_new` group of "Grants" for the writers of links, customers and
     cut-overs and the job groups (`job_refresh`, `job_purge`, `job_claim`) for the roles that run those jobs (their objects
@@ -750,7 +750,7 @@ each should return no row.
   Fix each row: correct the URL or set it to NULL.
 - Queue rows the file cannot convert (a day row for a customer without an identity, or an `all_sold` row with a target):
   `SELECT * FROM summary.rebuild_queue WHERE (scope IN ('ticket_day', 'alert_day') AND source_identity_id IS NULL AND customer_id IS NOT NULL) OR (scope = 'all_sold' AND (source_identity_id IS NOT NULL OR customer_id IS NOT NULL));`
-  Before 0007, correct the row. After the file has committed, queue rows are immutable: `DELETE` the bad row and insert a
+  Before 0008, correct the row. After the file has committed, queue rows are immutable: `DELETE` the bad row and insert a
   correct one.
 - Duplicate open proposals (the new unique index refuses them). Each group is one identity and customer with the ids of its
   proposals:
@@ -786,7 +786,7 @@ each should return no row.
   when it is called after the upgrade. Run it in a session with the search path and the quoting pinned (`RESET search_path; RESET quote_all_identifiers;`
   afterwards):
   `SET search_path = pg_catalog, pg_temp; SET quote_all_identifiers = off; WITH dropped_rel AS (SELECT to_regclass(n)::oid AS oid FROM unnest(ARRAY['core.v_deal_offering', 'core.v_deal_review', 'summary.v_rebuild_pending', 'core.v_cutover_identity']) n WHERE to_regclass(n) IS NOT NULL), target(classid, objid) AS (SELECT 'pg_class'::regclass::oid, oid FROM dropped_rel UNION ALL SELECT 'pg_type'::regclass::oid, t.oid FROM pg_type t JOIN dropped_rel r ON t.typrelid = r.oid UNION ALL SELECT 'pg_type'::regclass::oid, t.typarray FROM pg_type t JOIN dropped_rel r ON t.typrelid = r.oid WHERE t.typarray <> 0 UNION ALL SELECT 'pg_proc'::regclass::oid, to_regprocedure(n)::oid FROM unnest(ARRAY['core.cutover_window(text)', 'core.ticket_chain_head(bigint)', 'core.ticket_effective_parent(bigint)', 'core.deal_quantity(text,numeric,numeric,numeric)']) n WHERE to_regprocedure(n) IS NOT NULL) SELECT dependent FROM (SELECT DISTINCT CASE WHEN d.classid = 'pg_rewrite'::regclass AND EXISTS (SELECT 1 FROM pg_rewrite r WHERE r.oid = d.objid AND r.rulename = '_RETURN') THEN (SELECT CASE c.relkind WHEN 'm' THEN 'materialized view ' ELSE 'view ' END || c.oid::regclass::text FROM pg_class c WHERE c.oid = (SELECT r.ev_class FROM pg_rewrite r WHERE r.oid = d.objid)) WHEN d.classid = 'pg_class'::regclass AND d.objsubid <> 0 AND EXISTS (SELECT 1 FROM pg_class c WHERE c.oid = d.objid AND c.relkind IN ('v', 'm')) THEN (SELECT CASE c.relkind WHEN 'm' THEN 'materialized view ' ELSE 'view ' END || c.oid::regclass::text FROM pg_class c WHERE c.oid = d.objid) ELSE pg_describe_object(d.classid, d.objid, d.objsubid) END AS dependent FROM pg_depend d JOIN target t ON t.classid = d.refclassid AND t.objid = d.refobjid WHERE d.deptype = 'n' AND NOT (d.classid = 'pg_rewrite'::regclass AND EXISTS (SELECT 1 FROM pg_rewrite r WHERE r.oid = d.objid AND r.ev_class IN (SELECT oid FROM dropped_rel) AND (r.rulename = '_RETURN' OR (d.refclassid = 'pg_class'::regclass AND d.refobjid = r.ev_class) OR (d.refclassid = 'pg_type'::regclass AND EXISTS (SELECT 1 FROM pg_type t WHERE t.typrelid = r.ev_class AND d.refobjid IN (t.oid, t.typarray))))))) x WHERE dependent <> ALL (ARRAY['view core.v_after_cutover_record', 'view core.v_alert_effective', 'view core.v_cutover_window', 'view core.v_health_finding_effective', 'view core.v_ticket_audit_mode', 'view core.v_ticket_effective', 'view core.v_ticket_live']) ORDER BY dependent;`
-  The error reads `N object(s) depend on objects 0007 drops: <names>` (the first ten names, then `and N more`; control characters
+  The error reads `N object(s) depend on objects 0008 drops: <names>` (the first ten names, then `and N more`; control characters
   in a name are printed escaped). The fix, per object: save what you need to build it again BEFORE you drop it: for a view its
   definition (`SELECT pg_get_viewdef('<view>'::regclass, true);`), owner, grants (`relacl`, column grants `attacl`), options
   (`reloptions`), comment and defaults; for a function `SELECT pg_get_functiondef('<function>'::regprocedure);`, owner and `proacl`.
@@ -799,7 +799,7 @@ each should return no row.
   (`ends_before_start`; no `max_rebuild_id`), `core.deal_quantity` with six arguments, and the cut-over objects
   (`core.v_cutover_identity`, `core.cutover_window`, `core.ticket_chain_head`, `core.ticket_effective_parent`) are replaced by the
   views `core.v_cutover_pair`, `core.v_cutover_default`, `core.v_cutover_window_expected`, `core.v_cutover_window` and
-  `core.v_ticket_chain_head`: rebuild your object on those (the header of `migrations/sql/0007_schema_rev10.sql`, change 1, lists
+  `core.v_ticket_chain_head`: rebuild your object on those (the header of `migrations/sql/0008_schema_rev10.sql`, change 1, lists
   them). Step 11 creates the objects you dropped here again.
 
 **Locks and duration.** The file starts `READ COMMITTED` itself (a database default of `REPEATABLE READ` or `SERIALIZABLE`
@@ -837,34 +837,34 @@ the version, a check that every index exists, is valid and has the draft's defin
 dropped and built again. Everything is re-runnable.
 
 - Failure in the unique index step or in the file (half state A): nothing but, perhaps, `identity_link_open_proposal_uq`
-  has changed (0006 plus that index; a lock timeout, a deadlock or a cancelled statement in the file leaves exactly this). Until the re-run, the old `core.merge_customer` fails with `23505` when both customers
+  has changed (0007 plus that index; a lock timeout, a deadlock or a cancelled statement in the file leaves exactly this). Until the re-run, the old `core.merge_customer` fails with `23505` when both customers
   hold an open proposal for the same identity, and a loader's duplicate open proposal is refused. **Stop merges and run the
   upgrade again promptly.**
 - Failure after the file, in an index, a `VALIDATE` or the final check (half state B): the file's changes are committed,
-  Alembic stays at 0006, revision-10 code is in place and the new checks guard every new or updated row. **From the file's commit
+  Alembic stays at 0007, revision-10 code is in place and the new checks guard every new or updated row. **From the file's commit
   on, writes by roles that lack the grants of "Grants" fail with `permission denied`**: those of tickets, alerts, SLA results,
   links, customers, cut-overs and of the audited tables, those of the nine tables of the last sentence of runbook step 3 by a writer
   whose rights on `summary.rebuild_queue` are narrower than that sentence says, `core.merge_customer()` with column-level `UPDATE` on `core.customer`
   and superseding cost entries with column-level `SELECT`, unless the groups of runbook step 3 were made, and those of links,
   customers and cut-overs also until the `cutover_new` group is made (their triggers write the new cut-over tables as the
   caller). Run `cem db upgrade` again. If it stays stuck, make the `cutover_new` group right away, and the group `queue_xid` for the
-  writers you give it instead of `queue`; both are made once more after 0007 only if a role was missed. A re-run runs the pre-flight again, which can stop it (see the table) although the file's
+  writers you give it instead of `queue`; both are made once more after 0008 only if a role was missed. A re-run runs the pre-flight again, which can stop it (see the table) although the file's
   changes stay.
 - Two upgrades at once: the file's transaction and the final check lock the `alembic_version` row first (waiting at most 5 s)
-  and stop with "the version is no longer 0006" when the other upgrade stamped 0007 meanwhile; the second one normally also
+  and stop with "the version is no longer 0007" when the other upgrade stamped 0008 meanwhile; the second one normally also
   stops with "being built by another session". In a race the outcome is one of these, each safe: an upgrade that ends with
-  `database_unavailable: OperationalError` (read `root_error_type` in the log line: `DeadlockDetected`), "0007 is not
+  `database_unavailable: OperationalError` (read `root_error_type` in the log line: `DeadlockDetected`), "0008 is not
   complete" or a lock error, after which `cem db upgrade` is run again once. An index build by another login role is only
   recognised while the index is invalid: use one login role. A second upgrade drops an index an earlier run left behind
-  (an invalid one, or one with another definition) only while the version is still 0006. **If one of two overlapping upgrades was
-  killed** (kill, lost connection, server restart), check the seven indexes even when the version reads 0007; the query
+  (an invalid one, or one with another definition) only while the version is still 0007. **If one of two overlapping upgrades was
+  killed** (kill, lost connection, server restart), check the seven indexes even when the version reads 0008; the query
   returns seven rows, every `indisvalid` must be `t`, and `indisunique` must be `t` for `core.identity_link_open_proposal_uq` and `f` for the other six:
   `SELECT n.nspname || '.' || c.relname AS index, i.indisvalid, i.indisunique FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname || '.' || c.relname IN ('core.identity_link_open_proposal_uq', 'core.source_identity_sfkey_idx', 'summary.rebuild_queue_scope_day_idx', 'summary.rebuild_queue_done_idx', 'summary.rebuild_queue_identity_idx', 'summary.rebuild_queue_customer_idx', 'landing.load_batch_success_idx') ORDER BY 1;`
   An invalid or missing one, or one whose `indisunique` is wrong: `DROP INDEX CONCURRENTLY IF EXISTS <index>;` (the name the query
   printed), then build it again with its own statement below, each one on its own and outside a transaction (they are the
-  definitions of `migrations/versions/0007_schema_rev10.py`). The first is `UNIQUE`: built without it, the new
+  definitions of `migrations/versions/0008_schema_rev10.py`). The first is `UNIQUE`: built without it, the new
   `core.merge_customer` fails with "there is no unique or exclusion constraint matching the ON CONFLICT specification" and a
-  second open proposal is no longer refused, and the database stays stamped `0007`, so no re-run repairs it.
+  second open proposal is no longer refused, and the database stays stamped `0008`, so no re-run repairs it.
 
   ```sql
   CREATE UNIQUE INDEX CONCURRENTLY identity_link_open_proposal_uq ON core.identity_link (source_identity_id, customer_id) WHERE link_status = 'proposed' AND valid_to IS NULL;
@@ -881,14 +881,14 @@ dropped and built again. Everything is re-runnable.
 
 | Printed on stderr | Exit | What it means and what to do |
 | --- | --- | --- |
-| `error: migration_error: 0007 pre-flight: core.ticket.source_url: 1 row(s) are not an http(s) URL; see README 'Deploying migrations'` | 2 | A pre-flight check found rows. Fix the rows it names and run again. On a first run nothing has changed; on a re-run after half state A or B the earlier run's changes (the unique index, the file) stay, only this run changed nothing. A re-run runs the checks again. |
-| `error: migration_error: 0007 pre-flight: 2 object(s) depend on objects 0007 drops: view public.v_x, function public.f(); see README 'Deploying migrations'` | 2 | Objects of yours depend on a view or function the file drops (see "Pre-flight", last item). Drop them, run the upgrade, create them again. Up to ten names, then `and N more`. |
-| `error: migration_error: 0007: index summary.rebuild_queue_done_idx is being built by another session; run one upgrade at a time` | 2 | Another upgrade (or a session building that index) is running. Wait until it ends, then run again. |
-| `error: migration_error: 0007: the version is no longer 0006 (another upgrade finished); nothing was changed by this run` | 2 | Another upgrade stamped 0007 while this one waited. Check `SELECT version_num FROM alembic_version;`: at 0007 there is nothing to do. |
-| `error: migration_error: 0007: the version is no longer 0006 (another upgrade finished); this run stamps nothing` | 2 | The same, found by the final check at its end. The other upgrade's own final check decides whether the database is complete: run `cem db upgrade` again only if the version is still 0006. |
-| `error: migration_error: 0007: the version is no longer 0006 (found: 0005); nothing was changed by this run` (also `this run stamps nothing`) | 2 | The table holds something other than `0006` or `0007` (`found: no version row` for an empty table, `found: 0006, 0007` for two rows): this is not another upgrade finishing. This run started because Alembic read `0006`, so the schema is at least 0006 and 0007 is not complete. **Do not stamp `0001`** (that recipe is for a hub loaded with psql; here it makes `cem db upgrade` fail with `DuplicateTable`). Look at `SELECT version_num FROM alembic_version;`, restore the single row with `uv run alembic stamp --purge 0006` (`CEM_DATABASE_URL` set), find out who changed the table, then run `cem db upgrade` again: it is re-runnable from half state A or B. |
-| `error: migration_error: 0007: the version is no longer 0006 (another upgrade finished); index summary.rebuild_queue_identity_idx was not dropped` | 2 | A second upgrade found an index an earlier run left behind and the version had moved meanwhile: the index is left as it is. If one upgrade was killed (kill, lost connection), check the seven indexes even at 0007 (see "Failure states"). |
-| ``error: migration_error: 0007 is not complete: index summary.rebuild_queue_done_idx is missing; the version stays at 0006, run `cem db upgrade` again`` | 2 | The final check found something missing or not validated. The file is committed. Run again. Two upgrades at once can also end here. |
+| `error: migration_error: 0008 pre-flight: core.ticket.source_url: 1 row(s) are not an http(s) URL; see README 'Deploying migrations'` | 2 | A pre-flight check found rows. Fix the rows it names and run again. On a first run nothing has changed; on a re-run after half state A or B the earlier run's changes (the unique index, the file) stay, only this run changed nothing. A re-run runs the checks again. |
+| `error: migration_error: 0008 pre-flight: 2 object(s) depend on objects 0008 drops: view public.v_x, function public.f(); see README 'Deploying migrations'` | 2 | Objects of yours depend on a view or function the file drops (see "Pre-flight", last item). Drop them, run the upgrade, create them again. Up to ten names, then `and N more`. |
+| `error: migration_error: 0008: index summary.rebuild_queue_done_idx is being built by another session; run one upgrade at a time` | 2 | Another upgrade (or a session building that index) is running. Wait until it ends, then run again. |
+| `error: migration_error: 0008: the version is no longer 0007 (another upgrade finished); nothing was changed by this run` | 2 | Another upgrade stamped 0008 while this one waited. Check `SELECT version_num FROM alembic_version;`: at 0008 there is nothing to do. |
+| `error: migration_error: 0008: the version is no longer 0007 (another upgrade finished); this run stamps nothing` | 2 | The same, found by the final check at its end. The other upgrade's own final check decides whether the database is complete: run `cem db upgrade` again only if the version is still 0007. |
+| `error: migration_error: 0008: the version is no longer 0007 (found: 0005); nothing was changed by this run` (also `this run stamps nothing`) | 2 | The table holds something other than `0007` or `0008` (`found: no version row` for an empty table, `found: 0007, 0008` for two rows): this is not another upgrade finishing. This run started because Alembic read `0007`, so the schema is at least 0007 and 0008 is not complete. **Do not stamp `0001`** (that recipe is for a hub loaded with psql; here it makes `cem db upgrade` fail with `DuplicateTable`). Look at `SELECT version_num FROM alembic_version;`, restore the single row with `uv run alembic stamp --purge 0007` (`CEM_DATABASE_URL` set), find out who changed the table, then run `cem db upgrade` again: it is re-runnable from half state A or B. |
+| `error: migration_error: 0008: the version is no longer 0007 (another upgrade finished); index summary.rebuild_queue_identity_idx was not dropped` | 2 | A second upgrade found an index an earlier run left behind and the version had moved meanwhile: the index is left as it is. If one upgrade was killed (kill, lost connection), check the seven indexes even at 0008 (see "Failure states"). |
+| ``error: migration_error: 0008 is not complete: index summary.rebuild_queue_done_idx is missing; the version stays at 0007, run `cem db upgrade` again`` | 2 | The final check found something missing or not validated. The file is committed. Run again. Two upgrades at once can also end here. |
 | `error: database_unavailable: LockNotAvailable` | 3 | **In the SQL file**: a lock wait of 5 s ended. Half state A (the unique index is built, nothing else changed): stop merges, find the session (the open-transactions query of runbook step 7, the blocker query of step 9), run again promptly. |
 | `error: database_unavailable: DeadlockDetected` | 3 | **In the SQL file**: deadlock with a session that reads several of the locked views or tables (see "Locks and duration", "Not covered"); the file is rolled back, half state A. Run again promptly; stop such readers. |
 | `error: database_unavailable: QueryCanceled` | 3 | **In the SQL file**: a statement was cancelled, normally by a `statement_timeout` that is the role's or the database's default (a lock wait counts against it: with 2 s it ends before the file's 5 s lock timeout). Half state A. Remove the timeout for the upgrade (see below), run again promptly. |
@@ -919,7 +919,7 @@ overrides both; new sessions only) and `ALTER ROLE <role> RESET statement_timeou
   position sees them shift), and the quantity rule "1 means not stated" changed (`core.deal_quantity`, six arguments).
 - Every insert, every delete and every update of a column that counts, on a ticket, an alert or an SLA result, queues
   rebuild rows: `summary.rebuild_queue` grows from the commit on, before any consumer exists to claim them.
-- A full rebuild is queued (`reason = 'migration 0007'`) for the three rollups that had complete days: `ticket_daily`,
+- A full rebuild is queued (`reason = 'migration 0008'`) for the three rollups that had complete days: `ticket_daily`,
   `alert_daily` and `customer_offering_daily`. `customer_risk_daily` and `alert_step_daily` have no queue scope: their owner
   job must recompute them if their days are needed.
 - Queue consumers must claim work with `summary.claim_rebuild()`. `max_rebuild_id` is gone from `summary.v_rebuild_pending`,
@@ -943,12 +943,12 @@ overrides both; new sessions only) and `ALTER ROLE <role> RESET statement_timeou
 - `ticket_id`, `alert_id` and `source_cutover_id` cannot be changed by an `UPDATE` (refused).
 
 **Grants.** Every trigger and every function it calls runs with the caller's rights, so a least-privilege writer needs more
-than at 0006: `USAGE` on the schemas and table rights on the relations the new triggers touch (no sequence privilege: the ids
+than at 0007: `USAGE` on the schemas and table rights on the relations the new triggers touch (no sequence privilege: the ids
 are identity columns; `EXECUTE` is unchanged, the new functions have PostgreSQL's default for `PUBLIC`). The groups below are
-what each writer needs in addition to what it needs at 0006; `<role>` is the writer. A role that already holds a privilege
-needs nothing more for it. The `before` groups name objects that exist at 0006 (runbook steps 2 and 3); the `after` groups
+what each writer needs in addition to what it needs at 0007; `<role>` is the writer. A role that already holds a privilege
+needs nothing more for it. The `before` groups name objects that exist at 0007 (runbook steps 2 and 3); the `after` groups
 name objects that exist only after it (step 11). The integration tests derive the list from the catalog (every relation and
-schema a trigger of a writer's table reaches through the functions it calls, at 0006 and at head) and run these very
+schema a trigger of a writer's table reaches through the functions it calls, at 0007 and at head) and run these very
 statements.
 
 | Writer of | Before the upgrade | After it |
@@ -963,7 +963,7 @@ statements.
 | `core.assignee`, `shared_key_rule`, `sla_policy`, `identity_xref` | `audit_core` | |
 | `core.sku`, `measure_definition`, `unit_conversion` | `audit_core`, and `queue` for a writer that does not hold table-level `SELECT` on `summary.rebuild_queue` (see the first note) | |
 | `fin.fx_rate`, `fin.sold_line_price` | `audit_fin` | |
-| `fin.cost_entry` (a superseding insert needs `UPDATE (is_superseded)` on the table, as at 0006), with `SELECT` on the table | nothing new | |
+| `fin.cost_entry` (a superseding insert needs `UPDATE (is_superseded)` on the table, as at 0007), with `SELECT` on the table | nothing new | |
 | `fin.cost_entry`, a superseding insert, with column-level `SELECT` only | `cost_entry_read` | |
 | `core.deal`, `core.deal_offering_override`, `core.identity_allocation`, `core.sku_offering_map`, `core.sold_line` | nothing new, but `queue` for a writer that does not hold table-level `SELECT` on `summary.rebuild_queue` (see the first note) | |
 | the role that runs `core.refresh_cutover_windows()` | | `job_refresh` |
@@ -975,7 +975,7 @@ Notes for roles with column-level rights.
 - The rows marked "see the first note" (`core.deal`, `core.deal_offering_override`, `core.identity_allocation`, `core.measure_definition`,
   `core.sku`, `core.sku_offering_map`, `core.sold_line` and `core.unit_conversion`) say what a writer needs when it holds
   table-level `SELECT` on `summary.rebuild_queue` (as the group `queue` gives it): nothing new, or `audit_core`, as in the row. A writer
-  without table-level `SELECT` on the queue needs `queue` as well, because 0007 reads the new column `queued_xid` of the queue and
+  without table-level `SELECT` on the queue needs `queue` as well, because 0008 reads the new column `queued_xid` of the queue and
   column-level `SELECT` on the columns of 0006 does not include it. Table-level `SELECT` with `INSERT` on the columns of 0006 is
   enough for these eight tables.
 - `core.source_cutover` (the second note) is the exception: a cut-over edit runs the cut-over refresh when it commits, as the caller,
@@ -990,41 +990,41 @@ Notes for roles with column-level rights.
   function now also writes `parent_override_origin`; a role with table-level `UPDATE` needs nothing for it.
 
 ```sql
--- group queue: the rebuild queue (before 0007; a writer that held INSERT and USAGE at 0006 only gains SELECT)
+-- group queue: the rebuild queue (before 0008; a writer that held INSERT and USAGE at 0007 only gains SELECT)
 GRANT USAGE ON SCHEMA summary TO <role>;
 GRANT SELECT, INSERT ON summary.rebuild_queue TO <role>;
--- group ticket_read: every role that writes core.ticket (insert, update, delete), any column: the triggers read the table of a chained ticket, the update trigger always (before 0007)
+-- group ticket_read: every role that writes core.ticket (insert, update, delete), any column: the triggers read the table of a chained ticket, the update trigger always (before 0008)
 GRANT SELECT ON core.ticket TO <role>;
--- group ticket_read_cols: the least-privilege form of ticket_read: the columns of core.ticket that the triggers read (before 0007)
+-- group ticket_read_cols: the least-privilege form of ticket_read: the columns of core.ticket that the triggers read (before 0008)
 GRANT SELECT (ticket_id, migrated_from_ticket_id, chain_root_ticket_id, chain_depth, opened_at, source_identity_id) ON core.ticket TO <role>;
--- group merge_cols: a role with column-level UPDATE on core.customer that calls core.merge_customer(): the function now writes this column (before 0007)
+-- group merge_cols: a role with column-level UPDATE on core.customer that calls core.merge_customer(): the function now writes this column (before 0008)
 GRANT UPDATE (parent_override_origin) ON core.customer TO <role>;
--- group sla_result: what the SLA-result trigger reads, in addition (before 0007)
+-- group sla_result: what the SLA-result trigger reads, in addition (before 0008)
 GRANT SELECT ON core.ticket TO <role>;
--- group cutover_read: what the cut-over refresh reads (before 0007)
+-- group cutover_read: what the cut-over refresh reads (before 0008)
 GRANT SELECT ON core.customer, core.identity_link, core.source_cutover, core.ticket, summary.day_state TO <role>;
--- group audit_core: the audit log of core (before 0007)
+-- group audit_core: the audit log of core (before 0008)
 GRANT INSERT ON core.audit_log TO <role>;
--- group audit_fin: the audit log of fin (before 0007)
+-- group audit_fin: the audit log of fin (before 0008)
 GRANT INSERT ON fin.audit_log TO <role>;
--- group cost_entry_read: a superseding insert reads the flag and the link of cost entries; for a role without table-level SELECT (before 0007)
+-- group cost_entry_read: a superseding insert reads the flag and the link of cost entries; for a role without table-level SELECT (before 0008)
 GRANT SELECT (is_superseded, supersedes_entry_id) ON fin.cost_entry TO <role>;
--- group cutover_new: the new cut-over tables and views, for the writers of the cutover_read group (after 0007)
+-- group cutover_new: the new cut-over tables and views, for the writers of the cutover_read group (after 0008)
 GRANT SELECT, INSERT, DELETE ON core.cutover_refresh_request, core.cutover_refresh_xact TO <role>;
 GRANT SELECT, INSERT, UPDATE, DELETE ON core.cutover_identity_window TO <role>;
 GRANT SELECT ON core.v_cutover_pair, core.v_cutover_window_expected TO <role>;
--- group job_refresh: the role that calls core.refresh_cutover_windows() (after 0007)
+-- group job_refresh: the role that calls core.refresh_cutover_windows() (after 0008)
 GRANT USAGE ON SCHEMA core, summary TO <role>;
 GRANT SELECT, INSERT ON summary.rebuild_queue TO <role>;
 GRANT SELECT ON core.identity_link, core.source_cutover, core.ticket, summary.day_state, core.v_cutover_pair, core.v_cutover_window_expected TO <role>;
 GRANT SELECT, INSERT, UPDATE, DELETE ON core.cutover_identity_window TO <role>;
--- group job_purge: the role that calls summary.purge_rebuild_queue() (after 0007)
+-- group job_purge: the role that calls summary.purge_rebuild_queue() (after 0008)
 GRANT USAGE ON SCHEMA summary TO <role>;
 GRANT SELECT, DELETE ON summary.rebuild_queue TO <role>;
--- group job_claim: the role that calls summary.claim_rebuild() (after 0007)
+-- group job_claim: the role that calls summary.claim_rebuild() (after 0008)
 GRANT USAGE ON SCHEMA summary TO <role>;
 GRANT SELECT, UPDATE (processed_at) ON summary.rebuild_queue TO <role>;
--- group queue_xid: instead of queue for a writer of the eight tables of the first note that holds no table-level SELECT on the queue: the column it reads (after 0007; not enough for core.source_cutover)
+-- group queue_xid: instead of queue for a writer of the eight tables of the first note that holds no table-level SELECT on the queue: the column it reads (after 0008; not enough for core.source_cutover)
 GRANT SELECT (queued_xid) ON summary.rebuild_queue TO <role>;
 ```
 
@@ -1064,7 +1064,7 @@ add its `source_url` check: `ALTER TABLE <partition> ADD CONSTRAINT alert_source
 (`journey_event_source_url_check` for `core.journey_event`). It scans the partition: fix rows that are not http(s) URLs
 first. A partition detached after the file has committed carries the check already (valid, or `NOT VALID` until the `VALIDATE` step
 ran): the `ADD` fails with "already exists"; run `ALTER TABLE <partition> VALIDATE CONSTRAINT alert_source_url_check;` instead. `ATTACH` refuses a partition without it (`child table is missing constraint`). After the `ATTACH`, run the two `DO`
-blocks near the end of `migrations/sql/0007_schema_rev10.sql`: the one that opens with the comment "No-truncate trigger on
+blocks near the end of `migrations/sql/0008_schema_rev10.sql`: the one that opens with the comment "No-truncate trigger on
 the partitions that exist now" (the `landing.source_record` partitions) and the one that opens with "The alert rebuild
 triggers on the alert partitions that exist now" (the `core.alert` partitions). The other triggers come with `ATTACH`.
 
@@ -1090,7 +1090,7 @@ src/cem/
 migrations/
   sql/            numbered SQL migrations (0001 baseline, 0002 ingest control, 0003 stopped runs,
                   0004 full_compare, 0005 purge / parity locks, 0006 job control log,
-                  0007 hub schema revision 10)
+                  0008 hub schema revision 10)
   versions/       Alembic revisions that apply them
   env.py
 tests/

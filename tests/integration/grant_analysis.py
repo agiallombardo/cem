@@ -15,8 +15,8 @@ so a least-privilege writer needs USAGE on every schema and the table rights of 
   view's definition calls are followed, not its tables.
 
 The result is an upper bound (a name in a RAISE text counts, and a branch the statement never takes counts), kept as
-EDGES (function or table -> relation or schema), taken at 0006 and at head. A relation that a NEW edge reaches is what 0007
-can add to the needs of a writer: comparing edges, not names, keeps a relation that an unchanged name still reached at 0006
+EDGES (function or table -> relation or schema), taken at 0007 and at head. A relation that a NEW edge reaches is what 0008
+can add to the needs of a writer: comparing edges, not names, keeps a relation that an unchanged name still reached at 0007
 (``core.queue_rebuild`` named ``core.ticket`` for another table's branch) from hiding a new path to it. ``tests/integration/test_upgrade_rev10_grants_db.py`` demands that every relation and
 schema of that difference is either in a documented README group of that writer or in a commented exclusion.
 """

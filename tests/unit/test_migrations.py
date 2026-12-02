@@ -77,9 +77,9 @@ def test_0003_wrapper_issues_no_session_level_set_or_reset(monkeypatch: pytest.M
     assert offending == []
 
 
-def _load_0007() -> Any:
+def _load_0008() -> Any:
     spec = importlib.util.spec_from_file_location(
-        "mig0007", REPO / "migrations" / "versions" / "0007_schema_rev10.py"
+        "mig0008", REPO / "migrations" / "versions" / "0008_schema_rev10.py"
     )
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
@@ -87,13 +87,13 @@ def _load_0007() -> Any:
     return mod
 
 
-def _fake_0007_op(
+def _fake_0008_op(
     statements: list[str],
     *,
     count: int = 0,
     index_state: tuple[bool, str, bool] | None = None,
     verify_problems: bool = False,
-    versions: tuple[str, ...] = ("0006",),
+    versions: tuple[str, ...] = ("0007",),
     dependents: tuple[str, ...] = (),
 ) -> SimpleNamespace:
     """An `op` that records what the wrapper sends, in order. `count` is what every pre-flight
@@ -101,7 +101,7 @@ def _fake_0007_op(
     exists. Unless `verify_problems`, the final check finds every index and constraint in order. `versions` are the
     rows of alembic_version, `dependents` what the pre-flight finds that depends on the objects the file drops."""
 
-    mod = _load_0007()
+    mod = _load_0008()
     expected = {s.name: s.indexdef for s in (mod.UNIQUE_INDEX, *mod._INDEXES)}
 
     class Result:
@@ -183,12 +183,12 @@ def _fake_0007_op(
     )
 
 
-def test_0007_wrapper_runs_preflight_unique_index_file_indexes_and_one_validate_per_table(
+def test_0008_wrapper_runs_preflight_unique_index_file_indexes_and_one_validate_per_table(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    mod = _load_0007()
+    mod = _load_0008()
     statements: list[str] = []
-    monkeypatch.setattr(mod, "op", _fake_0007_op(statements))
+    monkeypatch.setattr(mod, "op", _fake_0008_op(statements))
     mod.upgrade()
 
     def at(prefix: str) -> int:
@@ -238,18 +238,18 @@ def test_0007_wrapper_runs_preflight_unique_index_file_indexes_and_one_validate_
     assert offending == []
 
 
-def test_0007_the_final_check_raises_for_every_missing_piece(
+def test_0008_the_final_check_raises_for_every_missing_piece(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from alembic.util import CommandError
 
-    mod = _load_0007()
+    mod = _load_0008()
     statements: list[str] = []
-    monkeypatch.setattr(mod, "op", _fake_0007_op(statements, verify_problems=True))
+    monkeypatch.setattr(mod, "op", _fake_0008_op(statements, verify_problems=True))
     with pytest.raises(CommandError) as caught:
         mod.upgrade()
     message = str(caught.value)
-    assert message.startswith("0007 is not complete: ")
+    assert message.startswith("0008 is not complete: ")
     assert "index core.identity_link_open_proposal_uq is missing" in message
     assert "index summary.rebuild_queue_scope_day_idx is missing" in message
     assert "the old index summary.rebuild_queue_ticket_day_idx still exists" in message
@@ -258,8 +258,8 @@ def test_0007_the_final_check_raises_for_every_missing_piece(
     assert statements[-1] == "-- savepoint rolled back"
 
 
-def test_0007_indexes_are_built_in_the_documented_order_and_the_draft_names_each_one() -> None:
-    mod = _load_0007()
+def test_0008_indexes_are_built_in_the_documented_order_and_the_draft_names_each_one() -> None:
+    mod = _load_0008()
     assert [s.name for s in mod._INDEXES] == [
         "rebuild_queue_scope_day_idx",
         "source_identity_sfkey_idx",
@@ -281,11 +281,11 @@ def test_0007_indexes_are_built_in_the_documented_order_and_the_draft_names_each
 
 
 def _sql_code() -> str:
-    sql = (REPO / "migrations" / "sql" / "0007_schema_rev10.sql").read_text(encoding="utf-8")
+    sql = (REPO / "migrations" / "sql" / "0008_schema_rev10.sql").read_text(encoding="utf-8")
     return re.sub(r"(?m)--[^\n]*$", "", sql)
 
 
-def test_0007_sql_file_is_transaction_scoped_and_has_no_session_state() -> None:
+def test_0008_sql_file_is_transaction_scoped_and_has_no_session_state() -> None:
     code = _sql_code()
     # statement-level SET / RESET end in ';' (a function's own SET clause does not)
     assert (
@@ -313,7 +313,7 @@ def _created_tables(code: str) -> set[str]:
     return set(re.findall(r"(?i)CREATE TABLE (?:IF NOT EXISTS )?([\w.]+)", code))
 
 
-def test_0007_lock_lists_name_every_table_the_file_alters_or_attaches_triggers_to() -> None:
+def test_0008_lock_lists_name_every_table_the_file_alters_or_attaches_triggers_to() -> None:
     code = _sql_code()
     locked = _locked(code)
     assert set(locked) == {
@@ -359,7 +359,7 @@ def _view_locks(code: str) -> list[str]:
     return [view for view, _schema, _target in found]
 
 
-def test_0007_every_view_the_file_creates_replaces_or_drops_is_locked_first_and_once() -> None:
+def test_0008_every_view_the_file_creates_replaces_or_drops_is_locked_first_and_once() -> None:
     code = _sql_code()
     locks = _view_locks(code)
     assert len(locks) == len(set(locks))
@@ -379,20 +379,20 @@ def test_0007_every_view_the_file_creates_replaces_or_drops_is_locked_first_and_
     assert not re.search(r"(?i)LOCK TABLE\s+\w+\.v_", code)  # LOCK TABLE on a view recurses
 
 
-def test_0007_readme_names_the_number_of_views_the_file_locks_and_changes() -> None:
+def test_0008_readme_names_the_number_of_views_the_file_locks_and_changes() -> None:
     code = _sql_code()
     readme = (REPO / "README.md").read_text(encoding="utf-8")
     assert (
         f"`ACCESS EXCLUSIVE` on {len(_view_locks(code))} views: the {len(_file_views(code))} the file replaces"
         in readme
     )
-    header = (REPO / "migrations" / "sql" / "0007_schema_rev10.sql").read_text(encoding="utf-8")
+    header = (REPO / "migrations" / "sql" / "0008_schema_rev10.sql").read_text(encoding="utf-8")
     assert f"the views the file changes ({len(_file_views(code))})" in header
     assert f"({len(_view_locks(code))} views in all" in header
 
 
-def test_0007_the_nine_url_columns_are_the_ones_the_file_checks() -> None:
-    mod = _load_0007()
+def test_0008_the_nine_url_columns_are_the_ones_the_file_checks() -> None:
+    mod = _load_0008()
     assert mod.URL_COLUMNS == (
         ("core.source_system", "record_url_template"),
         ("core.source_identity", "source_url"),
@@ -413,16 +413,16 @@ def test_0007_the_nine_url_columns_are_the_ones_the_file_checks() -> None:
     assert {t for t, _ in checks} <= validated
 
 
-def test_0007_preflight_names_every_problem_and_no_value(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_0008_preflight_names_every_problem_and_no_value(monkeypatch: pytest.MonkeyPatch) -> None:
     from alembic.util import CommandError
 
-    mod = _load_0007()
+    mod = _load_0008()
     statements: list[str] = []
-    monkeypatch.setattr(mod, "op", _fake_0007_op(statements, count=3))
+    monkeypatch.setattr(mod, "op", _fake_0008_op(statements, count=3))
     with pytest.raises(CommandError) as caught:
         mod.upgrade()
     message = str(caught.value)
-    assert message.startswith("0007 pre-flight: ")
+    assert message.startswith("0008 pre-flight: ")
     for table, col in mod.URL_COLUMNS:
         assert f"{table}.{col}: 3 row(s) are not an http(s) URL" in message
     assert "summary.rebuild_queue: 3 row(s)" in message
@@ -451,27 +451,27 @@ def _spec(mod: Any, name: str) -> Any:
         (True, True, False),  # already right
     ],
 )
-def test_0007_replaces_an_invalid_or_different_index_before_building_it(
+def test_0008_replaces_an_invalid_or_different_index_before_building_it(
     monkeypatch: pytest.MonkeyPatch, valid: bool, same_definition: bool, rebuilt: bool
 ) -> None:
-    mod = _load_0007()
+    mod = _load_0008()
     statements: list[str] = []
     spec = _spec(mod, "rebuild_queue_identity_idx")
     state = (valid, spec.indexdef if same_definition else "CREATE INDEX x ON t (a)", False)
-    monkeypatch.setattr(mod, "op", _fake_0007_op(statements, index_state=state))
+    monkeypatch.setattr(mod, "op", _fake_0008_op(statements, index_state=state))
     mod._build_index(spec)
     drops = [s for s in statements if s.startswith("DROP INDEX")]
     assert (drops != []) is rebuilt
     assert any(f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {spec.name}" in s for s in statements)
 
 
-def test_0007_a_unique_index_replaces_a_same_named_non_unique_one(
+def test_0008_a_unique_index_replaces_a_same_named_non_unique_one(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    mod = _load_0007()
+    mod = _load_0008()
     statements: list[str] = []
     other = mod.UNIQUE_INDEX.indexdef.replace("CREATE UNIQUE", "CREATE")
-    monkeypatch.setattr(mod, "op", _fake_0007_op(statements, index_state=(True, other, False)))
+    monkeypatch.setattr(mod, "op", _fake_0008_op(statements, index_state=(True, other, False)))
     mod._build_index(mod.UNIQUE_INDEX)
     assert [s for s in statements if s.startswith("DROP INDEX")] == [
         "DROP INDEX CONCURRENTLY IF EXISTS core.identity_link_open_proposal_uq"
@@ -479,15 +479,15 @@ def test_0007_a_unique_index_replaces_a_same_named_non_unique_one(
 
 
 @pytest.mark.parametrize("valid", [True, False])
-def test_0007_refuses_an_index_another_session_is_building(
+def test_0008_refuses_an_index_another_session_is_building(
     monkeypatch: pytest.MonkeyPatch, valid: bool
 ) -> None:
     from alembic.util import CommandError
 
-    mod = _load_0007()
+    mod = _load_0008()
     statements: list[str] = []
     spec = _spec(mod, "rebuild_queue_done_idx")
-    monkeypatch.setattr(mod, "op", _fake_0007_op(statements, index_state=(valid, "x", True)))
+    monkeypatch.setattr(mod, "op", _fake_0008_op(statements, index_state=(valid, "x", True)))
     with pytest.raises(
         CommandError, match="being built by another session; run one upgrade at a time"
     ):
@@ -495,17 +495,17 @@ def test_0007_refuses_an_index_another_session_is_building(
     assert not any(s.startswith(("DROP", "CREATE")) for s in statements)
 
 
-def test_0007_drops_the_invalid_leftover_of_a_failed_build_and_reraises(
+def test_0008_drops_the_invalid_leftover_of_a_failed_build_and_reraises(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    mod = _load_0007()
+    mod = _load_0008()
     statements: list[str] = []
-    fake = _fake_0007_op(statements)
+    fake = _fake_0008_op(statements)
     # after the failure the catalog shows an invalid index that nobody is building
     states = iter([None, (False, "x", False)])
     fake.get_bind = lambda: SimpleNamespace(
         execute=lambda clause, params=None: SimpleNamespace(
-            first=lambda: next(states), fetchall=lambda: [("0006",)]
+            first=lambda: next(states), fetchall=lambda: [("0007",)]
         )
     )
 
@@ -522,16 +522,16 @@ def test_0007_drops_the_invalid_leftover_of_a_failed_build_and_reraises(
     assert statements[-1] == f"DROP INDEX CONCURRENTLY IF EXISTS {spec.schema}.{spec.name}"
 
 
-def test_0007_a_failed_build_does_not_drop_an_index_another_session_is_building(
+def test_0008_a_failed_build_does_not_drop_an_index_another_session_is_building(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    mod = _load_0007()
+    mod = _load_0008()
     statements: list[str] = []
-    fake = _fake_0007_op(statements)
+    fake = _fake_0008_op(statements)
     states = iter([None, (False, "x", True)])
     fake.get_bind = lambda: SimpleNamespace(
         execute=lambda clause, params=None: SimpleNamespace(
-            first=lambda: next(states), fetchall=lambda: [("0006",)]
+            first=lambda: next(states), fetchall=lambda: [("0007",)]
         )
     )
 
@@ -547,12 +547,12 @@ def test_0007_a_failed_build_does_not_drop_an_index_another_session_is_building(
     assert not any(s.startswith("DROP") for s in statements)
 
 
-def test_0007_refuses_to_run_the_file_in_autocommit(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_0008_refuses_to_run_the_file_in_autocommit(monkeypatch: pytest.MonkeyPatch) -> None:
     from alembic.util import CommandError
 
-    mod = _load_0007()
+    mod = _load_0008()
     statements: list[str] = []
-    fake = _fake_0007_op(statements)
+    fake = _fake_0008_op(statements)
     monkeypatch.setattr(mod, "op", fake)
     original = fake.get_bind
 
@@ -597,7 +597,7 @@ def test_env_py_reports_a_bad_database_url_as_a_command_error(
     assert "PWCANARY" not in repr(caught.value.__cause__)
 
 
-# ---- 0007: the version lock (M1) and the dependents of the dropped objects (H2) -------------------------------------
+# ---- 0008: the version lock (M1) and the dependents of the dropped objects (H2) -------------------------------------
 
 _LOCK = (
     "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
@@ -606,14 +606,14 @@ _LOCK = (
 )
 
 
-def test_0007_the_file_and_the_final_check_start_by_locking_the_version_row(
+def test_0008_the_file_and_the_final_check_start_by_locking_the_version_row(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """READ COMMITTED first (a SET TRANSACTION is refused once a query ran and in a subtransaction), the lock
     wait limit, then the row lock: before the file and before the final check's savepoint and checks."""
-    mod = _load_0007()
+    mod = _load_0008()
     statements: list[str] = []
-    monkeypatch.setattr(mod, "op", _fake_0007_op(statements))
+    monkeypatch.setattr(mod, "op", _fake_0008_op(statements))
     mod.upgrade()
     file_at = next(i for i, s in enumerate(statements) if s.startswith("FILE "))
     assert tuple(statements[file_at - 3 : file_at]) == _LOCK
@@ -625,75 +625,75 @@ def test_0007_the_file_and_the_final_check_start_by_locking_the_version_row(
 @pytest.mark.parametrize(
     ("versions", "found"),
     [
-        (("0007",), "another upgrade finished"),
+        (("0008",), "another upgrade finished"),
         (("0005",), "found: 0005"),
         ((), "found: no version row"),
-        (("0006", "0007"), "found: 0006, 0007"),
+        (("0007", "0008"), "found: 0007, 0008"),
         (("00\x1b[31m07\n",), "found: 00\\x1b[31m07\\n"),  # printed escaped, never raw
     ],
 )
-def test_0007_the_file_does_not_run_when_the_version_is_no_longer_0006(
+def test_0008_the_file_does_not_run_when_the_version_is_no_longer_0007(
     monkeypatch: pytest.MonkeyPatch, versions: tuple[str, ...], found: str
 ) -> None:
     from alembic.util import CommandError
 
-    mod = _load_0007()
+    mod = _load_0008()
     statements: list[str] = []
-    monkeypatch.setattr(mod, "op", _fake_0007_op(statements, versions=versions))
+    monkeypatch.setattr(mod, "op", _fake_0008_op(statements, versions=versions))
     with pytest.raises(CommandError) as caught:
         mod.upgrade()
-    # another upgrade finished only when the table holds 0007; any other list is printed as it is
+    # another upgrade finished only when the table holds 0008; any other list is printed as it is
     assert str(caught.value) == (
-        f"0007: the version is no longer 0006 ({found}); nothing was changed by this run"
+        f"0008: the version is no longer 0007 ({found}); nothing was changed by this run"
     )
     assert not any(s.startswith(("FILE ", "DROP", "ALTER TABLE")) for s in statements)
     # the unique index step ran before (it is idempotent), the file did not
     assert any("CREATE UNIQUE INDEX CONCURRENTLY" in s for s in statements)
 
 
-def test_0007_the_final_check_stops_before_its_checks_when_the_version_moved(
+def test_0008_the_final_check_stops_before_its_checks_when_the_version_moved(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from alembic.util import CommandError
 
-    mod = _load_0007()
+    mod = _load_0008()
     statements: list[str] = []
-    monkeypatch.setattr(mod, "op", _fake_0007_op(statements))
+    monkeypatch.setattr(mod, "op", _fake_0008_op(statements))
     mod.upgrade()  # fill `statements` up to the final check, then repeat the check alone with another version
     statements.clear()
-    monkeypatch.setattr(mod, "op", _fake_0007_op(statements, versions=("0007",)))
-    with pytest.raises(CommandError, match="the version is no longer 0006") as caught:
+    monkeypatch.setattr(mod, "op", _fake_0008_op(statements, versions=("0008",)))
+    with pytest.raises(CommandError, match="the version is no longer 0007") as caught:
         mod._verify()
     assert str(caught.value).endswith("this run stamps nothing")
     assert statements == list(_LOCK)  # no savepoint, no check ran
 
 
-def test_0007_preflight_reports_the_dependents_with_a_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_0008_preflight_reports_the_dependents_with_a_cap(monkeypatch: pytest.MonkeyPatch) -> None:
     from alembic.util import CommandError
 
-    mod = _load_0007()
+    mod = _load_0008()
     names = tuple(f"view public.v_{i:02d}" for i in range(12))
-    monkeypatch.setattr(mod, "op", _fake_0007_op([], dependents=names))
+    monkeypatch.setattr(mod, "op", _fake_0008_op([], dependents=names))
     with pytest.raises(CommandError) as caught:
         mod.upgrade()
     assert (
-        "0007 pre-flight: 12 object(s) depend on objects 0007 drops: "
+        "0008 pre-flight: 12 object(s) depend on objects 0008 drops: "
         + ", ".join(names[:10])
         + " and 2 more; see README 'Deploying migrations'"
     ) == str(caught.value)
-    monkeypatch.setattr(mod, "op", _fake_0007_op([], dependents=names[:2]))
+    monkeypatch.setattr(mod, "op", _fake_0008_op([], dependents=names[:2]))
     with pytest.raises(CommandError) as caught:
         mod.upgrade()
     assert (
-        "2 object(s) depend on objects 0007 drops: view public.v_00, view public.v_01; see README"
+        "2 object(s) depend on objects 0008 drops: view public.v_00, view public.v_01; see README"
         in str(caught.value)
     )
 
 
-def test_0007_the_expected_dependents_are_the_files_own_views_and_the_dropped_objects_are_dropped_by_it() -> (
+def test_0008_the_expected_dependents_are_the_files_own_views_and_the_dropped_objects_are_dropped_by_it() -> (
     None
 ):
-    mod = _load_0007()
+    mod = _load_0008()
     code = _sql_code()
     file_views = _file_views(code)
     assert [
@@ -709,21 +709,21 @@ def test_0007_the_expected_dependents_are_the_files_own_views_and_the_dropped_ob
         assert f"DROP FUNCTION IF EXISTS {name}({args.replace(',', ', ')});" in code
 
 
-def test_0007_readme_carries_the_wrappers_own_query_and_messages() -> None:
-    mod = _load_0007()
+def test_0008_readme_carries_the_wrappers_own_query_and_messages() -> None:
+    mod = _load_0008()
     readme = (REPO / "README.md").read_text(encoding="utf-8")
     assert (
         f"`SET search_path = pg_catalog, pg_temp; SET quote_all_identifiers = off; {mod.DEPENDENTS_SQL};`"
         in readme
     )
     for message in (
-        "0007: the version is no longer 0006 (another upgrade finished); nothing was changed by this run",
-        "0007: the version is no longer 0006 (another upgrade finished); this run stamps nothing",
-        "N object(s) depend on objects 0007 drops: <names>",
+        "0008: the version is no longer 0007 (another upgrade finished); nothing was changed by this run",
+        "0008: the version is no longer 0007 (another upgrade finished); this run stamps nothing",
+        "N object(s) depend on objects 0008 drops: <names>",
         "DependentObjectsStillExist [2BP01]",
         "database_unavailable: QueryCanceled",
         "database_unavailable: OperationalError",
-        "0007: the version is no longer 0006 (found: 0005); nothing was changed by this run",
+        "0008: the version is no longer 0007 (found: 0005); nothing was changed by this run",
         "was not dropped",
         "UniqueViolation [23505] cutover_identity_window_pkey",
         "root_error_type",
@@ -733,14 +733,14 @@ def test_0007_readme_carries_the_wrappers_own_query_and_messages() -> None:
         assert name.split(".")[1] in readme
 
 
-def test_0007_the_dependents_error_prints_names_with_control_characters_escaped(
+def test_0008_the_dependents_error_prints_names_with_control_characters_escaped(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from alembic.util import CommandError
 
-    mod = _load_0007()
+    mod = _load_0008()
     names = ("view public.v\x1b[31m_red\nERROR: fake", "function public.f\r\x07()")
-    monkeypatch.setattr(mod, "op", _fake_0007_op([], dependents=names))
+    monkeypatch.setattr(mod, "op", _fake_0008_op([], dependents=names))
     with pytest.raises(CommandError) as caught:
         mod.upgrade()
     message = str(caught.value)
@@ -748,12 +748,12 @@ def test_0007_the_dependents_error_prints_names_with_control_characters_escaped(
     assert "view public.v\\x1b[31m_red\\nERROR: fake, function public.f\\r\\x07()" in message
 
 
-def test_0007_the_preflight_and_the_final_check_switch_identifier_quoting_off(
+def test_0008_the_preflight_and_the_final_check_switch_identifier_quoting_off(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    mod = _load_0007()
+    mod = _load_0008()
     statements: list[str] = []
-    monkeypatch.setattr(mod, "op", _fake_0007_op(statements))
+    monkeypatch.setattr(mod, "op", _fake_0008_op(statements))
     mod.upgrade()
     pins = [i for i, s in enumerate(statements) if s == mod.PIN_SEARCH_PATH]
     assert len(pins) == 2  # the pre-flight and the final check
@@ -761,41 +761,41 @@ def test_0007_the_preflight_and_the_final_check_switch_identifier_quoting_off(
         assert statements[at + 1] == "SET LOCAL quote_all_identifiers = off"
 
 
-def test_0007_a_quoted_index_definition_is_the_same_as_the_unquoted_one(
+def test_0008_a_quoted_index_definition_is_the_same_as_the_unquoted_one(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """quote_all_identifiers = on makes pg_get_indexdef quote every name: not a different definition."""
-    mod = _load_0007()
+    mod = _load_0008()
     statements: list[str] = []
     spec = _spec(mod, "source_identity_sfkey_idx")
     quoted = (
         'CREATE INDEX "source_identity_sfkey_idx" ON "core"."source_identity" USING "btree" '
         '(lower("core"."sf_id18"("source_key")))'
     )
-    monkeypatch.setattr(mod, "op", _fake_0007_op(statements, index_state=(True, quoted, False)))
+    monkeypatch.setattr(mod, "op", _fake_0008_op(statements, index_state=(True, quoted, False)))
     mod._build_index(spec)
     assert not any(s.startswith("DROP") for s in statements)
 
 
-@pytest.mark.parametrize("found", [("0007",), ("0005",), ()])
-def test_0007_an_index_left_behind_is_not_dropped_once_the_version_moved(
+@pytest.mark.parametrize("found", [("0008",), ("0005",), ()])
+def test_0008_an_index_left_behind_is_not_dropped_once_the_version_moved(
     monkeypatch: pytest.MonkeyPatch, found: tuple[str, ...]
 ) -> None:
     """A second upgrade that began late must not drop an index of a database another upgrade stamped."""
     from alembic.util import CommandError
 
-    mod = _load_0007()
+    mod = _load_0008()
     statements: list[str] = []
     spec = _spec(mod, "rebuild_queue_identity_idx")
     state = (False, spec.indexdef, False)  # an invalid leftover
-    monkeypatch.setattr(mod, "op", _fake_0007_op(statements, index_state=state, versions=found))
-    with pytest.raises(CommandError, match="the version is no longer 0006") as caught:
+    monkeypatch.setattr(mod, "op", _fake_0008_op(statements, index_state=state, versions=found))
+    with pytest.raises(CommandError, match="the version is no longer 0007") as caught:
         mod._build_index(spec)
     assert str(caught.value).endswith(f"index {spec.schema}.{spec.name} was not dropped")
     assert not any(s.startswith(("DROP", "CREATE")) for s in statements)
-    # and with the version at 0006 the same leftover is dropped (the version read is not a lock: no FOR UPDATE)
+    # and with the version at 0007 the same leftover is dropped (the version read is not a lock: no FOR UPDATE)
     statements.clear()
-    monkeypatch.setattr(mod, "op", _fake_0007_op(statements, index_state=state))
+    monkeypatch.setattr(mod, "op", _fake_0008_op(statements, index_state=state))
     mod._build_index(spec)
     read = next(s for s in statements if "alembic_version" in s)
     assert "FOR UPDATE" not in read
@@ -804,9 +804,9 @@ def test_0007_an_index_left_behind_is_not_dropped_once_the_version_moved(
     )
 
 
-def test_0007_readme_prints_the_seven_index_statements_the_wrapper_builds() -> None:
+def test_0008_readme_prints_the_seven_index_statements_the_wrapper_builds() -> None:
     """The recovery statements are the wrapper's: schema-qualified table, UNIQUE for the unique index only."""
-    mod = _load_0007()
+    mod = _load_0008()
     readme = (REPO / "README.md").read_text(encoding="utf-8")
     printed = [
         line.strip()
@@ -823,18 +823,18 @@ def test_0007_readme_prints_the_seven_index_statements_the_wrapper_builds() -> N
     assert [s.unique for s in (mod.UNIQUE_INDEX, *mod._INDEXES)] == [True] + [False] * 6
 
 
-def test_0007_the_grant_groups_are_named_alike_in_the_readme_runbook_and_the_sql_header() -> None:
+def test_0008_the_grant_groups_are_named_alike_in_the_readme_runbook_and_the_sql_header() -> None:
     """One reader must not miss a group: every README group is in the SQL header, every group made before the upgrade is in
     runbook step 3, and ticket_read is stated where a ticket writer looks (step 3, the table, the header)."""
     import re
 
     readme = (REPO / "README.md").read_text(encoding="utf-8")
-    header = (REPO / "migrations" / "sql" / "0007_schema_rev10.sql").read_text(encoding="utf-8")
+    header = (REPO / "migrations" / "sql" / "0008_schema_rev10.sql").read_text(encoding="utf-8")
     header = header.split("SET TRANSACTION ISOLATION LEVEL READ COMMITTED;")[0]
     groups = re.findall(r"(?m)^-- group (\w+):", readme)
     assert groups, "no README groups found"
     after = {"cutover_new", "job_refresh", "job_purge", "job_claim", "queue_xid"}
-    step3 = readme.split("\n3. Make the grants that already work at 0006")[1].split("\n4. ")[0]
+    step3 = readme.split("\n3. Make the grants that already work at 0007")[1].split("\n4. ")[0]
     for group in groups:
         assert re.search(rf"\b{group}\b", header), f"{group} is not in the SQL header"
         if group not in after:
@@ -859,13 +859,13 @@ def test_0007_the_grant_groups_are_named_alike_in_the_readme_runbook_and_the_sql
         "ticket_read = SELECT ON core.ticket, table level, for EVERY role that writes core.ticket"
         in header
     )
-    # core.source_cutover writers: cutover_read before the upgrade (they held the queue rights at 0006), cutover_new after it
+    # core.source_cutover writers: cutover_read before the upgrade (they held the queue rights at 0007), cutover_new after it
     assert (
         "| `core.source_cutover` | `cutover_read`, and `queue` unless the writer holds table-level `SELECT` and `INSERT` "
         "on `summary.rebuild_queue` (see the second note) | `cutover_new` |" in readme
     )
     assert (
-        "a core.source_cutover writer held both at 0006 already and needs only cutover_read"
+        "a core.source_cutover writer held both at 0007 already and needs only cutover_read"
         in header
     )
     # the tests derive the list from the catalog, the README and the header say so
@@ -881,14 +881,14 @@ def _flat(text: str) -> str:
     return re.sub(r"\s+", " ", text)
 
 
-def test_0007_the_column_level_queue_text_is_the_same_in_the_readme_and_the_sql_header() -> None:
+def test_0008_the_column_level_queue_text_is_the_same_in_the_readme_and_the_sql_header() -> None:
     """The tables and the condition of the narrower rights on summary.rebuild_queue, the exception of core.source_cutover, the
     way out after the upgrade, the consequences of merge_cols and the wording of the 0006 triggers: each is stated alike in
     the README and the SQL header, so that a change of one is a failing test."""
     from tests.integration.grant_writers import readme_queue_lists
 
     readme_raw = (REPO / "README.md").read_text(encoding="utf-8")
-    sql_raw = (REPO / "migrations" / "sql" / "0007_schema_rev10.sql").read_text(encoding="utf-8")
+    sql_raw = (REPO / "migrations" / "sql" / "0008_schema_rev10.sql").read_text(encoding="utf-8")
     readme = _flat(readme_raw)
     header = _flat(sql_raw.split("SET TRANSACTION ISOLATION LEVEL READ COMMITTED;")[0])
     # the tables: step 3 and the SQL header list nine; the first note and its rows are the eight without core.source_cutover
@@ -947,7 +947,7 @@ def test_0007_the_column_level_queue_text_is_the_same_in_the_readme_and_the_sql_
         "-- group queue_xid: instead of queue for a writer of the eight tables of the first note that holds no "
         "table-level SELECT on the queue" in readme_raw
     )
-    assert "(after 0007; not enough for core.source_cutover)" in readme_raw
+    assert "(after 0008; not enough for core.source_cutover)" in readme_raw
     for text in (readme, header):
         assert "needs nothing new for the queue (audit_core, cutover_read" not in text
     assert "(see the note)" not in readme and "(see the second note)" in readme
