@@ -929,7 +929,7 @@ def test_0007_the_column_level_queue_text_is_the_same_in_the_readme_and_the_sql_
         in header
     )
     assert (
-        "a core.source_cutover writer needs queue unless it holds table-level SELECT and INSERT on it, and queue_xid is "
+        "a core.source_cutover writer needs queue unless it holds table-level SELECT and INSERT on summary.rebuild_queue, and queue_xid is "
         "not enough for it" in readme
     )
     assert (
@@ -1009,7 +1009,7 @@ def test_0007_the_column_level_queue_text_is_the_same_in_the_readme_and_the_sql_
         "by a writer whose rights on summary.rebuild_queue are narrower than stated below" in header
     )
     assert (
-        "nor a core.source_cutover writer with table-level SELECT and INSERT on it (cutover_read and cutover_new as listed)"
+        "nor a core.source_cutover writer with table-level SELECT and INSERT on summary.rebuild_queue (cutover_read and cutover_new as listed)"
         in header
     )
     for text in (readme, header):

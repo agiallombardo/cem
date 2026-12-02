@@ -179,7 +179,7 @@
 -- column is new, so those writers fail with "permission denied" from the file's commit until it is made, and queue before
 -- the upgrade is the normal way). The writers of those eight tables that hold table-level SELECT on summary.rebuild_queue need
 -- nothing new for the queue (audit_core as listed), nor do fin.cost_entry writers with table-level SELECT, nor a
--- core.source_cutover writer with table-level SELECT and INSERT on it (cutover_read and cutover_new as listed). Ready statements and what a holder of each group can forge: README "Grants" (never UPDATE or DELETE on
+-- core.source_cutover writer with table-level SELECT and INSERT on summary.rebuild_queue (cutover_read and cutover_new as listed). Ready statements and what a holder of each group can forge: README "Grants" (never UPDATE or DELETE on
 -- summary.rebuild_queue for a writer, never on the audit logs; grant only to trusted roles). The new views, and
 -- core.v_deal_review, v_deal_offering and summary.v_rebuild_pending (dropped and created again), have no grant; every
 -- other relation keeps its grants. The new functions, and the six-argument core.deal_quantity, carry PostgreSQL's

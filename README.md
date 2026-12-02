@@ -694,7 +694,8 @@ every lock and the re-run rules. The file commits before the last steps, so a fa
    and a writer of `core.deal`, `core.deal_offering_override`, `core.identity_allocation`, `core.measure_definition`, `core.sku`,
    `core.sku_offering_map`, `core.sold_line`, `core.source_cutover` or `core.unit_conversion` that does not hold table-level `SELECT`
    on `summary.rebuild_queue` (column-level `SELECT` on the columns of 0006 is not enough) needs `queue`; a `core.source_cutover`
-   writer needs `queue` unless it holds table-level `SELECT` and `INSERT` on it, and `queue_xid` is not enough for it (details, and a
+   writer needs `queue` unless it holds table-level `SELECT` and `INSERT` on
+   `summary.rebuild_queue`, and `queue_xid` is not enough for it (details, and a
    smaller grant for the other eight that is possible only after the upgrade, under "Grants").**
 4. List and keep what the upgrade resets. Save the output of all four queries (psql `\o`, or copy it): step 11 sets it again. With `quote_all_identifiers = on`
    (a database or role default) the names print quoted, and the queries list the same rows.
