@@ -363,7 +363,7 @@ def revokes(role: str, privilege: str, obj: str) -> str:
 
 @dataclass
 class World:
-    url6: str  # at 0007, rows made, base rights and the before groups granted
+    url7: str  # at 0007, rows made, base rights and the before groups granted
     urlh: str  # at head, the after groups granted
     ws: list[Writer]
     roles: dict[str, dict[str, str]]  # writer -> {"bare", "pre", "short", "full"} -> role name
@@ -374,12 +374,12 @@ def world() -> Iterator[World]:
     tag = uuid.uuid4().hex[:6]
     created: list[str] = []
     try:
-        with throwaway_database() as url6:
-            seed_0007(url6)
-            ids = helper_rows(url6)
+        with throwaway_database() as url7:
+            seed_0007(url7)
+            ids = helper_rows(url7)
             ws = writers(ids)
             roles: dict[str, dict[str, str]] = {}
-            with connect(url6) as c:
+            with connect(url7) as c:
                 for w in ws:
                     roles[w.name] = {
                         k: f"g_{w.name}_{k}_{tag}"
@@ -391,16 +391,16 @@ def world() -> Iterator[World]:
                 c.commit()
             for w in ws:
                 for kind, role in roles[w.name].items():
-                    grant_bodies(url6, role, w.base)
+                    grant_bodies(url7, role, w.base)
                     if kind == "short":
-                        grant_groups(url6, role, w.short or [], step2=w.step2)
+                        grant_groups(url7, role, w.short or [], step2=w.step2)
                     elif kind != "bare":
-                        grant_groups(url6, role, w.before, step2=w.step2)
-            with clone_of(url6) as urlh:
+                        grant_groups(url7, role, w.before, step2=w.step2)
+            with clone_of(url7) as urlh:
                 upgrade(urlh)
                 for w in ws:
                     grant_groups(urlh, roles[w.name]["full"], w.after)
-                yield World(url6, urlh, ws, roles)
+                yield World(url7, urlh, ws, roles)
     finally:
         # the databases are gone: nothing depends on the roles any more
         with _admin_engine().connect() as conn:  # type: ignore[attr-defined]
@@ -418,9 +418,9 @@ def test_at_0007_every_writer_passes_with_the_base_rights_only(world: World) -> 
             continue
         for stmt in w.statements:
             for kind in ("bare", "pre"):
-                err = run_as(world.url6, world.roles[w.name][kind], stmt)
+                err = run_as(world.url7, world.roles[w.name][kind], stmt)
                 assert err is None, (w.name, kind, stmt.sql, err)
-        with clone_of(world.url6) as copy:  # and with a real COMMIT, one after the other
+        with clone_of(world.url7) as copy:  # and with a real COMMIT, one after the other
             for stmt in w.statements:
                 err = run_as(copy, world.roles[w.name]["bare"], stmt, commit=True)
                 assert err is None, (w.name, "commit", stmt.sql, err)
@@ -437,7 +437,7 @@ def test_at_0007_every_base_privilege_is_needed(world: World) -> None:
                 failed = [
                     s.sql
                     for s in w.statements
-                    if run_as(world.url6, role, s, revoke=(revokes(role, priv, obj),)) is not None
+                    if run_as(world.url7, role, s, revoke=(revokes(role, priv, obj),)) is not None
                 ]
                 if not failed:
                     unused.append(f"{w.name}: {priv} ON {obj}")
@@ -501,7 +501,7 @@ def test_at_0007_each_queue_column_of_a_qcols_writer_is_needed(world: World) -> 
                 refused = [
                     s.sql
                     for s in w.statements
-                    if run_as(world.url6, role, s, revoke=(revoke,)) is not None
+                    if run_as(world.url7, role, s, revoke=(revoke,)) is not None
                 ]
                 assert refused, f"{w.name}: {priv} ({column}) on the queue is not needed at 0007"
                 checked += 1

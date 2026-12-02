@@ -209,6 +209,45 @@ def test_every_constraint_is_validated_and_every_index_is_valid(upgraded: Upgrad
     assert bad_indexes == []
 
 
+def test_one_upgrade_from_0006_to_head_runs_0007_then_0008() -> None:
+    """The combined run the runbooks tell nobody to do, but a bare ``cem db upgrade`` is: 0007's index over
+    duplicate open rejects, then 0008, in one call."""
+    with throwaway_database() as url:
+        upgrade(url, "0006")
+        with connect(url) as conn:
+            conn.execute(SEED.read_text(encoding="utf-8"))  # type: ignore[arg-type]
+            system_id = one(conn, "SELECT min(source_system_id) FROM core.source_system")
+            for _ in range(3):  # three open rejects of one key: 0007 resolves two
+                conn.execute(
+                    "INSERT INTO landing.rejected_row (source_system_id, entity, source_key, reason) "
+                    "VALUES (%s, 'account', 'dup', 'r')",
+                    (system_id,),
+                )
+        upgrade(url, "head")
+        assert revision_of(url) == "0008"
+        with connect(url) as conn:
+            index_states = rows(
+                conn,
+                "SELECT c.relname, i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+                "WHERE c.relname = 'rejected_row_open_key_idx' OR c.relname IN "
+                "('identity_link_open_proposal_uq', 'source_identity_sfkey_idx', "
+                "'rebuild_queue_scope_day_idx', 'rebuild_queue_done_idx', 'rebuild_queue_identity_idx', "
+                "'rebuild_queue_customer_idx', 'load_batch_success_idx')",
+            )
+            open_dups = one(
+                conn,
+                "SELECT count(*) FROM landing.rejected_row "
+                "WHERE source_key = 'dup' AND resolved_at IS NULL",
+            )
+            invalid = rows(
+                conn, "SELECT indexrelid::regclass::text FROM pg_index WHERE NOT indisvalid"
+            )
+        assert len(index_states) == 8
+        assert all(valid for _, valid in index_states)
+        assert invalid == []
+        assert open_dups == 1
+
+
 def test_existing_rows_are_untouched(upgraded: Upgraded) -> None:
     assert upgraded.after["dumps"] == upgraded.before["dumps"]
 

@@ -39,7 +39,7 @@ survive there, and every table carries a trigger that refuses writes from a non-
 So:
 
 - Open every transaction with `cem.db.transaction.transaction(engine, actor)`. Its first statement sets
-  `TimeZone = UTC`, `DateStyle = ISO, MDY` (exactly: the hub schema's guard requires it from revision 8, which migration 0008 installs) and `cem.actor` with `set_config(..., true)` (local to the
+  `TimeZone = UTC`, `DateStyle = ISO, MDY` (exactly: the hub schema's guard requires it from hub schema revision 8; migration 0008 takes the hub from revision 7 to revision 10) and `cem.actor` with `set_config(..., true)` (local to the
   transaction). `cem.actor` is the audit actor read by the audit and cost triggers; an empty actor is an error.
 - A write from a session that is not UTC is refused by the database. Do not bypass the helper.
 - No advisory locks. The pooler does not keep them. Job ownership uses a lease plus `FOR UPDATE SKIP LOCKED`;
@@ -378,7 +378,7 @@ UPDATE landing.rejected_row SET resolved_at = now() WHERE rejected_row_id IN (
 ```
 The counters still count every refused row. A payload jsonb refuses is stored as NULL. The code needs `SELECT`,
 `INSERT` and `UPDATE (payload, load_batch_id)` on `landing.rejected_row`, and `md5()` (not in FIPS mode). A clipped
-overlong key is its first 478 characters, `…#` and 32 hex digits of its SHA-256 (see "Deploying migrations", step 6).
+overlong key is its first 478 characters, `…#` and 32 hex digits of its SHA-256 (see "Deploying migrations", the 0007 runbook, step 6).
 Errors are classified by SQLSTATE: a
 data exception (class 22) is always the row's own, even when every row of a small chunk has it; a missing
 partition, or every row of a chunk failing with one other SQLSTATE, is systemic and fails the run
@@ -689,11 +689,11 @@ Deploy a migration before the worker and scheduler code that uses it (0007 is th
      index exists. The schema owner needs nothing.
   2. **Deploy the new code and replace EVERY worker and scheduler.** Older code fails the page on every duplicate
      open reject once the index exists. A hub below 0006: `uv run cem db upgrade 0006` first, then deploy and replace,
-     then step 4 (with no running worker, go straight to head). Without the index a bad item still adds a row per run.
+     then step 4 (with no running worker, go straight to 0007). Without the index a bad item still adds a row per run.
   3. **Pre-flight** (informational): each group it lists keeps one row open and `open_rows - 1` are resolved.
      `SELECT source_system_id, entity, source_key, reason, count(*) AS open_rows FROM landing.rejected_row
      WHERE resolved_at IS NULL AND source_key ~ '[^\u0009-\u000d\u001c-\u001f\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]' AND octet_length(source_key) <= 2048 GROUP BY 1, 2, 3, 4 HAVING count(*) > 1;`
-  4. **Upgrade:** `uv run cem db upgrade`. A lock wait over 5 s fails it with `error: database_unavailable:
+  4. **Upgrade:** `uv run cem db upgrade 0007` (not a bare `cem db upgrade`: it would go on to 0008, which has its own runbook). A lock wait over 5 s fails it with `error: database_unavailable:
      LockNotAvailable` (exit 3): nothing was applied, re-run in a quiet window. An entity name over about 600 bytes
      with an open reject of a very long key fails it with `ProgramLimitExceeded` (exit 3, not retryable): resolve those first.
   5. **`VACUUM (ANALYZE) landing.rejected_row`** (the resolved extras are new row versions).
@@ -723,7 +723,7 @@ Deploy a migration before the worker and scheduler code that uses it (0007 is th
     feed's open rows once per 1,000-reject slice (cost grows with page size x open rows): 60,000 new rejects over
     60,000 open rows take 2 s (0.9 s without the check), over 200,000 open rows 4-5 s (about 1 s); step 5 removes it.
   - Way back: `DROP INDEX landing.rejected_row_open_key_idx;` lets older code run again (the new code runs without
-    it) but dedupe is off; `cem db upgrade` will not rebuild it (stamped 0007): run `psql "${CEM_DATABASE_URL/+psycopg/}" -v
+    it) but dedupe is off; `cem db upgrade` will not rebuild it (the database is stamped 0007 or later): run `psql "${CEM_DATABASE_URL/+psycopg/}" -v
     ON_ERROR_STOP=1 -1 -f migrations/sql/0007_reject_dedupe.sql` (non-zero exit on failure). A page that checked just
     before the drop fails once (42P10), is retried. An invalid or differently defined index of that name fails the
     page (`RejectIndexUnusableError`, 42P10) until dropped and rebuilt (above).
@@ -736,6 +736,11 @@ Deploy a migration before the worker and scheduler code that uses it (0007 is th
 triggers the draft has and 0007 lacks. The file is `migrations/sql/0008_schema_rev10.sql`; its header lists every change,
 every lock and the re-run rules. The file commits before the last steps, so a failed upgrade is not all-or-nothing: see
 "Failure states".
+
+**Precondition.** The database must be at 0007 before this runbook starts: `SELECT version_num FROM alembic_version;` returns
+`0007`. A database at 0006 first does the 0007 steps (code first), ending with `uv run cem db upgrade 0007`, and only then
+this runbook. 0007 is code first, 0008 is migrate first; a bare `cem db upgrade` from 0006 would run both without either
+runbook.
 
 **Runbook.**
 
@@ -788,7 +793,7 @@ every lock and the re-run rules. The file commits before the last steps, so a fa
    `SELECT pid, usename, state, xact_start, left(query, 60) AS query FROM pg_stat_activity WHERE datname = current_database() AND xact_start IS NOT NULL AND pid <> pg_backend_pid() ORDER BY xact_start;`
 8. Stop merges, writers and readers of the hub tables (the API included), or pick a quiet window. Do not detach or attach
    partitions during the upgrade. They stay stopped until step 12.
-9. Run one upgrade at a time, and with one login role for all upgrades: `uv run cem db upgrade`. If it prints nothing for a
+9. Run one upgrade at a time, and with one login role for all upgrades: `uv run cem db upgrade 0008`. If it prints nothing for a
    long time, it is waiting for older transactions (any running or idle one, there is no timeout: the query of step 7
    lists them) or for a lock (the file's lock waits end after 5 s with an error). A session that waits for a lock shows here:
    `SELECT pid, pg_blocking_pids(pid) AS blocked_by, wait_event_type, state, left(query, 60) AS query FROM pg_stat_activity WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0;`
@@ -895,7 +900,9 @@ writer). Not covered: a query or transaction that reads several views, a join of
 locks several of the tables in another order than the file, and `core.lookup_by_any_id` (it reads tables) can still deadlock with the file. PostgreSQL ends one of the two with `40P01`:
 the file's transaction is rolled back, or the reader's query fails. Both are safe to retry. Stop such readers.
 
-**Failure states.** In order: pre-flight; `identity_link_open_proposal_uq` (`CREATE UNIQUE INDEX CONCURRENTLY`, first,
+**Failure states.** A run that started below 0007 may have committed 0007 already: read `SELECT version_num FROM alembic_version;`
+to see where it stopped (`0007` committed: continue with this runbook; below `0007`: the 0007 rows apply). The CLI output does
+not say which revision failed. In order: pre-flight; `identity_link_open_proposal_uq` (`CREATE UNIQUE INDEX CONCURRENTLY`, first,
 because the new `core.merge_customer` needs it); the file (one transaction); the other indexes (`CONCURRENTLY`;
 `rebuild_queue_scope_day_idx` first, it serves the trigger probes while the others are rebuilt) and one
 `VALIDATE CONSTRAINT` per table, in autocommit on the server's default timeouts; at last, in the transaction that stamps
@@ -903,7 +910,7 @@ the version, a check that every index exists, is valid and has the draft's defin
 `rebuild_queue_ticket_day_idx` is gone and that every new check is validated. A same-named index with another definition is
 dropped and built again. Everything is re-runnable.
 
-- Failure in the unique index step or in the file (half state A): nothing but, perhaps, `identity_link_open_proposal_uq`
+- Failure in the unique index step or in the file (half state A): nothing of 0008 but, perhaps, `identity_link_open_proposal_uq`
   has changed (0007 plus that index; a lock timeout, a deadlock or a cancelled statement in the file leaves exactly this). Until the re-run, the old `core.merge_customer` fails with `23505` when both customers
   hold an open proposal for the same identity, and a loader's duplicate open proposal is refused. **Stop merges and run the
   upgrade again promptly.**
@@ -948,7 +955,7 @@ dropped and built again. Everything is re-runnable.
 
 | Printed on stderr | Exit | What it means and what to do |
 | --- | --- | --- |
-| `error: migration_error: 0008 pre-flight: core.ticket.source_url: 1 row(s) are not an http(s) URL; see README 'Deploying migrations'` | 2 | A pre-flight check found rows. Fix the rows it names and run again. On a first run nothing has changed; on a re-run after half state A or B the earlier run's changes (the unique index, the file) stay, only this run changed nothing. A re-run runs the checks again. |
+| `error: migration_error: 0008 pre-flight: core.ticket.source_url: 1 row(s) are not an http(s) URL; see README 'Deploying migrations'` | 2 | A pre-flight check found rows. Fix the rows it names and run again. On a first run nothing of 0008 has changed; on a re-run after half state A or B the earlier run's changes (the unique index, the file) stay, only this run changed nothing. A re-run runs the checks again. |
 | `error: migration_error: 0008 pre-flight: 2 object(s) depend on objects 0008 drops: view public.v_x, function public.f(); see README 'Deploying migrations'` | 2 | Objects of yours depend on a view or function the file drops (see "Pre-flight", last item). Drop them, run the upgrade, create them again. Up to ten names, then `and N more`. |
 | `error: migration_error: 0008: index summary.rebuild_queue_done_idx is being built by another session; run one upgrade at a time` | 2 | Another upgrade (or a session building that index) is running. Wait until it ends, then run again. |
 | `error: migration_error: 0008: the version is no longer 0007 (another upgrade finished); nothing was changed by this run` | 2 | Another upgrade stamped 0008 while this one waited. Check `SELECT version_num FROM alembic_version;`: at 0008 there is nothing to do. |
@@ -956,10 +963,10 @@ dropped and built again. Everything is re-runnable.
 | `error: migration_error: 0008: the version is no longer 0007 (found: 0005); nothing was changed by this run` (also `this run stamps nothing`) | 2 | The table holds something other than `0007` or `0008` (`found: no version row` for an empty table, `found: 0007, 0008` for two rows): this is not another upgrade finishing. This run started because Alembic read `0007`, so the schema is at least 0007 and 0008 is not complete. **Do not stamp `0001`** (that recipe is for a hub loaded with psql; here it makes `cem db upgrade` fail with `DuplicateTable`). Look at `SELECT version_num FROM alembic_version;`, restore the single row with `uv run alembic stamp --purge 0007` (`CEM_DATABASE_URL` set), find out who changed the table, then run `cem db upgrade` again: it is re-runnable from half state A or B. |
 | `error: migration_error: 0008: the version is no longer 0007 (another upgrade finished); index summary.rebuild_queue_identity_idx was not dropped` | 2 | A second upgrade found an index an earlier run left behind and the version had moved meanwhile: the index is left as it is. If one upgrade was killed (kill, lost connection), check the seven indexes even at 0008 (see "Failure states"). |
 | ``error: migration_error: 0008 is not complete: index summary.rebuild_queue_done_idx is missing; the version stays at 0007, run `cem db upgrade` again`` | 2 | The final check found something missing or not validated. The file is committed. Run again. Two upgrades at once can also end here. |
-| `error: database_unavailable: LockNotAvailable` | 3 | **In the SQL file**: a lock wait of 5 s ended. Half state A (the unique index is built, nothing else changed): stop merges, find the session (the open-transactions query of runbook step 7, the blocker query of step 9), run again promptly. |
+| `error: database_unavailable: LockNotAvailable` | 3 | **In the SQL file**: a lock wait of 5 s ended. Half state A (the unique index is built, nothing else of 0008 changed): stop merges, find the session (the open-transactions query of runbook step 7, the blocker query of step 9), run again promptly. |
 | `error: database_unavailable: DeadlockDetected` | 3 | **In the SQL file**: deadlock with a session that reads several of the locked views or tables (see "Locks and duration", "Not covered"); the file is rolled back, half state A. Run again promptly; stop such readers. |
 | `error: database_unavailable: QueryCanceled` | 3 | **In the SQL file**: a statement was cancelled, normally by a `statement_timeout` that is the role's or the database's default (a lock wait counts against it: with 2 s it ends before the file's 5 s lock timeout). Half state A. Remove the timeout for the upgrade (see below), run again promptly. |
-| `error: database_unavailable: OperationalError` | 3 | **Every other step**: the unique-index build before the file, the file's first statement (the lock on the version row), the index builds, `VALIDATE`, the final check's lock on the version row. Read the log line's `root_error_type`: `DeadlockDetected` (two upgrades at once), `LockNotAvailable` (another session holds the version row, i.e. another upgrade; the wait ends after 5 s), `QueryCanceled` (`statement_timeout`, see below), otherwise the connection (the class names it). State: unique-index build, nothing changed (an invalid leftover index is dropped); version-row lock at the file's start, half state A; index builds, `VALIDATE`, final check, half state B. Run `cem db upgrade` again once (after overlapping upgrades, check the indexes first, see "Failure states"). |
+| `error: database_unavailable: OperationalError` | 3 | **Every other step**: the unique-index build before the file, the file's first statement (the lock on the version row), the index builds, `VALIDATE`, the final check's lock on the version row. Read the log line's `root_error_type`: `DeadlockDetected` (two upgrades at once), `LockNotAvailable` (another session holds the version row, i.e. another upgrade; the wait ends after 5 s), `QueryCanceled` (`statement_timeout`, see below), otherwise the connection (the class names it). State: unique-index build, nothing of 0008 changed (an invalid leftover index is dropped); version-row lock at the file's start, half state A; index builds, `VALIDATE`, final check, half state B. Run `cem db upgrade` again once (after overlapping upgrades, check the indexes first, see "Failure states"). |
 | `error: database_error: DependentObjectsStillExist [2BP01]` | 1 | An object of yours that depends on a dropped view or function appeared after the pre-flight. The file rolled back (half state A at most). Drop the object (see "Pre-flight", last item), run again. |
 | `error: database_error: IntegrityError [23505] identity_link_open_proposal_uq` | 1 | A duplicate open proposal appeared after the pre-flight. Nothing else has changed. Fix it (see "Pre-flight"), run again. |
 | `error: database_error: UniqueViolation [23505] cutover_identity_window_pkey` | 1 | **In the SQL file** (half state A). A chain of more than 40 customers on `COALESCE(merged_into_customer_id, parent_customer_id)` (a long chain of merges; the pre-flight lists loops of up to 41 customers only): the window views follow 40 levels, so a customer-scoped cut-over row near the bottom and one near the top reach the same identity through two tops and compute two windows for it. Delete the customer-scoped `core.source_cutover` rows of that family that sit more than 40 levels below its top (add them again once the chain is shorter), run again. |

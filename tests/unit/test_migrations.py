@@ -1085,3 +1085,40 @@ def test_0008_the_column_level_queue_text_is_the_same_in_the_readme_and_the_sql_
         assert "superseding cost entries with column-level SELECT" in text or (
             "superseding entries with column-level SELECT on fin.cost_entry" in text
         )
+
+
+def test_0008_follows_0007_and_the_chain_has_one_head() -> None:
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    mod = _load_0008()
+    assert (mod.revision, mod.down_revision) == ("0008", "0007")
+    script = ScriptDirectory.from_config(Config(str(REPO / "alembic.ini")))
+    assert script.get_heads() == ["0008"]
+
+
+def _readme_section(text: str, start: str, end: str) -> str:
+    i = text.index(start)
+    return text[i : text.index(end, i)]
+
+
+def test_readme_0007_upgrade_command_stops_at_0007() -> None:
+    """A bare ``cem db upgrade`` goes to head (0008) and skips 0008's runbook."""
+    readme = (REPO / "README.md").read_text(encoding="utf-8")
+    section = _readme_section(
+        readme, "- **0007 (reject dedupe): code first.", "#### Migration 0008"
+    )
+    assert "4. **Upgrade:** `uv run cem db upgrade 0007`" in section
+    assert "go straight to 0007" in section
+    assert "go straight to head" not in section
+
+
+def test_readme_0008_runbook_needs_0007_and_upgrades_to_0008() -> None:
+    readme = (REPO / "README.md").read_text(encoding="utf-8")
+    section = _readme_section(readme, "#### Migration 0008", "**What the CLI prints.**")
+    before_steps = section[: section.index("**Runbook.**")]
+    assert "SELECT version_num FROM alembic_version;" in before_steps
+    assert "`0007`" in before_steps and "uv run cem db upgrade 0007" in before_steps
+    assert "run one upgrade at a time" in section.lower()
+    assert "`uv run cem db upgrade 0008`" in section
+    assert "`uv run cem db upgrade`." not in section
