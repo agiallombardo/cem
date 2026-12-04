@@ -9,3 +9,6 @@ dist/
 build/
 .env
 .DS_Store
+
+# Archify working folders (delivered diagrams live in docs/diagrams/)
+.archify/

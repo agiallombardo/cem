@@ -1,0 +1,1237 @@
+{
+ "schema_version": 1,
+ "diagram_type": "erd",
+ "meta": {
+  "title": "CEM schema 2/4: catalog, deals and finance",
+  "locale": "en",
+  "output": ".archify/erd-cem-schema-20261204-1300/cem-erd-2-catalog-deals-fin.html",
+  "quality_profile": "standard",
+  "repository": {
+   "url": "https://github.com/agiallombardo/cem.git",
+   "provider": "github",
+   "revision": "1f4cfabdba665c4459f9ae0843792ec068715e16"
+  }
+ },
+ "layout": {
+  "mode": "grid"
+ },
+ "entities": [
+  {
+   "id": "core_deal",
+   "label": "core.deal",
+   "row": 0,
+   "col": 1,
+   "attributes": [
+    {
+     "name": "deal_id",
+     "type": "bigint",
+     "key": "pk"
+    },
+    {
+     "name": "source_system_id",
+     "type": "smallint",
+     "key": "fk",
+     "references": "core_source_system.source_system_id"
+    },
+    {
+     "name": "source_key",
+     "type": "text"
+    },
+    {
+     "name": "source_identity_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "core_source_identity.source_identity_id"
+    },
+    {
+     "name": "deal_type",
+     "type": "text"
+    },
+    {
+     "name": "source_stage",
+     "type": "text"
+    },
+    {
+     "name": "norm_stage",
+     "type": "text",
+     "key": "fk",
+     "references": "core_norm_deal_stage.code"
+    },
+    {
+     "name": "close_date",
+     "type": "date"
+    },
+    {
+     "name": "renews_deal_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "core_deal.deal_id"
+    },
+    {
+     "name": "parent_deal_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "core_deal.deal_id"
+    },
+    {
+     "name": "source_url",
+     "type": "text"
+    },
+    {
+     "name": "source_deleted_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "source_updated_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "created_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "updated_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 939,
+     "end_line": 959
+    }
+   ],
+   "width": 247,
+   "tag": "Deals"
+  },
+  {
+   "id": "core_sold_line",
+   "label": "core.sold_line",
+   "row": 1,
+   "col": 1,
+   "attributes": [
+    {
+     "name": "sold_line_id",
+     "type": "bigint",
+     "key": "pk"
+    },
+    {
+     "name": "deal_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "core_deal.deal_id"
+    },
+    {
+     "name": "source_system_id",
+     "type": "smallint",
+     "key": "fk",
+     "references": "core_source_system.source_system_id"
+    },
+    {
+     "name": "source_key",
+     "type": "text"
+    },
+    {
+     "name": "sku_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "core_sku.sku_id"
+    },
+    {
+     "name": "quantity",
+     "type": "numeric(18,4)"
+    },
+    {
+     "name": "unit_code",
+     "type": "text",
+     "key": "fk",
+     "references": "core_unit.unit_code"
+    },
+    {
+     "name": "start_date",
+     "type": "date"
+    },
+    {
+     "name": "end_date",
+     "type": "date"
+    },
+    {
+     "name": "source_status",
+     "type": "text"
+    },
+    {
+     "name": "source_url",
+     "type": "text"
+    },
+    {
+     "name": "source_deleted_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "source_updated_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "created_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "updated_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 976,
+     "end_line": 994
+    }
+   ],
+   "width": 247,
+   "tag": "Deals"
+  },
+  {
+   "id": "core_deal_offering_override",
+   "label": "core.deal_offering_override",
+   "row": 2,
+   "col": 1,
+   "attributes": [
+    {
+     "name": "deal_id",
+     "type": "bigint",
+     "key": [
+      "pk",
+      "fk"
+     ],
+     "references": "core_deal.deal_id"
+    },
+    {
+     "name": "offering_id",
+     "type": "integer",
+     "key": [
+      "pk",
+      "fk"
+     ],
+     "references": "core_offering.offering_id"
+    },
+    {
+     "name": "mode",
+     "type": "text"
+    },
+    {
+     "name": "fixed_quantity",
+     "type": "numeric(18,4)"
+    },
+    {
+     "name": "decided_by",
+     "type": "text"
+    },
+    {
+     "name": "note",
+     "type": "text"
+    },
+    {
+     "name": "decided_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1012,
+     "end_line": 1027
+    }
+   ],
+   "width": 260,
+   "tag": "Deals"
+  },
+  {
+   "id": "core_sku",
+   "label": "core.sku",
+   "row": 0,
+   "col": 2,
+   "attributes": [
+    {
+     "name": "sku_id",
+     "type": "bigint",
+     "key": "pk"
+    },
+    {
+     "name": "source_system_id",
+     "type": "smallint",
+     "key": "fk",
+     "references": "core_source_system.source_system_id"
+    },
+    {
+     "name": "sku_code",
+     "type": "text"
+    },
+    {
+     "name": "name",
+     "type": "text"
+    },
+    {
+     "name": "source_status",
+     "type": "text"
+    },
+    {
+     "name": "is_active",
+     "type": "boolean"
+    },
+    {
+     "name": "is_bundle",
+     "type": "boolean"
+    },
+    {
+     "name": "is_ignored",
+     "type": "boolean"
+    },
+    {
+     "name": "replaced_by_sku_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "core_sku.sku_id"
+    },
+    {
+     "name": "first_seen_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "source_updated_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "updated_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 859,
+     "end_line": 874
+    }
+   ],
+   "width": 247,
+   "tag": "SKU mapping"
+  },
+  {
+   "id": "core_sku_offering_map",
+   "label": "core.sku_offering_map",
+   "row": 1,
+   "col": 2,
+   "attributes": [
+    {
+     "name": "sku_offering_map_id",
+     "type": "bigint",
+     "key": "pk"
+    },
+    {
+     "name": "sku_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "core_sku.sku_id"
+    },
+    {
+     "name": "offering_id",
+     "type": "integer",
+     "key": "fk",
+     "references": "core_offering.offering_id"
+    },
+    {
+     "name": "quantity_rule",
+     "type": "text"
+    },
+    {
+     "name": "quantity_ratio",
+     "type": "numeric(12,4)"
+    },
+    {
+     "name": "unit_code",
+     "type": "text",
+     "key": "fk",
+     "references": "core_unit.unit_code"
+    },
+    {
+     "name": "valid_from",
+     "type": "date"
+    },
+    {
+     "name": "valid_to",
+     "type": "date"
+    },
+    {
+     "name": "decided_by",
+     "type": "text"
+    },
+    {
+     "name": "note",
+     "type": "text"
+    },
+    {
+     "name": "created_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "updated_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 885,
+     "end_line": 905
+    }
+   ],
+   "width": 240,
+   "tag": "SKU mapping"
+  },
+  {
+   "id": "core_product_map",
+   "label": "core.product_map",
+   "row": 2,
+   "col": 2,
+   "attributes": [
+    {
+     "name": "source_system_id",
+     "type": "smallint",
+     "key": [
+      "pk",
+      "fk"
+     ],
+     "references": "core_source_system.source_system_id"
+    },
+    {
+     "name": "source_product",
+     "type": "text",
+     "key": "pk"
+    },
+    {
+     "name": "offering_id",
+     "type": "integer",
+     "key": "fk",
+     "references": "core_offering.offering_id"
+    },
+    {
+     "name": "map_status",
+     "type": "text"
+    },
+    {
+     "name": "decided_by",
+     "type": "text"
+    },
+    {
+     "name": "first_seen_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "updated_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 913,
+     "end_line": 923
+    }
+   ],
+   "width": 241,
+   "tag": "SKU mapping"
+  },
+  {
+   "id": "core_offering",
+   "label": "core.offering",
+   "row": 0,
+   "col": 3,
+   "attributes": [
+    {
+     "name": "offering_id",
+     "type": "integer",
+     "key": "pk"
+    },
+    {
+     "name": "product_family_id",
+     "type": "integer",
+     "key": "fk",
+     "references": "core_product_family.product_family_id"
+    },
+    {
+     "name": "code",
+     "type": "text",
+     "key": "uk"
+    },
+    {
+     "name": "name",
+     "type": "text"
+    },
+    {
+     "name": "default_unit_code",
+     "type": "text",
+     "key": "fk",
+     "references": "core_unit.unit_code"
+    },
+    {
+     "name": "is_active",
+     "type": "boolean"
+    },
+    {
+     "name": "updated_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 826,
+     "end_line": 834
+    }
+   ],
+   "width": 240,
+   "tag": "Product catalog"
+  },
+  {
+   "id": "core_product_family",
+   "label": "core.product_family",
+   "row": 1,
+   "col": 3,
+   "attributes": [
+    {
+     "name": "product_family_id",
+     "type": "integer",
+     "key": "pk"
+    },
+    {
+     "name": "code",
+     "type": "text",
+     "key": "uk"
+    },
+    {
+     "name": "name",
+     "type": "text"
+    },
+    {
+     "name": "is_active",
+     "type": "boolean"
+    },
+    {
+     "name": "updated_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 816,
+     "end_line": 822
+    }
+   ],
+   "width": 240,
+   "tag": "Product catalog"
+  },
+  {
+   "id": "core_unit_conversion",
+   "label": "core.unit_conversion",
+   "row": 3,
+   "col": 3,
+   "attributes": [
+    {
+     "name": "unit_conversion_id",
+     "type": "integer",
+     "key": "pk"
+    },
+    {
+     "name": "offering_id",
+     "type": "integer",
+     "key": "fk",
+     "references": "core_offering.offering_id"
+    },
+    {
+     "name": "from_unit_code",
+     "type": "text",
+     "key": "fk",
+     "references": "core_unit.unit_code"
+    },
+    {
+     "name": "to_unit_code",
+     "type": "text",
+     "key": "fk",
+     "references": "core_unit.unit_code"
+    },
+    {
+     "name": "factor",
+     "type": "numeric(18,6)"
+    },
+    {
+     "name": "valid_from",
+     "type": "date"
+    },
+    {
+     "name": "valid_to",
+     "type": "date"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 840,
+     "end_line": 852
+    }
+   ],
+   "width": 240,
+   "tag": "Product catalog"
+  },
+  {
+   "id": "core_unit",
+   "label": "core.unit",
+   "row": 2,
+   "col": 3,
+   "attributes": [
+    {
+     "name": "unit_code",
+     "type": "text",
+     "key": "pk"
+    },
+    {
+     "name": "description",
+     "type": "text"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 806,
+     "end_line": 809
+    }
+   ],
+   "width": 240,
+   "tag": "Product catalog"
+  },
+  {
+   "id": "fin_sold_line_price",
+   "label": "fin.sold_line_price",
+   "row": 0,
+   "col": 4,
+   "attributes": [
+    {
+     "name": "sold_line_id",
+     "type": "bigint",
+     "key": [
+      "pk",
+      "fk"
+     ],
+     "references": "core_sold_line.sold_line_id"
+    },
+    {
+     "name": "currency",
+     "type": "char(3)"
+    },
+    {
+     "name": "unit_price",
+     "type": "numeric(18,4)"
+    },
+    {
+     "name": "discount_amount",
+     "type": "numeric(18,2)"
+    },
+    {
+     "name": "total_amount",
+     "type": "numeric(18,2)"
+    },
+    {
+     "name": "amount_basis",
+     "type": "text"
+    },
+    {
+     "name": "updated_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1471,
+     "end_line": 1479
+    }
+   ],
+   "width": 266,
+   "tag": "Finance"
+  },
+  {
+   "id": "fin_fx_rate",
+   "label": "fin.fx_rate",
+   "row": 1,
+   "col": 4,
+   "attributes": [
+    {
+     "name": "currency",
+     "type": "char(3)",
+     "key": "pk"
+    },
+    {
+     "name": "rate_date",
+     "type": "date",
+     "key": "pk"
+    },
+    {
+     "name": "rate_to_reporting",
+     "type": "numeric(18,8)"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1483,
+     "end_line": 1488
+    }
+   ],
+   "width": 259,
+   "tag": "Finance"
+  },
+  {
+   "id": "fin_cost_category",
+   "label": "fin.cost_category",
+   "row": 2,
+   "col": 4,
+   "attributes": [
+    {
+     "name": "code",
+     "type": "text",
+     "key": "pk"
+    },
+    {
+     "name": "name",
+     "type": "text"
+    },
+    {
+     "name": "cost_class",
+     "type": "text"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1490,
+     "end_line": 1494
+    }
+   ],
+   "width": 240,
+   "tag": "Finance"
+  },
+  {
+   "id": "fin_labor_rate",
+   "label": "fin.labor_rate",
+   "row": 3,
+   "col": 4,
+   "attributes": [
+    {
+     "name": "labor_rate_id",
+     "type": "integer",
+     "key": "pk"
+    },
+    {
+     "name": "team_id",
+     "type": "integer",
+     "key": "fk",
+     "references": "core_team.team_id"
+    },
+    {
+     "name": "currency",
+     "type": "char(3)"
+    },
+    {
+     "name": "hourly_rate",
+     "type": "numeric(12,2)"
+    },
+    {
+     "name": "valid_from",
+     "type": "date"
+    },
+    {
+     "name": "valid_to",
+     "type": "date"
+    },
+    {
+     "name": "entered_by",
+     "type": "text"
+    },
+    {
+     "name": "entered_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1505,
+     "end_line": 1516
+    }
+   ],
+   "width": 240,
+   "tag": "Finance"
+  },
+  {
+   "id": "fin_cost_entry",
+   "label": "fin.cost_entry",
+   "row": 4,
+   "col": 4,
+   "attributes": [
+    {
+     "name": "cost_entry_id",
+     "type": "bigint",
+     "key": "pk"
+    },
+    {
+     "name": "submission_id",
+     "type": "uuid",
+     "key": "uk"
+    },
+    {
+     "name": "cost_category",
+     "type": "text",
+     "key": "fk",
+     "references": "fin_cost_category.code"
+    },
+    {
+     "name": "period_start",
+     "type": "date"
+    },
+    {
+     "name": "period_end",
+     "type": "date"
+    },
+    {
+     "name": "amount",
+     "type": "numeric(18,2)"
+    },
+    {
+     "name": "currency",
+     "type": "char(3)"
+    },
+    {
+     "name": "customer_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "core_customer.customer_id"
+    },
+    {
+     "name": "offering_id",
+     "type": "integer",
+     "key": "fk",
+     "references": "core_offering.offering_id"
+    },
+    {
+     "name": "product_family_id",
+     "type": "integer",
+     "key": "fk",
+     "references": "core_product_family.product_family_id"
+    },
+    {
+     "name": "team_id",
+     "type": "integer",
+     "key": "fk",
+     "references": "core_team.team_id"
+    },
+    {
+     "name": "allocation_method",
+     "type": "text"
+    },
+    {
+     "name": "fte",
+     "type": "numeric(8,2)"
+    },
+    {
+     "name": "note",
+     "type": "text"
+    },
+    {
+     "name": "entered_by",
+     "type": "text"
+    },
+    {
+     "name": "entered_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "supersedes_entry_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "fin_cost_entry.cost_entry_id"
+    },
+    {
+     "name": "is_superseded",
+     "type": "boolean"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1524,
+     "end_line": 1546
+    }
+   ],
+   "width": 240,
+   "tag": "Finance"
+  },
+  {
+   "id": "core_source_system",
+   "label": "core.source_system",
+   "sublabel": "stub: full table in the identity/sources diagram",
+   "width": 328,
+   "row": 0,
+   "col": 0,
+   "attributes": [
+    {
+     "name": "source_system_id",
+     "type": "smallint",
+     "key": "pk"
+    },
+    {
+     "name": "code",
+     "type": "text",
+     "key": "uk"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 246,
+     "end_line": 259
+    }
+   ]
+  },
+  {
+   "id": "core_team",
+   "label": "core.team",
+   "sublabel": "stub: full table in the identity/sources diagram",
+   "width": 328,
+   "row": 3,
+   "col": 0,
+   "attributes": [
+    {
+     "name": "team_id",
+     "type": "integer",
+     "key": "pk"
+    },
+    {
+     "name": "code",
+     "type": "text",
+     "key": "uk"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 773,
+     "end_line": 782
+    }
+   ]
+  },
+  {
+   "id": "core_norm_deal_stage",
+   "label": "core.norm_deal_stage",
+   "sublabel": "stub: full table in the identity/sources diagram",
+   "width": 328,
+   "row": 4,
+   "col": 0,
+   "attributes": [
+    {
+     "name": "code",
+     "type": "text",
+     "key": "pk"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 302,
+     "end_line": 308
+    }
+   ]
+  },
+  {
+   "id": "core_customer",
+   "label": "core.customer",
+   "sublabel": "stub: full table in the identity/sources diagram",
+   "width": 328,
+   "row": 2,
+   "col": 0,
+   "attributes": [
+    {
+     "name": "customer_id",
+     "type": "bigint",
+     "key": "pk"
+    },
+    {
+     "name": "public_id",
+     "type": "uuid",
+     "key": "uk"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 377,
+     "end_line": 402
+    }
+   ]
+  },
+  {
+   "id": "core_source_identity",
+   "label": "core.source_identity",
+   "sublabel": "stub: full table in the identity/sources diagram",
+   "width": 328,
+   "row": 1,
+   "col": 0,
+   "attributes": [
+    {
+     "name": "source_identity_id",
+     "type": "bigint",
+     "key": "pk"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 488,
+     "end_line": 506
+    }
+   ]
+  }
+ ],
+ "relationships": [
+  {
+   "id": "core_deal__source_system_id",
+   "from": "core_deal",
+   "to": "core_source_system",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_deal__source_identity_id",
+   "from": "core_deal",
+   "to": "core_source_identity",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_deal__norm_stage",
+   "from": "core_deal",
+   "to": "core_norm_deal_stage",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_sold_line__deal_id",
+   "from": "core_sold_line",
+   "to": "core_deal",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_sold_line__source_system_id",
+   "from": "core_sold_line",
+   "to": "core_source_system",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_sold_line__sku_id",
+   "from": "core_sold_line",
+   "to": "core_sku",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_sold_line__unit_code",
+   "from": "core_sold_line",
+   "to": "core_unit",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  },
+  {
+   "id": "core_deal_offering_override__deal_id",
+   "from": "core_deal_offering_override",
+   "to": "core_deal",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "identifying": true
+  },
+  {
+   "id": "core_deal_offering_override__offering_id",
+   "from": "core_deal_offering_override",
+   "to": "core_offering",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "identifying": true
+  },
+  {
+   "id": "core_sku__source_system_id",
+   "from": "core_sku",
+   "to": "core_source_system",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_sku_offering_map__sku_id",
+   "from": "core_sku_offering_map",
+   "to": "core_sku",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_sku_offering_map__offering_id",
+   "from": "core_sku_offering_map",
+   "to": "core_offering",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_sku_offering_map__unit_code",
+   "from": "core_sku_offering_map",
+   "to": "core_unit",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  },
+  {
+   "id": "core_product_map__source_system_id",
+   "from": "core_product_map",
+   "to": "core_source_system",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "identifying": true
+  },
+  {
+   "id": "core_product_map__offering_id",
+   "from": "core_product_map",
+   "to": "core_offering",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  },
+  {
+   "id": "core_offering__product_family_id",
+   "from": "core_offering",
+   "to": "core_product_family",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_offering__default_unit_code",
+   "from": "core_offering",
+   "to": "core_unit",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_unit_conversion__offering_id",
+   "from": "core_unit_conversion",
+   "to": "core_offering",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  },
+  {
+   "id": "core_unit_conversion__from_unit_code",
+   "from": "core_unit_conversion",
+   "to": "core_unit",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "label": "from_unit_code"
+  },
+  {
+   "id": "core_unit_conversion__to_unit_code",
+   "from": "core_unit_conversion",
+   "to": "core_unit",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "label": "to_unit_code"
+  },
+  {
+   "id": "fin_sold_line_price__sold_line_id",
+   "from": "fin_sold_line_price",
+   "to": "core_sold_line",
+   "fromCardinality": "one",
+   "toCardinality": "one",
+   "identifying": true
+  },
+  {
+   "id": "fin_labor_rate__team_id",
+   "from": "fin_labor_rate",
+   "to": "core_team",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "fin_cost_entry__cost_category",
+   "from": "fin_cost_entry",
+   "to": "fin_cost_category",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "fin_cost_entry__customer_id",
+   "from": "fin_cost_entry",
+   "to": "core_customer",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  },
+  {
+   "id": "fin_cost_entry__offering_id",
+   "from": "fin_cost_entry",
+   "to": "core_offering",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  },
+  {
+   "id": "fin_cost_entry__product_family_id",
+   "from": "fin_cost_entry",
+   "to": "core_product_family",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  },
+  {
+   "id": "fin_cost_entry__team_id",
+   "from": "fin_cost_entry",
+   "to": "core_team",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  }
+ ],
+ "cards": [
+  {
+   "dot": "amber",
+   "title": "Composite unique constraints (not shown per column)",
+   "items": [
+    "deal: UNIQUE (source_system_id, source_key)",
+    "sold_line: UNIQUE (source_system_id, source_key)",
+    "sku: UNIQUE (source_system_id, sku_code)"
+   ]
+  },
+  {
+   "dot": "cyan",
+   "title": "Self-references (not drawn as lines)",
+   "items": [
+    "deal.renews_deal_id references deal",
+    "deal.parent_deal_id references deal",
+    "sku.replaced_by_sku_id references sku",
+    "cost_entry.supersedes_entry_id references cost_entry"
+   ]
+  }
+ ]
+}

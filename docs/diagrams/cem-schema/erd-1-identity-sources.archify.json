@@ -1,0 +1,1226 @@
+{
+ "schema_version": 1,
+ "diagram_type": "erd",
+ "meta": {
+  "title": "CEM schema 1/4: source systems, normalization, identity, people, audit",
+  "locale": "en",
+  "output": ".archify/erd-cem-schema-20261204-1300/cem-erd-1-identity-sources.html",
+  "quality_profile": "standard",
+  "repository": {
+   "url": "https://github.com/agiallombardo/cem.git",
+   "provider": "github",
+   "revision": "1f4cfabdba665c4459f9ae0843792ec068715e16"
+  }
+ },
+ "layout": {
+  "mode": "grid"
+ },
+ "entities": [
+  {
+   "id": "core_norm_status",
+   "label": "core.norm_status",
+   "row": 0,
+   "col": 0,
+   "attributes": [
+    {
+     "name": "code",
+     "type": "text",
+     "key": "pk"
+    },
+    {
+     "name": "is_open",
+     "type": "boolean"
+    },
+    {
+     "name": "sort_order",
+     "type": "smallint"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 284,
+     "end_line": 288
+    }
+   ],
+   "width": 240,
+   "tag": "Normalization"
+  },
+  {
+   "id": "core_norm_identity_status",
+   "label": "core.norm_identity_status",
+   "row": 1,
+   "col": 0,
+   "attributes": [
+    {
+     "name": "code",
+     "type": "text",
+     "key": "pk"
+    },
+    {
+     "name": "is_live",
+     "type": "boolean"
+    },
+    {
+     "name": "sort_order",
+     "type": "smallint"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 293,
+     "end_line": 297
+    }
+   ],
+   "width": 240,
+   "tag": "Normalization"
+  },
+  {
+   "id": "core_norm_deal_stage",
+   "label": "core.norm_deal_stage",
+   "row": 2,
+   "col": 0,
+   "attributes": [
+    {
+     "name": "code",
+     "type": "text",
+     "key": "pk"
+    },
+    {
+     "name": "is_open",
+     "type": "boolean"
+    },
+    {
+     "name": "is_won",
+     "type": "boolean"
+    },
+    {
+     "name": "sort_order",
+     "type": "smallint"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 302,
+     "end_line": 308
+    }
+   ],
+   "width": 240,
+   "tag": "Normalization"
+  },
+  {
+   "id": "core_norm_severity",
+   "label": "core.norm_severity",
+   "row": 3,
+   "col": 0,
+   "attributes": [
+    {
+     "name": "code",
+     "type": "text",
+     "key": "pk"
+    },
+    {
+     "name": "rank",
+     "type": "smallint",
+     "key": "uk"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 312,
+     "end_line": 315
+    }
+   ],
+   "width": 240,
+   "tag": "Normalization"
+  },
+  {
+   "id": "core_norm_priority",
+   "label": "core.norm_priority",
+   "row": 4,
+   "col": 0,
+   "attributes": [
+    {
+     "name": "code",
+     "type": "text",
+     "key": "pk"
+    },
+    {
+     "name": "rank",
+     "type": "smallint",
+     "key": "uk"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 319,
+     "end_line": 322
+    }
+   ],
+   "width": 240,
+   "tag": "Normalization"
+  },
+  {
+   "id": "core_norm_class",
+   "label": "core.norm_class",
+   "row": 5,
+   "col": 0,
+   "attributes": [
+    {
+     "name": "code",
+     "type": "text",
+     "key": "pk"
+    },
+    {
+     "name": "description",
+     "type": "text"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 325,
+     "end_line": 328
+    }
+   ],
+   "width": 240,
+   "tag": "Normalization"
+  },
+  {
+   "id": "core_code_map",
+   "label": "core.code_map",
+   "row": 0,
+   "col": 1,
+   "attributes": [
+    {
+     "name": "source_system_id",
+     "type": "smallint",
+     "key": [
+      "pk",
+      "fk"
+     ],
+     "references": "core_source_system.source_system_id"
+    },
+    {
+     "name": "entity",
+     "type": "text",
+     "key": "pk"
+    },
+    {
+     "name": "code_kind",
+     "type": "text",
+     "key": "pk"
+    },
+    {
+     "name": "source_value",
+     "type": "text",
+     "key": "pk"
+    },
+    {
+     "name": "norm_status",
+     "type": "text",
+     "key": "fk",
+     "references": "core_norm_status.code"
+    },
+    {
+     "name": "norm_identity_status",
+     "type": "text",
+     "key": "fk",
+     "references": "core_norm_identity_status.code"
+    },
+    {
+     "name": "norm_deal_stage",
+     "type": "text",
+     "key": "fk",
+     "references": "core_norm_deal_stage.code"
+    },
+    {
+     "name": "norm_severity",
+     "type": "text",
+     "key": "fk",
+     "references": "core_norm_severity.code"
+    },
+    {
+     "name": "norm_priority",
+     "type": "text",
+     "key": "fk",
+     "references": "core_norm_priority.code"
+    },
+    {
+     "name": "norm_class",
+     "type": "text",
+     "key": "fk",
+     "references": "core_norm_class.code"
+    },
+    {
+     "name": "note",
+     "type": "text"
+    },
+    {
+     "name": "updated_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 339,
+     "end_line": 363
+    }
+   ],
+   "width": 242,
+   "tag": "Source systems"
+  },
+  {
+   "id": "core_source_system",
+   "label": "core.source_system",
+   "row": 1,
+   "col": 1,
+   "attributes": [
+    {
+     "name": "source_system_id",
+     "type": "smallint",
+     "key": "pk"
+    },
+    {
+     "name": "code",
+     "type": "text",
+     "key": "uk"
+    },
+    {
+     "name": "name",
+     "type": "text"
+    },
+    {
+     "name": "domain",
+     "type": "text"
+    },
+    {
+     "name": "lifecycle",
+     "type": "text"
+    },
+    {
+     "name": "successor_source_system_id",
+     "type": "smallint",
+     "key": "fk",
+     "references": "core_source_system.source_system_id"
+    },
+    {
+     "name": "record_url_template",
+     "type": "text"
+    },
+    {
+     "name": "created_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "updated_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 246,
+     "end_line": 259
+    }
+   ],
+   "width": 286,
+   "tag": "Source systems"
+  },
+  {
+   "id": "core_shared_key_rule",
+   "label": "core.shared_key_rule",
+   "row": 2,
+   "col": 1,
+   "attributes": [
+    {
+     "name": "source_system_a",
+     "type": "smallint",
+     "key": [
+      "pk",
+      "fk"
+     ],
+     "references": "core_source_system.source_system_id"
+    },
+    {
+     "name": "source_system_b",
+     "type": "smallint",
+     "key": [
+      "pk",
+      "fk"
+     ],
+     "references": "core_source_system.source_system_id"
+    },
+    {
+     "name": "note",
+     "type": "text"
+    },
+    {
+     "name": "key_is_salesforce_id",
+     "type": "boolean"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 273,
+     "end_line": 280
+    }
+   ],
+   "width": 261,
+   "tag": "Source systems"
+  },
+  {
+   "id": "core_source_identity",
+   "label": "core.source_identity",
+   "row": 0,
+   "col": 2,
+   "attributes": [
+    {
+     "name": "source_identity_id",
+     "type": "bigint",
+     "key": "pk"
+    },
+    {
+     "name": "source_system_id",
+     "type": "smallint",
+     "key": "fk",
+     "references": "core_source_system.source_system_id"
+    },
+    {
+     "name": "entity_kind",
+     "type": "text"
+    },
+    {
+     "name": "source_key",
+     "type": "text"
+    },
+    {
+     "name": "source_name",
+     "type": "text"
+    },
+    {
+     "name": "source_status",
+     "type": "text"
+    },
+    {
+     "name": "norm_status",
+     "type": "text",
+     "key": "fk",
+     "references": "core_norm_identity_status.code"
+    },
+    {
+     "name": "source_parent_key",
+     "type": "text"
+    },
+    {
+     "name": "source_url",
+     "type": "text"
+    },
+    {
+     "name": "attributes",
+     "type": "jsonb"
+    },
+    {
+     "name": "first_seen_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "last_seen_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "source_deleted_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "source_updated_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "updated_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 488,
+     "end_line": 506
+    }
+   ],
+   "width": 247,
+   "tag": "Identity"
+  },
+  {
+   "id": "core_customer",
+   "label": "core.customer",
+   "row": 0,
+   "col": 3,
+   "attributes": [
+    {
+     "name": "customer_id",
+     "type": "bigint",
+     "key": "pk"
+    },
+    {
+     "name": "public_id",
+     "type": "uuid",
+     "key": "uk"
+    },
+    {
+     "name": "display_name",
+     "type": "text"
+    },
+    {
+     "name": "lifecycle_status",
+     "type": "text"
+    },
+    {
+     "name": "source_parent_customer_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "core_customer.customer_id"
+    },
+    {
+     "name": "parent_is_overridden",
+     "type": "boolean"
+    },
+    {
+     "name": "override_parent_customer_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "core_customer.customer_id"
+    },
+    {
+     "name": "parent_override_origin",
+     "type": "text"
+    },
+    {
+     "name": "parent_customer_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "core_customer.customer_id"
+    },
+    {
+     "name": "merged_into_customer_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "core_customer.customer_id"
+    },
+    {
+     "name": "onboarded_on",
+     "type": "date"
+    },
+    {
+     "name": "offboarded_on",
+     "type": "date"
+    },
+    {
+     "name": "version",
+     "type": "integer"
+    },
+    {
+     "name": "created_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "updated_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 377,
+     "end_line": 402
+    }
+   ],
+   "width": 280,
+   "tag": "Identity"
+  },
+  {
+   "id": "core_identity_xref",
+   "label": "core.identity_xref",
+   "row": 1,
+   "col": 2,
+   "attributes": [
+    {
+     "name": "identity_xref_id",
+     "type": "bigint",
+     "key": "pk"
+    },
+    {
+     "name": "source_identity_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "core_source_identity.source_identity_id"
+    },
+    {
+     "name": "ref_source_system_id",
+     "type": "smallint",
+     "key": "fk",
+     "references": "core_source_system.source_system_id"
+    },
+    {
+     "name": "ref_source_key",
+     "type": "text"
+    },
+    {
+     "name": "ref_identity_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "core_source_identity.source_identity_id"
+    },
+    {
+     "name": "evidence",
+     "type": "text"
+    },
+    {
+     "name": "first_seen_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "last_seen_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 521,
+     "end_line": 532
+    }
+   ],
+   "width": 247,
+   "tag": "Identity"
+  },
+  {
+   "id": "core_identity_link",
+   "label": "core.identity_link",
+   "row": 1,
+   "col": 3,
+   "attributes": [
+    {
+     "name": "identity_link_id",
+     "type": "bigint",
+     "key": "pk"
+    },
+    {
+     "name": "source_identity_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "core_source_identity.source_identity_id"
+    },
+    {
+     "name": "customer_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "core_customer.customer_id"
+    },
+    {
+     "name": "match_method",
+     "type": "text"
+    },
+    {
+     "name": "confidence",
+     "type": "numeric(4,3)"
+    },
+    {
+     "name": "link_status",
+     "type": "text"
+    },
+    {
+     "name": "valid_from",
+     "type": "timestamptz"
+    },
+    {
+     "name": "valid_to",
+     "type": "timestamptz"
+    },
+    {
+     "name": "decided_by",
+     "type": "text"
+    },
+    {
+     "name": "decided_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "note",
+     "type": "text"
+    },
+    {
+     "name": "created_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 543,
+     "end_line": 562
+    }
+   ],
+   "width": 240,
+   "tag": "Identity"
+  },
+  {
+   "id": "core_identity_allocation",
+   "label": "core.identity_allocation",
+   "row": 2,
+   "col": 2,
+   "attributes": [
+    {
+     "name": "identity_allocation_id",
+     "type": "bigint",
+     "key": "pk"
+    },
+    {
+     "name": "source_identity_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "core_source_identity.source_identity_id"
+    },
+    {
+     "name": "customer_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "core_customer.customer_id"
+    },
+    {
+     "name": "share",
+     "type": "numeric(7,6)"
+    },
+    {
+     "name": "valid_from",
+     "type": "date"
+    },
+    {
+     "name": "valid_to",
+     "type": "date"
+    },
+    {
+     "name": "note",
+     "type": "text"
+    },
+    {
+     "name": "decided_by",
+     "type": "text"
+    },
+    {
+     "name": "created_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 690,
+     "end_line": 702
+    }
+   ],
+   "width": 248,
+   "tag": "Identity"
+  },
+  {
+   "id": "core_source_cutover",
+   "label": "core.source_cutover",
+   "row": 2,
+   "col": 3,
+   "attributes": [
+    {
+     "name": "source_cutover_id",
+     "type": "bigint",
+     "key": "pk"
+    },
+    {
+     "name": "legacy_source_system_id",
+     "type": "smallint",
+     "key": "fk",
+     "references": "core_source_system.source_system_id"
+    },
+    {
+     "name": "successor_source_system_id",
+     "type": "smallint",
+     "key": "fk",
+     "references": "core_source_system.source_system_id"
+    },
+    {
+     "name": "entity",
+     "type": "text"
+    },
+    {
+     "name": "customer_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "core_customer.customer_id"
+    },
+    {
+     "name": "cutover_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "note",
+     "type": "text"
+    },
+    {
+     "name": "decided_by",
+     "type": "text"
+    },
+    {
+     "name": "created_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "updated_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 749,
+     "end_line": 762
+    }
+   ],
+   "width": 286,
+   "tag": "Identity"
+  },
+  {
+   "id": "core_team",
+   "label": "core.team",
+   "row": 0,
+   "col": 4,
+   "attributes": [
+    {
+     "name": "team_id",
+     "type": "integer",
+     "key": "pk"
+    },
+    {
+     "name": "code",
+     "type": "text",
+     "key": "uk"
+    },
+    {
+     "name": "name",
+     "type": "text"
+    },
+    {
+     "name": "tier",
+     "type": "smallint"
+    },
+    {
+     "name": "function",
+     "type": "text"
+    },
+    {
+     "name": "is_active",
+     "type": "boolean"
+    },
+    {
+     "name": "updated_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 773,
+     "end_line": 782
+    }
+   ],
+   "width": 240,
+   "tag": "People"
+  },
+  {
+   "id": "core_assignee",
+   "label": "core.assignee",
+   "row": 1,
+   "col": 4,
+   "attributes": [
+    {
+     "name": "assignee_id",
+     "type": "bigint",
+     "key": "pk"
+    },
+    {
+     "name": "source_system_id",
+     "type": "smallint",
+     "key": "fk",
+     "references": "core_source_system.source_system_id"
+    },
+    {
+     "name": "source_key",
+     "type": "text"
+    },
+    {
+     "name": "username",
+     "type": "text"
+    },
+    {
+     "name": "display_name",
+     "type": "text"
+    },
+    {
+     "name": "email",
+     "type": "text"
+    },
+    {
+     "name": "kind",
+     "type": "text"
+    },
+    {
+     "name": "team_id",
+     "type": "integer",
+     "key": "fk",
+     "references": "core_team.team_id"
+    },
+    {
+     "name": "updated_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 787,
+     "end_line": 798
+    }
+   ],
+   "width": 240,
+   "tag": "People"
+  },
+  {
+   "id": "core_audit_log",
+   "label": "core.audit_log",
+   "row": 2,
+   "col": 4,
+   "attributes": [
+    {
+     "name": "audit_id",
+     "type": "bigint",
+     "key": "pk"
+    },
+    {
+     "name": "table_name",
+     "type": "text"
+    },
+    {
+     "name": "row_pk",
+     "type": "text"
+    },
+    {
+     "name": "action",
+     "type": "text"
+    },
+    {
+     "name": "actor",
+     "type": "text"
+    },
+    {
+     "name": "db_user",
+     "type": "text"
+    },
+    {
+     "name": "before_row",
+     "type": "jsonb"
+    },
+    {
+     "name": "after_row",
+     "type": "jsonb"
+    },
+    {
+     "name": "at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 198,
+     "end_line": 208
+    }
+   ],
+   "width": 240,
+   "tag": "Audit"
+  },
+  {
+   "id": "fin_audit_log",
+   "label": "fin.audit_log",
+   "row": 3,
+   "col": 4,
+   "attributes": [
+    {
+     "name": "audit_id",
+     "type": "bigint",
+     "key": "pk"
+    },
+    {
+     "name": "table_name",
+     "type": "text"
+    },
+    {
+     "name": "row_pk",
+     "type": "text"
+    },
+    {
+     "name": "action",
+     "type": "text"
+    },
+    {
+     "name": "actor",
+     "type": "text"
+    },
+    {
+     "name": "db_user",
+     "type": "text"
+    },
+    {
+     "name": "before_row",
+     "type": "jsonb"
+    },
+    {
+     "name": "after_row",
+     "type": "jsonb"
+    },
+    {
+     "name": "at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 211,
+     "end_line": 213
+    }
+   ],
+   "width": 240,
+   "tag": "Audit"
+  }
+ ],
+ "relationships": [
+  {
+   "id": "core_code_map__source_system_id",
+   "from": "core_code_map",
+   "to": "core_source_system",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "identifying": true
+  },
+  {
+   "id": "core_code_map__norm_status",
+   "from": "core_code_map",
+   "to": "core_norm_status",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  },
+  {
+   "id": "core_code_map__norm_identity_status",
+   "from": "core_code_map",
+   "to": "core_norm_identity_status",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  },
+  {
+   "id": "core_code_map__norm_deal_stage",
+   "from": "core_code_map",
+   "to": "core_norm_deal_stage",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  },
+  {
+   "id": "core_code_map__norm_severity",
+   "from": "core_code_map",
+   "to": "core_norm_severity",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  },
+  {
+   "id": "core_code_map__norm_priority",
+   "from": "core_code_map",
+   "to": "core_norm_priority",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  },
+  {
+   "id": "core_code_map__norm_class",
+   "from": "core_code_map",
+   "to": "core_norm_class",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  },
+  {
+   "id": "core_shared_key_rule__source_system_a",
+   "from": "core_shared_key_rule",
+   "to": "core_source_system",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "identifying": true,
+   "label": "source_system_a"
+  },
+  {
+   "id": "core_shared_key_rule__source_system_b",
+   "from": "core_shared_key_rule",
+   "to": "core_source_system",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "identifying": true,
+   "label": "source_system_b"
+  },
+  {
+   "id": "core_source_identity__source_system_id",
+   "from": "core_source_identity",
+   "to": "core_source_system",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_source_identity__norm_status",
+   "from": "core_source_identity",
+   "to": "core_norm_identity_status",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_identity_xref__source_identity_id",
+   "from": "core_identity_xref",
+   "to": "core_source_identity",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "label": "source_identity_id"
+  },
+  {
+   "id": "core_identity_xref__ref_source_system_id",
+   "from": "core_identity_xref",
+   "to": "core_source_system",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_identity_xref__ref_identity_id",
+   "from": "core_identity_xref",
+   "to": "core_source_identity",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false,
+   "label": "ref_identity_id",
+   "labelAt": [
+    785,
+    390
+   ]
+  },
+  {
+   "id": "core_identity_link__source_identity_id",
+   "from": "core_identity_link",
+   "to": "core_source_identity",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_identity_link__customer_id",
+   "from": "core_identity_link",
+   "to": "core_customer",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_identity_allocation__source_identity_id",
+   "from": "core_identity_allocation",
+   "to": "core_source_identity",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_identity_allocation__customer_id",
+   "from": "core_identity_allocation",
+   "to": "core_customer",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_source_cutover__legacy_source_system_id",
+   "from": "core_source_cutover",
+   "to": "core_source_system",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "label": "legacy_source_system_id"
+  },
+  {
+   "id": "core_source_cutover__successor_source_system_id",
+   "from": "core_source_cutover",
+   "to": "core_source_system",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "label": "successor_source_system_id"
+  },
+  {
+   "id": "core_source_cutover__customer_id",
+   "from": "core_source_cutover",
+   "to": "core_customer",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  },
+  {
+   "id": "core_assignee__source_system_id",
+   "from": "core_assignee",
+   "to": "core_source_system",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_assignee__team_id",
+   "from": "core_assignee",
+   "to": "core_team",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  }
+ ],
+ "cards": [
+  {
+   "dot": "amber",
+   "title": "Composite unique constraints (not shown per column)",
+   "items": [
+    "source_identity: UNIQUE (source_system_id, entity_kind, source_key)",
+    "identity_xref: UNIQUE (source_identity_id, ref_source_system_id, ref_source_key)",
+    "source_cutover: UNIQUE (legacy_source_system_id, successor_source_system_id, entity, customer_id)",
+    "assignee: UNIQUE (source_system_id, source_key)"
+   ]
+  },
+  {
+   "dot": "cyan",
+   "title": "Self-references (not drawn as lines)",
+   "items": [
+    "source_system.successor_source_system_id references source_system",
+    "customer.source_parent_customer_id references customer",
+    "customer.override_parent_customer_id references customer",
+    "customer.parent_customer_id references customer",
+    "customer.merged_into_customer_id references customer"
+   ]
+  }
+ ]
+}
