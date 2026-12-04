@@ -1,0 +1,375 @@
+{
+ "schema_version": 3,
+ "diagram_type": "lifecycle",
+ "meta": {
+  "title": "CEM Contract and Account Lifecycle",
+  "output": ".archify/lifecycle-cem-contract-20261204-1300/cem-contract-lifecycle.html",
+  "quality_profile": "showcase",
+  "repository": {
+   "url": "https://github.com/agiallombardo/cem",
+   "provider": "github",
+   "revision": "1f4cfabdba665c4459f9ae0843792ec068715e16"
+  }
+ },
+ "mainPath": [
+  "in_term",
+  "term_ended",
+  "offboard_due",
+  "offboarding",
+  "offboarded",
+  "verified"
+ ],
+ "states": [
+  {
+   "id": "in_term",
+   "type": "start",
+   "label": "In term",
+   "sublabel": "won deal",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 2719,
+     "end_line": 2723,
+     "label": "v_contract won base"
+    },
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 2732,
+     "end_line": 2741,
+     "label": "term from lines"
+    },
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 2777,
+     "end_line": 2777,
+     "label": "in_term"
+    }
+   ],
+   "step": "01"
+  },
+  {
+   "id": "term_ended",
+   "type": "decision",
+   "label": "Term ended",
+   "sublabel": "end < today",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 2749,
+     "end_line": 2771,
+     "label": "linked / fallback renewal"
+    },
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 2777,
+     "end_line": 2783,
+     "label": "CASE"
+    }
+   ],
+   "step": "02"
+  },
+  {
+   "id": "offboard_due",
+   "type": "waiting",
+   "label": "Offboard due",
+   "sublabel": "renewal lost",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 2781,
+     "end_line": 2781,
+     "label": "offboard_due"
+    },
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 2835,
+     "end_line": 2837,
+     "label": "v_offboarding_due"
+    }
+   ],
+   "step": "03"
+  },
+  {
+   "id": "offboarding",
+   "type": "active",
+   "label": "Offboarding",
+   "sublabel": "status set",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 381,
+     "end_line": 382,
+     "label": "lifecycle_status"
+    },
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1434,
+     "end_line": 1434,
+     "label": "offboarding_started"
+    }
+   ],
+   "step": "04"
+  },
+  {
+   "id": "offboarded",
+   "type": "active",
+   "label": "Offboarded",
+   "sublabel": "date set",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 381,
+     "end_line": 382,
+     "label": "lifecycle_status"
+    },
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 401,
+     "end_line": 401,
+     "label": "needs offboarded_on"
+    },
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1435,
+     "end_line": 1435,
+     "label": "offboarded event"
+    }
+   ],
+   "step": "05"
+  },
+  {
+   "id": "verified",
+   "type": "success",
+   "label": "Verified",
+   "sublabel": "no gap rows",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 2842,
+     "end_line": 2846,
+     "label": "v_offboarding_gap off"
+    },
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 2860,
+     "end_line": 2860,
+     "label": "identity_live test"
+    }
+   ],
+   "step": "06"
+  },
+  {
+   "id": "needs_stage_mapping",
+   "type": "waiting",
+   "label": "Unmapped stage",
+   "sublabel": "renewal unknown",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 2778,
+     "end_line": 2778,
+     "label": "CASE branch"
+    },
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 309,
+     "end_line": 310,
+     "label": "unknown is open"
+    }
+   ]
+  },
+  {
+   "id": "out_of_compliance",
+   "type": "failure",
+   "label": "Non-compliant",
+   "sublabel": "renewal open",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 2780,
+     "end_line": 2780,
+     "label": "CASE branch"
+    },
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 309,
+     "end_line": 310,
+     "label": "is_open stages"
+    }
+   ]
+  },
+  {
+   "id": "renewed",
+   "type": "success",
+   "label": "Renewed",
+   "sublabel": "renewal won",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 2782,
+     "end_line": 2782,
+     "label": "CASE branch"
+    },
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 2805,
+     "end_line": 2807,
+     "label": "renewed ignored in family"
+    }
+   ]
+  },
+  {
+   "id": "gap",
+   "type": "failure",
+   "label": "Gap",
+   "sublabel": "still live",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 2856,
+     "end_line": 2860,
+     "label": "identity_live"
+    },
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 2862,
+     "end_line": 2869,
+     "label": "sold_line_in_term"
+    },
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 2871,
+     "end_line": 2891,
+     "label": "ticket / rule / child"
+    }
+   ]
+  }
+ ],
+ "transitions": [
+  {
+   "id": "in_term-term_ended",
+   "from": "in_term",
+   "to": "term_ended",
+   "label": "ended"
+  },
+  {
+   "id": "term_ended-offboard_due",
+   "from": "term_ended",
+   "to": "offboard_due",
+   "label": "lost",
+   "variant": "security"
+  },
+  {
+   "id": "offboard_due-offboarding",
+   "from": "offboard_due",
+   "to": "offboarding",
+   "label": "set"
+  },
+  {
+   "id": "offboarding-offboarded",
+   "from": "offboarding",
+   "to": "offboarded",
+   "label": "done"
+  },
+  {
+   "id": "offboarded-verified",
+   "from": "offboarded",
+   "to": "verified",
+   "label": "clean",
+   "variant": "emphasis"
+  },
+  {
+   "id": "term_ended-needs_stage_mapping",
+   "from": "term_ended",
+   "to": "needs_stage_mapping",
+   "label": "unknown"
+  },
+  {
+   "id": "term_ended-out_of_compliance",
+   "from": "term_ended",
+   "to": "out_of_compliance",
+   "label": "open",
+   "variant": "security"
+  },
+  {
+   "id": "term_ended-renewed",
+   "from": "term_ended",
+   "to": "renewed",
+   "label": "won"
+  },
+  {
+   "id": "needs_stage_mapping-term_ended",
+   "from": "needs_stage_mapping",
+   "to": "term_ended",
+   "label": "mapped"
+  },
+  {
+   "id": "out_of_compliance-offboard_due",
+   "from": "out_of_compliance",
+   "to": "offboard_due",
+   "label": "lost"
+  },
+  {
+   "id": "out_of_compliance-renewed",
+   "from": "out_of_compliance",
+   "to": "renewed",
+   "label": "won"
+  },
+  {
+   "id": "renewed-in_term",
+   "from": "renewed",
+   "to": "in_term",
+   "label": "new term"
+  },
+  {
+   "id": "offboarded-gap",
+   "from": "offboarded",
+   "to": "gap",
+   "label": "live",
+   "variant": "security"
+  },
+  {
+   "id": "gap-verified",
+   "from": "gap",
+   "to": "verified",
+   "label": "closed"
+  }
+ ],
+ "cards": [
+  {
+   "dot": "cyan",
+   "title": "Derived, not stored",
+   "items": [
+    "contract_status is computed by core.v_contract from deal stage and product-line dates",
+    "Family status: in term if any contract is, else the worst contract state"
+   ]
+  },
+  {
+   "dot": "amber",
+   "title": "Add-ons",
+   "items": [
+    "Expansion and amendment deals attach by parent_deal_id and extend the contract term",
+    "A won unattached add-on counts as its own contract (v_deal_unattached)"
+   ]
+  },
+  {
+   "dot": "rose",
+   "title": "Set by people",
+   "items": [
+    "customer.lifecycle_status is set by a steward or loader, never by the views",
+    "Not drawn: lapsed_no_renewal (past end, no renewal record) has no route to offboarding"
+   ]
+  },
+  {
+   "dot": "emerald",
+   "title": "Transition conditions",
+   "items": [
+    "Purchased: won deal (norm_stage is_won, not deleted, no parent_deal_id) with a counted line",
+    "Counted line: mapped offering, quantity > 0; no end date means open-ended term",
+    "Marked: lifecycle_status set by a person or loader; v_offboarding_due lists unmarked families",
+    "Still live: identity live, in-term sold line, open ticket, active rule or active child customer",
+    "Not drawn: v_offboarding_suspect lists unlinked live identities with a name similar to an offboarded customer"
+   ]
+  }
+ ]
+}

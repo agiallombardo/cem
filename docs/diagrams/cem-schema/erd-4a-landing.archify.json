@@ -1,0 +1,522 @@
+{
+ "schema_version": 1,
+ "diagram_type": "erd",
+ "meta": {
+  "title": "CEM schema 4a/6: landing (ingest)",
+  "locale": "en",
+  "output": ".archify/erd-cem-schema-20261204-1300/cem-erd-4a-landing.html",
+  "quality_profile": "standard",
+  "repository": {
+   "url": "https://github.com/agiallombardo/cem.git",
+   "provider": "github",
+   "revision": "1f4cfabdba665c4459f9ae0843792ec068715e16"
+  }
+ },
+ "layout": {
+  "mode": "grid"
+ },
+ "entities": [
+  {
+   "id": "landing_feed",
+   "label": "landing.feed",
+   "row": 0,
+   "col": 1,
+   "attributes": [
+    {
+     "name": "feed_id",
+     "type": "smallint",
+     "key": "pk"
+    },
+    {
+     "name": "source_system_id",
+     "type": "smallint",
+     "key": "fk",
+     "references": "core_source_system.source_system_id"
+    },
+    {
+     "name": "entity",
+     "type": "text"
+    },
+    {
+     "name": "description",
+     "type": "text"
+    },
+    {
+     "name": "lands_in",
+     "type": "text"
+    },
+    {
+     "name": "expected_interval",
+     "type": "interval"
+    },
+    {
+     "name": "late_after",
+     "type": "interval"
+    },
+    {
+     "name": "max_run_time",
+     "type": "interval"
+    },
+    {
+     "name": "max_reject_ratio",
+     "type": "numeric(5,4)"
+    },
+    {
+     "name": "zero_rows_is_suspect",
+     "type": "boolean"
+    },
+    {
+     "name": "owner_team_id",
+     "type": "integer",
+     "key": "fk",
+     "references": "core_team.team_id"
+    },
+    {
+     "name": "is_enabled",
+     "type": "boolean"
+    },
+    {
+     "name": "paused_until",
+     "type": "timestamptz"
+    },
+    {
+     "name": "retired_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "created_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "updated_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1598,
+     "end_line": 1617
+    }
+   ],
+   "width": 246,
+   "tag": "Landing"
+  },
+  {
+   "id": "landing_load_batch",
+   "label": "landing.load_batch",
+   "row": 1,
+   "col": 1,
+   "attributes": [
+    {
+     "name": "load_batch_id",
+     "type": "bigint",
+     "key": "pk"
+    },
+    {
+     "name": "source_system_id",
+     "type": "smallint",
+     "key": "fk",
+     "references": "landing_feed.source_system_id"
+    },
+    {
+     "name": "entity",
+     "type": "text",
+     "key": "fk",
+     "references": "landing_feed.entity"
+    },
+    {
+     "name": "load_kind",
+     "type": "text"
+    },
+    {
+     "name": "status",
+     "type": "text"
+    },
+    {
+     "name": "started_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "finished_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "rows_received",
+     "type": "bigint"
+    },
+    {
+     "name": "rows_changed",
+     "type": "bigint"
+    },
+    {
+     "name": "rows_rejected",
+     "type": "bigint"
+    },
+    {
+     "name": "watermark_to",
+     "type": "text"
+    },
+    {
+     "name": "error",
+     "type": "text"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1625,
+     "end_line": 1639
+    }
+   ],
+   "width": 240,
+   "tag": "Landing"
+  },
+  {
+   "id": "landing_source_cursor",
+   "label": "landing.source_cursor",
+   "row": 2,
+   "col": 1,
+   "attributes": [
+    {
+     "name": "source_system_id",
+     "type": "smallint",
+     "key": [
+      "pk",
+      "fk"
+     ],
+     "references": "landing_feed.source_system_id"
+    },
+    {
+     "name": "entity",
+     "type": "text",
+     "key": [
+      "pk",
+      "fk"
+     ],
+     "references": "landing_feed.entity"
+    },
+    {
+     "name": "watermark",
+     "type": "text"
+    },
+    {
+     "name": "last_success_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1645,
+     "end_line": 1652
+    }
+   ],
+   "width": 254,
+   "tag": "Landing"
+  },
+  {
+   "id": "landing_source_record",
+   "label": "landing.source_record",
+   "row": 0,
+   "col": 2,
+   "attributes": [
+    {
+     "name": "source_record_id",
+     "type": "bigint",
+     "key": "pk"
+    },
+    {
+     "name": "received_at",
+     "type": "timestamptz",
+     "key": "pk"
+    },
+    {
+     "name": "source_system_id",
+     "type": "smallint",
+     "key": "fk",
+     "references": "core_source_system.source_system_id"
+    },
+    {
+     "name": "entity",
+     "type": "text"
+    },
+    {
+     "name": "source_key",
+     "type": "text"
+    },
+    {
+     "name": "load_batch_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "landing_load_batch.load_batch_id"
+    },
+    {
+     "name": "payload",
+     "type": "jsonb"
+    },
+    {
+     "name": "payload_hash",
+     "type": "bytea"
+    },
+    {
+     "name": "is_deleted",
+     "type": "boolean"
+    },
+    {
+     "name": "source_updated_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1667,
+     "end_line": 1679
+    }
+   ],
+   "width": 247,
+   "tag": "Landing"
+  },
+  {
+   "id": "landing_source_record_current",
+   "label": "landing.source_record_current",
+   "row": 1,
+   "col": 2,
+   "attributes": [
+    {
+     "name": "source_system_id",
+     "type": "smallint",
+     "key": [
+      "pk",
+      "fk"
+     ],
+     "references": "core_source_system.source_system_id"
+    },
+    {
+     "name": "entity",
+     "type": "text",
+     "key": "pk"
+    },
+    {
+     "name": "source_key",
+     "type": "text",
+     "key": "pk"
+    },
+    {
+     "name": "payload_hash",
+     "type": "bytea"
+    },
+    {
+     "name": "is_deleted",
+     "type": "boolean"
+    },
+    {
+     "name": "last_received_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1655,
+     "end_line": 1663
+    }
+   ],
+   "width": 272,
+   "tag": "Landing"
+  },
+  {
+   "id": "landing_rejected_row",
+   "label": "landing.rejected_row",
+   "row": 2,
+   "col": 2,
+   "attributes": [
+    {
+     "name": "rejected_row_id",
+     "type": "bigint",
+     "key": "pk"
+    },
+    {
+     "name": "source_system_id",
+     "type": "smallint",
+     "key": "fk",
+     "references": "core_source_system.source_system_id"
+    },
+    {
+     "name": "entity",
+     "type": "text"
+    },
+    {
+     "name": "source_key",
+     "type": "text"
+    },
+    {
+     "name": "load_batch_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "landing_load_batch.load_batch_id"
+    },
+    {
+     "name": "reason",
+     "type": "text"
+    },
+    {
+     "name": "payload",
+     "type": "jsonb"
+    },
+    {
+     "name": "rejected_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "resolved_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1686,
+     "end_line": 1696
+    }
+   ],
+   "width": 240,
+   "tag": "Landing"
+  },
+  {
+   "id": "core_team",
+   "label": "core.team",
+   "sublabel": "stub: full table in the identity/sources diagram",
+   "width": 328,
+   "row": 0,
+   "col": 0,
+   "attributes": [
+    {
+     "name": "team_id",
+     "type": "integer",
+     "key": "pk"
+    },
+    {
+     "name": "code",
+     "type": "text",
+     "key": "uk"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 773,
+     "end_line": 782
+    }
+   ]
+  },
+  {
+   "id": "core_source_system",
+   "label": "core.source_system",
+   "sublabel": "stub: full table in the identity/sources diagram",
+   "width": 328,
+   "row": 1,
+   "col": 0,
+   "attributes": [
+    {
+     "name": "source_system_id",
+     "type": "smallint",
+     "key": "pk"
+    },
+    {
+     "name": "code",
+     "type": "text",
+     "key": "uk"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 246,
+     "end_line": 259
+    }
+   ]
+  }
+ ],
+ "relationships": [
+  {
+   "id": "landing_feed__source_system_id",
+   "from": "landing_feed",
+   "to": "core_source_system",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "landing_feed__owner_team_id",
+   "from": "landing_feed",
+   "to": "core_team",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  },
+  {
+   "id": "landing_load_batch__composite_landing_feed",
+   "from": "landing_load_batch",
+   "to": "landing_feed",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "landing_source_cursor__composite_landing_feed",
+   "from": "landing_source_cursor",
+   "to": "landing_feed",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "identifying": true
+  },
+  {
+   "id": "landing_source_record__source_system_id",
+   "from": "landing_source_record",
+   "to": "core_source_system",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "landing_source_record__load_batch_id",
+   "from": "landing_source_record",
+   "to": "landing_load_batch",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "landing_source_record_current__source_system_id",
+   "from": "landing_source_record_current",
+   "to": "core_source_system",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "identifying": true
+  },
+  {
+   "id": "landing_rejected_row__source_system_id",
+   "from": "landing_rejected_row",
+   "to": "core_source_system",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "landing_rejected_row__load_batch_id",
+   "from": "landing_rejected_row",
+   "to": "landing_load_batch",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  }
+ ],
+ "cards": [
+  {
+   "dot": "amber",
+   "title": "Composite unique constraints (not shown per column)",
+   "items": [
+    "feed: UNIQUE (source_system_id, entity)"
+   ]
+  }
+ ]
+}

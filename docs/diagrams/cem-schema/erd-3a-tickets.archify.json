@@ -1,0 +1,751 @@
+{
+ "schema_version": 1,
+ "diagram_type": "erd",
+ "meta": {
+  "title": "CEM schema 3a/6: tickets and SLA",
+  "locale": "en",
+  "output": ".archify/erd-cem-schema-20261204-1300/cem-erd-3a-tickets.html",
+  "quality_profile": "standard",
+  "repository": {
+   "url": "https://github.com/agiallombardo/cem.git",
+   "provider": "github",
+   "revision": "1f4cfabdba665c4459f9ae0843792ec068715e16"
+  }
+ },
+ "layout": {
+  "mode": "grid"
+ },
+ "entities": [
+  {
+   "id": "core_ticket",
+   "label": "core.ticket",
+   "row": 0,
+   "col": 1,
+   "attributes": [
+    {
+     "name": "ticket_id",
+     "type": "bigint",
+     "key": "pk"
+    },
+    {
+     "name": "source_system_id",
+     "type": "smallint",
+     "key": "fk",
+     "references": "core_source_system.source_system_id"
+    },
+    {
+     "name": "source_key",
+     "type": "text"
+    },
+    {
+     "name": "source_number",
+     "type": "text"
+    },
+    {
+     "name": "source_url",
+     "type": "text"
+    },
+    {
+     "name": "source_identity_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "core_source_identity.source_identity_id"
+    },
+    {
+     "name": "offering_id",
+     "type": "integer",
+     "key": "fk",
+     "references": "core_offering.offering_id"
+    },
+    {
+     "name": "source_product",
+     "type": "text"
+    },
+    {
+     "name": "origin",
+     "type": "text"
+    },
+    {
+     "name": "is_audit_mode",
+     "type": "boolean"
+    },
+    {
+     "name": "source_class",
+     "type": "text"
+    },
+    {
+     "name": "norm_class",
+     "type": "text",
+     "key": "fk",
+     "references": "core_norm_class.code"
+    },
+    {
+     "name": "source_status",
+     "type": "text"
+    },
+    {
+     "name": "norm_status",
+     "type": "text",
+     "key": "fk",
+     "references": "core_norm_status.code"
+    },
+    {
+     "name": "source_severity",
+     "type": "text"
+    },
+    {
+     "name": "norm_severity",
+     "type": "text",
+     "key": "fk",
+     "references": "core_norm_severity.code"
+    },
+    {
+     "name": "source_priority",
+     "type": "text"
+    },
+    {
+     "name": "norm_priority",
+     "type": "text",
+     "key": "fk",
+     "references": "core_norm_priority.code"
+    },
+    {
+     "name": "assignee_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "core_assignee.assignee_id"
+    },
+    {
+     "name": "team_id",
+     "type": "integer",
+     "key": "fk",
+     "references": "core_team.team_id"
+    },
+    {
+     "name": "parent_ticket_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "core_ticket.ticket_id"
+    },
+    {
+     "name": "migrated_from_ticket_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "core_ticket.ticket_id"
+    },
+    {
+     "name": "chain_root_ticket_id",
+     "type": "bigint"
+    },
+    {
+     "name": "chain_depth",
+     "type": "smallint"
+    },
+    {
+     "name": "opened_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "opened_at_is_estimated",
+     "type": "boolean"
+    },
+    {
+     "name": "acknowledged_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "first_response_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "resolved_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "closed_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "time_worked_seconds",
+     "type": "bigint"
+    },
+    {
+     "name": "on_hold_seconds",
+     "type": "bigint"
+    },
+    {
+     "name": "reopen_count",
+     "type": "integer"
+    },
+    {
+     "name": "reassignment_count",
+     "type": "integer"
+    },
+    {
+     "name": "source_metrics",
+     "type": "jsonb"
+    },
+    {
+     "name": "source_deleted_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "source_updated_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "created_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "updated_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1052,
+     "end_line": 1100
+    }
+   ],
+   "width": 254,
+   "tag": "Tickets"
+  },
+  {
+   "id": "core_ticket_sla_result",
+   "label": "core.ticket_sla_result",
+   "row": 1,
+   "col": 1,
+   "attributes": [
+    {
+     "name": "ticket_id",
+     "type": "bigint",
+     "key": [
+      "pk",
+      "fk"
+     ],
+     "references": "core_ticket.ticket_id"
+    },
+    {
+     "name": "sla_policy_id",
+     "type": "integer",
+     "key": [
+      "pk",
+      "fk"
+     ],
+     "references": "core_sla_policy.sla_policy_id"
+    },
+    {
+     "name": "elapsed_seconds",
+     "type": "integer"
+    },
+    {
+     "name": "met",
+     "type": "boolean"
+    },
+    {
+     "name": "source_reported",
+     "type": "boolean"
+    },
+    {
+     "name": "evaluated_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1200,
+     "end_line": 1208
+    }
+   ],
+   "width": 240,
+   "tag": "SLA"
+  },
+  {
+   "id": "core_sla_policy",
+   "label": "core.sla_policy",
+   "row": 2,
+   "col": 1,
+   "attributes": [
+    {
+     "name": "sla_policy_id",
+     "type": "integer",
+     "key": "pk"
+    },
+    {
+     "name": "source_system_id",
+     "type": "smallint",
+     "key": "fk",
+     "references": "core_source_system.source_system_id"
+    },
+    {
+     "name": "name",
+     "type": "text"
+    },
+    {
+     "name": "metric",
+     "type": "text"
+    },
+    {
+     "name": "norm_priority",
+     "type": "text",
+     "key": "fk",
+     "references": "core_norm_priority.code"
+    },
+    {
+     "name": "norm_severity",
+     "type": "text",
+     "key": "fk",
+     "references": "core_norm_severity.code"
+    },
+    {
+     "name": "norm_class",
+     "type": "text",
+     "key": "fk",
+     "references": "core_norm_class.code"
+    },
+    {
+     "name": "customer_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "core_customer.customer_id"
+    },
+    {
+     "name": "precedence",
+     "type": "smallint"
+    },
+    {
+     "name": "target_seconds",
+     "type": "integer"
+    },
+    {
+     "name": "business_hours_only",
+     "type": "boolean"
+    },
+    {
+     "name": "valid_from",
+     "type": "date"
+    },
+    {
+     "name": "valid_to",
+     "type": "date"
+    },
+    {
+     "name": "updated_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1176,
+     "end_line": 1195
+    }
+   ],
+   "width": 240,
+   "tag": "SLA"
+  },
+  {
+   "id": "core_offering",
+   "label": "core.offering",
+   "sublabel": "stub: full table in the identity/sources or catalog diagram",
+   "width": 396,
+   "row": 2,
+   "col": 0,
+   "attributes": [
+    {
+     "name": "offering_id",
+     "type": "integer",
+     "key": "pk"
+    },
+    {
+     "name": "code",
+     "type": "text",
+     "key": "uk"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 826,
+     "end_line": 834
+    }
+   ]
+  },
+  {
+   "id": "core_source_system",
+   "label": "core.source_system",
+   "sublabel": "stub: full table in the identity/sources or catalog diagram",
+   "width": 396,
+   "row": 0,
+   "col": 0,
+   "attributes": [
+    {
+     "name": "source_system_id",
+     "type": "smallint",
+     "key": "pk"
+    },
+    {
+     "name": "code",
+     "type": "text",
+     "key": "uk"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 246,
+     "end_line": 259
+    }
+   ]
+  },
+  {
+   "id": "core_assignee",
+   "label": "core.assignee",
+   "sublabel": "stub: full table in the identity/sources or catalog diagram",
+   "width": 396,
+   "row": 3,
+   "col": 0,
+   "attributes": [
+    {
+     "name": "assignee_id",
+     "type": "bigint",
+     "key": "pk"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 787,
+     "end_line": 798
+    }
+   ]
+  },
+  {
+   "id": "core_team",
+   "label": "core.team",
+   "sublabel": "stub: full table in the identity/sources or catalog diagram",
+   "width": 396,
+   "row": 4,
+   "col": 0,
+   "attributes": [
+    {
+     "name": "team_id",
+     "type": "integer",
+     "key": "pk"
+    },
+    {
+     "name": "code",
+     "type": "text",
+     "key": "uk"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 773,
+     "end_line": 782
+    }
+   ]
+  },
+  {
+   "id": "core_norm_severity",
+   "label": "core.norm_severity",
+   "sublabel": "stub: full table in the identity/sources or catalog diagram",
+   "width": 396,
+   "row": 1,
+   "col": 2,
+   "attributes": [
+    {
+     "name": "code",
+     "type": "text",
+     "key": "pk"
+    },
+    {
+     "name": "rank",
+     "type": "smallint",
+     "key": "uk"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 312,
+     "end_line": 315
+    }
+   ]
+  },
+  {
+   "id": "core_norm_class",
+   "label": "core.norm_class",
+   "sublabel": "stub: full table in the identity/sources or catalog diagram",
+   "width": 396,
+   "row": 3,
+   "col": 2,
+   "attributes": [
+    {
+     "name": "code",
+     "type": "text",
+     "key": "pk"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 325,
+     "end_line": 328
+    }
+   ]
+  },
+  {
+   "id": "core_norm_status",
+   "label": "core.norm_status",
+   "sublabel": "stub: full table in the identity/sources or catalog diagram",
+   "width": 396,
+   "row": 0,
+   "col": 2,
+   "attributes": [
+    {
+     "name": "code",
+     "type": "text",
+     "key": "pk"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 284,
+     "end_line": 288
+    }
+   ]
+  },
+  {
+   "id": "core_customer",
+   "label": "core.customer",
+   "sublabel": "stub: full table in the identity/sources or catalog diagram",
+   "width": 396,
+   "row": 4,
+   "col": 2,
+   "attributes": [
+    {
+     "name": "customer_id",
+     "type": "bigint",
+     "key": "pk"
+    },
+    {
+     "name": "public_id",
+     "type": "uuid",
+     "key": "uk"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 377,
+     "end_line": 402
+    }
+   ]
+  },
+  {
+   "id": "core_norm_priority",
+   "label": "core.norm_priority",
+   "sublabel": "stub: full table in the identity/sources or catalog diagram",
+   "width": 396,
+   "row": 2,
+   "col": 2,
+   "attributes": [
+    {
+     "name": "code",
+     "type": "text",
+     "key": "pk"
+    },
+    {
+     "name": "rank",
+     "type": "smallint",
+     "key": "uk"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 319,
+     "end_line": 322
+    }
+   ]
+  },
+  {
+   "id": "core_source_identity",
+   "label": "core.source_identity",
+   "sublabel": "stub: full table in the identity/sources or catalog diagram",
+   "width": 396,
+   "row": 1,
+   "col": 0,
+   "attributes": [
+    {
+     "name": "source_identity_id",
+     "type": "bigint",
+     "key": "pk"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 488,
+     "end_line": 506
+    }
+   ]
+  }
+ ],
+ "relationships": [
+  {
+   "id": "core_ticket__source_system_id",
+   "from": "core_ticket",
+   "to": "core_source_system",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_ticket__source_identity_id",
+   "from": "core_ticket",
+   "to": "core_source_identity",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  },
+  {
+   "id": "core_ticket__offering_id",
+   "from": "core_ticket",
+   "to": "core_offering",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  },
+  {
+   "id": "core_ticket__norm_class",
+   "from": "core_ticket",
+   "to": "core_norm_class",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_ticket__norm_status",
+   "from": "core_ticket",
+   "to": "core_norm_status",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_ticket__norm_severity",
+   "from": "core_ticket",
+   "to": "core_norm_severity",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_ticket__norm_priority",
+   "from": "core_ticket",
+   "to": "core_norm_priority",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_ticket__assignee_id",
+   "from": "core_ticket",
+   "to": "core_assignee",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  },
+  {
+   "id": "core_ticket__team_id",
+   "from": "core_ticket",
+   "to": "core_team",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  },
+  {
+   "id": "core_ticket_sla_result__ticket_id",
+   "from": "core_ticket_sla_result",
+   "to": "core_ticket",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "identifying": true
+  },
+  {
+   "id": "core_ticket_sla_result__sla_policy_id",
+   "from": "core_ticket_sla_result",
+   "to": "core_sla_policy",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "identifying": true
+  },
+  {
+   "id": "core_sla_policy__source_system_id",
+   "from": "core_sla_policy",
+   "to": "core_source_system",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_sla_policy__norm_priority",
+   "from": "core_sla_policy",
+   "to": "core_norm_priority",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  },
+  {
+   "id": "core_sla_policy__norm_severity",
+   "from": "core_sla_policy",
+   "to": "core_norm_severity",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  },
+  {
+   "id": "core_sla_policy__norm_class",
+   "from": "core_sla_policy",
+   "to": "core_norm_class",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  },
+  {
+   "id": "core_sla_policy__customer_id",
+   "from": "core_sla_policy",
+   "to": "core_customer",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  }
+ ],
+ "cards": [
+  {
+   "dot": "amber",
+   "title": "Composite unique constraints (not shown per column)",
+   "items": [
+    "ticket: UNIQUE (source_system_id, source_key)",
+    "sla_policy: UNIQUE (source_system_id, metric, norm_priority, norm_severity, norm_class, customer_id, precedence, valid_from)"
+   ]
+  },
+  {
+   "dot": "cyan",
+   "title": "Self-references (not drawn as lines)",
+   "items": [
+    "ticket.parent_ticket_id references ticket",
+    "ticket.migrated_from_ticket_id references ticket"
+   ]
+  }
+ ]
+}

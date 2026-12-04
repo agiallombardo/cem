@@ -1,0 +1,1140 @@
+{
+ "schema_version": 1,
+ "diagram_type": "erd",
+ "meta": {
+  "title": "CEM schema 3b/6: alerts and automation, health, usage, journey, risk",
+  "locale": "en",
+  "output": ".archify/erd-cem-schema-20261204-1300/cem-erd-3b-alerts-health-journey.html",
+  "quality_profile": "standard",
+  "repository": {
+   "url": "https://github.com/agiallombardo/cem.git",
+   "provider": "github",
+   "revision": "1f4cfabdba665c4459f9ae0843792ec068715e16"
+  }
+ },
+ "layout": {
+  "mode": "grid"
+ },
+ "entities": [
+  {
+   "id": "core_alert",
+   "label": "core.alert",
+   "row": 0,
+   "col": 1,
+   "attributes": [
+    {
+     "name": "alert_id",
+     "type": "bigint",
+     "key": "pk"
+    },
+    {
+     "name": "received_at",
+     "type": "timestamptz",
+     "key": "pk"
+    },
+    {
+     "name": "source_system_id",
+     "type": "smallint",
+     "key": "fk",
+     "references": "core_source_system.source_system_id"
+    },
+    {
+     "name": "source_key",
+     "type": "text"
+    },
+    {
+     "name": "source_url",
+     "type": "text"
+    },
+    {
+     "name": "source_identity_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "core_source_identity.source_identity_id"
+    },
+    {
+     "name": "offering_id",
+     "type": "integer",
+     "key": "fk",
+     "references": "core_offering.offering_id"
+    },
+    {
+     "name": "source_product",
+     "type": "text"
+    },
+    {
+     "name": "alert_type",
+     "type": "text"
+    },
+    {
+     "name": "source_severity",
+     "type": "text"
+    },
+    {
+     "name": "norm_severity",
+     "type": "text",
+     "key": "fk",
+     "references": "core_norm_severity.code"
+    },
+    {
+     "name": "source_status",
+     "type": "text"
+    },
+    {
+     "name": "norm_status",
+     "type": "text",
+     "key": "fk",
+     "references": "core_norm_status.code"
+    },
+    {
+     "name": "disposition",
+     "type": "text"
+    },
+    {
+     "name": "disposition_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "disposition_rule_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "core_automation_rule.automation_rule_id"
+    },
+    {
+     "name": "ticket_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "core_ticket.ticket_id"
+    },
+    {
+     "name": "closed_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "source_metrics",
+     "type": "jsonb"
+    },
+    {
+     "name": "source_updated_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "updated_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1261,
+     "end_line": 1289
+    }
+   ],
+   "width": 247,
+   "tag": "Alerts & automation"
+  },
+  {
+   "id": "core_alert_step",
+   "label": "core.alert_step",
+   "row": 1,
+   "col": 1,
+   "attributes": [
+    {
+     "name": "alert_step_id",
+     "type": "bigint",
+     "key": "pk"
+    },
+    {
+     "name": "alert_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "core_alert.alert_id"
+    },
+    {
+     "name": "alert_received_at",
+     "type": "timestamptz",
+     "key": [
+      "pk",
+      "fk"
+     ],
+     "references": "core_alert.received_at"
+    },
+    {
+     "name": "step_seq",
+     "type": "smallint"
+    },
+    {
+     "name": "step_kind",
+     "type": "text"
+    },
+    {
+     "name": "automation_job_id",
+     "type": "integer",
+     "key": "fk",
+     "references": "core_automation_job.automation_job_id"
+    },
+    {
+     "name": "automation_rule_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "core_automation_rule.automation_rule_id"
+    },
+    {
+     "name": "outcome",
+     "type": "text"
+    },
+    {
+     "name": "started_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "ended_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1301,
+     "end_line": 1320
+    }
+   ],
+   "width": 267,
+   "tag": "Alerts & automation"
+  },
+  {
+   "id": "core_automation_rule",
+   "label": "core.automation_rule",
+   "row": 0,
+   "col": 2,
+   "attributes": [
+    {
+     "name": "automation_rule_id",
+     "type": "bigint",
+     "key": "pk"
+    },
+    {
+     "name": "source_system_id",
+     "type": "smallint",
+     "key": "fk",
+     "references": "core_source_system.source_system_id"
+    },
+    {
+     "name": "source_key",
+     "type": "text"
+    },
+    {
+     "name": "source_version",
+     "type": "text"
+    },
+    {
+     "name": "name",
+     "type": "text"
+    },
+    {
+     "name": "rule_kind",
+     "type": "text"
+    },
+    {
+     "name": "scope",
+     "type": "text"
+    },
+    {
+     "name": "source_identity_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "core_source_identity.source_identity_id"
+    },
+    {
+     "name": "migrated_from_rule_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "core_automation_rule.automation_rule_id"
+    },
+    {
+     "name": "is_active",
+     "type": "boolean"
+    },
+    {
+     "name": "source_url",
+     "type": "text"
+    },
+    {
+     "name": "source_updated_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "updated_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1230,
+     "end_line": 1247
+    }
+   ],
+   "width": 247,
+   "tag": "Alerts & automation"
+  },
+  {
+   "id": "core_automation_job",
+   "label": "core.automation_job",
+   "row": 1,
+   "col": 2,
+   "attributes": [
+    {
+     "name": "automation_job_id",
+     "type": "integer",
+     "key": "pk"
+    },
+    {
+     "name": "source_system_id",
+     "type": "smallint",
+     "key": "fk",
+     "references": "core_source_system.source_system_id"
+    },
+    {
+     "name": "source_key",
+     "type": "text"
+    },
+    {
+     "name": "name",
+     "type": "text"
+    },
+    {
+     "name": "step_kind",
+     "type": "text"
+    },
+    {
+     "name": "is_active",
+     "type": "boolean"
+    },
+    {
+     "name": "updated_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1216,
+     "end_line": 1225
+    }
+   ],
+   "width": 240,
+   "tag": "Alerts & automation"
+  },
+  {
+   "id": "core_health_finding",
+   "label": "core.health_finding",
+   "row": 0,
+   "col": 3,
+   "attributes": [
+    {
+     "name": "health_finding_id",
+     "type": "bigint",
+     "key": "pk"
+    },
+    {
+     "name": "source_system_id",
+     "type": "smallint",
+     "key": "fk",
+     "references": "core_source_system.source_system_id"
+    },
+    {
+     "name": "source_key",
+     "type": "text"
+    },
+    {
+     "name": "source_url",
+     "type": "text"
+    },
+    {
+     "name": "source_identity_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "core_source_identity.source_identity_id"
+    },
+    {
+     "name": "offering_id",
+     "type": "integer",
+     "key": "fk",
+     "references": "core_offering.offering_id"
+    },
+    {
+     "name": "source_product",
+     "type": "text"
+    },
+    {
+     "name": "finding_type",
+     "type": "text"
+    },
+    {
+     "name": "source_severity",
+     "type": "text"
+    },
+    {
+     "name": "norm_severity",
+     "type": "text",
+     "key": "fk",
+     "references": "core_norm_severity.code"
+    },
+    {
+     "name": "source_status",
+     "type": "text"
+    },
+    {
+     "name": "norm_status",
+     "type": "text",
+     "key": "fk",
+     "references": "core_norm_status.code"
+    },
+    {
+     "name": "detected_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "resolved_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "ticket_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "core_ticket.ticket_id"
+    },
+    {
+     "name": "migrated_from_finding_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "core_health_finding.health_finding_id"
+    },
+    {
+     "name": "source_deleted_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "source_updated_at",
+     "type": "timestamptz"
+    },
+    {
+     "name": "updated_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1371,
+     "end_line": 1393
+    }
+   ],
+   "width": 261,
+   "tag": "Health & usage"
+  },
+  {
+   "id": "core_measure_definition",
+   "label": "core.measure_definition",
+   "row": 1,
+   "col": 3,
+   "attributes": [
+    {
+     "name": "measure_id",
+     "type": "integer",
+     "key": "pk"
+    },
+    {
+     "name": "code",
+     "type": "text",
+     "key": "uk"
+    },
+    {
+     "name": "name",
+     "type": "text"
+    },
+    {
+     "name": "measure_kind",
+     "type": "text"
+    },
+    {
+     "name": "source_system_id",
+     "type": "smallint",
+     "key": "fk",
+     "references": "core_source_system.source_system_id"
+    },
+    {
+     "name": "unit_code",
+     "type": "text",
+     "key": "fk",
+     "references": "core_unit.unit_code"
+    },
+    {
+     "name": "rollup",
+     "type": "text"
+    },
+    {
+     "name": "is_overage_basis",
+     "type": "boolean"
+    },
+    {
+     "name": "higher_is_better",
+     "type": "boolean"
+    },
+    {
+     "name": "supersedes_measure_id",
+     "type": "integer",
+     "key": "fk",
+     "references": "core_measure_definition.measure_id"
+    },
+    {
+     "name": "valid_from",
+     "type": "date"
+    },
+    {
+     "name": "valid_to",
+     "type": "date"
+    },
+    {
+     "name": "is_active",
+     "type": "boolean"
+    },
+    {
+     "name": "updated_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1329,
+     "end_line": 1348
+    }
+   ],
+   "width": 248,
+   "tag": "Health & usage"
+  },
+  {
+   "id": "core_measure_daily",
+   "label": "core.measure_daily",
+   "row": 2,
+   "col": 3,
+   "attributes": [
+    {
+     "name": "measure_date",
+     "type": "date"
+    },
+    {
+     "name": "measure_id",
+     "type": "integer",
+     "key": "fk",
+     "references": "core_measure_definition.measure_id"
+    },
+    {
+     "name": "source_identity_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "core_source_identity.source_identity_id"
+    },
+    {
+     "name": "offering_id",
+     "type": "integer",
+     "key": "fk",
+     "references": "core_offering.offering_id"
+    },
+    {
+     "name": "value",
+     "type": "numeric(20,4)"
+    },
+    {
+     "name": "loaded_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1359,
+     "end_line": 1367
+    }
+   ],
+   "width": 240,
+   "tag": "Health & usage"
+  },
+  {
+   "id": "core_journey_event_type",
+   "label": "core.journey_event_type",
+   "row": 0,
+   "col": 4,
+   "attributes": [
+    {
+     "name": "code",
+     "type": "text",
+     "key": "pk"
+    },
+    {
+     "name": "stage",
+     "type": "text"
+    },
+    {
+     "name": "name",
+     "type": "text"
+    },
+    {
+     "name": "is_future",
+     "type": "boolean"
+    },
+    {
+     "name": "sort_order",
+     "type": "smallint"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1411,
+     "end_line": 1419
+    }
+   ],
+   "width": 240,
+   "tag": "Journey"
+  },
+  {
+   "id": "core_journey_event",
+   "label": "core.journey_event",
+   "row": 1,
+   "col": 4,
+   "attributes": [
+    {
+     "name": "journey_event_id",
+     "type": "bigint",
+     "key": "pk"
+    },
+    {
+     "name": "occurred_at",
+     "type": "timestamptz",
+     "key": "pk"
+    },
+    {
+     "name": "event_type",
+     "type": "text",
+     "key": "fk",
+     "references": "core_journey_event_type.code"
+    },
+    {
+     "name": "source_system_id",
+     "type": "smallint",
+     "key": "fk",
+     "references": "core_source_system.source_system_id"
+    },
+    {
+     "name": "source_key",
+     "type": "text"
+    },
+    {
+     "name": "source_identity_id",
+     "type": "bigint",
+     "key": "fk",
+     "references": "core_source_identity.source_identity_id"
+    },
+    {
+     "name": "offering_id",
+     "type": "integer",
+     "key": "fk",
+     "references": "core_offering.offering_id"
+    },
+    {
+     "name": "channel",
+     "type": "text"
+    },
+    {
+     "name": "source_url",
+     "type": "text"
+    },
+    {
+     "name": "attributes",
+     "type": "jsonb"
+    },
+    {
+     "name": "loaded_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1437,
+     "end_line": 1451
+    }
+   ],
+   "width": 240,
+   "tag": "Journey"
+  },
+  {
+   "id": "core_risk_model",
+   "label": "core.risk_model",
+   "row": 2,
+   "col": 4,
+   "attributes": [
+    {
+     "name": "risk_model_id",
+     "type": "integer",
+     "key": "pk"
+    },
+    {
+     "name": "code",
+     "type": "text"
+    },
+    {
+     "name": "version",
+     "type": "integer"
+    },
+    {
+     "name": "description",
+     "type": "text"
+    },
+    {
+     "name": "is_current",
+     "type": "boolean"
+    },
+    {
+     "name": "created_at",
+     "type": "timestamptz"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1457,
+     "end_line": 1465
+    }
+   ],
+   "width": 240,
+   "tag": "Risk"
+  },
+  {
+   "id": "core_offering",
+   "label": "core.offering",
+   "sublabel": "stub: full table in the identity/sources, catalog or tickets diagram",
+   "width": 452,
+   "row": 2,
+   "col": 0,
+   "attributes": [
+    {
+     "name": "offering_id",
+     "type": "integer",
+     "key": "pk"
+    },
+    {
+     "name": "code",
+     "type": "text",
+     "key": "uk"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 826,
+     "end_line": 834
+    }
+   ]
+  },
+  {
+   "id": "core_ticket",
+   "label": "core.ticket",
+   "sublabel": "stub: full table in the identity/sources, catalog or tickets diagram",
+   "width": 452,
+   "row": 3,
+   "col": 0,
+   "attributes": [
+    {
+     "name": "ticket_id",
+     "type": "bigint",
+     "key": "pk"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1052,
+     "end_line": 1100
+    }
+   ]
+  },
+  {
+   "id": "core_unit",
+   "label": "core.unit",
+   "sublabel": "stub: full table in the identity/sources, catalog or tickets diagram",
+   "width": 452,
+   "row": 6,
+   "col": 0,
+   "attributes": [
+    {
+     "name": "unit_code",
+     "type": "text",
+     "key": "pk"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 806,
+     "end_line": 809
+    }
+   ]
+  },
+  {
+   "id": "core_source_system",
+   "label": "core.source_system",
+   "sublabel": "stub: full table in the identity/sources, catalog or tickets diagram",
+   "width": 452,
+   "row": 0,
+   "col": 0,
+   "attributes": [
+    {
+     "name": "source_system_id",
+     "type": "smallint",
+     "key": "pk"
+    },
+    {
+     "name": "code",
+     "type": "text",
+     "key": "uk"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 246,
+     "end_line": 259
+    }
+   ]
+  },
+  {
+   "id": "core_norm_severity",
+   "label": "core.norm_severity",
+   "sublabel": "stub: full table in the identity/sources, catalog or tickets diagram",
+   "width": 452,
+   "row": 5,
+   "col": 0,
+   "attributes": [
+    {
+     "name": "code",
+     "type": "text",
+     "key": "pk"
+    },
+    {
+     "name": "rank",
+     "type": "smallint",
+     "key": "uk"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 312,
+     "end_line": 315
+    }
+   ]
+  },
+  {
+   "id": "core_norm_status",
+   "label": "core.norm_status",
+   "sublabel": "stub: full table in the identity/sources, catalog or tickets diagram",
+   "width": 452,
+   "row": 4,
+   "col": 0,
+   "attributes": [
+    {
+     "name": "code",
+     "type": "text",
+     "key": "pk"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 284,
+     "end_line": 288
+    }
+   ]
+  },
+  {
+   "id": "core_source_identity",
+   "label": "core.source_identity",
+   "sublabel": "stub: full table in the identity/sources, catalog or tickets diagram",
+   "width": 452,
+   "row": 1,
+   "col": 0,
+   "attributes": [
+    {
+     "name": "source_identity_id",
+     "type": "bigint",
+     "key": "pk"
+    }
+   ],
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 488,
+     "end_line": 506
+    }
+   ]
+  }
+ ],
+ "relationships": [
+  {
+   "id": "core_alert__source_system_id",
+   "from": "core_alert",
+   "to": "core_source_system",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_alert__source_identity_id",
+   "from": "core_alert",
+   "to": "core_source_identity",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  },
+  {
+   "id": "core_alert__offering_id",
+   "from": "core_alert",
+   "to": "core_offering",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  },
+  {
+   "id": "core_alert__norm_severity",
+   "from": "core_alert",
+   "to": "core_norm_severity",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_alert__norm_status",
+   "from": "core_alert",
+   "to": "core_norm_status",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_alert__disposition_rule_id",
+   "from": "core_alert",
+   "to": "core_automation_rule",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  },
+  {
+   "id": "core_alert__ticket_id",
+   "from": "core_alert",
+   "to": "core_ticket",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  },
+  {
+   "id": "core_alert_step__composite_core_alert",
+   "from": "core_alert_step",
+   "to": "core_alert",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_alert_step__automation_job_id",
+   "from": "core_alert_step",
+   "to": "core_automation_job",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  },
+  {
+   "id": "core_alert_step__automation_rule_id",
+   "from": "core_alert_step",
+   "to": "core_automation_rule",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  },
+  {
+   "id": "core_automation_rule__source_system_id",
+   "from": "core_automation_rule",
+   "to": "core_source_system",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_automation_rule__source_identity_id",
+   "from": "core_automation_rule",
+   "to": "core_source_identity",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false,
+   "toSide": "top"
+  },
+  {
+   "id": "core_automation_job__source_system_id",
+   "from": "core_automation_job",
+   "to": "core_source_system",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_health_finding__source_system_id",
+   "from": "core_health_finding",
+   "to": "core_source_system",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_health_finding__source_identity_id",
+   "from": "core_health_finding",
+   "to": "core_source_identity",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false,
+   "toSide": "top"
+  },
+  {
+   "id": "core_health_finding__offering_id",
+   "from": "core_health_finding",
+   "to": "core_offering",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  },
+  {
+   "id": "core_health_finding__norm_severity",
+   "from": "core_health_finding",
+   "to": "core_norm_severity",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_health_finding__norm_status",
+   "from": "core_health_finding",
+   "to": "core_norm_status",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_health_finding__ticket_id",
+   "from": "core_health_finding",
+   "to": "core_ticket",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  },
+  {
+   "id": "core_measure_definition__source_system_id",
+   "from": "core_measure_definition",
+   "to": "core_source_system",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toSide": "bottom"
+  },
+  {
+   "id": "core_measure_definition__unit_code",
+   "from": "core_measure_definition",
+   "to": "core_unit",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  },
+  {
+   "id": "core_measure_daily__measure_id",
+   "from": "core_measure_daily",
+   "to": "core_measure_definition",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_measure_daily__source_identity_id",
+   "from": "core_measure_daily",
+   "to": "core_source_identity",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toSide": "bottom"
+  },
+  {
+   "id": "core_measure_daily__offering_id",
+   "from": "core_measure_daily",
+   "to": "core_offering",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  },
+  {
+   "id": "core_journey_event__event_type",
+   "from": "core_journey_event",
+   "to": "core_journey_event_type",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_journey_event__source_system_id",
+   "from": "core_journey_event",
+   "to": "core_source_system",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toSide": "bottom"
+  },
+  {
+   "id": "core_journey_event__source_identity_id",
+   "from": "core_journey_event",
+   "to": "core_source_identity",
+   "fromCardinality": "many",
+   "toCardinality": "one"
+  },
+  {
+   "id": "core_journey_event__offering_id",
+   "from": "core_journey_event",
+   "to": "core_offering",
+   "fromCardinality": "many",
+   "toCardinality": "one",
+   "toOptional": true,
+   "identifying": false
+  }
+ ],
+ "cards": [
+  {
+   "dot": "amber",
+   "title": "Composite unique constraints (not shown per column)",
+   "items": [
+    "alert: UNIQUE (source_system_id, source_key, received_at)",
+    "alert_step: UNIQUE (alert_id, alert_received_at, step_seq)",
+    "automation_rule: UNIQUE (source_system_id, source_key)",
+    "automation_job: UNIQUE (source_system_id, source_key)",
+    "health_finding: UNIQUE (source_system_id, source_key)",
+    "measure_daily: UNIQUE (source_identity_id, measure_id, offering_id, measure_date)",
+    "journey_event: UNIQUE (source_system_id, source_key, event_type, occurred_at)",
+    "risk_model: UNIQUE (code, version)"
+   ]
+  },
+  {
+   "dot": "cyan",
+   "title": "Self-references (not drawn as lines)",
+   "items": [
+    "automation_rule.migrated_from_rule_id references automation_rule",
+    "health_finding.migrated_from_finding_id references health_finding",
+    "measure_definition.supersedes_measure_id references measure_definition"
+   ]
+  }
+ ]
+}
