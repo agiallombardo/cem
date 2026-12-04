@@ -1,0 +1,1047 @@
+{
+ "schema_version": 1,
+ "diagram_type": "tree",
+ "meta": {
+  "title": "CEM hub schema: what each schema contains",
+  "locale": "en",
+  "output": ".archify/tree-cem-schema-20261204-1500/cem-schema.tree.html",
+  "quality_profile": "showcase",
+  "repository": {
+   "url": "https://github.com/agiallombardo/cem.git",
+   "revision": "1f4cfabdba665c4459f9ae0843792ec068715e16"
+  }
+ },
+ "layout": {
+  "direction": "right"
+ },
+ "nodes": [
+  {
+   "id": "cem_hub",
+   "label": "CEM hub database",
+   "sublabel": "4 schemas, 60 tables, 45 views, 27 functions",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 20,
+     "end_line": 23
+    },
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md",
+     "line": 460,
+     "end_line": 467
+    }
+   ]
+  },
+  {
+   "id": "sch_landing",
+   "label": "landing",
+   "parent": "cem_hub",
+   "sublabel": "Raw record landing: 6 tables, 3 views, 0 functions",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 20
+    },
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md",
+     "line": 471,
+     "end_line": 471
+    }
+   ]
+  },
+  {
+   "id": "sch_core",
+   "label": "core",
+   "parent": "cem_hub",
+   "sublabel": "Curated data and answers: 41 tables, 35 views, 26 functions",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 21
+    },
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md",
+     "line": 472,
+     "end_line": 480
+    }
+   ]
+  },
+  {
+   "id": "sch_fin",
+   "label": "fin",
+   "parent": "cem_hub",
+   "sublabel": "Money, kept separate: 6 tables, 0 views, 1 functions",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 22
+    },
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md",
+     "line": 481,
+     "end_line": 481
+    }
+   ]
+  },
+  {
+   "id": "sch_summary",
+   "label": "summary",
+   "parent": "cem_hub",
+   "sublabel": "Daily rollups: 7 tables, 7 views, 0 functions",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 23
+    },
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md",
+     "line": 482,
+     "end_line": 482
+    }
+   ]
+  },
+  {
+   "id": "t_landing_feed",
+   "label": "feed",
+   "parent": "sch_landing",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1598,
+     "end_line": 1617
+    }
+   ]
+  },
+  {
+   "id": "t_landing_load_batch",
+   "label": "load_batch",
+   "parent": "sch_landing",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1625,
+     "end_line": 1639
+    }
+   ]
+  },
+  {
+   "id": "t_landing_source_cursor",
+   "label": "source_cursor",
+   "parent": "sch_landing",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1645,
+     "end_line": 1652
+    }
+   ]
+  },
+  {
+   "id": "t_landing_source_record_current",
+   "label": "source_record_current",
+   "parent": "sch_landing",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1655,
+     "end_line": 1663
+    }
+   ]
+  },
+  {
+   "id": "t_landing_source_record",
+   "label": "source_record",
+   "parent": "sch_landing",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1667,
+     "end_line": 1679
+    }
+   ]
+  },
+  {
+   "id": "t_landing_rejected_row",
+   "label": "rejected_row",
+   "parent": "sch_landing",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1686,
+     "end_line": 1696
+    }
+   ]
+  },
+  {
+   "id": "vf_landing",
+   "label": "3 views",
+   "parent": "sch_landing",
+   "sublabel": "Key: v_feed_health, v_late_feed, v_feed_run_daily",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 3160,
+     "end_line": 3200
+    },
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 3236,
+     "end_line": 3236
+    },
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 3244,
+     "end_line": 3244
+    }
+   ]
+  },
+  {
+   "id": "dom_core_identity",
+   "label": "Sources, identity, people, audit",
+   "parent": "sch_core",
+   "sublabel": "18 tables, 15 views, 18 functions",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md",
+     "line": 472,
+     "end_line": 474
+    }
+   ]
+  },
+  {
+   "id": "t_core_audit_log",
+   "label": "audit_log",
+   "parent": "dom_core_identity",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 198,
+     "end_line": 208
+    }
+   ]
+  },
+  {
+   "id": "t_core_source_system",
+   "label": "source_system",
+   "parent": "dom_core_identity",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 246,
+     "end_line": 259
+    }
+   ]
+  },
+  {
+   "id": "t_core_shared_key_rule",
+   "label": "shared_key_rule",
+   "parent": "dom_core_identity",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 273,
+     "end_line": 280
+    }
+   ]
+  },
+  {
+   "id": "t_core_norm_status",
+   "label": "norm_status",
+   "parent": "dom_core_identity",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 284,
+     "end_line": 288
+    }
+   ]
+  },
+  {
+   "id": "t_core_norm_identity_status",
+   "label": "norm_identity_status",
+   "parent": "dom_core_identity",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 293,
+     "end_line": 297
+    }
+   ]
+  },
+  {
+   "id": "t_core_norm_deal_stage",
+   "label": "norm_deal_stage",
+   "parent": "dom_core_identity",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 302,
+     "end_line": 308
+    }
+   ]
+  },
+  {
+   "id": "t_core_norm_severity",
+   "label": "norm_severity",
+   "parent": "dom_core_identity",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 312,
+     "end_line": 315
+    }
+   ]
+  },
+  {
+   "id": "t_core_norm_priority",
+   "label": "norm_priority",
+   "parent": "dom_core_identity",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 319,
+     "end_line": 322
+    }
+   ]
+  },
+  {
+   "id": "t_core_norm_class",
+   "label": "norm_class",
+   "parent": "dom_core_identity",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 325,
+     "end_line": 328
+    }
+   ]
+  },
+  {
+   "id": "t_core_code_map",
+   "label": "code_map",
+   "parent": "dom_core_identity",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 339,
+     "end_line": 363
+    }
+   ]
+  },
+  {
+   "id": "t_core_customer",
+   "label": "customer",
+   "parent": "dom_core_identity",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 377,
+     "end_line": 402
+    }
+   ]
+  },
+  {
+   "id": "t_core_source_identity",
+   "label": "source_identity",
+   "parent": "dom_core_identity",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 488,
+     "end_line": 506
+    }
+   ]
+  },
+  {
+   "id": "t_core_identity_xref",
+   "label": "identity_xref",
+   "parent": "dom_core_identity",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 521,
+     "end_line": 532
+    }
+   ]
+  },
+  {
+   "id": "t_core_identity_link",
+   "label": "identity_link",
+   "parent": "dom_core_identity",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 543,
+     "end_line": 562
+    }
+   ]
+  },
+  {
+   "id": "t_core_identity_allocation",
+   "label": "identity_allocation",
+   "parent": "dom_core_identity",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 690,
+     "end_line": 702
+    }
+   ]
+  },
+  {
+   "id": "t_core_source_cutover",
+   "label": "source_cutover",
+   "parent": "dom_core_identity",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 749,
+     "end_line": 762
+    }
+   ]
+  },
+  {
+   "id": "t_core_team",
+   "label": "team",
+   "parent": "dom_core_identity",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 773,
+     "end_line": 782
+    }
+   ]
+  },
+  {
+   "id": "t_core_assignee",
+   "label": "assignee",
+   "parent": "dom_core_identity",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 787,
+     "end_line": 798
+    }
+   ]
+  },
+  {
+   "id": "vf_d1",
+   "label": "15 views + 18 functions",
+   "parent": "dom_core_identity",
+   "sublabel": "Key: lookup_by_any_id, v_identity_component, merge_customer",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 625,
+     "end_line": 679
+    },
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 2145,
+     "end_line": 2165
+    },
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 2211,
+     "end_line": 2257
+    }
+   ]
+  },
+  {
+   "id": "dom_core_catalog",
+   "label": "Catalog and deals",
+   "parent": "sch_core",
+   "sublabel": "10 tables, 12 views, 3 functions",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md",
+     "line": 475,
+     "end_line": 476
+    }
+   ]
+  },
+  {
+   "id": "t_core_unit",
+   "label": "unit",
+   "parent": "dom_core_catalog",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 806,
+     "end_line": 809
+    }
+   ]
+  },
+  {
+   "id": "t_core_product_family",
+   "label": "product_family",
+   "parent": "dom_core_catalog",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 816,
+     "end_line": 822
+    }
+   ]
+  },
+  {
+   "id": "t_core_offering",
+   "label": "offering",
+   "parent": "dom_core_catalog",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 826,
+     "end_line": 834
+    }
+   ]
+  },
+  {
+   "id": "t_core_unit_conversion",
+   "label": "unit_conversion",
+   "parent": "dom_core_catalog",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 840,
+     "end_line": 852
+    }
+   ]
+  },
+  {
+   "id": "t_core_sku",
+   "label": "sku",
+   "parent": "dom_core_catalog",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 859,
+     "end_line": 874
+    }
+   ]
+  },
+  {
+   "id": "t_core_sku_offering_map",
+   "label": "sku_offering_map",
+   "parent": "dom_core_catalog",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 885,
+     "end_line": 905
+    }
+   ]
+  },
+  {
+   "id": "t_core_product_map",
+   "label": "product_map",
+   "parent": "dom_core_catalog",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 913,
+     "end_line": 923
+    }
+   ]
+  },
+  {
+   "id": "t_core_deal",
+   "label": "deal",
+   "parent": "dom_core_catalog",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 939,
+     "end_line": 959
+    }
+   ]
+  },
+  {
+   "id": "t_core_sold_line",
+   "label": "sold_line",
+   "parent": "dom_core_catalog",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 976,
+     "end_line": 994
+    }
+   ]
+  },
+  {
+   "id": "t_core_deal_offering_override",
+   "label": "deal_offering_override",
+   "parent": "dom_core_catalog",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1012,
+     "end_line": 1027
+    }
+   ]
+  },
+  {
+   "id": "vf_d2",
+   "label": "12 views + 3 functions",
+   "parent": "dom_core_catalog",
+   "sublabel": "Key: sold_quantity_as_of, v_contract, v_deal_offering",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 2622,
+     "end_line": 2653
+    },
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 2680,
+     "end_line": 2702
+    },
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 2719,
+     "end_line": 2771
+    }
+   ]
+  },
+  {
+   "id": "dom_core_tickets",
+   "label": "Tickets and SLA",
+   "parent": "sch_core",
+   "sublabel": "3 tables, 5 views, 5 functions",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md",
+     "line": 477,
+     "end_line": 477
+    }
+   ]
+  },
+  {
+   "id": "t_core_ticket",
+   "label": "ticket",
+   "parent": "dom_core_tickets",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1052,
+     "end_line": 1100
+    }
+   ]
+  },
+  {
+   "id": "t_core_sla_policy",
+   "label": "sla_policy",
+   "parent": "dom_core_tickets",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1176,
+     "end_line": 1195
+    }
+   ]
+  },
+  {
+   "id": "t_core_ticket_sla_result",
+   "label": "ticket_sla_result",
+   "parent": "dom_core_tickets",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1200,
+     "end_line": 1208
+    }
+   ]
+  },
+  {
+   "id": "vf_d3",
+   "label": "5 views + 5 functions",
+   "parent": "dom_core_tickets",
+   "sublabel": "Key: v_ticket_effective, v_ticket_sla_effective, ticket_chain_head",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 2418,
+     "end_line": 2430
+    },
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 2454,
+     "end_line": 2454
+    },
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 2490,
+     "end_line": 2490
+    }
+   ]
+  },
+  {
+   "id": "dom_core_alerts",
+   "label": "Alerts, health, journey, risk",
+   "parent": "sch_core",
+   "sublabel": "10 tables, 3 views, 0 functions",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md",
+     "line": 478,
+     "end_line": 480
+    }
+   ]
+  },
+  {
+   "id": "t_core_automation_job",
+   "label": "automation_job",
+   "parent": "dom_core_alerts",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1216,
+     "end_line": 1225
+    }
+   ]
+  },
+  {
+   "id": "t_core_automation_rule",
+   "label": "automation_rule",
+   "parent": "dom_core_alerts",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1230,
+     "end_line": 1247
+    }
+   ]
+  },
+  {
+   "id": "t_core_alert",
+   "label": "alert",
+   "parent": "dom_core_alerts",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1261,
+     "end_line": 1289
+    }
+   ]
+  },
+  {
+   "id": "t_core_alert_step",
+   "label": "alert_step",
+   "parent": "dom_core_alerts",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1301,
+     "end_line": 1320
+    }
+   ]
+  },
+  {
+   "id": "t_core_measure_definition",
+   "label": "measure_definition",
+   "parent": "dom_core_alerts",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1329,
+     "end_line": 1348
+    }
+   ]
+  },
+  {
+   "id": "t_core_measure_daily",
+   "label": "measure_daily",
+   "parent": "dom_core_alerts",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1359,
+     "end_line": 1367
+    }
+   ]
+  },
+  {
+   "id": "t_core_health_finding",
+   "label": "health_finding",
+   "parent": "dom_core_alerts",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1371,
+     "end_line": 1393
+    }
+   ]
+  },
+  {
+   "id": "t_core_journey_event_type",
+   "label": "journey_event_type",
+   "parent": "dom_core_alerts",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1411,
+     "end_line": 1419
+    }
+   ]
+  },
+  {
+   "id": "t_core_journey_event",
+   "label": "journey_event",
+   "parent": "dom_core_alerts",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1437,
+     "end_line": 1451
+    }
+   ]
+  },
+  {
+   "id": "t_core_risk_model",
+   "label": "risk_model",
+   "parent": "dom_core_alerts",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1457,
+     "end_line": 1465
+    }
+   ]
+  },
+  {
+   "id": "vf_d4",
+   "label": "3 views",
+   "parent": "dom_core_alerts",
+   "sublabel": "Key: v_alert_effective, v_health_finding_effective, v_alert_missing_ticket",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 2390,
+     "end_line": 2390
+    },
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 2512,
+     "end_line": 2512
+    },
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 3125,
+     "end_line": 3125
+    }
+   ]
+  },
+  {
+   "id": "t_fin_audit_log",
+   "label": "audit_log",
+   "parent": "sch_fin",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 211,
+     "end_line": 259
+    }
+   ]
+  },
+  {
+   "id": "t_fin_sold_line_price",
+   "label": "sold_line_price",
+   "parent": "sch_fin",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1471,
+     "end_line": 1479
+    }
+   ]
+  },
+  {
+   "id": "t_fin_fx_rate",
+   "label": "fx_rate",
+   "parent": "sch_fin",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1483,
+     "end_line": 1488
+    }
+   ]
+  },
+  {
+   "id": "t_fin_cost_category",
+   "label": "cost_category",
+   "parent": "sch_fin",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1490,
+     "end_line": 1494
+    }
+   ]
+  },
+  {
+   "id": "t_fin_labor_rate",
+   "label": "labor_rate",
+   "parent": "sch_fin",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1505,
+     "end_line": 1516
+    }
+   ]
+  },
+  {
+   "id": "t_fin_cost_entry",
+   "label": "cost_entry",
+   "parent": "sch_fin",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1524,
+     "end_line": 1546
+    }
+   ]
+  },
+  {
+   "id": "vf_fin",
+   "label": "1 functions",
+   "parent": "sch_fin",
+   "sublabel": "Key: cost_entry_guard",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1556,
+     "end_line": 1580
+    }
+   ]
+  },
+  {
+   "id": "t_summary_ticket_daily",
+   "label": "ticket_daily",
+   "parent": "sch_summary",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1706,
+     "end_line": 1730
+    }
+   ]
+  },
+  {
+   "id": "t_summary_alert_daily",
+   "label": "alert_daily",
+   "parent": "sch_summary",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1733,
+     "end_line": 1749
+    }
+   ]
+  },
+  {
+   "id": "t_summary_alert_step_daily",
+   "label": "alert_step_daily",
+   "parent": "sch_summary",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1753,
+     "end_line": 1767
+    }
+   ]
+  },
+  {
+   "id": "t_summary_customer_offering_daily",
+   "label": "customer_offering_daily",
+   "parent": "sch_summary",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1779,
+     "end_line": 1793
+    }
+   ]
+  },
+  {
+   "id": "t_summary_customer_risk_daily",
+   "label": "customer_risk_daily",
+   "parent": "sch_summary",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1799,
+     "end_line": 1808
+    }
+   ]
+  },
+  {
+   "id": "t_summary_day_state",
+   "label": "day_state",
+   "parent": "sch_summary",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1814,
+     "end_line": 1820
+    }
+   ]
+  },
+  {
+   "id": "t_summary_rebuild_queue",
+   "label": "rebuild_queue",
+   "parent": "sch_summary",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 1829,
+     "end_line": 1846
+    }
+   ]
+  },
+  {
+   "id": "vf_summary",
+   "label": "7 views",
+   "parent": "sch_summary",
+   "sublabel": "Key: v_current_overage, v_rebuild_pending, v_missing_day",
+   "sources": [
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 3072,
+     "end_line": 3072
+    },
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 3086,
+     "end_line": 3086
+    },
+    {
+     "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+     "line": 3095,
+     "end_line": 3095
+    }
+   ]
+  }
+ ],
+ "cards": [
+  {
+   "dot": "cyan",
+   "title": "How to read this",
+   "items": [
+    "Each object sits under exactly one parent. Lines show containment, not foreign keys or calls.",
+    "Every table is a named leaf. Views and functions are grouped into one leaf per domain, with a count and key names, because naming all 72 would not stay readable.",
+    "Domains inside core follow the six ERDs in docs/diagrams/cem-schema. The design doc lists nine finer groups; they are merged here."
+   ]
+  },
+  {
+   "dot": "amber",
+   "title": "Counts and what is not drawn",
+   "items": [
+    "Counts come from CREATE TABLE, CREATE VIEW and CREATE FUNCTION statements in the draft SQL: 60 tables, 45 views, 27 functions across 4 schemas.",
+    "5 tables are partitioned (core.alert, core.alert_step, core.measure_daily, core.journey_event, landing.source_record). Their yearly partitions are created at run time by core.ensure_year_partitions, not by static statements, so no partition children are drawn.",
+    "Trigger functions are counted as functions. core.queue_rebuild, which writes summary.rebuild_queue, and the shared helpers (utc_today, set_updated_at, audit_row and similar) sit under Sources, identity, people, audit."
+   ]
+  }
+ ]
+}

@@ -1,0 +1,159 @@
+{
+  "schema_version": 2,
+  "diagram_type": "workflow",
+  "meta": {
+    "title": "How a core change reaches the summary tables",
+    "locale": "en",
+    "quality_profile": "showcase",
+    "output": ".archify/workflow-cem-rebuild-20261204-1500/cem-rebuild.workflow.html",
+    "repository": {
+      "url": "https://github.com/agiallombardo/cem.git",
+      "provider": "github",
+      "revision": "1f4cfabdba665c4459f9ae0843792ec068715e16"
+    },
+    "legend": { "mode": "hidden" }
+  },
+  "lanes": [
+    { "id": "core", "label": "Core schema" },
+    { "id": "queue", "label": "Summary queue" },
+    { "id": "job", "label": "Rollup job (outside this build)", "variant": "exception" },
+    { "id": "results", "label": "Summary results" }
+  ],
+  "mainPath": ["change", "trigger", "dedupe", "queue", "pending", "claim", "rebuild", "rollups", "daystate"],
+  "nodes": [
+    {
+      "id": "change", "lane": "core", "col": 0, "type": "database",
+      "label": "Core change", "sublabel": "link, ticket, deal, sold line",
+      "sources": [
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql", "line": 1962, "end_line": 2025, "label": "rebuild triggers" },
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md", "line": 306, "end_line": 313, "label": "changes that queue" }
+      ]
+    },
+    {
+      "id": "trigger", "lane": "core", "col": 1, "type": "backend",
+      "label": "queue_rebuild()", "sublabel": "fires on columns that matter",
+      "sources": [
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql", "line": 1866, "end_line": 1961, "label": "core.queue_rebuild" },
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql", "line": 1984, "end_line": 1990, "label": "ticket update guard" }
+      ]
+    },
+    {
+      "id": "dedupe", "lane": "core", "col": 2, "type": "security",
+      "label": "Already queued?", "sublabel": "most scopes; customer: no",
+      "sources": [
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql", "line": 1884, "end_line": 1886, "label": "identity dedupe" },
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql", "line": 1928, "end_line": 1932, "label": "ticket dedupe" },
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql", "line": 1955, "end_line": 1958, "label": "all_sold dedupe" }
+      ]
+    },
+    {
+      "id": "skipped", "lane": "core", "col": 3, "type": "external",
+      "label": "No new row", "sublabel": "change already covered",
+      "sources": [
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql", "line": 1822, "end_line": 1828, "label": "queue comment" },
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md", "line": 342, "end_line": 344, "label": "decision 36" }
+      ]
+    },
+    {
+      "id": "queue", "lane": "queue", "col": 2, "type": "database",
+      "label": "rebuild_queue", "sublabel": "one scoped row",
+      "tag": "5 scopes",
+      "sources": [
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql", "line": 1829, "end_line": 1846, "label": "summary.rebuild_queue" }
+      ]
+    },
+    {
+      "id": "pending", "lane": "queue", "col": 3, "type": "database",
+      "label": "v_rebuild_pending", "sublabel": "one row per scope + target",
+      "sources": [
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql", "line": 3069, "end_line": 3083, "label": "summary.v_rebuild_pending" }
+      ]
+    },
+    {
+      "id": "release", "lane": "queue", "col": 5, "type": "messagebus",
+      "label": "Release claim", "sublabel": "processed_at cleared",
+      "sources": [
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql", "line": 1825, "end_line": 1828, "label": "failed run clears" },
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md", "line": 624, "end_line": 624, "label": "summary jobs row" }
+      ]
+    },
+    {
+      "id": "claim", "lane": "job", "col": 3, "type": "cloud",
+      "label": "Claim rows", "sublabel": "processed_at up to max_rebuild_id",
+      "tag": "at least hourly",
+      "sources": [
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md", "line": 616, "end_line": 624, "label": "scheduled jobs" },
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md", "line": 342, "end_line": 344, "label": "claim before rebuild" }
+      ]
+    },
+    {
+      "id": "rebuild", "lane": "job", "col": 4, "type": "cloud",
+      "label": "Rebuild per scope", "sublabel": "measures apply core.source_cutover",
+      "sources": [
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md", "line": 624, "end_line": 624, "label": "summary jobs row" },
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md", "line": 334, "end_line": 337, "label": "cut-over for measures" },
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql", "line": 745, "end_line": 749, "label": "source_cutover" }
+      ]
+    },
+    {
+      "id": "rollups", "lane": "results", "col": 4, "type": "database",
+      "label": "Summary tables", "sublabel": "daily rollups",
+      "sources": [
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql", "line": 1706, "end_line": 1710, "label": "ticket_daily" },
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md", "line": 482, "end_line": 482, "label": "summary tables" }
+      ]
+    },
+    {
+      "id": "daystate", "lane": "results", "col": 5, "type": "database",
+      "label": "day_state", "sublabel": "day marked complete",
+      "sources": [
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql", "line": 1812, "end_line": 1820, "label": "summary.day_state" },
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md", "line": 597, "end_line": 597, "label": "one-transaction day" }
+      ]
+    }
+  ],
+  "edges": [
+    { "id": "e-change", "from": "change", "to": "trigger", "label": "row changes", "variant": "emphasis" },
+    { "id": "e-trigger", "from": "trigger", "to": "dedupe", "variant": "emphasis" },
+    { "id": "e-enqueue", "from": "dedupe", "to": "queue", "label": "none open", "variant": "emphasis" },
+    { "id": "e-skip", "from": "dedupe", "to": "skipped", "label": "covered", "variant": "dashed", "role": "branch" },
+    { "id": "e-view", "from": "queue", "to": "pending", "label": "unprocessed", "variant": "emphasis" },
+    { "id": "e-read", "from": "pending", "to": "claim", "label": "job reads", "variant": "emphasis" },
+    { "id": "e-claim", "from": "claim", "to": "rebuild", "label": "then rebuild", "variant": "emphasis" },
+    { "id": "e-write", "from": "rebuild", "to": "rollups", "label": "write rollups", "variant": "emphasis" },
+    { "id": "e-complete", "from": "rollups", "to": "daystate", "label": "complete", "variant": "emphasis" },
+    { "id": "e-fail", "from": "rebuild", "to": "release", "label": "run fails", "variant": "security", "role": "error" },
+    { "id": "e-retry", "from": "release", "to": "pending", "label": "pending again", "variant": "dashed", "role": "return" }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "When a trigger queues a row",
+      "items": [
+        "Only when a column that matters changes",
+        "Same identity or scope is queued once per transaction",
+        "A ticket change is skipped while an unprocessed row already starts on or before its day",
+        "A change arriving mid-rebuild finds no unprocessed row and queues a new one"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Outside this build",
+      "items": [
+        "The rollup job and its schedule are set up by infrastructure; the schema supplies the queue, view and tables",
+        "Summary jobs run as needed, at least hourly",
+        "A day is rebuilt in one transaction and marked complete in day_state",
+        "On failure the job clears processed_at on the rows it claimed"
+      ]
+    },
+    {
+      "dot": "slate",
+      "title": "Separate upkeep jobs (pg_cron)",
+      "items": [
+        "Daily: core.ensure_year_partitions, one statement per table",
+        "Nightly: core.analyze_partitioned_parents",
+        "Neither reads rebuild_queue"
+      ]
+    }
+  ]
+}

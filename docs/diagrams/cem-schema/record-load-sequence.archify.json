@@ -1,0 +1,380 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "CEM hub schema - life of one source record load",
+    "output": ".archify/sequence-cem-record-load-20261204-1500/cem-record-load.sequence.html",
+    "quality_profile": "showcase",
+    "locale": "en",
+    "repository": {
+      "url": "https://github.com/agiallombardo/cem.git",
+      "provider": "github",
+      "revision": "1f4cfabdba665c4459f9ae0843792ec068715e16"
+    }
+  },
+  "participants": [
+    {
+      "id": "loader",
+      "type": "external",
+      "label": "Loader",
+      "sublabel": "outside this build",
+      "explanation": "Loaders, the scheduler and the summary jobs are non-goals of the schema. The call order drawn here is the documented contract of the design, not code.",
+      "sources": [
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md",
+          "line": 56
+        },
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md",
+          "line": 511,
+          "end_line": 512
+        },
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md",
+          "line": 591
+        }
+      ]
+    },
+    {
+      "id": "landing",
+      "type": "database",
+      "label": "landing",
+      "sublabel": "runs and versions",
+      "sources": [
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+          "line": 1595,
+          "end_line": 1597
+        },
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+          "line": 1654,
+          "end_line": 1679
+        },
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md",
+          "line": 393
+        }
+      ]
+    },
+    {
+      "id": "core",
+      "type": "database",
+      "label": "core tables",
+      "sublabel": "ticket as the example",
+      "sources": [
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+          "line": 72,
+          "end_line": 81
+        },
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+          "line": 1091,
+          "end_line": 1095
+        },
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+          "line": 1981,
+          "end_line": 1990
+        }
+      ]
+    },
+    {
+      "id": "queue",
+      "type": "messagebus",
+      "label": "rebuild_queue",
+      "sublabel": "summary schema",
+      "sources": [
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+          "line": 1822,
+          "end_line": 1846
+        },
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+          "line": 1929,
+          "end_line": 1932
+        },
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+          "line": 3069,
+          "end_line": 3083
+        }
+      ]
+    },
+    {
+      "id": "job",
+      "type": "external",
+      "label": "Summary job",
+      "sublabel": "outside this build",
+      "sources": [
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md",
+          "line": 56
+        },
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md",
+          "line": 624
+        }
+      ]
+    },
+    {
+      "id": "summary",
+      "type": "database",
+      "label": "summary tables",
+      "sublabel": "daily rollups",
+      "sources": [
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+          "line": 1812,
+          "end_line": 1819
+        },
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md",
+          "line": 392
+        }
+      ]
+    },
+    {
+      "id": "app",
+      "type": "frontend",
+      "label": "App / BI",
+      "sublabel": "reads question views",
+      "sources": [
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md",
+          "line": 484,
+          "end_line": 498
+        },
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md",
+          "line": 609
+        },
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+          "line": 2982,
+          "end_line": 2985
+        }
+      ]
+    }
+  ],
+  "segments": [
+    {
+      "from": 150,
+      "to": 307,
+      "label": "Register the run and probe the hash"
+    },
+    {
+      "from": 310,
+      "to": 403,
+      "label": "If the payload hash is unchanged"
+    },
+    {
+      "from": 406,
+      "to": 776,
+      "label": "If it changed: land, normalize, upsert, queue"
+    },
+    {
+      "from": 779,
+      "to": 1009,
+      "label": "Rebuild"
+    },
+    {
+      "from": 1012,
+      "to": 1169,
+      "label": "Read"
+    }
+  ],
+  "messages": [
+    {
+      "id": "open-run",
+      "from": "loader",
+      "to": "landing",
+      "y": 190,
+      "variant": "emphasis",
+      "label": "open load_batch for the feed",
+      "note": "Unregistered feed: nothing loads"
+    },
+    {
+      "id": "probe-hash",
+      "from": "loader",
+      "to": "landing",
+      "y": 249,
+      "variant": "default",
+      "label": "probe payload hash",
+      "note": "Latest hash per record"
+    },
+    {
+      "id": "same-hash",
+      "from": "landing",
+      "to": "loader",
+      "y": 334,
+      "variant": "return",
+      "label": "same hash: no row written",
+      "note": "If core is upserted anyway, updated_at stays put"
+    },
+    {
+      "id": "write-version",
+      "from": "loader",
+      "to": "landing",
+      "y": 430,
+      "variant": "emphasis",
+      "label": "write source_record version",
+      "note": "One row per changed version"
+    },
+    {
+      "id": "read-code-map",
+      "from": "loader",
+      "to": "core",
+      "y": 489,
+      "variant": "default",
+      "label": "read code_map",
+      "note": "Contract: norm_* derived at load"
+    },
+    {
+      "id": "norm-codes",
+      "from": "core",
+      "to": "loader",
+      "y": 548,
+      "variant": "return",
+      "label": "norm_* codes"
+    },
+    {
+      "id": "upsert-core",
+      "from": "loader",
+      "to": "core",
+      "y": 578,
+      "variant": "emphasis",
+      "label": "upsert by (source system, source key)",
+      "note": "Key: source system + source key; no deletes"
+    },
+    {
+      "id": "row-stored",
+      "from": "core",
+      "to": "loader",
+      "y": 648,
+      "variant": "return",
+      "label": "row stored",
+      "note": "updated_at moves on real change only"
+    },
+    {
+      "id": "enqueue",
+      "from": "core",
+      "to": "queue",
+      "y": 718,
+      "variant": "dashed",
+      "label": "trigger queue_rebuild inserts a row",
+      "note": "Only if a watched column changed"
+    },
+    {
+      "id": "read-pending",
+      "from": "job",
+      "to": "queue",
+      "y": 803,
+      "variant": "default",
+      "label": "read v_rebuild_pending",
+      "note": "One row per scope and target"
+    },
+    {
+      "id": "pending-rows",
+      "from": "queue",
+      "to": "job",
+      "y": 862,
+      "variant": "return",
+      "label": "scope, from_day, max_rebuild_id"
+    },
+    {
+      "id": "claim",
+      "from": "job",
+      "to": "queue",
+      "y": 892,
+      "variant": "emphasis",
+      "label": "claim: set processed_at",
+      "note": "Failed run clears processed_at"
+    },
+    {
+      "id": "rebuild",
+      "from": "job",
+      "to": "summary",
+      "y": 951,
+      "variant": "emphasis",
+      "label": "rebuild daily rollups",
+      "note": "Day marked complete in day_state"
+    },
+    {
+      "id": "read-summary",
+      "from": "app",
+      "to": "summary",
+      "y": 1036,
+      "variant": "default",
+      "label": "read v_ticket_daily_customer",
+      "note": "Customer resolved at read"
+    },
+    {
+      "id": "summary-rows",
+      "from": "summary",
+      "to": "app",
+      "y": 1095,
+      "variant": "return",
+      "label": "daily rows with customer"
+    },
+    {
+      "id": "read-effective",
+      "from": "app",
+      "to": "core",
+      "y": 1125,
+      "variant": "default",
+      "label": "read v_ticket_effective"
+    },
+    {
+      "id": "effective-rows",
+      "from": "core",
+      "to": "app",
+      "y": 1155,
+      "variant": "return",
+      "label": "tickets that count"
+    }
+  ],
+  "activations": [
+    {
+      "participant": "loader",
+      "from": 165,
+      "to": 662,
+      "type": "external"
+    },
+    {
+      "participant": "job",
+      "from": 798,
+      "to": 965,
+      "type": "external"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "emerald",
+      "title": "Stated in the source",
+      "items": [
+        "Nothing loads for an unregistered feed; landing writes only when the payload hash changes.",
+        "Loaders upsert by natural key (source system, source key); updated_at moves only on a real change.",
+        "Triggers fill rebuild_queue; the job claims rows through v_rebuild_pending."
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Documented contract, not code",
+      "items": [
+        "The loader and the summary job are outside this build, so call order is the design's contract.",
+        "Whether a loader skips the core upsert on an unchanged payload is not stated."
+      ]
+    },
+    {
+      "dot": "slate",
+      "title": "Scope",
+      "items": [
+        "Record-type entities only. Alerts, alert steps, journey events and daily measures skip landing and load straight into core.",
+        "Ticket is the worked example; other tables queue rebuilds on their own watched columns."
+      ]
+    }
+  ]
+}

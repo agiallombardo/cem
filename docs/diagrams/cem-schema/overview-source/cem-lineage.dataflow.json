@@ -1,0 +1,181 @@
+{
+  "schema_version": 1,
+  "diagram_type": "dataflow",
+  "meta": {
+    "title": "CEM hub schema - data lineage",
+    "output": ".archify/dataflow-cem-schema-20261204-1300/cem-schema-dataflow.html",
+    "quality_profile": "showcase",
+    "locale": "en",
+    "repository": {
+      "url": "https://github.com/agiallombardo/cem.git",
+      "provider": "github",
+      "revision": "1f4cfabdba665c4459f9ae0843792ec068715e16"
+    }
+  },
+  "stages": [
+    { "label": "Sources" },
+    { "label": "Load and land" },
+    { "label": "Core: normalize and resolve" },
+    { "label": "Rollup" },
+    { "label": "Consume" }
+  ],
+  "nodes": [
+    {
+      "id": "src", "type": "external", "label": "Source systems", "sublabel": "Salesforce, tickets, alerts",
+      "stage": 0, "row": 1, "tag": "systems of record",
+      "sources": [{ "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md", "line": 17, "end_line": 23 }]
+    },
+    {
+      "id": "loaders", "type": "external", "label": "Loaders", "sublabel": "outside this build",
+      "stage": 1, "row": 1, "tag": "non-goal",
+      "explanation": "The loaders, the scheduler and the jobs that fill the summary tables are non-goals of this design. A loader lands record changes and upserts into core.",
+      "sources": [
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md", "line": 51, "end_line": 58 },
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md", "line": 511, "end_line": 512 }
+      ]
+    },
+    {
+      "id": "landing", "type": "database", "label": "landing", "sublabel": "record changes, kept forever",
+      "stage": 1, "row": 2, "tag": "records only",
+      "explanation": "Record-type entities (accounts, deals, sold lines, SKUs, tickets, findings, rules) land as changes. Alerts, alert steps, journey events and daily measures are not copied here.",
+      "sources": [
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql", "line": 1589, "end_line": 1594 },
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql", "line": 1598, "end_line": 1603 }
+      ]
+    },
+    {
+      "id": "codemap", "type": "backend", "label": "code_map", "sublabel": "norm_* vocabularies",
+      "stage": 2, "row": 1, "tag": "rows, not tables",
+      "explanation": "Each source system's statuses, severities, priorities and classes are translated into the shared norm_* vocabularies by rows. A new source adds rows, not tables.",
+      "sources": [
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql", "line": 339, "end_line": 342 },
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md", "line": 504, "end_line": 508 }
+      ]
+    },
+    {
+      "id": "records", "type": "backend", "label": "Core records", "sublabel": "tickets, alerts, deals",
+      "stage": 2, "row": 2, "tag": "effective + shadow",
+      "explanation": "Legacy and successor systems' records sit side by side. Alerts, alert steps, journey events and measures arrive here directly from the loaders.",
+      "sources": [
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql", "line": 1052, "end_line": 1056 },
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql", "line": 1261, "end_line": 1264 },
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql", "line": 1592, "end_line": 1593 }
+      ]
+    },
+    {
+      "id": "identity", "type": "backend", "label": "Identity links", "sublabel": "identity_link, allocation",
+      "stage": 2, "row": 3, "tag": "source ID to customer",
+      "explanation": "source_identity rows are tied to a customer by identity_link; shared identities are split by identity_allocation. Rollups stay keyed by source identity and the customer is resolved at read time.",
+      "sources": [
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql", "line": 543, "end_line": 548 },
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql", "line": 690, "end_line": 693 },
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql", "line": 1703, "end_line": 1704 }
+      ]
+    },
+    {
+      "id": "cutover", "type": "backend", "label": "Cut-over windows", "sublabel": "source_cutover",
+      "stage": 2, "row": 4, "tag": "live vs shadow",
+      "explanation": "A per-customer or everyone row decides whether the legacy or the successor system's records count. Until a customer has a row, the successor's records are shadows.",
+      "sources": [{ "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql", "line": 738, "end_line": 748 }]
+    },
+    {
+      "id": "fin", "type": "security", "label": "fin", "sublabel": "prices, FX, labor, costs",
+      "stage": 2, "row": 0, "tag": "money, own schema",
+      "explanation": "Sold-line prices, FX rates, labor rates and manually entered costs live in their own schema so infrastructure can restrict money in one step. The cost allocation and margin rules are outside this build.",
+      "sources": [
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql", "line": 1469, "end_line": 1482 },
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql", "line": 1503, "end_line": 1506 },
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md", "line": 57, "end_line": 58 }
+      ]
+    },
+    {
+      "id": "rollup", "type": "external", "label": "Rollup job", "sublabel": "outside this build",
+      "stage": 3, "row": 2, "tag": "non-goal",
+      "explanation": "The job reads summary.v_rebuild_pending, claims queue rows, rebuilds the affected days and applies the cut-over table to measures itself.",
+      "sources": [
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md", "line": 56, "end_line": 56 },
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql", "line": 1822, "end_line": 1828 },
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql", "line": 746, "end_line": 748 }
+      ]
+    },
+    {
+      "id": "queue", "type": "messagebus", "label": "rebuild_queue", "sublabel": "past days to rebuild",
+      "stage": 3, "row": 3, "tag": "trigger-filled",
+      "explanation": "core.queue_rebuild() triggers queue work when an identity link, allocation, cut-over, ticket, deal or sold line changes in a way that rewrites past rollups.",
+      "sources": [
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql", "line": 1822, "end_line": 1832 },
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql", "line": 1962, "end_line": 1969 }
+      ]
+    },
+    {
+      "id": "summary", "type": "database", "label": "summary", "sublabel": "daily rollups, UTC days",
+      "stage": 3, "row": 1, "tag": "by source identity",
+      "explanation": "ticket_daily, alert_daily, alert_step_daily, customer_offering_daily and customer_risk_daily, with day_state marking which days are complete.",
+      "sources": [
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql", "line": 1703, "end_line": 1710 },
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql", "line": 1812, "end_line": 1820 }
+      ]
+    },
+    {
+      "id": "views", "type": "backend", "label": "Question views", "sublabel": "effective, overage, lookup",
+      "stage": 4, "row": 2, "tag": "read-time joins",
+      "explanation": "v_ticket_live and v_ticket_effective apply cut-over windows; v_ticket_daily_allocated resolves customers through identity_allocation; v_current_overage reads the latest complete day.",
+      "sources": [
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql", "line": 2402, "end_line": 2412 },
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql", "line": 2997, "end_line": 3003 },
+        { "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql", "line": 3086, "end_line": 3092 }
+      ]
+    },
+    {
+      "id": "bi", "type": "frontend", "label": "Web app and BI", "sublabel": "support, CSMs, finance",
+      "stage": 4, "row": 1, "tag": "dashboards",
+      "sources": [{ "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md", "line": 25, "end_line": 27 }]
+    }
+  ],
+  "flows": [
+    { "id": "extract", "from": "src", "to": "loaders", "label": "extract", "variant": "emphasis" },
+    { "id": "land", "from": "loaders", "to": "landing", "label": "record changes", "variant": "emphasis" },
+    { "id": "direct", "from": "loaders", "to": "records", "label": "direct streams", "variant": "default" },
+    { "id": "upsert", "from": "landing", "to": "records", "label": "upsert records", "variant": "emphasis" },
+    { "id": "map", "from": "codemap", "to": "records", "label": "map codes", "variant": "default" },
+    { "id": "ids", "from": "records", "to": "identity", "label": "source IDs", "variant": "default" },
+    { "id": "facts", "from": "records", "to": "rollup", "label": "read facts", "variant": "default" },
+    { "id": "t-rec", "from": "records", "to": "queue", "label": "trigger", "variant": "dashed" },
+    { "id": "t-id", "from": "identity", "to": "queue", "label": "trigger", "variant": "dashed" },
+    { "id": "t-cut", "from": "cutover", "to": "queue", "label": "trigger", "variant": "dashed" },
+    { "id": "claim", "from": "queue", "to": "rollup", "label": "claim rows", "variant": "dashed" },
+    { "id": "rebuild", "from": "rollup", "to": "summary", "label": "rebuild days", "variant": "dashed" },
+    { "id": "resolve", "from": "identity", "to": "views", "label": "resolve customer", "variant": "default" },
+    { "id": "live", "from": "cutover", "to": "views", "label": "live vs shadow", "variant": "default" },
+    { "id": "daily", "from": "summary", "to": "views", "label": "daily rollups", "variant": "default" },
+    { "id": "dash", "from": "summary", "to": "bi", "label": "dashboards", "variant": "emphasis" },
+    { "id": "ask", "from": "views", "to": "bi", "label": "questions", "variant": "default" },
+    { "id": "money", "from": "fin", "to": "bi", "label": "price, cost, FX", "variant": "security" }
+  ],
+  "cards": [
+    {
+      "dot": "emerald",
+      "title": "Primary record path",
+      "items": [
+        "Record-type entities land as changes, then upsert into core",
+        "Alerts, steps, journey events and measures skip landing and load straight into core"
+      ]
+    },
+    {
+      "dot": "orange",
+      "title": "Resolved at read time",
+      "items": [
+        "Rollups are keyed by source identity; identity links and allocations pick the customer when read",
+        "Cut-over windows decide effective vs shadow records; a link or cut-over change queues a rebuild"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "Outside this build",
+      "items": [
+        "Loaders, scheduler and rollup jobs",
+        "Cost allocation and margin rules; fin is shown as a restricted input only"
+      ]
+    }
+  ]
+}

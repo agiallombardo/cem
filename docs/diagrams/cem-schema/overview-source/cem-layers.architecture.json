@@ -1,0 +1,588 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "CEM hub schema — layers and domains",
+    "output": ".archify/architecture-cem-schema-20261204-1200/cem-schema.html",
+    "quality_profile": "showcase",
+    "locale": "en",
+    "repository": {
+      "url": "https://github.com/agiallombardo/cem.git",
+      "provider": "github",
+      "revision": "1f4cfabdba665c4459f9ae0843792ec068715e16"
+    }
+  },
+  "layout": {
+    "mode": "grid",
+    "cols": 6,
+    "cellW": 160,
+    "cellH": 64,
+    "gapX": 96,
+    "gapY": 84,
+    "origin": [
+      40,
+      40
+    ]
+  },
+  "components": [
+    {
+      "id": "sources",
+      "type": "external",
+      "label": "Source systems",
+      "sublabel": "Salesforce, tickets, alerts",
+      "sources": [
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md",
+          "line": 18,
+          "end_line": 23
+        }
+      ],
+      "row": 0,
+      "col": 0,
+      "size": [
+        160,
+        64
+      ]
+    },
+    {
+      "id": "loaders",
+      "type": "external",
+      "label": "Loaders",
+      "sublabel": "outside this build",
+      "explanation": "The loaders, the scheduler and the rollup jobs are non-goals of this design; the schema only defines what they write into.",
+      "sources": [
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md",
+          "line": 51,
+          "end_line": 58
+        }
+      ],
+      "row": 1,
+      "col": 0,
+      "size": [
+        160,
+        64
+      ]
+    },
+    {
+      "id": "landing",
+      "type": "database",
+      "label": "landing",
+      "sublabel": "feed registry, record changes",
+      "tag": "partitioned yearly",
+      "explanation": "landing.feed registers every expected feed (nothing loads for an unregistered one); load_batch, source_cursor, source_record (changes, kept forever), source_record_current and rejected_row. Record-type entities only.",
+      "sources": [
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+          "line": 1589,
+          "end_line": 1700
+        }
+      ],
+      "row": 2,
+      "col": 0,
+      "size": [
+        160,
+        64
+      ]
+    },
+    {
+      "id": "norm",
+      "type": "backend",
+      "label": "Sources & normalization",
+      "sublabel": "source_system, code_map, norm_*",
+      "explanation": "Each source system is a row; code_map translates its statuses, severities, priorities and classes into the norm_* vocabularies. A new source is added with rows, not tables.",
+      "sources": [
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+          "line": 244,
+          "end_line": 368
+        }
+      ],
+      "row": 2,
+      "col": 1,
+      "size": [
+        160,
+        64
+      ]
+    },
+    {
+      "id": "identity",
+      "type": "backend",
+      "label": "Identity spine",
+      "sublabel": "customer, IDs, links",
+      "explanation": "customer (Salesforce hierarchy, merges), source_identity (each system's ID), identity_xref, identity_link, identity_allocation (shared identities split by share) and source_cutover (legacy to successor per customer).",
+      "sources": [
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+          "line": 370,
+          "end_line": 772
+        }
+      ],
+      "row": 1,
+      "col": 3,
+      "size": [
+        160,
+        64
+      ]
+    },
+    {
+      "id": "people",
+      "type": "backend",
+      "label": "People",
+      "sublabel": "team, assignee",
+      "sources": [
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+          "line": 773,
+          "end_line": 802
+        }
+      ],
+      "row": 2,
+      "col": 2,
+      "size": [
+        160,
+        64
+      ]
+    },
+    {
+      "id": "catalog",
+      "type": "backend",
+      "label": "Catalog",
+      "sublabel": "family → offering → SKU",
+      "sources": [
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+          "line": 804,
+          "end_line": 931
+        }
+      ],
+      "row": 2,
+      "col": 4,
+      "size": [
+        160,
+        64
+      ]
+    },
+    {
+      "id": "deals",
+      "type": "backend",
+      "label": "Deals",
+      "sublabel": "deal, sold_line, overrides",
+      "sources": [
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+          "line": 932,
+          "end_line": 1049
+        }
+      ],
+      "row": 2,
+      "col": 3,
+      "size": [
+        160,
+        64
+      ]
+    },
+    {
+      "id": "tickets",
+      "type": "backend",
+      "label": "Tickets",
+      "sublabel": "ticket chains, SLA results",
+      "sources": [
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+          "line": 1050,
+          "end_line": 1215
+        }
+      ],
+      "row": 1,
+      "col": 2,
+      "size": [
+        160,
+        64
+      ]
+    },
+    {
+      "id": "automation",
+      "type": "backend",
+      "label": "Automation",
+      "sublabel": "alert, alert_step, rules",
+      "tag": "partitioned yearly",
+      "sources": [
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+          "line": 1216,
+          "end_line": 1323
+        }
+      ],
+      "row": 1,
+      "col": 1,
+      "size": [
+        160,
+        64
+      ]
+    },
+    {
+      "id": "health",
+      "type": "backend",
+      "label": "Health, journey & risk",
+      "sublabel": "measures, findings, events",
+      "explanation": "measure_definition, measure_daily (partitioned), health_finding, journey_event_type, journey_event (partitioned) and risk_model.",
+      "sources": [
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+          "line": 1324,
+          "end_line": 1468
+        }
+      ],
+      "row": 1,
+      "col": 4,
+      "size": [
+        160,
+        64
+      ]
+    },
+    {
+      "id": "fin",
+      "type": "security",
+      "label": "fin",
+      "sublabel": "prices, FX, labor, costs",
+      "explanation": "sold_line_price, fx_rate, cost_category, labor_rate and cost_entry, in their own schema so infrastructure can restrict money in one step.",
+      "sources": [
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+          "line": 1469,
+          "end_line": 1588
+        }
+      ],
+      "row": 3,
+      "col": 2,
+      "size": [
+        160,
+        64
+      ]
+    },
+    {
+      "id": "audit",
+      "type": "database",
+      "label": "audit_log",
+      "sublabel": "core + fin, no truncate",
+      "sources": [
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+          "line": 198,
+          "end_line": 242
+        }
+      ],
+      "row": 3,
+      "col": 1,
+      "size": [
+        160,
+        64
+      ]
+    },
+    {
+      "id": "queue",
+      "type": "messagebus",
+      "label": "rebuild_queue",
+      "sublabel": "summary.rebuild_queue",
+      "explanation": "Filled by core.queue_rebuild() triggers when a change rewrites past rollups (identity links, cut-overs, customers, tickets, deals, sold lines, SKU mappings, measures).",
+      "sources": [
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+          "line": 1822,
+          "end_line": 1849
+        },
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+          "line": 1962,
+          "end_line": 2019
+        }
+      ],
+      "row": 3,
+      "col": 3,
+      "size": [
+        160,
+        64
+      ]
+    },
+    {
+      "id": "rollup",
+      "type": "external",
+      "label": "Rollup job",
+      "sublabel": "outside this build",
+      "sources": [
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+          "line": 1822,
+          "end_line": 1828
+        }
+      ],
+      "row": 3,
+      "col": 4,
+      "size": [
+        160,
+        64
+      ]
+    },
+    {
+      "id": "summary",
+      "type": "database",
+      "label": "summary",
+      "sublabel": "daily rollups by UTC day",
+      "explanation": "ticket_daily, alert_daily, alert_step_daily, customer_offering_daily, customer_risk_daily and day_state. Keyed by source identity, so fixing an identity link corrects every past day.",
+      "sources": [
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+          "line": 1700,
+          "end_line": 1828
+        }
+      ],
+      "row": 2,
+      "col": 5,
+      "size": [
+        160,
+        64
+      ]
+    },
+    {
+      "id": "views",
+      "type": "backend",
+      "label": "Question views",
+      "sublabel": "lookup, offboarding, overage",
+      "explanation": "45 views and the lookup functions: lookup_by_any_id, v_identity_component, v_contract, v_offboarding_gap, v_ticket_effective, v_current_overage, v_feed_health and more.",
+      "sources": [
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+          "line": 2037,
+          "end_line": 2260
+        }
+      ],
+      "row": 0,
+      "col": 3,
+      "size": [
+        160,
+        64
+      ]
+    },
+    {
+      "id": "cron",
+      "type": "external",
+      "label": "pg_cron upkeep",
+      "sublabel": "ensure_year_partitions daily",
+      "sources": [
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-draft.sql",
+          "line": 118,
+          "end_line": 162
+        }
+      ],
+      "row": 3,
+      "col": 0,
+      "size": [
+        160,
+        64
+      ]
+    },
+    {
+      "id": "users",
+      "type": "frontend",
+      "label": "Web app & BI",
+      "sublabel": "support, CSMs, execs, finance",
+      "sources": [
+        {
+          "path": "docs/superpowers/specs/2026-11-27-cem-schema-design.md",
+          "line": 25,
+          "end_line": 27
+        }
+      ],
+      "row": 1,
+      "col": 5,
+      "size": [
+        160,
+        64
+      ]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "core schema",
+      "wraps": [
+        "norm",
+        "identity",
+        "people",
+        "catalog",
+        "deals",
+        "tickets",
+        "automation",
+        "health"
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "id": "extract",
+      "from": "sources",
+      "to": "loaders",
+      "label": "extract",
+      "variant": "emphasis"
+    },
+    {
+      "id": "land",
+      "from": "loaders",
+      "to": "landing",
+      "label": "record changes",
+      "variant": "emphasis"
+    },
+    {
+      "id": "upsert",
+      "from": "loaders",
+      "to": "identity",
+      "label": "upsert core",
+      "variant": "emphasis"
+    },
+    {
+      "id": "stream",
+      "from": "loaders",
+      "to": "automation",
+      "label": "alert streams",
+      "variant": "dashed"
+    },
+    {
+      "id": "feed-src",
+      "from": "landing",
+      "to": "norm",
+      "label": "feed per source"
+    },
+    {
+      "id": "deal-id",
+      "from": "deals",
+      "to": "identity",
+      "label": "signed by"
+    },
+    {
+      "id": "deal-sku",
+      "from": "deals",
+      "to": "catalog",
+      "label": "sold as SKU"
+    },
+    {
+      "id": "ticket-id",
+      "from": "tickets",
+      "to": "identity",
+      "label": "raised by"
+    },
+    {
+      "id": "ticket-team",
+      "from": "tickets",
+      "to": "people",
+      "label": "assigned to"
+    },
+    {
+      "id": "alert-ticket",
+      "from": "automation",
+      "to": "tickets",
+      "label": "folds into"
+    },
+    {
+      "id": "health-id",
+      "from": "health",
+      "to": "identity",
+      "label": "measured for"
+    },
+    {
+      "id": "fin-deal",
+      "from": "fin",
+      "to": "deals",
+      "label": "prices sold_line",
+      "variant": "security"
+    },
+    {
+      "id": "fin-team",
+      "from": "fin",
+      "to": "people",
+      "label": "labor rate",
+      "variant": "security"
+    },
+    {
+      "id": "audit-write",
+      "from": "norm",
+      "to": "audit",
+      "label": "audit_row trigger",
+      "variant": "dashed"
+    },
+    {
+      "id": "queue-write",
+      "from": "deals",
+      "to": "queue",
+      "label": "queue_rebuild trigger",
+      "variant": "dashed"
+    },
+    {
+      "id": "queue-read",
+      "from": "rollup",
+      "to": "queue",
+      "label": "claims"
+    },
+    {
+      "id": "rollup-write",
+      "from": "rollup",
+      "to": "summary",
+      "label": "rebuild days"
+    },
+    {
+      "id": "views-read",
+      "from": "views",
+      "to": "identity",
+      "label": "resolve"
+    },
+    {
+      "id": "bi-summary",
+      "from": "users",
+      "to": "summary",
+      "label": "dashboards"
+    },
+    {
+      "id": "bi-views",
+      "from": "users",
+      "to": "views",
+      "label": "questions"
+    },
+    {
+      "id": "partitions",
+      "from": "cron",
+      "to": "landing",
+      "label": "yearly partitions",
+      "variant": "dashed"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "Layers",
+      "items": [
+        "landing: what each source sent, as changes",
+        "core: normalized, legacy and new side by side",
+        "summary: daily rollups read by BI",
+        "fin: money, restrictable in one step"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Out of scope",
+      "items": [
+        "Loaders, scheduler and rollup jobs",
+        "Access control, dashboards, scoring rules"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "Rules",
+      "items": [
+        "Everything UTC; a non-UTC session is refused",
+        "Nothing dropped; partitions never removed",
+        "New source = new rows, not tables"
+      ]
+    }
+  ]
+}
