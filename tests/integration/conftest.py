@@ -121,6 +121,20 @@ async def register_feed(
     return Feed(code, entity, int(ssid), lands_in)
 
 
+async def mark_running(conn: Any, job_id: int) -> None:
+    """A claim as a test needs one: a queued or paused job becomes running with a lease. The schema allows
+    ``succeeded`` only from ``running`` and a lease only while running, so a test that wants a finished job
+    passes through here and then clears the lease in the same UPDATE that finishes it."""
+    await conn.execute(
+        text(
+            "UPDATE landing.ingest_job SET status = 'running', lease_owner = 'test', "
+            "lease_until = now() + interval '1 hour', started_at = COALESCE(started_at, now()) "
+            "WHERE job_id = :j AND status IN ('queued', 'paused')"
+        ),
+        {"j": job_id},
+    )
+
+
 @pytest.fixture
 async def quiet_queue(engine: AsyncEngine) -> None:
     """Retire every open job so a test that claims from the global queue sees only its own."""

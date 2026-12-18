@@ -402,6 +402,196 @@ async def test_the_role_cannot_do_owner_things(as_role: AsyncEngine, statement: 
     assert sqlstate == INSUFFICIENT_PRIVILEGE, (statement, sqlstate)
 
 
+# ---- job state guards: what the column grants alone would let a forged UPDATE do --------------------
+
+RAISE_EXCEPTION = "P0001"  # the guard triggers
+CHECK_VIOLATION = "23514"
+
+
+async def _job(owner: AsyncEngine, feed: Feed, status: str, kind: str = "manual") -> int:
+    """A job row in the given state, written as the owner (a running job holds a lease, as a claim leaves it)."""
+    running = status == "running"
+    finished = status in ("succeeded", "failed", "cancelled")
+    async with transaction(owner, "test") as conn:
+        return int(
+            (
+                await conn.execute(
+                    text(
+                        "INSERT INTO landing.ingest_job (kind, source_system_id, entity, status, requested_by, "
+                        "lease_owner, lease_until, started_at, finished_at) "
+                        "VALUES (:k, :s, :e, :st, 'guard-test', "
+                        "CASE WHEN :run THEN 'w1' END, CASE WHEN :run THEN now() + interval '1 hour' END, "
+                        "CASE WHEN :run THEN now() END, CASE WHEN :fin THEN now() END) RETURNING job_id"
+                    ),
+                    {
+                        "k": kind,
+                        "s": feed.source_system_id,
+                        "e": feed.entity,
+                        "st": status,
+                        "run": running,
+                        "fin": finished,
+                    },
+                )
+            ).scalar_one()
+        )
+
+
+async def _forged(engine: AsyncEngine, statement: str, **params: object) -> str | None:
+    """The SQLSTATE of a statement that the database refused, or None when it ran."""
+    try:
+        async with transaction(engine, "test") as conn:
+            await conn.execute(text(statement), params)
+    except DBAPIError as exc:
+        return getattr(exc.orig, "sqlstate", None)
+    return None
+
+
+async def test_a_running_job_cannot_be_marked_succeeded_with_its_lease_left(
+    as_role: AsyncEngine, owner: AsyncEngine
+) -> None:
+    """The role may write status and finished_at, not lease_owner: the lease CHECK says a job that is
+    not running holds no lease, so the forged success is refused and the worker's lease stays consistent."""
+    feed = await register_feed(owner)
+    job = await _job(owner, feed, "running")
+    state = await _forged(
+        as_role,
+        "UPDATE landing.ingest_job SET status = 'succeeded', finished_at = now() WHERE job_id = :j",
+        j=job,
+    )
+    assert state == CHECK_VIOLATION
+    async with transaction(owner, "test") as conn:
+        row = (
+            await conn.execute(
+                text("SELECT status, lease_owner FROM landing.ingest_job WHERE job_id = :j"),
+                {"j": job},
+            )
+        ).one()
+    assert tuple(row) == ("running", "w1")
+
+
+@pytest.mark.parametrize("status", ["queued", "paused"])
+async def test_a_job_that_never_ran_cannot_be_marked_succeeded(
+    as_role: AsyncEngine, owner: AsyncEngine, status: str
+) -> None:
+    feed = await register_feed(owner)
+    job = await _job(owner, feed, status)
+    state = await _forged(
+        as_role,
+        "UPDATE landing.ingest_job SET status = 'succeeded', finished_at = now() WHERE job_id = :j",
+        j=job,
+    )
+    assert state == RAISE_EXCEPTION
+
+
+async def test_the_owner_is_held_to_the_same_job_guards(owner: AsyncEngine) -> None:
+    feed = await register_feed(owner)
+    queued = await _job(owner, feed, "queued")
+    assert (
+        await _forged(
+            owner,
+            "UPDATE landing.ingest_job SET status = 'succeeded', finished_at = now() WHERE job_id = :j",
+            j=queued,
+        )
+        == RAISE_EXCEPTION
+    )
+    # a lease on a job that is not running is refused too (the CHECK is an equivalence now)
+    assert (
+        await _forged(
+            owner, "UPDATE landing.ingest_job SET lease_owner = 'w9' WHERE job_id = :j", j=queued
+        )
+        == CHECK_VIOLATION
+    )
+
+
+async def test_the_worker_paths_still_pass_the_job_guards(owner: AsyncEngine) -> None:
+    """The statements the worker uses to claim and end a job keep (status = 'running') = (lease_owner is set)."""
+    feed = await register_feed(owner)
+    job = await _job(owner, feed, "queued")
+    claim = (
+        "UPDATE landing.ingest_job SET status = 'running', lease_owner = 'w1', "
+        "lease_until = now() + interval '1 hour', started_at = now() WHERE job_id = :j AND status = 'queued'"
+    )
+    end = (
+        "UPDATE landing.ingest_job SET status = 'succeeded', lease_owner = NULL, lease_until = NULL, "
+        "finished_at = clock_timestamp() WHERE job_id = :j AND lease_owner = 'w1' AND status = 'running'"
+    )
+    assert await _forged(owner, claim, j=job) is None
+    assert await _forged(owner, end, j=job) is None
+
+
+async def _parity_run(owner: AsyncEngine, feed: Feed, other: Feed, status: str) -> int:
+    job = await _job(owner, feed, "queued", kind="parity")
+    closed = status != "running"
+    async with transaction(owner, "test") as conn:
+        return int(
+            (
+                await conn.execute(
+                    text(
+                        "INSERT INTO landing.parity_run (job_id, left_source_system_id, left_entity, "
+                        "right_source_system_id, right_entity, compare_mode, status, finished_at) "
+                        "VALUES (:j, :ls, :le, :rs, :re, 'payload_hash', :st, CASE WHEN :c THEN now() END) "
+                        "RETURNING parity_id"
+                    ),
+                    {
+                        "j": job,
+                        "ls": feed.source_system_id,
+                        "le": feed.entity,
+                        "rs": other.source_system_id,
+                        "re": other.entity,
+                        "st": status,
+                        "c": closed,
+                    },
+                )
+            ).scalar_one()
+        )
+
+
+@pytest.mark.parametrize("status", ["completed", "failed"])
+@pytest.mark.parametrize(
+    "assignment",
+    [
+        "status = 'running', finished_at = NULL",
+        "finished_at = now() + interval '1 day'",
+        "error = 'rewritten'",
+    ],
+)
+async def test_a_closed_parity_run_cannot_be_rewritten(
+    as_role: AsyncEngine, owner: AsyncEngine, status: str, assignment: str
+) -> None:
+    feed, other = await register_feed(owner), await register_feed(owner)
+    run = await _parity_run(owner, feed, other, status)
+    state = await _forged(
+        as_role,
+        f"UPDATE landing.parity_run SET {assignment} WHERE parity_id = :p",  # noqa: S608 (test constants)
+        p=run,
+    )
+    assert state == RAISE_EXCEPTION
+
+
+async def test_an_open_parity_run_can_still_be_closed_and_a_closed_one_touched_harmlessly(
+    as_role: AsyncEngine, owner: AsyncEngine
+) -> None:
+    feed, other = await register_feed(owner), await register_feed(owner)
+    open_run = await _parity_run(owner, feed, other, "running")
+    close = "UPDATE landing.parity_run SET status = 'failed', finished_at = now(), error = 'x' WHERE parity_id = :p"
+    assert await _forged(as_role, close, p=open_run) is None
+    # the same values again change nothing and pass; truncated is not part of the result
+    assert (
+        await _forged(
+            owner, "UPDATE landing.parity_run SET truncated = true WHERE parity_id = :p", p=open_run
+        )
+        is None
+    )
+    assert (
+        await _forged(
+            owner,
+            "UPDATE landing.parity_run SET status = status, error = error WHERE parity_id = :p",
+            p=open_run,
+        )
+        is None
+    )
+
+
 async def test_the_role_holds_no_privilege_on_a_record_partition(
     as_role: AsyncEngine, owner: AsyncEngine, role_env: RoleEnv
 ) -> None:

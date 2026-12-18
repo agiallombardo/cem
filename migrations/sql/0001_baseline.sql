@@ -2102,6 +2102,27 @@ BEGIN
   RETURN NEW;
 END $$;
 
+-- Only a running job can succeed. The worker ends a job it holds the lease of ('WHERE status = 'running''); a
+-- job that was never claimed, or is paused, cannot be marked succeeded by a bare UPDATE (a role with column
+-- UPDATE on status could otherwise forge it and leave the lease, the load batches and the checkpoint behind).
+CREATE FUNCTION landing.ingest_job_refuse_unearned_success() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    AS $$
+BEGIN
+  RAISE EXCEPTION 'ingest job % is % and cannot become succeeded; only a running job can', OLD.job_id, OLD.status;
+END $$;
+
+-- A closed parity run is history: its status, finish time and error cannot change again. The worker closes a
+-- run only 'WHERE status = 'running'', and parity_close_with_job closes only running runs.
+CREATE FUNCTION landing.parity_refuse_closed_edit() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    AS $$
+BEGIN
+  RAISE EXCEPTION 'parity run % is % and keeps its result (status, finished_at, error)', OLD.parity_id, OLD.status;
+END $$;
+
 -- A parity run cannot outlive its job: when a parity job reaches a terminal status while its run is
 -- still 'running' (cancelled while queued or paused, failed by lease reclaim, or ended without
 -- finishing the compare), the run is closed 'failed' in the same transaction. Its scratch pairs are
@@ -5729,7 +5750,7 @@ END) STORED,
     CONSTRAINT ingest_job_check CHECK (((shadow_purged_at IS NULL) OR ((kind = 'shadow'::text) AND (finished_at IS NOT NULL)))),
     CONSTRAINT ingest_job_check1 CHECK (((kind = 'backfill'::text) = ((window_from IS NOT NULL) AND (window_to IS NOT NULL)))),
     CONSTRAINT ingest_job_check2 CHECK (((window_from IS NULL) OR (window_from < window_to))),
-    CONSTRAINT ingest_job_check3 CHECK (((status <> 'running'::text) OR ((lease_owner IS NOT NULL) AND (lease_until IS NOT NULL)))),
+    CONSTRAINT ingest_job_check3 CHECK ((((status = 'running'::text) = (lease_owner IS NOT NULL)) AND ((status <> 'running'::text) OR (lease_until IS NOT NULL)))),
     CONSTRAINT ingest_job_check4 CHECK (((status = ANY (ARRAY['succeeded'::text, 'failed'::text, 'cancelled'::text])) = (finished_at IS NOT NULL))),
     CONSTRAINT ingest_job_check5 CHECK (((control_request IS NULL) OR (status = ANY (ARRAY['queued'::text, 'running'::text])))),
     CONSTRAINT ingest_job_check6 CHECK (((control_request IS NULL) = (control_requested_by IS NULL))),
@@ -8370,6 +8391,9 @@ CREATE TRIGGER ingest_job_refuse_attempt_edit BEFORE UPDATE OF attempts, last_er
 
 CREATE TRIGGER ingest_job_refuse_reopen BEFORE UPDATE OF status ON landing.ingest_job FOR EACH ROW EXECUTE FUNCTION landing.ingest_job_refuse_reopen();
 
+-- The WHEN clause keeps the function out of every update that is not a claim-less success.
+CREATE TRIGGER ingest_job_refuse_unearned_success BEFORE UPDATE OF status ON landing.ingest_job FOR EACH ROW WHEN (((new.status = 'succeeded'::text) AND (old.status <> 'running'::text))) EXECUTE FUNCTION landing.ingest_job_refuse_unearned_success();
+
 CREATE TRIGGER ingest_job_updated_at BEFORE UPDATE ON landing.ingest_job FOR EACH ROW EXECUTE FUNCTION core.set_updated_at();
 
 -- The state row is part of the job's history, which is kept forever (owner, 2026-11-28).
@@ -8394,6 +8418,9 @@ CREATE TRIGGER no_truncate BEFORE TRUNCATE ON landing.source_record_2026 FOR EAC
 CREATE TRIGGER no_truncate BEFORE TRUNCATE ON landing.source_record_2027 FOR EACH STATEMENT EXECUTE FUNCTION core.refuse_truncate();
 
 CREATE TRIGGER no_truncate BEFORE TRUNCATE ON landing.source_record_2028 FOR EACH STATEMENT EXECUTE FUNCTION core.refuse_truncate();
+
+-- A parity run that reached a terminal status keeps it, its finish time and its error.
+CREATE TRIGGER parity_refuse_closed_edit BEFORE UPDATE OF status, finished_at, error ON landing.parity_run FOR EACH ROW WHEN (((old.status = ANY (ARRAY['completed'::text, 'failed'::text])) AND ((new.status IS DISTINCT FROM old.status) OR (new.finished_at IS DISTINCT FROM old.finished_at) OR (new.error IS DISTINCT FROM old.error)))) EXECUTE FUNCTION landing.parity_refuse_closed_edit();
 
 CREATE TRIGGER parity_close_with_job AFTER UPDATE OF status ON landing.ingest_job FOR EACH ROW WHEN (((new.kind = 'parity'::text) AND (new.status = ANY (ARRAY['succeeded'::text, 'failed'::text, 'cancelled'::text])) AND (old.status IS DISTINCT FROM new.status))) EXECUTE FUNCTION landing.parity_close_with_job();
 

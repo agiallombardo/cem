@@ -29,6 +29,7 @@ from cem.ingestion import parity, parity_store
 from cem.ingestion.parity import diff_sides
 from cem.ingestion.parity_store import ParityStore, Side, run_parity
 from cem.ingestion.store import JobRow, LandingStore, sql_unit_of_work
+from tests.integration.conftest import mark_running
 
 pytestmark = pytest.mark.integration
 
@@ -155,10 +156,12 @@ class World:
                         "d": [rows[k][2] for k in keys],
                     },
                 )
+            if status == "succeeded":
+                await mark_running(conn, int(job_id))
             await conn.execute(
                 text(
-                    "UPDATE landing.ingest_job SET status = :st, finished_at = "
-                    "CASE WHEN :st IN ('succeeded','failed','cancelled') THEN now() END "
+                    "UPDATE landing.ingest_job SET status = :st, lease_owner = NULL, lease_until = NULL, "
+                    "finished_at = CASE WHEN :st IN ('succeeded','failed','cancelled') THEN now() END "
                     "WHERE job_id = :j"
                 ),
                 {"j": job_id, "st": status},

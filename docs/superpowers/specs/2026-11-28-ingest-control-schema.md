@@ -118,6 +118,7 @@ Terminal states (succeeded, failed, cancelled) are final; the trigger refuses an
 | `landing.source_cursor` moves only when a delta job succeeds | Runner |
 | Every run segment opens a `load_batch` and links it in `ingest_job_batch` | Runner |
 | Only the lease holder updates a running job | Worker updates include `WHERE lease_owner = :me`; a worker that loses its lease stops |
+| A job holds a lease exactly while it is running; only a running job becomes `succeeded`; a closed parity run keeps its result | The database: CHECK `ingest_job_check3` (`(status = 'running') = (lease_owner IS NOT NULL)`, and a running job has `lease_until`), trigger `ingest_job_refuse_unearned_success` (a status change to `succeeded` needs `OLD.status = 'running'`) and trigger `parity_refuse_closed_edit` (no change of `status`, `finished_at` or `error` once the run is `completed` or `failed`). Every worker path already keeps these: it sets status and lease together, and ends a job `WHERE status = 'running'`. They exist so a role with column `UPDATE` (the API's) cannot forge a finished job or rewrite a result |
 | Backfill priority is below scheduled deltas | App default when it enqueues |
 | `key_map` names a registered key map; `params` holds no content | Loader registry, validated by the API |
 | Shadow jobs write nothing to `source_record`, `source_record_current` or `core` | Runner's shadow store |

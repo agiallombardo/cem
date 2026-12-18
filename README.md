@@ -800,10 +800,16 @@ What the role holds (nothing else; no `ALL`, `CREATE`, `TRUNCATE`, `DELETE`, `TR
 | `landing.parity_run` | `UPDATE (status, finished_at, error)` | cancelling a parity job: trigger `parity_close_with_job` closes its run as the caller |
 | `core.audit_log` | `INSERT` (group `audit_core`) | pausing or resuming a feed: trigger `feed_audit` writes its row as the caller |
 
-**Column grants cannot restrict values.** A caller that has raw SQL as this role (the API itself does not run any) can set
-`landing.ingest_job.status` and `finished_at` and `landing.parity_run.status`, `finished_at` and `error` to any value, insert
-jobs with any `priority`, `max_attempts` or `requested_by`, and write `core.audit_log` rows. Schema guards for job state
-are planned; until then treat the role's password like the API's own secret.
+**Column grants cannot restrict values; the schema refuses the ones that would corrupt job state.** A caller that has raw
+SQL as this role (the API itself does not run any) is held by three guards that apply to every role, the owner included:
+a job holds a lease exactly while it is `running` (CHECK `ingest_job_check3`), so it cannot be marked `succeeded` or
+`failed` while the worker's lease and `load_batch` still say it runs; only a `running` job can become `succeeded` (trigger
+`ingest_job_refuse_unearned_success`: a queued or paused job cannot be forged finished); and a parity run that is
+`completed` or `failed` keeps its `status`, `finished_at` and `error` (trigger `parity_refuse_closed_edit`). A finished job
+already could not reopen or change its attempt record. **Still not refused:** the role can set `status` among the non-running
+values and `finished_at` on a queued or paused job (cancel it, mark it failed without an attempt), insert jobs with any
+`priority`, `max_attempts` or `requested_by`, set `priority` or `not_before` on a queued job, and write `core.audit_log`
+rows. Treat the role's password like the API's own secret.
 
 It has no sequence rights (the ids are identity columns), no `EXECUTE` beyond what `PUBLIC` has, nothing on `fin`, `summary`,
 `landing.source_record*` or `landing.shadow_record*`, and no default privileges are set. The API reads no record table, so a
