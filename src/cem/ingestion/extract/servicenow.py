@@ -38,12 +38,14 @@ payload hash makes that free).
 from __future__ import annotations
 
 import re
+import threading
 from collections.abc import Iterator
 from datetime import datetime
 from typing import Any
 
 from cem.ingestion.extract import http
 from cem.ingestion.extract.feeds import FeedConfig
+from cem.ingestion.extract.stop import check_stop
 
 SECTION = "servicenow"
 DEFAULT_TABLE = "incident"
@@ -107,10 +109,15 @@ def _value(v: Any) -> Any:
 
 
 def servicenow_tickets(
-    cfg: FeedConfig, since: datetime | None, *, session: Any = None
+    cfg: FeedConfig,
+    since: datetime | None,
+    *,
+    session: Any = None,
+    stop: threading.Event | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Tickets updated since `since` (all when None), as CEM-named dicts. `session` is a test
-    seam. Settings are validated when called, not on first iteration."""
+    seam. Settings are validated when called, not on first iteration. `stop`, when set, aborts the
+    extract before the next request (ExtractStopped)."""
     from dlt.sources.helpers.rest_client.client import RESTClient
     from dlt.sources.helpers.rest_client.paginators import SinglePagePaginator
 
@@ -163,6 +170,7 @@ def servicenow_tickets(
         seen: set[str] = set()
         expected = 0  # rows matching when the extract started
         for request in range(page_cap):
+            check_stop(stop)
             if group_ts is None or last is None:
                 query = build_query(lower, inclusive)
             else:

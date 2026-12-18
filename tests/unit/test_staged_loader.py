@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
+import time
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
@@ -38,7 +41,9 @@ class FakeStaging:
         self.sinces: list[datetime | None] = []
         self.reads: list[tuple[str, int | None, int]] = []
 
-    def extract(self, cfg: FeedConfig, since: datetime | None) -> Extracted:
+    def extract(
+        self, cfg: FeedConfig, since: datetime | None, stop: threading.Event | None = None
+    ) -> Extracted:
         self.sinces.append(since)
         if not self.rows:
             return Extracted(None, 0)
@@ -321,8 +326,10 @@ async def test_load_emptied_before_resume_fails_the_run(cls: type[Any]) -> None:
 @pytest.mark.parametrize("page_size", [500, 2], ids=["first-page", "later-page"])
 async def test_load_missing_its_tail_fails_the_run(cls: type[Any], page_size: int) -> None:
     class Truncated(FakeStaging):
-        def extract(self, cfg: FeedConfig, since: datetime | None) -> Extracted:
-            extracted = super().extract(cfg, since)
+        def extract(
+            self, cfg: FeedConfig, since: datetime | None, stop: threading.Event | None = None
+        ) -> Extracted:
+            extracted = super().extract(cfg, since, stop)
             rows = self.loads[str(extracted.load_id)]
             rows[:] = [r for r in rows if r[SEQ_COLUMN] <= 3]
             return extracted
@@ -346,8 +353,10 @@ async def test_load_missing_its_tail_fails_the_run(cls: type[Any], page_size: in
 @pytest.mark.parametrize("page_size", [500, 2], ids=["one-page", "paged"])
 async def test_load_with_a_hole_or_duplicate_fails_the_run(seqs: list[int], page_size: int) -> None:
     class Damaged(FakeStaging):
-        def extract(self, cfg: FeedConfig, since: datetime | None) -> Extracted:
-            extracted = super().extract(cfg, since)
+        def extract(
+            self, cfg: FeedConfig, since: datetime | None, stop: threading.Event | None = None
+        ) -> Extracted:
+            extracted = super().extract(cfg, since, stop)
             rows = self.loads[str(extracted.load_id)]
             by_seq = {r[SEQ_COLUMN]: r for r in rows}
             rows[:] = [by_seq[n] for n in seqs]
@@ -475,3 +484,105 @@ async def test_run_loader_pages_the_staged_load_and_advances_the_cursor() -> Non
     assert (result.status, result.rows_received, result.rows_changed) == ("succeeded", 5, 5)
     assert world.cursor == "2026-01-01T00:04:00+00:00"
     assert len(staging.sinces) == 1 and len(staging.reads) == 3
+
+
+# ---- stopping the extract thread ----------------------------------------------------------------
+
+
+class SlowStaging(FakeStaging):
+    """An extract that fetches one "page" at a time until the stop flag is set."""
+
+    def __init__(self) -> None:
+        super().__init__([ticket("a")])
+        self.pages = 0
+        self.started = threading.Event()
+        self.finished = threading.Event()
+        self.stop_seen: threading.Event | None = None
+
+    def extract(
+        self, cfg: FeedConfig, since: datetime | None, stop: threading.Event | None = None
+    ) -> Extracted:
+        from cem.ingestion.extract.stop import check_stop
+
+        self.stop_seen = stop
+        try:
+            while True:
+                check_stop(stop)
+                self.pages += 1
+                self.started.set()
+                time.sleep(0.01)  # one page
+        finally:
+            self.finished.set()
+
+
+async def test_cancelling_the_wait_stops_the_extract_within_a_page() -> None:
+    staging = SlowStaging()
+    task = asyncio.ensure_future(loader(staging).fetch_page(ctx()))
+    await asyncio.to_thread(staging.started.wait, 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert staging.stop_seen is not None and staging.stop_seen.is_set()
+    assert await asyncio.to_thread(staging.finished.wait, 5)
+    pages = staging.pages
+    await asyncio.sleep(0.1)
+    assert staging.pages == pages  # no further page fetched after the stop
+    assert staging.loads == {}  # nothing staged
+
+
+async def test_the_extract_deadline_stops_it_and_fails_retryably(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cem.config import get_settings
+    from cem.ingestion.staged import StagedExtractTimeout
+
+    monkeypatch.setattr(get_settings(), "ingest_staged_extract_timeout_s", 0.1)
+    staging = SlowStaging()
+    with pytest.raises(StagedExtractTimeout, match="STAGED_EXTRACT_TIMEOUT") as err:
+        await loader(staging).fetch_page(ctx())
+    assert not _is_retryable(err.value)  # a deadline the extract cannot meet is not retried
+    assert staging.stop_seen is not None and staging.stop_seen.is_set()
+    assert await asyncio.to_thread(staging.finished.wait, 5)
+
+
+async def test_a_run_whose_extract_was_stopped_fails_and_records_nothing() -> None:
+    from cem.ingestion.extract.stop import ExtractStopped
+
+    class Stopped(FakeStaging):
+        def extract(
+            self, cfg: FeedConfig, since: datetime | None, stop: threading.Event | None = None
+        ) -> Extracted:
+            raise ExtractStopped("the extract was stopped before it finished")
+
+    world = World()
+    result = await run_job(loader(Stopped([ticket("a")])), make_job(), world.uow(), SESSION)
+    assert result.status == "failed" and result.retryable
+    assert world.swept == [] and world.cursor is None and world.written == []
+
+
+async def test_a_normal_extract_leaves_the_stop_flag_unset() -> None:
+    class Recording(FakeStaging):
+        def extract(
+            self, cfg: FeedConfig, since: datetime | None, stop: threading.Event | None = None
+        ) -> Extracted:
+            self.stop_seen = stop
+            return super().extract(cfg, since, stop)
+
+    staging = Recording([ticket("a")])
+    await loader(staging).fetch_page(ctx())
+    assert staging.stop_seen is not None and not staging.stop_seen.is_set()
+
+
+async def test_a_staging_with_the_old_two_argument_extract_still_runs() -> None:
+    class Old:
+        def __init__(self) -> None:
+            self.inner = FakeStaging([ticket("a")])
+
+        def extract(self, cfg: FeedConfig, since: datetime | None) -> Extracted:
+            return self.inner.extract(cfg, since)
+
+        def read(self, *args: Any) -> list[dict[str, Any]]:
+            return self.inner.read(*args)
+
+    page = await loader(Old()).fetch_page(ctx())  # type: ignore[arg-type]
+    assert [r.source_key for r in page.records] == ["a"]

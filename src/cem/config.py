@@ -195,12 +195,18 @@ class Settings(BaseSettings):
     api_read_statement_timeout_ms: int = Field(15_000, ge=0, le=3_600_000)
 
     ingest_batch_size: int = Field(500, ge=1, le=10_000)
+    # Comma-separated dotted module or package names outside cem.ingestion.sources whose @register
+    # loaders are imported after the built-ins (the way to add a source without editing CEM).
+    ingest_source_modules: str = ""
 
     # Job queue / workers (cem.ingestion.worker, cem.ingestion.scheduler).
     ingest_lease_s: int = Field(120, ge=5)  # a running job's lease; heartbeat renews it
     ingest_heartbeat_s: float = Field(30.0, gt=0)
     ingest_poll_s: float = Field(5.0, gt=0)  # idle worker sleep
     ingest_scheduler_tick_s: float = Field(30.0, gt=0)
+    # How often the scheduler reads landing.v_late_feed to log feed_late / feed_recovered (once at
+    # start); 0 turns the check off.
+    ingest_late_check_interval_s: float = Field(300.0, ge=0)
     ingest_bundle_max: int = Field(
         5, ge=1
     )  # places of a worker slot: jobs it runs at once (a new bundle is one source system's)
@@ -242,6 +248,10 @@ class Settings(BaseSettings):
     # drips bytes never trips it; this one does. Unset: max(300, 2 x ingest_http_timeout_s). A value
     # set explicitly must exceed ingest_http_timeout_s.
     ingest_http_total_timeout_s: float | None = Field(None, gt=0)
+    # Overall deadline, in seconds, for the first page of a staged (dlt) job, which extracts the whole
+    # feed. Unset: no limit besides the lease and the shutdown grace. When it passes, the extract is
+    # told to stop (between pages), nothing is recorded, and the run fails at once (the scheduler enqueues the feed again after its retry hold-off).
+    ingest_staged_extract_timeout_s: float | None = Field(None, gt=0)
     # On SIGTERM a worker lets running jobs finish their current page for this long, then cancels
     # them (the open page rolls back; the worker releases the job at once, no attempt spent, and it
     # resumes from its last committed page; only if that release fails does the lease expire and
@@ -361,6 +371,10 @@ class Settings(BaseSettings):
         if self.ingest_heartbeat_s * 3 > self.ingest_lease_s:
             raise ValueError("CEM_INGEST_HEARTBEAT_S must be at most CEM_INGEST_LEASE_S / 3")
         return self
+
+    def source_modules(self) -> list[str]:
+        """``ingest_source_modules`` as a list of names (blank entries dropped, order kept)."""
+        return [m.strip() for m in self.ingest_source_modules.split(",") if m.strip()]
 
     def source_limits(self, source_system: str) -> tuple[int, float]:
         """(max in-flight requests, requests per second; 0 = unlimited) for one source system."""

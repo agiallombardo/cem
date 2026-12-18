@@ -433,3 +433,264 @@ def test_extract_leaves_one_index_on_a_sql_destination(monkeypatch, tmp_path):
                 "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE '%load_seq'"
             ).fetchall()
     assert found == [("salesforce_account_load_seq",)]
+
+
+# ---- record sources outside the package -------------------------------------------------------
+
+
+@pytest.fixture
+def clean_sources(monkeypatch):
+    from cem.ingestion.extract import staging
+
+    monkeypatch.setattr(staging, "_SOURCES", dict(staging._SOURCES))
+
+
+def test_the_shipped_sources_are_registered_through_the_public_call():
+    from cem.ingestion.extract import get_record_source
+    from cem.ingestion.extract.salesforce import salesforce_accounts
+    from cem.ingestion.extract.servicenow import servicenow_tickets
+
+    assert get_record_source("salesforce", "account") is salesforce_accounts
+    assert get_record_source("servicenow", "ticket") is servicenow_tickets
+    assert get_record_source("acme", "widget") is None
+
+
+def test_an_out_of_package_source_registers_and_passes_the_feed_check(clean_sources):
+    from cem.ingestion.extract import get_record_source, register_record_source
+
+    cfg = replace(SALESFORCE_ACCOUNT, source="acme", entity="widget")
+    with pytest.raises(StagingConfigError, match="acme/widget"):
+        DltStaging()._check_feed(cfg)
+    register_record_source("acme", "widget", records_of())
+    assert get_record_source("acme", "widget") is not None
+    DltStaging(records=records_of())._check_feed(cfg)  # no error
+
+
+def test_an_unregistered_source_is_a_clear_non_retryable_error(clean_sources):
+    cfg = replace(SALESFORCE_ACCOUNT, source="acme", entity="widget")
+    with pytest.raises(
+        StagingConfigError, match=r"no record source is registered.*acme/widget"
+    ) as e:
+        DltStaging(records=_no_records).extract(cfg, None)
+    assert e.value.retryable is False
+
+
+def test_the_column_type_check_still_applies_to_a_registered_source(clean_sources):
+    from cem.ingestion.extract import register_record_source
+
+    register_record_source("acme", "widget", records_of())
+    cfg = replace(
+        SALESFORCE_ACCOUNT, source="acme", entity="widget", column_types={"source_key": "text"}
+    )
+    with pytest.raises(StagingConfigError, match="source_name"):
+        DltStaging()._check_feed(cfg)
+
+
+def test_registering_a_feed_twice_names_both_registrants(clean_sources):
+    from cem.ingestion.extract import register_record_source
+
+    def first(cfg, since):
+        return iter(())
+
+    def second(cfg, since):
+        return iter(())
+
+    register_record_source("acme", "widget", first)
+    with pytest.raises(ValueError, match=r"first.*second"):
+        register_record_source("acme", "widget", second)
+
+
+# ---- stopping an extract ------------------------------------------------------------------------
+
+
+def _filesystem(monkeypatch, tmp_path):
+    monkeypatch.setenv("DESTINATION_TYPE", "filesystem")
+    monkeypatch.setenv("DESTINATION__FILESYSTEM__BUCKET_URL", str(tmp_path))
+
+
+def test_a_source_that_ignores_the_flag_is_stopped_per_record_and_nothing_is_staged(
+    monkeypatch, tmp_path
+):
+    import threading
+
+    from cem.ingestion.extract.stop import ExtractStopped
+
+    _filesystem(monkeypatch, tmp_path)
+    stop = threading.Event()
+    pulled = []
+
+    def slow(cfg, since):  # no ``stop`` parameter
+        for i in range(1, 100):
+            pulled.append(i)
+            if i == 3:
+                stop.set()  # the awaiting task was cancelled during the third record
+            yield account(i)
+
+    with pytest.raises(ExtractStopped) as e:
+        DltStaging(records=slow).extract(SALESFORCE_ACCOUNT, None, stop)
+    assert e.value.retryable is True and e.value.safe_to_store is True
+    assert len(pulled) <= 4  # at most the record in flight when the flag was set
+    assert not (tmp_path / "dlt_raw" / "salesforce_account").exists()  # no load: not readable
+
+
+def test_a_source_that_takes_the_flag_is_given_it_and_stops_between_pages(monkeypatch, tmp_path):
+    import threading
+
+    from cem.ingestion.extract.stop import ExtractStopped, check_stop
+
+    _filesystem(monkeypatch, tmp_path)
+    stop = threading.Event()
+    pages = []
+
+    def paged(cfg, since, stop=None):
+        for page in range(1, 50):
+            check_stop(stop)
+            pages.append(page)
+            if page == 2:
+                stop.set()
+            yield account(page)
+
+    with pytest.raises(ExtractStopped):
+        DltStaging(records=paged).extract(SALESFORCE_ACCOUNT, None, stop)
+    assert pages == [1, 2]
+
+
+def test_a_stop_set_while_loading_is_not_a_complete_load(monkeypatch, tmp_path):
+    import threading
+
+    from cem.ingestion.extract.stop import ExtractStopped
+
+    _filesystem(monkeypatch, tmp_path)
+    stop = threading.Event()
+    staging = DltStaging(records=records_of(account(1)))
+    real = staging._pipeline
+
+    def stopping_pipeline(cfg, work):
+        pipeline = real(cfg, work)
+        run = pipeline.run
+
+        def run_then_stop(source):
+            info = run(source)
+            stop.set()  # cancelled during the load step
+            return info
+
+        monkeypatch.setattr(pipeline, "run", run_then_stop)
+        return pipeline
+
+    monkeypatch.setattr(staging, "_pipeline", stopping_pipeline)
+    result = None
+    with pytest.raises(ExtractStopped):
+        result = staging.extract(SALESFORCE_ACCOUNT, None, stop)
+    # no Extracted (load id, row count) came back, so no page token can ever name this load; the
+    # files dlt wrote are an orphan that nothing reads
+    assert result is None
+
+
+def test_an_unstopped_extract_is_unchanged(monkeypatch, tmp_path):
+    import threading
+
+    _filesystem(monkeypatch, tmp_path)
+    stop = threading.Event()
+    got = DltStaging(records=records_of(account(1), account(2))).extract(
+        SALESFORCE_ACCOUNT, None, stop
+    )
+    assert got.rows == 2 and got.load_id is not None
+    assert not stop.is_set()  # extract never sets the flag itself
+
+
+@pytest.mark.parametrize(
+    "module, fn", [("salesforce", "salesforce_accounts"), ("servicenow", "servicenow_tickets")]
+)
+def test_the_shipped_sources_check_the_flag_before_the_first_request(monkeypatch, module, fn):
+    import importlib
+    import threading
+
+    from cem.ingestion.extract import SERVICENOW_TICKET
+    from cem.ingestion.extract.stop import ExtractStopped
+
+    class NoRequests(requests.Session):
+        def request(self, *args, **kwargs):
+            raise AssertionError("a request was made after the stop")
+
+    values = {"base_url": "https://x.example.com", "access_token": "t"}
+    monkeypatch.setattr(
+        http,
+        "_lookup",
+        lambda kind, key: (
+            values.get(key.split(".")[-1]) if key.startswith(f"sources.{module}.") else None
+        ),
+    )
+    cfg = SALESFORCE_ACCOUNT if module == "salesforce" else SERVICENOW_TICKET
+    stop = threading.Event()
+    stop.set()
+    source = getattr(importlib.import_module(f"cem.ingestion.extract.{module}"), fn)
+    with pytest.raises(ExtractStopped):
+        list(source(cfg, None, session=NoRequests(), stop=stop))
+
+
+def test_only_a_parameter_named_stop_counts_as_taking_the_flag():
+    from cem.ingestion.extract.stop import accepts_stop
+
+    assert accepts_stop(lambda cfg, since, stop=None: None)
+    assert accepts_stop(lambda cfg, since, *, stop: None)
+    assert not accepts_stop(lambda cfg, since, **kwargs: None)
+    assert not accepts_stop(lambda cfg, since: None)
+    assert not accepts_stop(lambda cfg, since, stop, /: None)  # cannot be passed by keyword
+
+
+def test_a_record_source_registered_by_a_module_that_then_raised_is_forgotten(
+    clean_sources, tmp_path, monkeypatch
+):
+    import sys
+
+    from cem.ingestion import registry
+    from cem.ingestion.extract import get_record_source
+
+    (tmp_path / "acme_halfway.py").write_text(
+        "from cem.ingestion.extract import register_record_source\n"
+        "register_record_source('acme', 'halfway', lambda cfg, since: iter(()))\n"
+        "raise RuntimeError('the real error')\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    for _ in range(2):  # the retry meets the same error, not "already registered"
+        with pytest.raises(registry.SourceModuleError, match="acme_halfway") as e:
+            registry._import_extra("acme_halfway")
+        assert isinstance(e.value.__cause__, RuntimeError)
+        assert "the real error" not in str(e.value)  # the detail stays on the chained cause
+        assert get_record_source("acme", "halfway") is None
+    sys.modules.pop("acme_halfway", None)
+
+
+def test_a_failed_package_import_keeps_the_record_sources_of_submodules_that_imported(
+    clean_sources, tmp_path, monkeypatch
+):
+    import sys
+
+    from cem.ingestion import registry
+    from cem.ingestion.extract import get_record_source
+
+    pkg = tmp_path / "acme_pkg2"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("")
+    (pkg / "a.py").write_text(
+        "from cem.ingestion.extract import register_record_source\n"
+        "register_record_source('acme', 'a', lambda cfg, since: iter(()))\n"
+    )
+    (pkg / "b.py").write_text(
+        "from cem.ingestion.extract import register_record_source\n"
+        "register_record_source('acme', 'b', lambda cfg, since: iter(()))\n"
+        "raise RuntimeError('the real error')\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    try:
+        for _ in range(2):  # the retry meets b's error again, never "already registered"
+            with pytest.raises(registry.SourceModuleError) as e:
+                registry._import_extra("acme_pkg2")
+            assert isinstance(e.value.__cause__, RuntimeError)
+            assert get_record_source("acme", "a") is not None  # a stays imported: kept
+            assert get_record_source("acme", "b") is None  # b is gone from sys.modules: dropped
+    finally:
+        for name in [m for m in sys.modules if m.startswith("acme_pkg2")]:
+            del sys.modules[name]

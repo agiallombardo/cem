@@ -11,7 +11,14 @@ from cem.ingestion.extract.feeds import (
     SERVICENOW_TICKET,
     FeedConfig,
 )
-from cem.ingestion.extract.staging import DltStaging, Extracted, Staging
+from cem.ingestion.extract.staging import (
+    DltStaging,
+    Extracted,
+    RecordSource,
+    Staging,
+    get_record_source,
+    register_record_source,
+)
 
 __all__ = [
     "REJECT_COLUMN",
@@ -21,5 +28,8 @@ __all__ = [
     "DltStaging",
     "Extracted",
     "FeedConfig",
+    "RecordSource",
     "Staging",
+    "get_record_source",
+    "register_record_source",
 ]

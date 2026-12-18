@@ -20,6 +20,7 @@ read a CEM name from another Account field (see ``http.field_map``).
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Iterator
 from datetime import datetime
 from typing import Any
@@ -27,6 +28,7 @@ from urllib.parse import urlparse
 
 from cem.ingestion.extract import http
 from cem.ingestion.extract.feeds import FeedConfig
+from cem.ingestion.extract.stop import check_stop
 
 SECTION = "salesforce"
 DEFAULT_API_VERSION = "v62.0"
@@ -67,10 +69,14 @@ def _auth(base_url: str) -> Any:
 
 
 def salesforce_accounts(
-    cfg: FeedConfig, since: datetime | None, *, session: Any = None
+    cfg: FeedConfig,
+    since: datetime | None,
+    *,
+    session: Any = None,
+    stop: threading.Event | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Account records changed since `since` (all when None), as CEM-named dicts. `session` is a
-    test seam.
+    test seam. `stop`, when set, aborts the extract between pages (ExtractStopped).
 
     Settings are validated when called (before the first request), not on first iteration.
     """
@@ -101,7 +107,12 @@ def salesforce_accounts(
     )
 
     def records() -> Iterator[dict[str, Any]]:
-        for page in client.paginate(f"/services/data/{version}/queryAll", params={"q": soql}):
+        pages = iter(client.paginate(f"/services/data/{version}/queryAll", params={"q": soql}))
+        while True:
+            check_stop(stop)  # before every request: the next page is requested by ``next``
+            page = next(pages, None)
+            if page is None:
+                return
             for rec in page:
                 # SOQL ignores case, but the response spells each key as the org defines it
                 by_name = {key.lower(): value for key, value in rec.items()}

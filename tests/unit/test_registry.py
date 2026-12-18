@@ -267,3 +267,94 @@ def test_shipped_loaders_declare_their_roles() -> None:
 def test_every_role_takes_the_key_and_update_time() -> None:
     assert set(ROLE_FIELDS) == set(ROLES)
     assert all({"source_key", "source_updated_at"} <= fields for fields in ROLE_FIELDS.values())
+
+
+# ---- adopter modules (CEM_INGEST_SOURCE_MODULES) ------------------------------------------------
+
+
+@pytest.fixture
+def outside(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Path]:
+    """A temporary directory on ``sys.path``, for modules outside the ``cem`` package."""
+    import importlib
+    import sys
+
+    from cem.ingestion import sources
+
+    empty = tmp_path / "builtin_sources"
+    empty.mkdir()
+    monkeypatch.setattr(sources, "__path__", [str(empty)])  # no built-in module interferes
+    ext = tmp_path / "ext"
+    ext.mkdir()
+    monkeypatch.syspath_prepend(str(ext))
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    before = set(sys.modules)
+    importlib.invalidate_caches()
+    yield ext
+    for name in set(sys.modules) - before:
+        del sys.modules[name]
+    importlib.invalidate_caches()
+
+
+def _write_outside(ext: Path, name: str, entity: str, tail: str = "") -> None:
+    body = _LOADER_BODY.format(cls="Out" + entity.title(), entity=entity) + tail
+    (ext / f"{name}.py").write_text(body)
+
+
+def test_modules_outside_the_package_are_imported_after_the_builtins(outside: Path) -> None:
+    _write_outside(outside, "acme_feed", "widgets")
+    registry.load_sources(modules=["acme_feed"])
+    assert registry.get_loader("t", "widgets").__module__ == "acme_feed"
+
+
+def test_a_package_outside_imports_its_submodules(outside: Path) -> None:
+    pkg = outside / "acme_pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("")
+    body = _LOADER_BODY.format(cls="Sub", entity="sub")
+    (pkg / "one.py").write_text(body)
+    registry.load_sources(modules=["acme_pkg"])
+    assert registry.get_loader("t", "sub").__module__ == "acme_pkg.one"
+
+
+def test_modules_come_from_the_setting_by_default(
+    outside: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cem.config import Settings
+
+    _write_outside(outside, "acme_a", "a")
+    _write_outside(outside, "acme_b", "b")
+    settings = Settings(_env_file=None, ingest_source_modules=" acme_a, ,acme_b ")  # type: ignore[call-arg]
+    assert settings.source_modules() == ["acme_a", "acme_b"]
+    monkeypatch.setattr("cem.config.get_settings", lambda: settings)
+    registry.load_sources()
+    assert {c.entity for c in registry.all_loaders()} == {"a", "b"}
+
+
+def test_a_failing_module_fails_loudly_naming_it_and_leaves_nothing(outside: Path) -> None:
+    _write_outside(outside, "acme_bad", "bad", tail="\nraise RuntimeError('boom')\n")
+    for _ in range(2):  # the retry hits the same error, not "already registered"
+        with pytest.raises(registry.SourceModuleError, match=r"acme_bad.*RuntimeError") as err:
+            registry.load_sources(modules=["acme_bad"])
+        assert str(err.value.__cause__) == "boom"  # the detail is on the chained cause only
+        assert "boom" not in str(err.value)
+    assert ("t", "bad") not in registry._REGISTRY
+
+
+def test_a_missing_module_fails_loudly_naming_it(outside: Path) -> None:
+    with pytest.raises(registry.SourceModuleError, match="acme_missing"):
+        registry.load_sources(modules=["acme_missing"])
+
+
+def test_on_error_receives_the_failing_extra_module(outside: Path) -> None:
+    seen: list[tuple[str, type]] = []
+    registry.load_sources(on_error=lambda n, e: seen.append((n, type(e))), modules=["nope_mod"])
+    assert seen == [("nope_mod", ModuleNotFoundError)]
+
+
+def test_a_duplicate_names_both_registrants(outside: Path) -> None:
+    _write_outside(outside, "acme_one", "same")
+    _write_outside(outside, "acme_two", "same")
+    with pytest.raises(registry.SourceModuleError) as err:
+        registry.load_sources(modules=["acme_one", "acme_two"])
+    message = str(err.value.__cause__)
+    assert "acme_one.OutSame" in message and "acme_two.OutSame" in message
