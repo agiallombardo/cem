@@ -2,15 +2,15 @@
 record, v_feed_run_daily counts stopped batches, source_system.key_format replaces the 'salesforce' code test.
 
 Runs two raw SQL files in two transactions (lock order: see the header of the main file):
-1. migrations/sql/0010_review_fixes_key_format.sql (core.source_system.key_format), in Alembic's transaction, which
+1. migrations/sql/0002_review_fixes_key_format.sql (core.source_system.key_format), in Alembic's transaction, which
    ``autocommit_block`` then commits; its ACCESS EXCLUSIVE lock on core.source_system is released there;
 2. in that autocommit block, VALIDATE CONSTRAINT on the CHECK the first file added NOT VALID (SHARE UPDATE
    EXCLUSIVE only; the column is new and constant-defaulted, so it cannot fail);
-3. migrations/sql/0010_review_fixes.sql (everything else), in a new transaction, the one that stamps the version.
-If step 3 fails, Alembic stays at 0009 and a re-run repeats all three: every statement is guarded.
+3. migrations/sql/0002_review_fixes.sql (everything else), in a new transaction, the one that stamps the version.
+If step 3 fails, Alembic stays at 0001 and a re-run repeats all three: every statement is guarded.
 
-Revision ID: 0010
-Revises: 0009
+Revision ID: 0002
+Revises: 0001
 """
 
 from collections.abc import Sequence
@@ -18,14 +18,14 @@ from pathlib import Path
 
 from alembic import op
 
-revision: str = "0010"
-down_revision: str | None = "0009"
+revision: str = "0002"
+down_revision: str | None = "0001"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
 SQL_DIR = Path(__file__).resolve().parent.parent / "sql"
-KEY_FORMAT_FILE = SQL_DIR / "0010_review_fixes_key_format.sql"
-SQL_FILE = SQL_DIR / "0010_review_fixes.sql"
+KEY_FORMAT_FILE = SQL_DIR / "0002_review_fixes_key_format.sql"
+SQL_FILE = SQL_DIR / "0002_review_fixes.sql"
 
 # Forward-fix policy (README "Deploying migrations"): no downgrade. Take a backup / PITR point before
 # the upgrade; to go back, restore it or ship a new migration that fixes forward.

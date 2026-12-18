@@ -1,20 +1,19 @@
 """Baseline: the whole hub schema, from migrations/sql/0001_baseline.sql.
 
-The file is the reviewed hub schema (design doc docs/superpowers/specs/2026-11-27-cem-schema-design.md,
-revision 7), copied from docs/superpowers/specs/2026-11-27-cem-schema-draft.sql on 2026-11-28. The
-draft has moved on since (cut-over windows); per the owner (2026-11-28) those changes ship as a later
-migration once approved, never by editing this file. It is executed as raw SQL through the DBAPI connection (psycopg runs a parameterless multi-statement
-string with the simple query protocol, so the $$ function bodies and '%' in messages are safe).
+The file is the complete hub schema as plain, ordered DDL (schemas, functions, tables, views, indexes, constraints,
+triggers) with the seed rows of the lookup tables. It replaces the nine migrations that came before it: no hub had been
+deployed, so there is no upgrade path from them. It creates only the contrib extensions pg_trgm and btree_gist;
+TimescaleDB, pgvector and Apache AGE are optional (``cem db extensions enable``).
 
-The file wraps itself in BEGIN; ... COMMIT;. Alembic already owns the transaction, so those two
-outer lines are dropped at run time (the file on disk stays a pure copy): a failure anywhere
-rolls back the entire baseline together with the version stamp.
+It is executed as raw SQL through the DBAPI connection (psycopg runs a parameterless multi-statement string with the
+simple query protocol, so the $$ function bodies and '%' in messages are safe). The file holds no BEGIN / COMMIT and
+no session-level SET: it runs in Alembic's transaction, so a failure anywhere rolls back the whole baseline together
+with the version stamp.
 
 Revision ID: 0001
 Revises:
 """
 
-import re
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -28,17 +27,10 @@ depends_on: str | Sequence[str] | None = None
 SQL_FILE = Path(__file__).resolve().parent.parent / "sql" / "0001_baseline.sql"
 
 
-def _baseline_sql() -> str:
-    sql = SQL_FILE.read_text(encoding="utf-8")
-    sql = re.sub(r"(?m)^BEGIN;[ \t]*$", "", sql, count=1)
-    head, sep, tail = sql.rpartition("COMMIT;")
-    return head + tail if sep and not tail.strip() else sql
-
-
 def upgrade() -> None:
     raw = op.get_bind().connection.driver_connection
     with raw.cursor() as cur:  # type: ignore[union-attr]
-        cur.execute(_baseline_sql())
+        cur.execute(SQL_FILE.read_text(encoding="utf-8"))
 
 
 def downgrade() -> None:

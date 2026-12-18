@@ -70,7 +70,7 @@ _FIND_FEED = text(
     "WHERE ss.code = :code AND f.entity = :entity"
 )
 # started_at and finished_at both come from the database clock (clock_timestamp(), never now() or a
-# Python timestamp): load_batch_check1 (migration 0003) requires finished_at >= started_at, and a
+# Python timestamp): load_batch_check1 requires finished_at >= started_at, and a
 # long transaction's now() can precede a start another transaction set.
 _START_BATCH = text(
     "INSERT INTO landing.load_batch (source_system_id, entity, load_kind, status, started_at) "
@@ -254,7 +254,7 @@ _END_JOB = text(
     "WHERE job_id = :job_id AND lease_owner = :owner AND status = 'running'"
 )
 # Recording rejects (LandingStore.reject). An OPEN reject (resolved_at IS NULL) of a source system,
-# entity, key and reason is ONE row (migration 0007's partial unique index rejected_row_open_key_idx);
+# entity, key and reason is ONE row (the partial unique index rejected_row_open_key_idx);
 # a bad item re-read on every run stays one row. The code is deployed BEFORE the migration, so
 # reject() asks whether a valid unique index of that name exists (once per call) and picks:
 #   _INSERT_PLAIN    no index (and every row without a usable key): a plain INSERT, as before this
@@ -492,7 +492,7 @@ class Reject:
     sqlstate: str | None = None  # set when the database refused the row (systemic-error check)
 
 
-#: The longest key (in UTF-8 bytes) migration 0007's unique index takes; a longer one is recorded as
+#: The longest key (in UTF-8 bytes) the unique index takes; a longer one is recorded as
 #: a row of its own (the runner clips keys to 512 characters, 2048 bytes, so none reaches this).
 MAX_INDEXED_KEY_BYTES = 2048
 #: Rows of one reject() call go to the database in slices of this many, in order.
@@ -984,7 +984,7 @@ class LandingStore:
         a person can still deadlock with a loader that CHANGES the rows it locks; README gives the
         ordered statement.)
 
-        With migration 0007's index an OPEN reject of the same source system, entity, key and reason
+        With the unique index an OPEN reject of the same source system, entity, key and reason
         is not added again: a different, non-NULL payload refreshes it (a backfill never does: it
         only adds what is absent), the same one writes nothing and locks nothing, a NULL payload
         never overwrites. A reject without a usable key (NULL, blank, NUL or lone surrogate, which
@@ -1036,9 +1036,9 @@ class LandingStore:
                         raise RejectIndexUnusableError(
                             f"landing.{OPEN_KEY_INDEX} exists but is invalid or still being built concurrently: "
                             f"DROP INDEX landing.{OPEN_KEY_INDEX}, then run "
-                            "migrations/sql/0007_reject_dedupe.sql by hand (README, 'Deploying migrations')"
+                            f"create it again with the CREATE UNIQUE INDEX {OPEN_KEY_INDEX} statement of migrations/sql/0001_baseline.sql"
                         ) from exc
-                    # 0007 committed between the check and the insert: same rows, indexed rules
+                    # the index was created between the check and the insert: same rows, indexed rules
                     await self._record_rejects(indexed, base, pending)
         if keyless:
             await self._record_rejects(_INSERT_PLAIN, base, keyless)

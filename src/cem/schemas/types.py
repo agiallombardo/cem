@@ -17,7 +17,7 @@ JobKind = Literal["scheduled", "manual", "backfill", "shadow", "parity"]
 RequestableJobKind = Literal["manual", "backfill", "shadow", "parity"]
 JobStatus = Literal["queued", "running", "paused", "succeeded", "failed", "cancelled"]
 ControlRequest = Literal["pause", "cancel"]
-#: ``merge`` (migration 0006, round 5): a start request coalesced into a queued job and changed it.
+#: ``merge`` (round 5): a start request coalesced into a queued job and changed it.
 ControlAction = Literal["pause", "resume", "cancel", "merge"]
 ControlOutcome = Literal["applied", "requested", "honoured", "noop", "refused", "dropped"]
 CompareMode = Literal["payload_hash", "projection_hash"]
@@ -26,7 +26,7 @@ DiffKind = Literal["missing_left", "missing_right", "hash_differs"]
 FeedHealth = Literal[
     "retired", "paused", "stuck", "never_loaded", "late", "failing", "degraded", "healthy"
 ]
-#: ``stopped`` (migration 0003): a run segment ended by pause or cancel; neither success nor failure.
+#: ``stopped``: a run segment ended by pause or cancel; neither success nor failure.
 BatchStatus = Literal["running", "succeeded", "failed", "stopped"]
 
 #: Longest source system code / entity accepted in a path or query string.

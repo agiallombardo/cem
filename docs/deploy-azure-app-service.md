@@ -11,22 +11,22 @@ in this repository are for local use and are not deployed.
 - A Linux App Service on **Python 3.12**, plan **Basic or higher** (Always On).
 - Azure Database for PostgreSQL flexible server, **version 18**.
 
-## 1. Database extensions, before `cem db upgrade`
+## 1. Database extensions: two required, three optional
 
-Migration `0009` creates `timescaledb`, `vector` and `age`. Migration `0001` creates `pg_trgm` and
-`btree_gist`. The server must allow all of them first.
+The baseline migration creates `pg_trgm` and `btree_gist` (contrib modules). They are all the hub needs: it runs on a
+stock PostgreSQL 18. `timescaledb`, `vector` and `age` are **optional** and nothing in the schema uses them yet; enable
+them only if you want them (section 5).
 
-1. Server parameter `azure.extensions`: add `AGE`, `BTREE_GIST`, `PG_TRGM`, `TIMESCALEDB` and `VECTOR`.
-   Keep what is already listed.
+1. Server parameter `azure.extensions`: add `BTREE_GIST` and `PG_TRGM` (required, before `cem db upgrade`). To use the
+   optional ones also add `AGE`, `TIMESCALEDB` and `VECTOR`. Keep what is already listed.
 
-Do not add anything to `shared_preload_libraries` yet: that and its restart belong to the upgrade to `0009`
-(step 5).
+Do not add anything to `shared_preload_libraries` for the required ones. The optional ones need it only as section 5 says.
 
 The versions are Azure's, not those of the local image (which builds Apache AGE 1.8.0; Azure lists
 1.8.1 for PostgreSQL 18).
 
 **Optional: `pg_diskann`** (a vector index type, Azure only). Add `PG_DISKANN` to `azure.extensions` and run
-`CREATE EXTENSION IF NOT EXISTS pg_diskann CASCADE;`. No migration creates it, nothing in CEM uses it,
+`CREATE EXTENSION IF NOT EXISTS pg_diskann CASCADE;`. Nothing in CEM creates it or uses it,
 and the local image does not have it.
 
 ## 2. App settings
@@ -70,8 +70,8 @@ added in the portal, which step 6 does. `pyproject.toml` and
 A deliberate step, never run at app start. From a machine that reaches the database, or from the app's SSH
 console, with the same `CEM_*` settings, from the source directory.
 
-Back up (or note a point-in-time-restore point) first: migrations are forward-fix only. Name the target
-revision, never a bare `cem db upgrade`, and follow README "Deploying migrations" for each one in order.
+Back up (or note a point-in-time-restore point) first: migrations are forward-fix only. Follow README "Deploying
+migrations".
 
 In the SSH console, go to the source and activate the environment the build made first (with a build during
 deployment the source is in `$APP_PATH`, not in `/home/site/wwwroot`, and the packages are in `antenv`; not
@@ -80,30 +80,29 @@ tried on Azure):
 ```
 cd "$APP_PATH"
 . antenv/bin/activate
-PYTHONPATH=src python -m cem db upgrade 0006   # new, empty database: 0001 to 0006
-PYTHONPATH=src python -m cem db upgrade 0007   # its runbook: code first
-PYTHONPATH=src python -m cem db upgrade 0008   # its runbook
+PYTHONPATH=src python -m cem db upgrade   # 0001 the baseline, 0002 the review fixes
 ```
 
-Then `0009`, which creates `timescaledb`, `vector` and `age`. Right before it:
+**Optional extensions.** Only if you want `timescaledb`, `vector` and `age` (nothing needs them today). Right before:
 
-1. Server parameter `shared_preload_libraries`: add `timescaledb` and `age`. Keep what is already listed.
-2. **Restart the server.**
-
-**Do the restart and the upgrade to `0009` together.** While `age` is preloaded, a database without the
-extension refuses `TRUNCATE` with `schema "ag_catalog" does not exist` (seen locally with AGE 1.8.0, not tried
-on Azure). That covers this database until `0009`, and any other database on the same server that lacks it.
+1. Server parameter `azure.extensions` lists them (section 1).
+2. Server parameter `shared_preload_libraries`: add `timescaledb` (required for it) and, if you want it preloaded,
+   `age`. Keep what is already listed.
+3. **Restart the server.**
 
 ```
-PYTHONPATH=src python -m cem db upgrade 0009   # the extensions of section 1
+PYTHONPATH=src python -m cem db extensions enable   # all three; or name them: ... enable vector age
 ```
 
-If `azure.extensions` (section 1) or the preload is missing, `cem db upgrade` fails at `0009` and creates none of
-the three extensions; the migrations before it stay applied. Fix the setting and run it again.
+It is not a migration: the schema version does not change, a second run changes nothing, and a hub that never runs it
+is not behind. It is one transaction. If the server lacks one, the command exits 2 and names what is missing, for
+example `error: extension_unavailable: timescaledb: not in shared_preload_libraries (add it to the server setting and
+restart the server)` or `vector: not available on this server (...add 'vector' to the azure.extensions server
+parameter)`; nothing is created. Fix the setting and run it again.
 
-If `timescaledb` is not preloaded, a local server ends the connection, so the CLI prints
-`error: database_unavailable: OperationalError` (exit 3); the server log says `extension "timescaledb" must be
-preloaded`. Retrying does not help: fix the setting.
+**If you preload `age`, enable it in the same window as the restart.** While `age` is preloaded, a database without
+the extension refuses `TRUNCATE` with `schema "ag_catalog" does not exist` (seen locally with AGE 1.8.0, not tried on
+Azure). That covers this database until the command ran, and any other database on the same server that lacks it.
 
 ## 6. Worker and scheduler: two continuous WebJobs
 

@@ -38,7 +38,7 @@ The deployment. Steps: [deploy guide](../../deploy-azure-app-service.md).
 [![Azure App Service](azure.svg)](azure.svg)
 
 - Not run on a live subscription; the riskiest point is whether a WebJob sees the built app, its packages and settings.
-- Allow-list the extensions before the first migration (`0001` needs `pg_trgm`, `btree_gist`); preload `timescaledb` and `age` and restart right before `0009`.
+- Allow-list `pg_trgm` and `btree_gist` before the first migration; `timescaledb`, `vector` and `age` are optional: allow-list them, preload `timescaledb` (and `age`) and restart only right before `cem db extensions enable`.
 - The build installs only `uv.lock`: pick a dlt destination whose driver is already installed (e.g. `sqlalchemy` over `psycopg`, unverified). Destination and source settings come from app settings (not verified on Azure).
 
 [Interactive HTML](azure.html) · [Source](azure.archify.json)

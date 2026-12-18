@@ -1,4 +1,4 @@
--- 0010 review fixes — five small schema fixes from the 2026-12 architecture review (database-architect). The owner
+-- 0002 review fixes — five small schema fixes from the 2026-12 architecture review (database-architect). The owner
 -- lifted the hold on table changes for these fixes; no feature table and no landing-to-core mapping is added.
 -- The target state is docs/superpowers/specs/2026-11-27-cem-schema-draft.sql (edited in the same change).
 --
@@ -22,24 +22,24 @@
 --      BEFORE UPDATE trigger refuses a change to attempts or last_error when the OLD row is finished. Checked
 --      before writing it: every UPDATE in src/cem/ingestion that writes attempts or last_error (jobs.py _RECLAIM,
 --      _REQUEUE, _DEFER, _FAIL; store.py _END_JOB) selects a row that is 'running' (or, for the reclaim, locks it
---      first); migrations 0003-0007 never write them; the shadow purge stamps shadow_purge_started_at and
+--      first); the baseline never writes them; the shadow purge stamps shadow_purge_started_at and
 --      shadow_purged_at, which stay updatable on finished rows. The transition INTO a finished state (OLD
 --      'running', which also sets attempts / last_error) is not affected. (The batch status 'stopped' belongs to
 --      landing.load_batch, not to ingest_job.)
 --   4. landing.v_feed_run_daily gets a "stopped" count, appended as the LAST column (CREATE OR REPLACE VIEW can
 --      only append). Stopped batches were counted in "runs" and in neither "succeeded" nor "failed".
 --   5. core.source_system.key_format ('plain' | 'sf_id', default 'plain'; added by the companion file
---      0010_review_fixes_key_format.sql, see below): the vendor code is gone from identity
+--      0002_review_fixes_key_format.sql, see below): the vendor code is gone from identity
 --      matching. core.lookup_by_any_id() matched Salesforce ids by testing hs.code = 'salesforce'; it now tests
 --      hs.key_format = 'sf_id', so any system registered with that format matches by both the 15- and the
 --      18-character form. The existing row whose code is 'salesforce' (if there is one) is set to 'sf_id', so the
 --      result for existing data is identical. core.source_system is not audited, so no audit trigger is involved.
 --      The literal 'salesforce' appeared in no other function, view, trigger or constraint (grepped over
---      migrations 0001-0009 and the draft: only comments and the loader's own source code in src/ name it).
+--      the baseline and the draft: only comments and the loader's own source code in src/ name it).
 --      core.shared_key_rule.key_is_salesforce_id is a flag on the rule, not a test of a code, and is left alone.
 --
--- TWO TRANSACTIONS, LOCK ORDER. migrations/versions/0010_review_fixes.py runs the companion file
--- 0010_review_fixes_key_format.sql first, in its own transaction, commits it, validates its CHECK in an autocommit
+-- TWO TRANSACTIONS, LOCK ORDER. migrations/versions/0002_review_fixes.py runs the companion file
+-- 0002_review_fixes_key_format.sql first, in its own transaction, commits it, validates its CHECK in an autocommit
 -- block, and only then runs THIS file in a second transaction. Reason: an ingest page transaction holds ROW SHARE /
 -- ROW EXCLUSIVE locks on data tables (core.source_system through the foreign keys of the records it writes) and then
 -- updates its lease on landing.ingest_job. One transaction that held SHARE ROW EXCLUSIVE on landing.ingest_job and
@@ -79,8 +79,8 @@
 -- Run it before or after the code; the only ordering is inside this migration (the companion file first, see above).
 --
 -- Re-runnable: every statement is CREATE OR REPLACE, or guarded; a second run changes nothing. If the companion file
--- committed but this one failed, Alembic is still at 0009 and runs both again (the companion file is guarded too).
--- No BEGIN/COMMIT: migrations/versions/0010_review_fixes.py runs this inside Alembic's transaction.
+-- committed but this one failed, Alembic is still at 0001 and runs both again (the companion file is guarded too).
+-- No BEGIN/COMMIT: migrations/versions/0002_review_fixes.py runs this inside Alembic's transaction.
 
 SET LOCAL lock_timeout = '3s';
 
@@ -194,7 +194,7 @@ CREATE OR REPLACE TRIGGER assignee_audit_del AFTER DELETE ON core.assignee
   FOR EACH ROW EXECUTE FUNCTION core.audit_row('assignee_id', '--omit', 'email', 'display_name', 'username');
 
 -- ---- 3. A finished ingest job keeps its attempt record ---------------------------------------------------
--- landing.ingest_job_refuse_reopen (0002) is BEFORE UPDATE OF status and looks at the status only. This one looks
+-- landing.ingest_job_refuse_reopen (the baseline) is BEFORE UPDATE OF status and looks at the status only. This one looks
 -- at the attempt record. Other columns of a finished row (shadow_purge_started_at, shadow_purged_at, ...) stay
 -- updatable.
 CREATE OR REPLACE FUNCTION landing.ingest_job_refuse_attempt_edit() RETURNS trigger
@@ -233,7 +233,7 @@ WHERE (b.started_at AT TIME ZONE 'UTC')::date >= core.utc_today() - 90
 GROUP BY fd.feed_id, ss.code, fd.entity, (b.started_at AT TIME ZONE 'UTC')::date;
 
 -- ---- 5. Identity matching without a vendor code ----------------------------------------------------------
--- core.source_system.key_format is added, checked and filled by 0010_review_fixes_key_format.sql, which the wrapper
+-- core.source_system.key_format is added, checked and filled by 0002_review_fixes_key_format.sql, which the wrapper
 -- commits BEFORE this file runs (see the lock-order note above); the function below needs the column.
 -- Look up by ANY id from ANY system: returns every identity of the customer that id belongs to.
 -- If the id's link was ended (an offboarded customer), the last customer is used and flagged.

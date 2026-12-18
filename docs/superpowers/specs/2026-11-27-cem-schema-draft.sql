@@ -4883,7 +4883,7 @@ WITH f AS (
                      ORDER BY b.started_at DESC LIMIT 1) lr ON true
   LEFT JOIN LATERAL (SELECT b.started_at, b.finished_at, b.rows_received FROM landing.load_batch b
                      WHERE b.source_system_id = fd.source_system_id AND b.entity = fd.entity AND b.status = 'succeeded'
-                       AND b.load_kind <> 'backfill'      -- a backfill does not make a feed current (migration 0003)
+                       AND b.load_kind <> 'backfill'      -- a backfill does not make a feed current
                      ORDER BY b.finished_at DESC NULLS LAST LIMIT 1) ls ON true
   LEFT JOIN LATERAL (SELECT COALESCE(b.finished_at, b.started_at) AS finished_at, b.error FROM landing.load_batch b
                      WHERE b.source_system_id = fd.source_system_id AND b.entity = fd.entity AND b.status = 'failed'

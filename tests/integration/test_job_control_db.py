@@ -1,4 +1,4 @@
-"""The job control log (landing.ingest_job_control) and the 0005 / load_batch checks, against a real
+"""The job control log (landing.ingest_job_control) and the load_batch checks, against a real
 PostgreSQL 17."""
 
 from __future__ import annotations
@@ -468,7 +468,7 @@ async def test_reclaim_closes_dead_batches_with_finished_at_not_before_started_a
     assert finished >= started
 
 
-# ---- migration 0005's CHECK on shadow_purge_started_at -------------------------------------------
+# ---- the CHECK on shadow_purge_started_at -------------------------------------------
 
 
 @pytest.mark.parametrize(

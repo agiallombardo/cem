@@ -105,10 +105,10 @@ def test_ddl_catalog_reads_views():
 
 
 def test_ddl_catalog_follows_the_migrations():
-    assert "queued_xid" in m.columns("summary.rebuild_queue")  # ADD COLUMN in 0008
-    assert m.columns("core.v_ticket_chain_head")  # new in 0008
+    assert "queued_xid" in m.columns("summary.rebuild_queue")
+    assert m.columns("core.v_ticket_chain_head")
     with pytest.raises(KeyError):
-        m.columns("core.v_cutover_identity")  # dropped in 0008
+        m.columns("core.v_cutover_identity")  # replaced by the cut-over window views
 
 
 def test_expected_cubes_and_sources(cubes):
@@ -201,7 +201,7 @@ def test_no_pre_aggregations(cubes):
 
 def test_refresh_keys(cubes):
     day_state = m.ddl()[m.ddl().index("CREATE TABLE summary.day_state") :]
-    checks = re.search(r"status\s+text NOT NULL CHECK \(status IN \(([^)]*)\)", day_state)
+    checks = re.search(r"CHECK \(\(status = ANY \(ARRAY\[([^\]]*)\]", day_state)
     assert "'complete'" in checks.group(1)
     for name in ("tickets", "alerts", "contracts", "current_overage"):
         sql = cubes[name]["refresh_key"]["sql"]

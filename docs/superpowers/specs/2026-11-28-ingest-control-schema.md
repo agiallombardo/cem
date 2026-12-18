@@ -1,6 +1,14 @@
-# Ingest control schema (migration 0002) — design
+# Ingest control schema — design
 
-Date: 2026-11-28 · Status: approved by the owner · SQL: [0002_ingest_control.sql](../../../migrations/sql/0002_ingest_control.sql)
+Date: 2026-11-28 · Status: approved by the owner · SQL: the `landing` ingest objects of [0001_baseline.sql](../../../migrations/sql/0001_baseline.sql)
+
+> **Squashed, 2026-12-18.** The migrations this document was written against (0001 to 0009: the reviewed baseline, the ingest
+> service's 0002 to 0007, hub schema revision 10 and the extensions) were squashed into one baseline, `0001_baseline.sql`,
+> because no hub had been deployed. Every "0002" to "0007" below is the NAME OF A FORMER MIGRATION and is kept as the history of
+> the design; the objects they created are in the baseline's `landing` schema, and no file of those names exists any more. The
+> migration now called `0002` is the review fixes (design section 13.4). "Deploy order", "downgrade" and "upgrade" passages
+> describe the former chain.
+
 
 Adds eight tables and one view to `landing` for the loader framework: job queue and scheduling, per-page
 checkpoints, pause / resume / cancel, backfill windows, shadow runs and parity comparisons. No existing

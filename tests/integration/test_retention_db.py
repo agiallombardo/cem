@@ -1,4 +1,4 @@
-"""Shadow-record retention (partition drop, migrations 0002 and 0005) and the keep-forever guards against PostgreSQL 17."""
+"""Shadow-record retention (partition drop) and the keep-forever guards against PostgreSQL 17."""
 
 from __future__ import annotations
 

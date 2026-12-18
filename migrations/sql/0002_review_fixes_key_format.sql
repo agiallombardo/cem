@@ -1,5 +1,5 @@
--- 0010 companion: core.source_system.key_format (item 5 of 0010_review_fixes.sql). Its own transaction, committed by
--- migrations/versions/0010_review_fixes.py BEFORE 0010_review_fixes.sql runs, so that the ACCESS EXCLUSIVE lock on
+-- 0002 companion: core.source_system.key_format (item 5 of 0002_review_fixes.sql). Its own transaction, committed by
+-- migrations/versions/0002_review_fixes.py BEFORE 0002_review_fixes.sql runs, so that the ACCESS EXCLUSIVE lock on
 -- core.source_system is never held together with a lock on landing.ingest_job (lock-order deadlock with ingest page
 -- transactions, see the header of that file).
 --
@@ -12,7 +12,7 @@
 --     source system). Until then the check guards every new or updated row.
 --   * UPDATE core.source_system SET key_format = 'sf_id' WHERE code = 'salesforce': ROW EXCLUSIVE and a row lock on at
 --     most one row. It fires the table's triggers (updated_at is stamped; the UTC guard demands timezone 'UTC' and
---     datestyle 'ISO, MDY', set below as 0007 does). The only row that is migrated by code is the Salesforce example,
+--     datestyle 'ISO, MDY', set below, as every writer must). The only row that is migrated by code is the Salesforce example,
 --     because that is how matching behaved before; a system registered later states its key_format itself.
 --
 -- Re-runnable: ADD COLUMN IF NOT EXISTS, the constraint only when missing, the UPDATE only where it changes a row.
@@ -26,7 +26,7 @@ SET LOCAL datestyle = 'ISO, MDY';
 -- 18-character form, lower-cased (see core.lookup_by_any_id). Constant default: catalog-only add, no rewrite.
 -- ddl-lint: ignore 'plain' is true for every existing system (matching was case-insensitive); the one salesforce row is set to 'sf_id' below
 ALTER TABLE core.source_system ADD COLUMN IF NOT EXISTS key_format text NOT NULL DEFAULT 'plain';
--- NOT VALID: VALIDATE runs in migrations/versions/0010_review_fixes.py (autocommit, after this commits).
+-- NOT VALID: VALIDATE runs in migrations/versions/0002_review_fixes.py (autocommit, after this commits).
 DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_constraint

@@ -1,7 +1,7 @@
 # Cube semantic layer
 
 YAML data models (`model/cubes/`) over the summary tables and question views the migrations create
-(`migrations/sql/0001` to `0008`).
+(`migrations/sql/0001_baseline.sql`).
 
 **The dlt feeds are not in these cubes yet.** The `salesforce` / `account` and `servicenow` / `ticket`
 feeds ([docs/ingestion-dlt.md](../docs/ingestion-dlt.md)) land in `landing` only. Nothing promotes

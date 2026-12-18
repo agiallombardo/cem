@@ -220,7 +220,7 @@ _RECLAIM = text(
 )
 _CLOSE_DEAD_BATCHES = text(
     # clock_timestamp(), never now(): this transaction can be older than a batch another one started,
-    # and load_batch_check1 (migration 0003) requires finished_at >= started_at.
+    # and load_batch_check1 requires finished_at >= started_at.
     "UPDATE landing.load_batch SET status = 'failed', finished_at = GREATEST(clock_timestamp(), started_at), "
     "error = 'worker lease expired' WHERE status = 'running' AND load_batch_id IN "
     "(SELECT jb.load_batch_id FROM landing.ingest_job_batch jb "

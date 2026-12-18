@@ -141,7 +141,8 @@ _QUERIES: dict[str, str] = {
     "schema": """
         SELECT nspname, concat_ws('|', nspacl::text, obj_description(oid, 'pg_namespace'))
         FROM pg_namespace WHERE nspname IN __SCHEMAS__""",
-    # 0009's extensions are not the draft's (test_extensions_db.py covers them)
+    # the optional extensions are not the schema's (the project's database image carries them in template1;
+    # test_extensions_db.py covers them)
     "extension": "SELECT extname, extversion FROM pg_extension "
     "WHERE extname NOT IN ('timescaledb', 'vector', 'age')",
 }
@@ -190,7 +191,8 @@ def compare(
 
 # ---- the allowlist: differences between a migrated database and the draft that are meant --------------
 
-# The ingest service's objects (migrations 0002, 0004, 0005, 0006): the draft has none of them.
+# The ingest service's objects (the baseline's ingest-control, parity, full-compare and job-control parts): the
+# draft has none of them.
 INGEST_TABLES = (
     "landing.full_compare_seen",
     "landing.full_compare_state",
@@ -227,13 +229,13 @@ INGEST_FUNCTIONS = (
     "landing.shadow_purge_finish(bigint)",
 )
 INGEST_VIEWS = ("landing.v_ingest_status",)
-# Migration 0003's indexes: not in the draft, kept on purpose.
+# landing.load_batch's partial indexes for the feed-health view: not in the draft, kept on purpose.
 EXTRA_INDEXES = (
     "landing.load_batch.load_batch_failed_idx",
     "landing.load_batch.load_batch_last_success_idx",
     "landing.load_batch.load_batch_running_idx",
 )
-# Migration 0007 (reject dedupe): an ingest-service index on landing.rejected_row, not in the draft, kept on purpose.
+# Reject dedupe: an ingest-service index on landing.rejected_row, not in the draft, kept on purpose.
 REJECT_DEDUPE_INDEXES = ("landing.rejected_row.rejected_row_open_key_idx",)
 # The two views the migration changes on purpose. The draft's CREATE VIEW text with these substitutions,
 # (old text, new text, how many times old occurs), is what the migrated view must equal. Not allowlisted:
@@ -314,14 +316,14 @@ def _allowlist() -> dict[str, tuple[_Matcher, str]]:
             "ingest service, not in the draft",
         )
     for idx in EXTRA_INDEXES:
-        rules[f"0003 index {idx}"] = (
+        rules[f"extra index {idx}"] = (
             lambda kind, key, i=idx: kind == "index" and key == i,
-            "kept from 0003",
+            "kept on purpose (feed-health indexes)",
         )
     for idx in REJECT_DEDUPE_INDEXES:
-        rules[f"0007 index {idx}"] = (
+        rules[f"reject dedupe index {idx}"] = (
             lambda kind, key, i=idx: kind == "index" and key == i,
-            "kept from 0007 (reject dedupe, an ingest-service index)",
+            "kept on purpose (reject dedupe, an ingest-service index)",
         )
     for table in COLUMN_ORDER_TABLES:
         rules[f"column order {table}"] = (
