@@ -8,4 +8,6 @@ __pycache__/
 dist/
 build/
 .env
+# dlt settings in the working directory; secrets.toml holds source and destination credentials
+.dlt/
 .DS_Store

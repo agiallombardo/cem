@@ -1,0 +1,142 @@
+# dlt-staged loaders
+
+Two feeds are read with [dlt](https://dlthub.com/docs) (`dlt==1.33.0`):
+
+| Feed | Load kind | Lands in |
+|---|---|---|
+| `salesforce` / `account` | `full_compare` (every live account, then deletion detection) | `landing` |
+| `servicenow` / `ticket` | `delta` (changes since the cursor, 5 minutes overlap) | `landing` |
+
+The first page of a job extracts into the staging destination (dataset `dlt_raw`, one table per
+feed). Every page then reads that one load back. Only allow-listed fields are staged
+(`cem/ingestion/extract/feeds.py`). The loaders never connect to the CEM database, and backfill
+jobs are not supported.
+
+## Staging destination
+
+dlt resolves the destination from its own configuration; CEM names none. Install the driver for
+the one you choose (none is a CEM dependency), then set it by environment variable or in
+`.dlt/config.toml` / `.dlt/secrets.toml` in the working directory:
+
+```
+DESTINATION_TYPE=<type>
+DESTINATION__<TYPE>__CREDENTIALS=<credentials>
+```
+
+`.dlt/` is listed in `.gitignore`, so `secrets.toml` is not committed. Keep it that way.
+
+**The destination must be durable and shared by all workers.** A job can resume in another
+process or on another host. A local file destination serves workers on one host only (a resume on
+another host fails with "the staged load is gone"); an in-memory one does not survive the process. Loads older than 7 days are purged after a successful extract, so a job
+paused for longer than that must be cancelled and started again.
+
+### Index for SQL destinations
+
+Every page filters one load and reads it in source order. After each successful extract CEM
+creates the index `<source>_<entity>_load_seq` if it is missing. This is best-effort: a failure is
+logged as `staging_index_failed` and the load goes on. On a SQL destination where that happens (no
+`CREATE INDEX IF NOT EXISTS`, or no right to create indexes), create it once per table by hand:
+
+```sql
+CREATE INDEX salesforce_account_load_seq ON dlt_raw.salesforce_account (_dlt_load_id, row_seq);
+CREATE INDEX servicenow_ticket_load_seq ON dlt_raw.servicenow_ticket (_dlt_load_id, row_seq);
+```
+
+Adjust to your dialect; skip it where the destination has no indexes.
+
+### Adding a field to a feed
+
+The stored staging schema is frozen. After a field is added to a feed's allow-list, every extract
+fails, without retries, with "the staging schema must be migrated". To migrate, for that feed only:
+
+1. Deploy the new version to all workers and let no job of the feed run.
+2. In the destination, drop its table and its stored schema (adjust to your dialect):
+
+   ```sql
+   DROP TABLE dlt_raw.servicenow_ticket;
+   DELETE FROM dlt_raw._dlt_version WHERE schema_name = 'servicenow_ticket';
+   ```
+
+3. Start a new job. It recreates the table with every column; create the index again if you made it
+   by hand. A job that was paused inside an old load must be cancelled and started again.
+
+## Required dlt settings
+
+```
+RUNTIME__DLTHUB_TELEMETRY=false
+```
+
+dlt sends telemetry to dltHub by default. CEM sets this itself before it first uses dlt, unless the
+variable is already set; set it too for any other dlt process on the same host.
+
+## Sources
+
+Secrets come only from dlt configuration (never `CEM_` settings, never the repository).
+
+| Setting | Meaning |
+|---|---|
+| `SOURCES__SALESFORCE__BASE_URL` | my-domain https URL |
+| `SOURCES__SALESFORCE__ACCESS_TOKEN`, or `..__CLIENT_ID` and `..__CLIENT_SECRET` | credentials |
+| `SOURCES__SALESFORCE__API_VERSION` | default `v62.0` |
+| `SOURCES__SERVICENOW__BASE_URL` | instance https URL |
+| `SOURCES__SERVICENOW__ACCESS_TOKEN`, or `..__USERNAME` and `..__PASSWORD` | credentials |
+| `SOURCES__SERVICENOW__TABLE` | default `incident` |
+| `SOURCES__SERVICENOW__PAGE_SIZE` | 1 to 10000, default 1000 |
+| `SOURCES__<SOURCE>__MAX_PAGES` | page cap, default 100000 |
+
+The ServiceNow integration user's time zone must be UTC.
+
+**dlt's requests are not under the service's per-source rate limits or concurrency cap.** Limit
+them at the source (API user quota) and through the schedule.
+
+## Register the source systems and feeds
+
+No migration seeds these rows. Run once, as a role that may write `core` and `landing`. Adjust
+names, intervals and `record_url_template` to your installation.
+
+```sql
+BEGIN;
+SET LOCAL TimeZone = 'UTC';
+SET LOCAL DateStyle = 'ISO, MDY';
+SET LOCAL cem.actor = 'operator:register-dlt-feeds';
+
+INSERT INTO core.source_system (code, name, domain) VALUES
+  ('salesforce', 'Salesforce', 'crm'),
+  ('servicenow', 'ServiceNow', 'ticketing')
+ON CONFLICT (code) DO NOTHING;
+
+INSERT INTO landing.feed
+  (source_system_id, entity, description, lands_in, expected_interval, late_after, max_run_time)
+SELECT s.source_system_id, f.entity, f.description, 'landing', f.expected_interval, f.late_after,
+  f.max_run_time
+FROM (VALUES
+  ('salesforce', 'account', 'Salesforce accounts (full compare)',
+   interval '1 day', interval '2 days', interval '4 hours'),
+  ('servicenow', 'ticket', 'ServiceNow tickets (changes)',
+   interval '15 minutes', interval '1 hour', interval '1 hour')
+) AS f (code, entity, description, expected_interval, late_after, max_run_time)
+JOIN core.source_system s USING (code)
+ON CONFLICT (source_system_id, entity) DO NOTHING;
+
+COMMIT;
+```
+
+## Running
+
+Both feeds run as jobs, scheduled or started by hand:
+
+```
+cem ingest start salesforce account
+cem ingest start servicenow ticket
+```
+
+`cem ingest run` (no job) works only for the ticket feed: `full_compare` needs a job.
+
+A run fails without marking anything deleted when the Salesforce extract returns no records, or
+when a staged load is missing or incomplete.
+
+- The `salesforce` / `account` cursor may move backwards (the newest account was deleted). Nothing
+  reads it: every run lists all accounts.
+- Cancelling a job or shutting a worker down does not stop an extract thread that is already
+  running. It finishes in the background, and a second worker may meanwhile start another listing
+  of the same source.

@@ -1,0 +1,25 @@
+"""dlt extraction for the staged loaders: sources, allow-list stripping and staging.
+
+``dlt`` is imported inside functions only, so importing this package (and ``load_sources()``) stays
+cheap.
+"""
+
+from cem.ingestion.extract.feeds import (
+    REJECT_COLUMN,
+    SALESFORCE_ACCOUNT,
+    SEQ_COLUMN,
+    SERVICENOW_TICKET,
+    FeedConfig,
+)
+from cem.ingestion.extract.staging import DltStaging, Extracted, Staging
+
+__all__ = [
+    "REJECT_COLUMN",
+    "SALESFORCE_ACCOUNT",
+    "SEQ_COLUMN",
+    "SERVICENOW_TICKET",
+    "DltStaging",
+    "Extracted",
+    "FeedConfig",
+    "Staging",
+]

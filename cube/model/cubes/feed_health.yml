@@ -1,0 +1,160 @@
+# Ingestion status, one row per feed, as of now. The only landing objects read are these two views.
+cubes:
+  - name: feed_health
+    sql_table: landing.v_feed_health
+
+    dimensions:
+      - name: feed_id
+        sql: "{CUBE}.feed_id"
+        type: number
+        primary_key: true
+        public: true
+      - name: source_system
+        sql: "{CUBE}.source_system"
+        type: string
+      - name: entity
+        sql: "{CUBE}.entity"
+        type: string
+      - name: owner_team
+        sql: "{CUBE}.owner_team"
+        type: string
+      - name: health
+        sql: "{CUBE}.health"
+        type: string
+      - name: health_reason
+        sql: "{CUBE}.health_reason"
+        type: string
+      - name: last_success_at
+        sql: "{CUBE}.last_success_at"
+        type: time
+      - name: lands_in
+        sql: "{CUBE}.lands_in"
+        type: string
+      - name: last_run_status
+        sql: "{CUBE}.last_run_status"
+        type: string
+      - name: last_run_started_at
+        sql: "{CUBE}.last_run_started_at"
+        type: time
+      - name: last_run_finished_at
+        sql: "{CUBE}.last_run_finished_at"
+        type: time
+      - name: last_failure_at
+        sql: "{CUBE}.last_failure_at"
+        type: time
+      - name: last_error
+        sql: "{CUBE}.last_error"
+        type: string
+      - name: running_since
+        sql: "{CUBE}.running_since"
+        type: time
+      - name: cursor_watermark
+        sql: "{CUBE}.cursor_watermark"
+        type: string
+      - name: expected_interval_seconds
+        sql: "EXTRACT(EPOCH FROM {CUBE}.expected_interval)"
+        type: number
+      - name: late_after_seconds
+        sql: "EXTRACT(EPOCH FROM {CUBE}.late_after)"
+        type: number
+      - name: seconds_since_last_success
+        sql: "EXTRACT(EPOCH FROM {CUBE}.since_last_success)"
+        type: number
+
+    measures:
+      - name: feed_count
+        type: count
+      - name: healthy_count
+        type: count
+        filters:
+          - sql: "{CUBE}.health = 'healthy'"
+      - name: degraded_count
+        type: count
+        filters:
+          - sql: "{CUBE}.health = 'degraded'"
+      - name: failing_count
+        type: count
+        filters:
+          - sql: "{CUBE}.health = 'failing'"
+      - name: late_count
+        type: count
+        filters:
+          - sql: "{CUBE}.health = 'late'"
+      - name: stuck_count
+        type: count
+        filters:
+          - sql: "{CUBE}.health = 'stuck'"
+      - name: never_loaded_count
+        type: count
+        filters:
+          - sql: "{CUBE}.health = 'never_loaded'"
+      - name: paused_count
+        type: count
+        filters:
+          - sql: "{CUBE}.health = 'paused'"
+      - name: retired_count
+        type: count
+        filters:
+          - sql: "{CUBE}.health = 'retired'"
+      - name: rows_received_24h
+        type: sum
+        sql: "{CUBE}.rows_received_24h"
+      - name: rows_rejected_24h
+        type: sum
+        sql: "{CUBE}.rows_rejected_24h"
+      - name: open_rejected_rows
+        type: sum
+        sql: "{CUBE}.open_rejected_rows"
+      - name: last_success_rows_received
+        description: Rows received by each selected feed's last successful run, added up. Not a time window.
+        type: sum
+        sql: "{CUBE}.last_success_rows_received"
+      - name: max_consecutive_failures
+        type: max
+        sql: "{CUBE}.consecutive_failures"
+      - name: reject_ratio_24h
+        description: Rejected over received across the selected feeds.
+        type: number
+        sql: "1.0 * {rows_rejected_24h} / NULLIF({rows_received_24h}, 0)"
+
+  # Feeds needing attention now (late, stuck, never loaded, failing).
+  - name: late_feed
+    sql_table: landing.v_late_feed
+
+    dimensions:
+      - name: feed_id
+        sql: "{CUBE}.feed_id"
+        type: number
+        primary_key: true
+        public: true
+      - name: source_system
+        sql: "{CUBE}.source_system"
+        type: string
+      - name: entity
+        sql: "{CUBE}.entity"
+        type: string
+      - name: owner_team
+        sql: "{CUBE}.owner_team"
+        type: string
+      - name: health
+        sql: "{CUBE}.health"
+        type: string
+      - name: health_reason
+        sql: "{CUBE}.health_reason"
+        type: string
+      - name: last_success_at
+        sql: "{CUBE}.last_success_at"
+        type: time
+      - name: last_error
+        sql: "{CUBE}.last_error"
+        type: string
+      - name: overdue_seconds
+        sql: "EXTRACT(EPOCH FROM {CUBE}.overdue_by)"
+        type: number
+
+    measures:
+      - name: late_feed_count
+        type: count
+      - name: max_overdue_seconds
+        type: max
+        sql: "EXTRACT(EPOCH FROM {CUBE}.overdue_by)"

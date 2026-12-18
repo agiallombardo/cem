@@ -1,0 +1,289 @@
+{
+ "schema_version": 1,
+ "diagram_type": "sequence",
+ "meta": {
+  "title": "dlt feeds: one job, including resume",
+  "output": "run-sequence.html",
+  "quality_profile": "showcase",
+  "locale": "en",
+  "repository": {
+   "url": "https://github.com/agiallombardo/cem.git",
+   "provider": "github",
+   "revision": "4a387c4e84b9e7e8eec2382cdb83fa1304fe624a"
+  },
+  "feedback_links": false,
+  "column_fit": "spread",
+  "legend": {
+   "entries": {
+    "security": {
+     "label": "failure path"
+    }
+   }
+  }
+ },
+ "participants": [
+  {
+   "id": "db",
+   "type": "database",
+   "label": "CEM DB",
+   "sublabel": "landing schema",
+   "sources": [
+    {
+     "path": "src/cem/ingestion/runner.py",
+     "line": 16,
+     "end_line": 29
+    }
+   ]
+  },
+  {
+   "id": "run",
+   "type": "backend",
+   "label": "Runner",
+   "sublabel": "run_job",
+   "sources": [
+    {
+     "path": "src/cem/ingestion/runner.py",
+     "line": 806,
+     "end_line": 853
+    },
+    {
+     "path": "src/cem/ingestion/runner.py",
+     "line": 956,
+     "end_line": 1017
+    }
+   ]
+  },
+  {
+   "id": "loader",
+   "type": "backend",
+   "label": "StagedLoader",
+   "sublabel": "fetch_page",
+   "sources": [
+    {
+     "path": "src/cem/ingestion/staged.py",
+     "line": 74,
+     "end_line": 124
+    }
+   ]
+  },
+  {
+   "id": "dlt",
+   "type": "database",
+   "label": "DltStaging",
+   "sublabel": "dlt_raw",
+   "sources": [
+    {
+     "path": "src/cem/ingestion/extract/staging.py",
+     "line": 138,
+     "end_line": 228
+    }
+   ]
+  },
+  {
+   "id": "api",
+   "type": "external",
+   "label": "Source API",
+   "sublabel": "SF or SNOW",
+   "sources": [
+    {
+     "path": "src/cem/ingestion/extract/salesforce.py",
+     "line": 100,
+     "end_line": 105
+    },
+    {
+     "path": "src/cem/ingestion/extract/servicenow.py",
+     "line": 150,
+     "end_line": 158
+    }
+   ]
+  }
+ ],
+ "segments": [
+  {
+   "from": 150,
+   "to": 660,
+   "label": "First page: extract, then read"
+  },
+  {
+   "from": 680,
+   "to": 1000,
+   "label": "Resume from checkpoint"
+  },
+  {
+   "from": 1010,
+   "to": 1150,
+   "label": "Finish: landing only, no Cube data yet"
+  }
+ ],
+ "messages": [
+  {
+   "id": "m0",
+   "from": "db",
+   "to": "run",
+   "y": 190,
+   "label": "job checkpoint",
+   "variant": "return"
+  },
+  {
+   "id": "m1",
+   "from": "run",
+   "to": "loader",
+   "y": 230,
+   "label": "fetch_page, no token",
+   "variant": "default"
+  },
+  {
+   "id": "m2",
+   "from": "loader",
+   "to": "dlt",
+   "y": 270,
+   "label": "extract(since)",
+   "variant": "emphasis"
+  },
+  {
+   "id": "m3",
+   "from": "dlt",
+   "to": "api",
+   "y": 310,
+   "label": "list records",
+   "variant": "default"
+  },
+  {
+   "id": "m4",
+   "from": "api",
+   "to": "dlt",
+   "y": 350,
+   "label": "records",
+   "variant": "return"
+  },
+  {
+   "id": "m5",
+   "from": "dlt",
+   "to": "loader",
+   "y": 390,
+   "label": "load id, row count",
+   "variant": "return",
+   "note": "Old loads purged, best effort"
+  },
+  {
+   "id": "m6",
+   "from": "loader",
+   "to": "dlt",
+   "y": 460,
+   "label": "read page + 1 rows",
+   "variant": "default"
+  },
+  {
+   "id": "m7",
+   "from": "dlt",
+   "to": "loader",
+   "y": 500,
+   "label": "rows by row_seq",
+   "variant": "return"
+  },
+  {
+   "id": "m8",
+   "from": "loader",
+   "to": "run",
+   "y": 540,
+   "label": "records + token",
+   "variant": "return",
+   "note": "Token: load id, start, seq, count"
+  },
+  {
+   "id": "m9",
+   "from": "run",
+   "to": "db",
+   "y": 610,
+   "label": "commit page",
+   "variant": "emphasis",
+   "note": "Rows and checkpoint, one transaction"
+  },
+  {
+   "id": "m10",
+   "from": "db",
+   "to": "run",
+   "y": 730,
+   "label": "saved page token",
+   "variant": "return",
+   "note": "New process after a stop"
+  },
+  {
+   "id": "m11",
+   "from": "run",
+   "to": "loader",
+   "y": 800,
+   "label": "fetch_page(token)",
+   "variant": "default"
+  },
+  {
+   "id": "m12",
+   "from": "loader",
+   "to": "dlt",
+   "y": 840,
+   "label": "read same load",
+   "variant": "emphasis",
+   "note": "No new extract"
+  },
+  {
+   "id": "m13",
+   "from": "dlt",
+   "to": "loader",
+   "y": 910,
+   "label": "next rows",
+   "variant": "return"
+  },
+  {
+   "id": "m14",
+   "from": "loader",
+   "to": "run",
+   "y": 950,
+   "label": "gone or partial: fail",
+   "variant": "security",
+   "note": "Non-retryable; no sweep"
+  },
+  {
+   "id": "m15",
+   "from": "run",
+   "to": "db",
+   "y": 1050,
+   "label": "commit page",
+   "variant": "emphasis"
+  },
+  {
+   "id": "m16",
+   "from": "run",
+   "to": "db",
+   "y": 1110,
+   "label": "finish job",
+   "variant": "default",
+   "note": "full_compare sweep, then cursor"
+  }
+ ],
+ "cards": [
+  {
+   "dot": "emerald",
+   "title": "Same snapshot",
+   "items": [
+    "Every page of a job reads the load extracted on its first page",
+    "A crash resumes at the last committed page"
+   ]
+  },
+  {
+   "dot": "rose",
+   "title": "Refusals",
+   "items": [
+    "Staged load gone, gap or early end: the run fails, never read as the last page",
+    "Empty extract: a full_compare run fails, a delta run ends with an empty page",
+    "Backfill jobs are refused"
+   ]
+  },
+  {
+   "dot": "amber",
+   "title": "Scope",
+   "items": [
+    "Both feeds land in landing only, so Cube shows no data for them yet"
+   ]
+  }
+ ]
+}

@@ -1,0 +1,126 @@
+# Contracts (one row per base deal, status as of today) and the current overage list.
+cubes:
+  - name: contracts
+    sql_table: core.v_contract
+    # Rebuild requests cover link, deal and sold-line changes; the date covers terms that end.
+    refresh_key:
+      sql: >-
+        SELECT max(rebuild_id), CURRENT_DATE FROM summary.rebuild_queue
+
+    dimensions:
+      - name: deal_id
+        sql: "{CUBE}.deal_id"
+        type: number
+        primary_key: true
+      - name: source_identity_id
+        sql: "{CUBE}.source_identity_id"
+        type: number
+      - name: root_customer_id
+        sql: "{CUBE}.root_customer_id"
+        type: number
+      - name: deal_type
+        sql: "{CUBE}.deal_type"
+        type: string
+      - name: contract_status
+        sql: "{CUBE}.contract_status"
+        type: string
+      - name: renewal_stage
+        sql: "{CUBE}.renewal_stage"
+        type: string
+      - name: renewal_is_fallback
+        sql: "{CUBE}.renewal_is_fallback"
+        type: boolean
+      - name: is_unattached_addon
+        sql: "{CUBE}.is_unattached_addon"
+        type: boolean
+      - name: term_start
+        sql: "CAST({CUBE}.term_start AS timestamp)"
+        type: time
+      - name: term_end
+        description: Empty for an open-ended contract.
+        sql: "CASE WHEN {CUBE}.term_end = 'infinity' THEN NULL ELSE CAST({CUBE}.term_end AS timestamp) END"
+        type: time
+
+    measures:
+      - name: contract_count
+        type: count
+      - name: family_count
+        description: Account families with at least one contract.
+        type: count_distinct
+        sql: "{CUBE}.root_customer_id"
+      - name: in_term_count
+        type: count
+        filters:
+          - sql: "{CUBE}.contract_status = 'in_term'"
+      - name: needs_stage_mapping_count
+        type: count
+        filters:
+          - sql: "{CUBE}.contract_status = 'needs_stage_mapping'"
+      - name: out_of_compliance_count
+        type: count
+        filters:
+          - sql: "{CUBE}.contract_status = 'out_of_compliance'"
+      - name: offboard_due_count
+        type: count
+        filters:
+          - sql: "{CUBE}.contract_status = 'offboard_due'"
+      - name: renewed_count
+        type: count
+        filters:
+          - sql: "{CUBE}.contract_status = 'renewed'"
+      - name: lapsed_no_renewal_count
+        type: count
+        filters:
+          - sql: "{CUBE}.contract_status = 'lapsed_no_renewal'"
+
+  # Point in time: the view holds only the latest complete snapshot, family rows with overage.
+  # There is deliberately no history here, so quantities cannot be added across snapshots.
+  - name: current_overage
+    sql_table: summary.v_current_overage
+    refresh_key:
+      sql: >-
+        SELECT max(day), max(completed_at), (SELECT max(rebuild_id) FROM summary.rebuild_queue)
+        FROM summary.day_state
+        WHERE summary_table = 'customer_offering_daily' AND status = 'complete'
+
+    dimensions:
+      - name: customer_offering_daily_id
+        sql: "{CUBE}.customer_offering_daily_id"
+        type: number
+        primary_key: true
+      - name: snapshot_date
+        sql: "CAST({CUBE}.snapshot_date AS timestamp)"
+        type: time
+      - name: customer_id
+        description: Top-level account of the family; empty for unmatched identities.
+        sql: "{CUBE}.customer_id"
+        type: number
+      - name: offering_id
+        sql: "{CUBE}.offering_id"
+        type: number
+      - name: unit_code
+        sql: "{CUBE}.unit_code"
+        type: string
+
+    measures:
+      - name: overage_line_count
+        type: count
+      - name: overage_customer_count
+        type: count_distinct
+        sql: "{CUBE}.customer_id"
+      - name: sold_quantity
+        description: Group or filter by unit_code; different units do not add up.
+        type: sum
+        sql: "{CUBE}.sold_quantity"
+      - name: observed_quantity
+        description: Group or filter by unit_code; different units do not add up.
+        type: sum
+        sql: "{CUBE}.observed_quantity"
+      - name: overage_quantity
+        description: Group or filter by unit_code; different units do not add up.
+        type: sum
+        sql: "{CUBE}.overage_quantity"
+      - name: overage_ratio
+        description: Overage over sold, for the lines that are over. Group or filter by unit_code.
+        type: number
+        sql: "1.0 * {overage_quantity} / NULLIF({sold_quantity}, 0)"
