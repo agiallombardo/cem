@@ -1,0 +1,196 @@
+{
+ "schema_version": 1,
+ "diagram_type": "architecture",
+ "meta": {
+  "title": "CEM on Azure App Service (not yet run on Azure)",
+  "output": "azure.html",
+  "quality_profile": "showcase",
+  "locale": "en",
+  "repository": {
+   "url": "https://github.com/agiallombardo/cem.git",
+   "provider": "github",
+   "revision": "6e8abf9bfec217bd360f3dfe02051b33043e0b22"
+  },
+  "feedback_links": false
+ },
+ "layout": {
+  "mode": "auto"
+ },
+ "components": [
+  {
+   "id": "clients",
+   "type": "external",
+   "label": "API clients",
+   "sublabel": "HTTPS"
+  },
+  {
+   "id": "api",
+   "type": "backend",
+   "label": "API app",
+   "sublabel": "scripts/run/api.sh",
+   "sources": [
+    {
+     "path": "scripts/run/api.sh",
+     "line": 1,
+     "end_line": 7
+    },
+    {
+     "path": "docs/deploy-azure-app-service.md",
+     "line": 59,
+     "end_line": 66
+    }
+   ]
+  },
+  {
+   "id": "sched",
+   "type": "backend",
+   "label": "cem-scheduler",
+   "sublabel": "WebJob, single",
+   "sources": [
+    {
+     "path": "scripts/webjobs/cem-scheduler/run.sh",
+     "line": 1,
+     "end_line": 49
+    },
+    {
+     "path": "scripts/webjobs/cem-scheduler/settings.job",
+     "line": 1,
+     "end_line": 4
+    }
+   ]
+  },
+  {
+   "id": "worker",
+   "type": "backend",
+   "label": "cem-worker",
+   "sublabel": "WebJob, multi",
+   "sources": [
+    {
+     "path": "scripts/webjobs/cem-worker/run.sh",
+     "line": 1,
+     "end_line": 49
+    },
+    {
+     "path": "scripts/webjobs/cem-worker/settings.job",
+     "line": 1,
+     "end_line": 4
+    }
+   ]
+  },
+  {
+   "id": "pg",
+   "type": "database",
+   "label": "Flexible Server",
+   "sublabel": "PostgreSQL 18",
+   "sources": [
+    {
+     "path": "docs/deploy-azure-app-service.md",
+     "line": 14,
+     "end_line": 30
+    },
+    {
+     "path": "docs/deploy-azure-app-service.md",
+     "line": 38,
+     "end_line": 44
+    }
+   ]
+  },
+  {
+   "id": "sources",
+   "type": "external",
+   "label": "Source APIs",
+   "sublabel": "SF and SNOW"
+  },
+  {
+   "id": "raw",
+   "type": "database",
+   "label": "dlt destination",
+   "sublabel": "you configure it",
+   "sources": [
+    {
+     "path": "docs/ingestion-dlt.md",
+     "line": 17,
+     "end_line": 33
+    }
+   ]
+  }
+ ],
+ "connections": [
+  {
+   "id": "clients-api",
+   "from": "clients",
+   "to": "api",
+   "label": "HTTPS",
+   "variant": "emphasis"
+  },
+  {
+   "id": "api-pg",
+   "from": "api",
+   "to": "pg",
+   "label": "TLS 6432"
+  },
+  {
+   "id": "sched-pg",
+   "from": "sched",
+   "to": "pg",
+   "label": "enqueue"
+  },
+  {
+   "id": "worker-pg",
+   "from": "worker",
+   "to": "pg",
+   "label": "claim, write",
+   "variant": "emphasis"
+  },
+  {
+   "id": "worker-sources",
+   "from": "worker",
+   "to": "sources",
+   "label": "pull"
+  },
+  {
+   "id": "worker-raw",
+   "from": "worker",
+   "to": "raw",
+   "label": "stage, read"
+  }
+ ],
+ "cards": [
+  {
+   "dot": "amber",
+   "title": "Untested",
+   "items": [
+    "No step has been run against a live Azure subscription",
+    "Riskiest: whether a WebJob sees the built app, its packages and settings"
+   ]
+  },
+  {
+   "dot": "cyan",
+   "title": "Deploy",
+   "items": [
+    "Built-in Python 3.12, no container: zip deploy or az webapp up",
+    "Migrations are a manual step, never run at app start",
+    "Allow-list and preload the extensions before migration 0009"
+   ]
+  },
+  {
+   "dot": "rose",
+   "title": "Stopping a WebJob",
+   "items": [
+    "run.sh watches the shutdown file and sends SIGTERM",
+    "It kills CEM after 55 s; App Service waits 60 s"
+   ]
+  }
+ ],
+ "boundaries": [
+  {
+   "kind": "region",
+   "label": "Azure App Service (Linux)",
+   "wraps": [
+    "api",
+    "sched",
+    "worker"
+   ]
+  }
+ ]
+}
