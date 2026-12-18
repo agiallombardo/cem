@@ -1,6 +1,6 @@
 # From landed records to Cube: core records, ticket totals and customers
 
-Status: revised draft for owner approval (2026-12-18). Building is on hold: no mapping and no schema change until
+Status: approved by the owner (2026-12-18). Building is on hold: no mapping and no schema change until
 the owner lifts it. This replaces the version approved earlier the same day, which was tied to Salesforce and
 ServiceNow.
 
@@ -54,12 +54,12 @@ the source key is the landed record's key, and every field is optional.
 
 | Role | Fields a connector emits | Becomes |
 |---|---|---|
-| `account` | `name`, `parent_key` | identity of kind `account` |
-| `organization` | `name`, `reference_key` | identity of kind `organization`, and a reference to the master |
-| `ticket` | `number`, `class`, `status`, `severity`, `priority`, `organization_key`, `opened_at`, `resolved_at`, `closed_at`, `acknowledged_at`, `first_response_at`, `time_worked_seconds` | ticket |
+| `account` | `source_name`, `source_parent_key` | identity of kind `account` |
+| `organization` | `source_name`, `reference_key` | identity of kind `organization`, and a reference to the master |
+| `ticket` | `source_number`, `source_class`, `source_status`, `source_severity`, `source_priority`, `source_company_key`, `opened_at`, `resolved_at`, `closed_at`, `acknowledged_at`, `first_response_at`, `time_worked_seconds` | ticket |
 
-Every role also takes `updated_at`. `reference_key` is "this record names that account in the customer master".
-`class`, `status`, `severity` and `priority` are the source's own values, verbatim.
+Every role also takes `source_updated_at`. These are the names already stored in `landing`. `reference_key` is "this record names that account in the customer master".
+Class, status, severity and priority are the source's own values, verbatim.
 
 ## What the adopter configures
 
