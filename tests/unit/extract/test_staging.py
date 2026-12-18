@@ -1,0 +1,170 @@
+"""Staging. The round trips need a real dlt destination and skip unless one is configured
+(``DESTINATION_TYPE`` plus its credentials); they write feeds named ``roundtrip_*`` to ``dlt_raw``."""
+
+import os
+import subprocess
+import sys
+import uuid
+from contextlib import contextmanager
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from structlog.testing import capture_logs
+
+from cem.ingestion.extract import REJECT_COLUMN, SALESFORCE_ACCOUNT, DltStaging, Extracted, http
+from cem.ingestion.extract.staging import StagingConfigError, StagingError
+
+needs_destination = pytest.mark.skipif(
+    not os.environ.get("DESTINATION_TYPE"), reason="no dlt destination configured"
+)
+
+
+def account(i, **kw):
+    return {
+        "source_key": f"0010000000000{i:02d}",
+        "source_name": f"n{i}",
+        "source_parent_key": None,
+        "source_updated_at": "2026-12-01T10:00:00.000+0000",
+        **kw,
+    }
+
+
+def records_of(*rows):
+    return lambda cfg, since: iter(rows)
+
+
+def test_importing_the_package_and_loading_sources_does_not_import_dlt():
+    code = (
+        "import sys, cem.ingestion.extract; "
+        "from cem.ingestion.registry import load_sources; load_sources(); "
+        "assert 'dlt' not in sys.modules"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)  # noqa: S603
+
+
+def test_missing_destination_is_a_non_retryable_configuration_error(monkeypatch):
+    monkeypatch.delenv("DESTINATION_TYPE", raising=False)
+    staging = DltStaging(records=records_of(account(1)))
+    for call in (
+        lambda: staging.extract(SALESFORCE_ACCOUNT, None),
+        lambda: staging.read(SALESFORCE_ACCOUNT, "1.0", None, 10),
+    ):
+        with pytest.raises(StagingConfigError) as e:
+            call()
+        assert e.value.retryable is False and e.value.safe_to_store is True
+
+
+def test_source_configuration_error_is_raised_before_dlt_runs(monkeypatch):
+    monkeypatch.setattr(http, "_lookup", lambda kind, key: None)
+    with pytest.raises(http.MissingCredentials, match="base_url"):
+        DltStaging().extract(SALESFORCE_ACCOUNT, None)
+
+
+@pytest.mark.parametrize(
+    "error, expected",
+    [
+        (http.SourceConfigError("sources.x.page_size is wrong"), http.SourceConfigError),
+        (http.PagingLoop("page cap reached"), http.PagingLoop),
+        (RuntimeError("row value secret-value"), StagingError),
+    ],
+)
+def test_errors_inside_a_dlt_run_are_unwrapped_or_value_free(
+    monkeypatch, tmp_path, error, expected
+):
+    # any destination gets as far as extract, where the source iterator raises
+    monkeypatch.setenv("DESTINATION_TYPE", "dummy")
+
+    def failing(cfg, since):
+        yield account(1)
+        raise error
+
+    with pytest.raises(expected) as e:
+        DltStaging(records=failing).extract(SALESFORCE_ACCOUNT, None)
+    assert "secret" not in str(e.value)
+    assert e.value.__cause__ is None and e.value.__suppress_context__
+
+
+class _Client:
+    def __init__(self, fail):
+        self.fail, self.sql = fail, []
+
+    def make_qualified_table_name(self, name):
+        return f'"dlt_raw"."{name}"'
+
+    def escape_column_name(self, name):
+        return f'"{name}"'
+
+    def execute_sql(self, sql):
+        if self.fail:
+            raise ConnectionError("secret-value")
+        self.sql.append(sql)
+
+
+class _Pipeline:
+    def __init__(self, fail=False):
+        self.client = _Client(fail)
+
+    @contextmanager
+    def sql_client(self):
+        yield self.client
+
+
+def test_purge_deletes_loads_older_than_seven_days():
+    pipeline = _Pipeline()
+    DltStaging()._purge(pipeline, SALESFORCE_ACCOUNT)
+    [sql] = pipeline.client.sql
+    head, cutoff = sql.split(" < ")
+    assert head == 'DELETE FROM "dlt_raw"."salesforce_account" WHERE "_dlt_load_id"'
+    age = datetime.now(UTC).timestamp() - float(cutoff.strip("'"))
+    assert abs(age - timedelta(days=7).total_seconds()) < 60
+
+
+def test_purge_failure_is_logged_not_raised():
+    with capture_logs() as logs:
+        DltStaging()._purge(_Pipeline(fail=True), SALESFORCE_ACCOUNT)
+    assert [(e["event"], e["error"]) for e in logs] == [("staging_purge_failed", "ConnectionError")]
+    assert "secret" not in str(logs)
+
+
+@pytest.fixture
+def feed():
+    return replace(SALESFORCE_ACCOUNT, source=f"roundtrip_{uuid.uuid4().hex[:8]}")
+
+
+@needs_destination
+def test_round_trip_from_a_second_instance_in_an_empty_directory(feed, monkeypatch, tmp_path):
+    rows = [account(i) for i in range(1, 6)] + [account(6, source_updated_at="bad")]
+    first = DltStaging(records=records_of(*rows)).extract(feed, None)
+    assert first.rows == 6 and first.load_id
+    # a later extract must not leak into the first load
+    DltStaging(records=records_of(account(7))).extract(feed, None)
+
+    monkeypatch.chdir(tmp_path)
+    reader = DltStaging()
+    got, after = [], None
+    while page := reader.read(feed, first.load_id, after, 4):
+        got += page
+        after = page[-1]["_dlt_id"]
+    assert len(got) == 6
+    assert [r["_dlt_id"] for r in got] == sorted(r["_dlt_id"] for r in got)
+    assert all(set(r) == {*feed.allow, REJECT_COLUMN, "_dlt_id"} for r in got)
+    assert sum(r[REJECT_COLUMN] is not None for r in got) == 1
+    assert reader.read(feed, "1.0", None, 10) == []
+
+
+@needs_destination
+def test_round_trip_all_rejected_first_load_then_good_rows(feed):
+    """Every column is created up front, so the column freeze accepts later values."""
+    DltStaging(records=records_of(account(1, source_key="bad"))).extract(feed, None)
+    later = DltStaging(records=records_of(account(2, source_parent_key="001000000000001"))).extract(
+        feed, None
+    )
+    [row] = DltStaging().read(feed, later.load_id, None, 10)
+    assert row["source_parent_key"] == "001000000000001AAA" and row[REJECT_COLUMN] is None
+
+
+@needs_destination
+def test_round_trip_empty_extract(feed):
+    assert DltStaging(records=records_of()).extract(feed, None) == Extracted(None, 0)
+    assert DltStaging().read(feed, "1.0", None, 10) == []
