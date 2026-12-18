@@ -1,0 +1,157 @@
+{
+ "schema_version": 1,
+ "diagram_type": "architecture",
+ "meta": {
+  "title": "CEM local stack (docker compose, app profile)",
+  "output": "local.html",
+  "quality_profile": "showcase",
+  "locale": "en",
+  "repository": {
+   "url": "https://github.com/agiallombardo/cem.git",
+   "provider": "github",
+   "revision": "6e8abf9bfec217bd360f3dfe02051b33043e0b22"
+  },
+  "feedback_links": false
+ },
+ "layout": {
+  "mode": "auto"
+ },
+ "components": [
+  {
+   "id": "client",
+   "type": "external",
+   "label": "Your machine",
+   "sublabel": "127.0.0.1:8000"
+  },
+  {
+   "id": "api",
+   "type": "backend",
+   "label": "api",
+   "sublabel": "scripts/run/api.sh",
+   "sources": [
+    {
+     "path": "docker-compose.yml",
+     "line": 64,
+     "end_line": 78
+    }
+   ]
+  },
+  {
+   "id": "sched",
+   "type": "backend",
+   "label": "scheduler",
+   "sublabel": "cem:local",
+   "sources": [
+    {
+     "path": "docker-compose.yml",
+     "line": 86,
+     "end_line": 89
+    }
+   ]
+  },
+  {
+   "id": "worker",
+   "type": "backend",
+   "label": "worker",
+   "sublabel": "cem:local",
+   "sources": [
+    {
+     "path": "docker-compose.yml",
+     "line": 80,
+     "end_line": 84
+    }
+   ]
+  },
+  {
+   "id": "migrate",
+   "type": "backend",
+   "label": "migrate",
+   "sublabel": "runs once",
+   "sources": [
+    {
+     "path": "docker-compose.yml",
+     "line": 57,
+     "end_line": 62
+    }
+   ]
+  },
+  {
+   "id": "pg",
+   "type": "database",
+   "label": "postgres",
+   "sublabel": "PG 18 + extensions",
+   "sources": [
+    {
+     "path": "docker-compose.yml",
+     "line": 22,
+     "end_line": 55
+    },
+    {
+     "path": "docker/postgres/010_age.sh",
+     "line": 1,
+     "end_line": 8
+    }
+   ]
+  }
+ ],
+ "connections": [
+  {
+   "id": "client-api",
+   "from": "client",
+   "to": "api",
+   "label": "HTTP",
+   "variant": "emphasis"
+  },
+  {
+   "id": "api-pg",
+   "from": "api",
+   "to": "pg",
+   "label": "SQL"
+  },
+  {
+   "id": "sched-pg",
+   "from": "sched",
+   "to": "pg",
+   "label": "enqueue"
+  },
+  {
+   "id": "worker-pg",
+   "from": "worker",
+   "to": "pg",
+   "label": "claim, write",
+   "variant": "emphasis"
+  },
+  {
+   "id": "migrate-pg",
+   "from": "migrate",
+   "to": "pg",
+   "label": "upgrade",
+   "variant": "dashed"
+  }
+ ],
+ "cards": [
+  {
+   "dot": "cyan",
+   "title": "Start order",
+   "items": [
+    "api, worker and scheduler wait for a healthy postgres and a finished migrate",
+    "make db-up starts only postgres"
+   ]
+  },
+  {
+   "dot": "emerald",
+   "title": "Local only",
+   "items": [
+    "Ports listen on loopback; CEM_DB_PORT and CEM_API_PORT move them",
+    "The data volume uses the ICU en-US locale, set only when it is created"
+   ]
+  },
+  {
+   "dot": "amber",
+   "title": "Not the deployment",
+   "items": [
+    "Azure runs the source on built-in Python, not these images"
+   ]
+  }
+ ]
+}

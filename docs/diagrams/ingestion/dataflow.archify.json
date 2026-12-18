@@ -9,7 +9,7 @@
   "repository": {
    "url": "https://github.com/agiallombardo/cem.git",
    "provider": "github",
-   "revision": "4a387c4e84b9e7e8eec2382cdb83fa1304fe624a"
+   "revision": "6e8abf9bfec217bd360f3dfe02051b33043e0b22"
   },
   "feedback_links": false
  },
@@ -56,8 +56,8 @@
    "sources": [
     {
      "path": "src/cem/ingestion/extract/servicenow.py",
-     "line": 99,
-     "end_line": 112
+     "line": 108,
+     "end_line": 135
     }
    ]
   },
@@ -71,13 +71,13 @@
    "sources": [
     {
      "path": "src/cem/ingestion/extract/staging.py",
-     "line": 138,
-     "end_line": 180
+     "line": 172,
+     "end_line": 215
     },
     {
      "path": "src/cem/ingestion/extract/transform.py",
-     "line": 91,
-     "end_line": 129
+     "line": 92,
+     "end_line": 137
     }
    ]
   },
@@ -91,13 +91,13 @@
    "sources": [
     {
      "path": "src/cem/ingestion/extract/staging.py",
-     "line": 33,
-     "end_line": 35
+     "line": 35,
+     "end_line": 37
     },
     {
      "path": "src/cem/ingestion/extract/staging.py",
-     "line": 206,
-     "end_line": 228
+     "line": 266,
+     "end_line": 289
     }
    ]
   },
@@ -230,7 +230,9 @@
    "items": [
     "salesforce/account: full_compare, every run lists all accounts",
     "servicenow/ticket: delta, since the watermark minus 5 minutes",
-    "Only allow-listed fields are staged; a bad row is staged as a reject"
+    "Only allow-listed fields are staged; a bad row is staged as a reject",
+    "ServiceNow reading fewer rows than its first count fails the extract",
+    "A value the destination cannot store rejects its row"
    ]
   },
   {

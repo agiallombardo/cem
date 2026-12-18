@@ -9,7 +9,7 @@
   "repository": {
    "url": "https://github.com/agiallombardo/cem.git",
    "provider": "github",
-   "revision": "4a387c4e84b9e7e8eec2382cdb83fa1304fe624a"
+   "revision": "6e8abf9bfec217bd360f3dfe02051b33043e0b22"
   },
   "feedback_links": false,
   "column_fit": "spread",
@@ -74,8 +74,8 @@
    "sources": [
     {
      "path": "src/cem/ingestion/extract/staging.py",
-     "line": 138,
-     "end_line": 228
+     "line": 172,
+     "end_line": 289
     }
    ]
   },
@@ -92,8 +92,8 @@
     },
     {
      "path": "src/cem/ingestion/extract/servicenow.py",
-     "line": 150,
-     "end_line": 158
+     "line": 137,
+     "end_line": 155
     }
    ]
   }
@@ -163,7 +163,7 @@
    "y": 390,
    "label": "load id, row count",
    "variant": "return",
-   "note": "Old loads purged, best effort"
+   "note": "Purge old loads, add index"
   },
   {
    "id": "m6",
@@ -275,7 +275,8 @@
    "items": [
     "Staged load gone, gap or early end: the run fails, never read as the last page",
     "Empty extract: a full_compare run fails, a delta run ends with an empty page",
-    "Backfill jobs are refused"
+    "Backfill jobs are refused",
+    "A new column the staged schema lacks, or most 3xx/4xx answers: no retry"
    ]
   },
   {

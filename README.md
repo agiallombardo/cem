@@ -9,6 +9,9 @@ cost-entry form are separate apps that call the API. No UI is served from here.
 
 ## Architecture
 
+Diagrams: [system, Azure and local stack](docs/diagrams/architecture/README.md) and
+[dlt ingestion](docs/diagrams/ingestion/README.md).
+
 ```
 HTTP  ->  api (FastAPI routes, auth)  ->  repositories / service  ->  SQL (psycopg via SQLAlchemy Core)
 CLI   ->  cem.cli                      ->  service / ingestion     ->  SQL
