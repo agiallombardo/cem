@@ -1085,7 +1085,7 @@ def db_extensions_enable(
     names: Annotated[
         list[str] | None,
         typer.Argument(
-            help="timescaledb, vector and/or age (default: all three). Already enabled ones are skipped."
+            help="timescaledb, vector and/or age, in any case (default: all three). Already enabled ones are skipped."
         ),
     ] = None,
 ) -> None:

@@ -139,16 +139,27 @@ def test_the_reporting_currency_is_usd_and_the_table_refuses_a_usd_row(
 
 
 def test_money_amounts_round_to_two_decimals(conn: psycopg.Connection[Any]) -> None:
-    assert str(_one(conn, "SELECT 12.345::numeric(18,2)")) == "12.35"
-    types = dict(
-        _rows(
-            conn,
-            "SELECT column_name, numeric_scale::text FROM information_schema.columns "
-            "WHERE table_schema = 'fin' AND table_name = 'sold_line_price' "
-            "AND column_name IN ('total_amount', 'discount_amount')",
-        )
+    """The precision is numeric(18,2), deliberately: 12.345 is stored as 12.35."""
+    _seed_identity(conn)
+    conn.execute(  # type: ignore[arg-type]
+        "INSERT INTO core.deal (source_system_id, source_key, source_identity_id) "
+        "SELECT source_system_id, 'D-money', (SELECT source_identity_id FROM core.source_identity LIMIT 1) "
+        "FROM core.source_system WHERE code = 's_crm'"
     )
-    assert set(types.values()) == {"2"}
+    conn.execute(  # type: ignore[arg-type]
+        "INSERT INTO core.sku (source_system_id, sku_code, name) "
+        "SELECT source_system_id, 'SKU-M', 'Sku' FROM core.source_system WHERE code = 's_crm'"
+    )
+    conn.execute(  # type: ignore[arg-type]
+        "INSERT INTO core.sold_line (deal_id, source_system_id, source_key, sku_id, quantity, unit_code) "
+        "SELECT d.deal_id, d.source_system_id, 'L-money', k.sku_id, 1, 'endpoint' FROM core.deal d, core.sku k "
+        "WHERE d.source_key = 'D-money' AND k.sku_code = 'SKU-M'"
+    )
+    conn.execute(  # type: ignore[arg-type]
+        "INSERT INTO fin.sold_line_price (sold_line_id, currency, total_amount, amount_basis) "
+        "SELECT sold_line_id, 'USD', 12.345, 'annual' FROM core.sold_line WHERE source_key = 'L-money'"
+    )
+    assert str(_one(conn, "SELECT total_amount FROM fin.sold_line_price")) == "12.35"
 
 
 def test_a_non_http_url_is_refused(conn: psycopg.Connection[Any]) -> None:
@@ -256,4 +267,19 @@ def test_the_downgrade_is_refused() -> None:
     with throwaway_database() as url:
         command.upgrade(alembic_config(url), "head")
         with pytest.raises(NotImplementedError, match="forward-fix only"):
-            command.downgrade(alembic_config(url), "0001")
+            command.downgrade(alembic_config(url), "b0001")
+
+
+@pytest.mark.parametrize("old_id", ["0001", "0002", "0010"])
+def test_a_database_stamped_by_the_squashed_chain_fails_loudly(old_id: str) -> None:
+    """The nine old migrations used the ids 0001 to 0010; the new chain is b0001, b0002, so an old database is refused
+    instead of being taken for a database at the new 0001/0002."""
+    from alembic.util.exc import CommandError
+
+    with throwaway_database() as url:
+        with psycopg.connect(libpq_url(url)) as c:
+            c.execute("CREATE TABLE alembic_version (version_num varchar(32) PRIMARY KEY)")  # type: ignore[arg-type]
+            c.execute("INSERT INTO alembic_version VALUES (%s)", (old_id,))
+            c.commit()
+        with pytest.raises(CommandError, match=f"Can't locate revision identified by '{old_id}'"):
+            command.upgrade(alembic_config(url), "head")

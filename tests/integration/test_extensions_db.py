@@ -43,8 +43,13 @@ def server_has() -> set[str]:
                 "SELECT name FROM pg_available_extensions WHERE name = ANY(%s)", (list(OPTIONAL),)
             )
         }
-        row = conn.execute("SELECT current_setting('shared_preload_libraries')").fetchone()
-    preloaded = {p.strip().strip('"') for p in (row[0] if row else "").split(",")}
+        # pg_settings has no row for a role that may not read the setting (current_setting() would raise 42501)
+        row = conn.execute(
+            "SELECT setting FROM pg_settings WHERE name = 'shared_preload_libraries'"
+        ).fetchone()
+    if row is None:
+        return available  # unknown: assume the server is set up
+    preloaded = {p.strip().strip('"') for p in row[0].split(",")}
     return {n for n in available if n != "timescaledb" or n in preloaded}
 
 
@@ -98,7 +103,7 @@ def test_a_migrated_database_has_none_of_the_optional_extensions(bare_url: str) 
     """Stock PostgreSQL is enough: the schema needs only the contrib modules pg_trgm and btree_gist."""
     assert _installed(bare_url) == set()
     with psycopg.connect(_libpq(bare_url)) as conn:
-        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("0002",)
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("b0002",)
         names = {r[0] for r in conn.execute("SELECT extname FROM pg_extension").fetchall()}
         leftovers = conn.execute(
             "SELECT count(*) FROM pg_namespace WHERE nspname = 'ag_catalog' OR nspname LIKE '\\_timescaledb%'"
@@ -221,3 +226,35 @@ def test_the_server_sorts_text_linguistically(bare_url: str) -> None:
     """As Azure does, not by code point (which puts 'B' before 'a' and '_B' before 'B_')."""
     with psycopg.connect(_libpq(bare_url)) as conn:
         assert conn.execute("SELECT 'a'::text < 'B'::text").fetchone() == (True,)
+
+
+def test_a_database_owner_who_is_not_a_superuser_is_not_refused_for_the_preload_setting(
+    server_has: set[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """shared_preload_libraries is readable only by superusers and pg_read_all_settings: the command must not read it
+    through current_setting(). The owner of a database gets timescaledb (a trusted extension) when the server has it,
+    and a plain permission error (database_error [42501], exit 1) for an extension that needs a superuser."""
+    _need(server_has, "timescaledb")
+    admin_url = os.environ["CEM_TEST_DATABASE_URL"]
+    suffix = uuid.uuid4().hex[:10]
+    role, name = f"cem_owner_{suffix}", f"cem_it_{suffix}_test"
+    with psycopg.connect(_libpq(admin_url), autocommit=True) as admin:
+        admin.execute(f"CREATE ROLE {role} LOGIN PASSWORD 'owner' NOSUPERUSER")  # type: ignore[arg-type]
+        admin.execute(f'CREATE DATABASE "{name}" TEMPLATE template0 OWNER {role}')  # type: ignore[arg-type]
+    try:
+        url = (
+            make_url(admin_url)
+            .set(database=name, username=role, password="owner")
+            .render_as_string(hide_password=False)
+        )
+        code, out = _enable(monkeypatch, url, "timescaledb")
+        assert code == 0, out
+        assert out.splitlines() == ["timescaledb: enabled"]
+        if "vector" in server_has:
+            code, out = _enable(monkeypatch, url, "vector")
+            if code != 0:  # pgvector is not a trusted extension on every build
+                assert code == 1 and "[42501]" in out, out
+    finally:
+        with psycopg.connect(_libpq(admin_url), autocommit=True) as admin:
+            admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')  # type: ignore[arg-type]
+            admin.execute(f"DROP ROLE IF EXISTS {role}")  # type: ignore[arg-type]

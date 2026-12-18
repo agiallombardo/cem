@@ -32,7 +32,7 @@ CLI   ->  cem.cli                      ->  service / ingestion     ->  SQL
   - `service`: operator actions shared by the API and the CLI.
 
 **SQL first.** The schema lives in `migrations/sql/*.sql` (applied in order by Alembic revisions in
-`migrations/versions`: `0001` the baseline, `0002` the review fixes). There are no ORM models and no autogenerate. Change
+`migrations/versions`: `b0001` the baseline, `b0002` the review fixes). There are no ORM models and no autogenerate. Change
 the database by adding a new SQL migration; do not edit an applied one.
 
 ## Database rules every caller must follow
@@ -661,7 +661,8 @@ the processes with `scripts/run/{api,worker,scheduler}.sh`.
 ## Local development
 
 Prerequisites: [uv](https://docs.astral.sh/uv/), Python 3.12+, and podman or docker for the local PostgreSQL 18
-(`docker-compose.yml`: an image with TimescaleDB, pgvector and Apache AGE available, built on the first `make db-up`; they are optional, enable them with `cem db extensions enable`; its
+(`docker-compose.yml`: an image with TimescaleDB, pgvector and Apache AGE available, built on the first `make db-up`; they are optional for the hub, but the image's setup
+already creates `timescaledb` and `age` in `template1`, so every database created on the local server has them, and `cem db extensions enable` only adds `vector` there; its
 data volume is new, so data in a former PostgreSQL 17 volume is not carried over; Postgres listens on 127.0.0.1 only, port 5432 or `CEM_DB_PORT`). With podman run
 `make db-up CONTAINER=podman` (needs a compose provider such as podman-compose; or `COMPOSE=podman-compose`).
 
@@ -695,9 +696,12 @@ every migration to it and drop it at the end. `make test-integration` sets it to
 `postgresql+psycopg://cem:cem@localhost:5432/cem_test` (override with `TEST_DB_URL=...`).
 
 **Migrations.** `uv run cem db upgrade [REVISION]` (default `head`) runs Alembic against `CEM_DATABASE_URL`, using the
-`alembic.ini` next to the package (never one in the current directory). There are two revisions: `0001` is the baseline
+`alembic.ini` next to the package (never one in the current directory). There are two revisions: `b0001` is the baseline
 (the whole hub schema as one reviewable SQL file, `migrations/sql/0001_baseline.sql`; it replaced the nine migrations
-before it, since no hub had been deployed) and `0002` is the review fixes. A new hub, local or deployed, runs
+before it, since no hub had been deployed) and `b0002` is the review fixes (`0002_review_fixes.sql`). The `b` is deliberate:
+the nine old migrations used the ids `0001` to `0010`, so a database stamped with one of them fails loudly (`Can't locate
+revision identified by '0002'`) instead of being taken for this chain. **A database built before the squash must be
+recreated** (locally: `docker compose --profile app down -v`, then `uv run cem db upgrade`); there is no upgrade path. A new hub, local or deployed, runs
 `uv run cem db upgrade` once. Deploy a migration before the worker and scheduler code that uses it. See "Deploying
 migrations".
 
@@ -709,16 +713,16 @@ migrations".
 - **One transaction per migration.** Each revision commits on its own (`migrations/env.py`), so its locks are
   released when it commits; a failure rolls back that revision only, and the ones before it stay applied.
 - **A hub whose baseline was loaded with psql** (not through Alembic) has no `alembic_version` row: mark it
-  with `uv run alembic stamp 0001` once (from the repository root, `CEM_DATABASE_URL` set; a bad one prints
+  with `uv run alembic stamp b0001` once (from the repository root, `CEM_DATABASE_URL` set; a bad one prints
   `FAILED: invalid configuration: ...`), then `uv run cem db upgrade`.
-- **0002 (review fixes)** is five small fixes: scoped `summary.claim_rebuild(text[])`, assignee audit rows without
+- **b0002 (review fixes)** is five small fixes: scoped `summary.claim_rebuild(text[])`, assignee audit rows without
   e-mail, name and user name, finished ingest jobs keep `attempts` and `last_error`, `stopped` in
   `landing.v_feed_run_daily`, and `core.source_system.key_format`. It runs in two transactions. On a hub with live
   ingestion, **drain the ingest workers for the whole run** (the `ADD COLUMN` on `core.source_system` queues behind
   every insert that checks a source system).
 - **Register every source system with its `key_format`.** It says how the keys of that system are compared by
   `core.lookup_by_any_id`: `plain` (case-insensitively, the default) or `sf_id` (Salesforce-style ids, matched by both
-  their 15- and 18-character forms). It belongs to the system, not to its code: Salesforce is only the example. 0002
+  their 15- and 18-character forms). It belongs to the system, not to its code: Salesforce is only the example. b0002
   sets `sf_id` on an existing row coded `salesforce`; a system registered after it, under any code, states its own
   `key_format`, or its ids match as `plain`.
 
@@ -738,7 +742,9 @@ transaction, skips what is already there (so a second run changes nothing) and i
 does not move. If the server cannot create one, nothing is created and the command exits 2 naming what is missing, for
 example `error: extension_unavailable: vector: not available on this server (install its package; on Azure add 'vector' to
 the azure.extensions server parameter)` or `timescaledb: not in shared_preload_libraries (add it to the server setting
-and restart the server)`. On Azure the prerequisites are in the [deployment guide](docs/deploy-azure-app-service.md).
+and restart the server)`. A role that may not create the extension (a database owner without superuser, for `vector` and `age`;
+`timescaledb` is trusted) is refused by the server: `error: database_error: ProgrammingError [42501]`, exit 1, nothing
+created; run the command as a role that may. Names are case-insensitive. On Azure the prerequisites are in the [deployment guide](docs/deploy-azure-app-service.md).
 While `age` is preloaded, a database that does not have the extension refuses `TRUNCATE` with
 `schema "ag_catalog" does not exist` (seen locally with AGE 1.8.0): on such a server run the command in every database
 on it, or do not preload `age`.
@@ -781,7 +787,9 @@ on it, or do not preload `age`.
 **Grants.** Every trigger and every function it calls runs with the caller's rights, so a least-privilege writer needs
 `USAGE` on the schemas and table rights on the relations the triggers touch (no sequence privilege: the ids are identity
 columns; `EXECUTE` is PostgreSQL's default for `PUBLIC`). The groups below are what each writer needs in addition to the
-rights on its own table; `<role>` is the writer.
+rights on the tables it writes (and `USAGE` on their schema); `<role>` is the writer. The integration
+tests derive the list from the catalog (every relation and schema a trigger of a writer's table reaches through the functions it
+calls) and run these very statements as roles that hold exactly these groups (`tests/integration/test_grants_db.py`).
 
 | Writer of | Groups |
 | --- | --- |
@@ -789,15 +797,15 @@ rights on its own table; `<role>` is the writer.
 | `core.ticket`: updates of any other column (`source_url` and the other bookkeeping columns) | `ticket_read` (or `ticket_read_cols`) |
 | `core.alert` and its partitions: inserts, deletes, updates of a column that counts (a role that writes only a partition needs the same, nothing on `core.alert`) | `queue` |
 | `core.ticket_sla_result` | `queue`, `sla_result` |
-| `core.identity_link` (confirmed links, status changes, ending a link) | `queue`, `cutover_read`, `cutover_new`, and `GRANT UPDATE (created_at) ON core.customer` |
-| `core.customer` (parent change, merge; a rename needs nothing; `merge_cols` too for a role with column-level `UPDATE` that calls `core.merge_customer()`) | `queue`, `cutover_read`, `cutover_new` |
-| `core.source_cutover` | `cutover_read`, `cutover_new`, and `queue` unless the writer holds table-level `SELECT` and `INSERT` on `summary.rebuild_queue` (see the second note) |
+| `core.identity_link` (confirmed links, status changes, ending a link) | `queue`, `audit_core`, `cutover_read`, `cutover_new`, and `GRANT UPDATE (created_at) ON core.customer` |
+| `core.customer` (parent change, merge; a rename needs nothing; `merge_cols` too for a role with column-level `UPDATE` that calls `core.merge_customer()`; a merge also writes `core.identity_link`: table rights on it) | `queue`, `audit_core`, `cutover_read`, `cutover_new` |
+| `core.source_cutover` | `audit_core`, `cutover_read`, `cutover_new`, and `queue` unless the writer holds table-level `SELECT` and `INSERT` on `summary.rebuild_queue` (see the second note) |
 | `core.assignee`, `shared_key_rule`, `sla_policy`, `identity_xref` | `audit_core` |
 | `core.sku`, `measure_definition`, `unit_conversion` | `audit_core`, and `queue` for a writer that does not hold table-level `SELECT` on `summary.rebuild_queue` (see the first note) |
 | `fin.fx_rate`, `fin.sold_line_price` | `audit_fin` |
-| `fin.cost_entry` (a superseding insert needs `UPDATE (is_superseded)` on the table), with `SELECT` on the table | nothing |
-| `fin.cost_entry`, a superseding insert, with column-level `SELECT` only | `cost_entry_read` |
-| `core.deal`, `core.deal_offering_override`, `core.identity_allocation`, `core.sku_offering_map`, `core.sold_line` | `queue` for a writer that does not hold table-level `SELECT` on `summary.rebuild_queue` (see the first note) |
+| `fin.cost_entry` (a superseding insert needs `UPDATE (is_superseded)` on the table), with `SELECT` on the table | `audit_fin` |
+| `fin.cost_entry`, a superseding insert, with column-level `SELECT` only | `audit_fin`, `cost_entry_read` |
+| `core.deal`, `core.deal_offering_override`, `core.identity_allocation`, `core.sku_offering_map`, `core.sold_line` | `audit_core` for all but `core.deal` and `core.sold_line`; `deal_read` for `core.sold_line`; and `queue` for a writer that does not hold table-level `SELECT` on `summary.rebuild_queue` (see the first note) |
 | the role that runs `core.refresh_cutover_windows()` | `job_refresh` |
 | the role that runs `summary.purge_rebuild_queue()` | `job_purge` |
 | the role that runs `summary.claim_rebuild()` (the rebuild job) | `job_claim` |
@@ -807,6 +815,8 @@ Notes for roles with column-level rights.
 - The rows marked "see the first note" (`core.deal`, `core.deal_offering_override`, `core.identity_allocation`, `core.measure_definition`,
   `core.sku`, `core.sku_offering_map`, `core.sold_line` and `core.unit_conversion`) need the queue's column `queued_xid`: the group
   `queue` gives it (table-level `SELECT`); the smaller group `queue_xid` (`SELECT (queued_xid)` only) is enough for these eight tables.
+- A writer of `core.identity_allocation` needs `SELECT` on the columns `identity_allocation_id`, `source_identity_id`, `share`,
+  `valid_from` and `valid_to` of that table: the share check reads them at commit.
 - `core.source_cutover` (the second note) is the exception: a cut-over edit runs the cut-over refresh when it commits, as the caller,
   and the refresh inserts and reads `source_identity_id` of the queue. A writer needs `queue` (table-level `SELECT` and `INSERT`)
   unless it holds those already; `queue_xid` is not enough.
@@ -829,6 +839,8 @@ GRANT SELECT ON core.ticket TO <role>;
 GRANT SELECT ON core.customer, core.identity_link, core.source_cutover, core.ticket, summary.day_state TO <role>;
 -- group audit_core: the audit log of core
 GRANT INSERT ON core.audit_log TO <role>;
+-- group deal_read: a sold line's triggers read its deal
+GRANT SELECT ON core.deal TO <role>;
 -- group audit_fin: the audit log of fin
 GRANT INSERT ON fin.audit_log TO <role>;
 -- group cost_entry_read: a superseding insert reads the flag and the link of cost entries; for a role without table-level SELECT
@@ -859,6 +871,7 @@ nobody sees), **and never `UPDATE` or `DELETE` on `core.audit_log` or `fin.audit
 
 - `queue`: can read every queued identity and customer and add rebuild rows (extra work for the rebuild job, nothing hidden).
 - `queue_xid`: reads the transaction id of each queue row, nothing else.
+- `deal_read`: reads every column of every deal (grant to roles that already write sold lines).
 - `ticket_read`, `sla_result`: read every column of every ticket (both are `SELECT` on `core.ticket`; grant to roles that already write tickets or SLA results).
 - `ticket_read_cols`: reads six columns of every ticket (key, migration link, chain root and depth, open time, identity), nothing else.
 - `merge_cols`: can set the override origin (`steward` or `merge`) of any customer. A holder who sets `merge` on a steward's parent

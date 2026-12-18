@@ -2,6 +2,12 @@
 
 Status: draft for approval. Date: 2026-12-17.
 
+> **Superseded in part, 2026-12-18.** The extension decisions below (migration `0009` enabling `timescaledb`, `vector` and
+> `age`, and Azure steps that must come before `cem db upgrade`) no longer hold: migrations 0001 to 0009 were squashed into one
+> baseline and the three extensions became optional. They are created by `cem db extensions enable`, which is not a migration,
+> and only `pg_trgm` and `btree_gist` must be allow-listed before `cem db upgrade`. See the README ("Optional extensions") and
+> `docs/deploy-azure-app-service.md`. The Docker and App Service decisions are unchanged.
+
 ## Intent
 
 Launch CEM in Docker while Azure keeps running it on App Service's built-in Python runtime.

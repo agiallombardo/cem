@@ -468,7 +468,7 @@ def test_sf_id_systems_keep_two_15_character_ids_that_differ_by_case_apart(url: 
 def test_the_upgrade_marks_an_existing_salesforce_system_sf_id() -> None:
     """Data present at the baseline (0001) keeps matching as before: the file sets key_format for the row coded 'salesforce'."""
     with throwaway_database() as u:
-        command.upgrade(alembic_config(u), "0001")
+        command.upgrade(alembic_config(u), "b0001")
         with connect(u) as conn:
             conn.execute(
                 "INSERT INTO core.source_system (code, name, domain) VALUES ('salesforce', 'SF', 'crm')"
@@ -529,7 +529,7 @@ def test_the_key_format_file_is_committed_on_its_own_and_a_rerun_finishes() -> N
 
     first = Path(REPO_ROOT) / "migrations" / "sql" / "0002_review_fixes_key_format.sql"
     with throwaway_database() as u:
-        command.upgrade(alembic_config(u), "0001")
+        command.upgrade(alembic_config(u), "b0001")
         with connect(u) as conn:
             conn.execute(
                 "INSERT INTO core.source_system (code, name, domain) VALUES ('salesforce', 'SF', 'crm')"
@@ -537,14 +537,14 @@ def test_the_key_format_file_is_committed_on_its_own_and_a_rerun_finishes() -> N
             conn.commit()
             conn.execute(first.read_text(encoding="utf-8"))  # type: ignore[arg-type]
             conn.commit()
-            assert one(conn, "SELECT version_num FROM alembic_version") == "0001"
+            assert one(conn, "SELECT version_num FROM alembic_version") == "b0001"
             assert (
                 one(conn, "SELECT key_format FROM core.source_system WHERE code = 'salesforce'")
                 == "sf_id"
             )
         command.upgrade(alembic_config(u), "head")
         with connect(u) as conn:
-            assert one(conn, "SELECT version_num FROM alembic_version") == "0002"
+            assert one(conn, "SELECT version_num FROM alembic_version") == "b0002"
             assert (
                 one(
                     conn,

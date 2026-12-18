@@ -31,6 +31,7 @@
 CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;     -- name-similarity suggestions for the identity work queue
 CREATE EXTENSION IF NOT EXISTS btree_gist WITH SCHEMA public;  -- no-overlap constraints on dated links, mappings and rates
 
+SET LOCAL lock_timeout = '5s';   -- like every other migration (harmless: the database is empty)
 SET LOCAL check_function_bodies = false;
 
 

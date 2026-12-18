@@ -60,9 +60,9 @@ def test_0002_runs_two_files_in_two_transactions_validating_between_them_and_is_
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    assert (mod.revision, mod.down_revision) == ("0002", "0001")
+    assert (mod.revision, mod.down_revision) == ("b0002", "b0001")
     script = ScriptDirectory.from_config(Config(str(REPO / "alembic.ini")))
-    assert script.get_heads() == ["0002"]
+    assert script.get_heads() == ["b0002"]
 
     statements: list[str] = []
     in_autocommit: list[bool] = []
@@ -138,9 +138,9 @@ def test_the_chain_is_the_baseline_then_the_review_fixes() -> None:
     from alembic.script import ScriptDirectory
 
     script = ScriptDirectory.from_config(Config(str(REPO / "alembic.ini")))
-    assert [r.revision for r in script.walk_revisions()] == ["0002", "0001"]  # head first
-    assert script.get_heads() == ["0002"]
-    assert script.get_revision("0001").down_revision is None  # type: ignore[union-attr]
+    assert [r.revision for r in script.walk_revisions()] == ["b0002", "b0001"]  # head first
+    assert script.get_heads() == ["b0002"]
+    assert script.get_revision("b0001").down_revision is None  # type: ignore[union-attr]
 
 
 def test_0001_runs_one_file_in_the_alembic_transaction_and_is_forward_only(
@@ -152,7 +152,7 @@ def test_0001_runs_one_file_in_the_alembic_transaction_and_is_forward_only(
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    assert (mod.revision, mod.down_revision) == ("0001", None)
+    assert (mod.revision, mod.down_revision) == ("b0001", None)
 
     statements: list[str] = []
 
@@ -200,3 +200,24 @@ def test_the_baseline_needs_only_contrib_extensions() -> None:
     ]
     assert not re.search(r"(?i)\b(timescaledb|ag_catalog|create_hypertable|agtype)\b", code)
     assert not re.search(r"(?i)\bvector\s*\(|\bpublic\.vector\b", code)
+
+
+def test_the_code_predicate_is_the_baseline_index_predicate() -> None:
+    """The loader spells the index predicate out (ON CONFLICT needs the same one): it must match the baseline's, apart from
+    the parentheses and ::text casts that pg_dump prints, and must not use [[:space:]] (locale-dependent)."""
+    import re
+
+    from cem.ingestion.store import OPEN_KEY_PREDICATE
+
+    baseline = (REPO / "migrations" / "sql" / "0001_baseline.sql").read_text("utf-8")
+    match = re.search(
+        r"CREATE UNIQUE INDEX rejected_row_open_key_idx ON .*? WHERE (.*?);\n", baseline, re.S
+    )
+    assert match is not None
+
+    def normal(text: str) -> str:
+        return re.sub(r"[()\s]|::text", "", text)
+
+    in_index = normal(match.group(1).replace("(resolved_at IS NULL) AND", "", 1))
+    assert normal(OPEN_KEY_PREDICATE) == in_index
+    assert "[[:space:]]" not in OPEN_KEY_PREDICATE and "[[:space:]]" not in baseline

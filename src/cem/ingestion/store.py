@@ -255,11 +255,12 @@ _END_JOB = text(
 )
 # Recording rejects (LandingStore.reject). An OPEN reject (resolved_at IS NULL) of a source system,
 # entity, key and reason is ONE row (the partial unique index rejected_row_open_key_idx);
-# a bad item re-read on every run stays one row. The code is deployed BEFORE the migration, so
-# reject() asks whether a valid unique index of that name exists (once per call) and picks:
+# a bad item re-read on every run stays one row. The baseline creates the index, but it can be dropped or left
+# invalid (a failed CREATE INDEX CONCURRENTLY), so reject() asks whether a valid unique index of that name exists (once
+# per call) and picks:
 #   _INSERT_PLAIN    no index (and every row without a usable key): a plain INSERT, as before this
 #                    change: no lookup, no refresh, no ON CONFLICT, so a primary-key collision raises.
-#                    If the migration commits between the check and the insert, the insert fails on
+#                    If the index is created between the check and the insert, the insert fails on
 #                    the index (a UniqueViolation naming it) and the same rows go through the upsert.
 #   _UPSERT_REJECTS  index present: rows not yet there as an unchanged open reject are inserted, in
 #                    (key, reason) order, with ON CONFLICT on the index's own columns and predicate.

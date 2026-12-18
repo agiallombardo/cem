@@ -1,6 +1,6 @@
 """Shared enumerations (Literal types) used by request filters AND response models.
 
-They mirror the CHECK constraints in ``migrations/sql`` (0002, 0003); change both together.
+They mirror the CHECK constraints in ``migrations/sql`` (``0001_baseline.sql``); change both together.
 """
 
 from __future__ import annotations

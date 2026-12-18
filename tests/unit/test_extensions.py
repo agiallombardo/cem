@@ -33,6 +33,77 @@ def test_a_missing_extension_and_a_missing_preload_are_named_one_by_one() -> Non
     assert "azure.extensions" in found[1]
 
 
+def test_names_are_case_insensitive_and_an_empty_name_is_refused() -> None:
+    assert [e.name for e in extensions.choose(["Vector", " AGE "])] == ["vector", "age"]
+    with pytest.raises(ValueError, match="empty extension name"):
+        extensions.choose([""])
+    with pytest.raises(ValueError, match="empty extension name"):
+        extensions.choose(["vector", "  "])
+
+
+def test_an_unreadable_preload_setting_skips_the_preload_check_only() -> None:
+    wanted = extensions.choose([])
+    # None = the role may not read shared_preload_libraries: a missing package is still named, a missing preload is not
+    found = extensions.problems(wanted, {"timescaledb", "age"}, None)
+    assert [f.split(":")[0] for f in found] == ["vector"]
+
+
+class _Result:
+    def __init__(self, rows: list[tuple[Any, ...]]) -> None:
+        self._rows = rows
+
+    def __iter__(self) -> Any:
+        return iter(self._rows)
+
+    def first(self) -> Any:
+        return self._rows[0] if self._rows else None
+
+
+class _Conn:
+    """What ``enable`` asks of the server, for a role that may not read shared_preload_libraries (no pg_settings row)."""
+
+    def __init__(self, log: list[str]) -> None:
+        self.log = log
+
+    async def __aenter__(self) -> _Conn:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+    async def execute(self, statement: Any, params: Any = None) -> _Result:
+        sql = str(statement)
+        self.log.append(sql)
+        if "pg_available_extensions" in sql:
+            return _Result([("timescaledb",), ("vector",), ("age",)])
+        return _Result([])  # pg_extension: none yet; pg_settings: no row (not readable)
+
+    async def rollback(self) -> None:
+        return None
+
+
+class _Engine:
+    def __init__(self) -> None:
+        self.log: list[str] = []
+
+    def connect(self) -> _Conn:
+        return _Conn(self.log)
+
+    begin = connect
+
+
+@pytest.mark.asyncio
+async def test_a_role_that_cannot_read_the_preload_setting_is_not_refused_up_front() -> None:
+    engine = _Engine()
+    done = await extensions.enable(engine, extensions.choose(["timescaledb", "vector"]))  # type: ignore[arg-type]
+    assert done == [("timescaledb", True), ("vector", True)]
+    assert not any("current_setting" in q for q in engine.log)
+    assert [q for q in engine.log if q.startswith("CREATE EXTENSION")] == [
+        "CREATE EXTENSION IF NOT EXISTS timescaledb SCHEMA public",
+        "CREATE EXTENSION IF NOT EXISTS vector SCHEMA public",
+    ]
+
+
 def test_the_cli_exits_2_and_names_the_unknown_extension(monkeypatch: pytest.MonkeyPatch) -> None:
     r = runner.invoke(cli.app, ["db", "extensions", "enable", "postgis"])
     assert r.exit_code == 2

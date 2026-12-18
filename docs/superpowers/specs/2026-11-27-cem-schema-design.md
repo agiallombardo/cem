@@ -16,7 +16,7 @@ Revision 9 applies the findings of the second pre-push review, which reviewed re
 Revision 10 applies the findings of the third pre-push review, which reviewed revision 9 (section 13.1): the cut-over dates refresh only for the account families a transaction touched, a customer lock replaces the share lock on the customer row, the rebuild queue and the refresh requests cannot be edited, and the queue now sees every change that moves a ticket, an alert or a service-target result.
 A fourth review of that work (13.1) found 11 more findings and three of the third review's fixes only partly done; this revision 10 also applies them (the "fix round" table in 13.1): one commit-time refresh per transaction, row locks instead of an advisory lock per customer, a scoped refresh that is faster than the full one, the old root of a re-parented family locked, one lock for every edit of a cut-over row (the V round, an owner decision), and the small ones.
 
-Migration 0002 (2026-12-18, section 13.4) applies five fixes from the architecture review, with the owner's leave to change tables: a scoped `summary.claim_rebuild(text[])`, assignee audit rows without e-mail, name and user name, a finished ingest job keeps its attempt record, `stopped` in `landing.v_feed_run_daily`, and `core.source_system.key_format` in place of the `'salesforce'` code test. The draft DDL carries the same state.
+Migration `b0002` (2026-12-18, section 13.4) applies five fixes from the architecture review, with the owner's leave to change tables: a scoped `summary.claim_rebuild(text[])`, assignee audit rows without e-mail, name and user name, a finished ingest job keeps its attempt record, `stopped` in `landing.v_feed_run_daily`, and `core.source_system.key_format` in place of the `'salesforce'` code test. The draft DDL carries the same state.
 
 ## 1. Intent
 
@@ -124,8 +124,8 @@ Three were considered.
 
 **Note, 2026-12-18.** The owner first asked (2026-12-17) for TimescaleDB, Apache AGE and pgvector to be enabled by a migration, and
 then decided that they are **optional**: a hub installs and runs on stock PostgreSQL 18 with only the contrib extensions above.
-`cem db extensions enable [NAME ...]` creates them on a server that has them (`timescaledb` and `age` also need
-`shared_preload_libraries`); it is not a migration. The reasoning and verdicts above are unchanged: **nothing uses them**
+`cem db extensions enable [NAME ...]` creates them on a server that has them (`timescaledb` also needs
+`shared_preload_libraries`; `age` does not, though preloading it changes how `TRUNCATE` behaves in a database without the extension, see the README); it is not a migration. The reasoning and verdicts above are unchanged: **nothing uses them**
 (no hypertable, graph or vector column exists, and the schema has no dependency on them), and CEM stores no content for
 them to work on: the non-goal on ticket, alert and finding content stands.
 
@@ -214,7 +214,7 @@ them to work on: the non-goal on ticket, alert and finding content stands.
 
 **Migrations**
 
-- The database migrations are in `migrations/` in this repository (`migrations/sql/*.sql`, applied by Alembic revisions in `migrations/versions`). There are two: `0001` is the baseline, the whole schema as one ordered SQL file (it replaced nine earlier migrations, since no hub had been deployed), and `0002` is the review fixes of section 13.4. Revision numbers of this design and migration numbers are two separate sequences: revision 10 of the design is the state `0001` creates, not a migration number. The schema file is the target state the migrations converge to. A database built by the migrations differs from the file in a few deliberate places only: the `load_batch` indexes for the feed-health view, the partial unique index `rejected_row_open_key_idx` (reject dedupe, an ingest-service index), the `COALESCE` form of `landing.v_feed_health`, the `RANGE` filter of `core.v_partition_horizon` (the LIST-partitioned `landing.shadow_record` is not listed), the position of `summary.rebuild_queue.queued_xid` (last column), the ingest tables, and the rows of `core.audit_log`: the draft's own seeds of `core.unit_conversion` pass its audit triggers and leave 2 rows there, a migrated database has none (its seeds came in before the triggers). `tests/integration/test_schema_rev10_db.py` compares the migrated catalog with the file and proves it; `tests/schema/run_migrated.sh` runs the regression scripts against a migrated database.
+- The database migrations are in `migrations/` in this repository (`migrations/sql/*.sql`, applied by Alembic revisions in `migrations/versions`). There are two (revision ids `b0001` and `b0002`, so that a database of the old chain, which used `0001` to `0010`, fails loudly): `b0001` (file `0001_baseline.sql`) is the baseline, the whole schema as one ordered SQL file (it replaced nine earlier migrations, since no hub had been deployed), and `b0002` (file `0002_review_fixes.sql`) is the review fixes of section 13.4. Revision numbers of this design and migration numbers are two separate sequences: revision 10 of the design is the state `b0001` creates, not a migration number. The schema file is the target state the migrations converge to. A database built by the migrations differs from the file in a few deliberate places only: the `load_batch` indexes for the feed-health view, the partial unique index `rejected_row_open_key_idx` (reject dedupe, an ingest-service index), the `COALESCE` form of `landing.v_feed_health`, the `RANGE` filter of `core.v_partition_horizon` (the LIST-partitioned `landing.shadow_record` is not listed), the position of `summary.rebuild_queue.queued_xid` (last column), the ingest tables, and the rows of `core.audit_log`: the draft's own seeds of `core.unit_conversion` pass its audit triggers and leave 2 rows there, a migrated database has none (its seeds came in before the triggers). `tests/integration/test_schema_rev10_db.py` compares the migrated catalog with the file and proves it; `tests/schema/run_migrated.sh` runs the regression scripts against a migrated database.
 
 ### 5.2 Calls made on your behalf — check these
 
@@ -800,9 +800,8 @@ cut-over, who curates and load order. Those answers are in 5.1. Five are still o
    reject without a usable key (NULL, blank by Python's `strip()` rule, or longer than 2048 bytes) is always recorded. The counters
    (`rows_rejected`, `reject_ratio_24h`) still count every refused row. Enforced by the partial unique
    index `rejected_row_open_key_idx`, with `md5(reason)` because reasons are unbounded) and by the loader code,
-   which asks whether the index exists and so also works before the migration runs. The migration resolves the
-   older open rows of each group (it keeps the newest, deletes nothing); for a migrated group `rejected_at` is the
-   kept row's own time, and a kept row without a payload takes the newest payload of its group.
+   which asks whether the index exists and is valid and falls back to a plain insert only when it is not (dropped, or left
+   invalid by a failed concurrent build). The index is part of the baseline, so a new database has it from the start.
 6. **Should the audit logs be locked down?** Rows in `core.audit_log` and `fin.audit_log` can be edited or
    deleted one at a time by a role that owns them; only TRUNCATE is refused. Should the schema refuse that, or
    should infrastructure withhold the grants (section 11)?
@@ -1169,8 +1168,8 @@ tested with 4,000 per-family rows). The step count per alert is still a guess. `
 
 ## 12. Migration plan
 
-The schema file is the target state. The database migrations are in `migrations/` in this repository: `0001` creates the whole
-schema (design revision 10) in one ordered SQL file and `0002` applies the review fixes of section 13.4. The nine migrations
+The schema file is the target state. The database migrations are in `migrations/` in this repository: `b0001` creates the whole
+schema (design revision 10) in one ordered SQL file and `b0002` applies the review fixes of section 13.4. The nine migrations
 that came before them (the reviewed revision-7 baseline, the ingest service's own, the revision-10 upgrade and the extensions) were
 squashed into `0001` on 2026-12-18, because no hub had been deployed: there is no upgrade path from them and none is needed.
 The migrations converge to the file, except for the deliberate differences listed under "Migrations" in section 5.1 (the
@@ -1727,7 +1726,7 @@ contract status for all families 0.7 s; lookup by ID 9 ms.
 | INFO: identity column on partitioned table needs PG17+ | Accepted; minimum version is 17 |
 | INFO: no `created_at` | Accepted. Sourced rows carry `first_seen_at`, `source_updated_at` or `loaded_at` |
 
-### 13.4 Migration 0002: review fixes (2026-12-18)
+### 13.4 Migration b0002: review fixes (2026-12-18)
 
 Five fixes from the architecture review, in one migration (`migrations/sql/0002_review_fixes.sql`, plus the companion `migrations/sql/0002_review_fixes_key_format.sql` that runs first). The owner lifted the hold on table changes for them; no feature table and no landing-to-core mapping came with them. Forward-fix only. The migration runs in two transactions (`key_format` on `core.source_system` first and committed, then the rest) so that an `ACCESS EXCLUSIVE` lock on `core.source_system` is never held together with a lock on `landing.ingest_job`; drain the ingest workers for the whole run.
 

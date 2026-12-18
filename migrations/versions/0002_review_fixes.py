@@ -7,10 +7,10 @@ Runs two raw SQL files in two transactions (lock order: see the header of the ma
 2. in that autocommit block, VALIDATE CONSTRAINT on the CHECK the first file added NOT VALID (SHARE UPDATE
    EXCLUSIVE only; the column is new and constant-defaulted, so it cannot fail);
 3. migrations/sql/0002_review_fixes.sql (everything else), in a new transaction, the one that stamps the version.
-If step 3 fails, Alembic stays at 0001 and a re-run repeats all three: every statement is guarded.
+If step 3 fails, Alembic stays at b0001 and a re-run repeats all three: every statement is guarded.
 
-Revision ID: 0002
-Revises: 0001
+Revision ID: b0002
+Revises: b0001
 """
 
 from collections.abc import Sequence
@@ -18,8 +18,8 @@ from pathlib import Path
 
 from alembic import op
 
-revision: str = "0002"
-down_revision: str | None = "0001"
+revision: str = "b0002"
+down_revision: str | None = "b0001"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
