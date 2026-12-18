@@ -11,7 +11,7 @@ import asyncio
 import os
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
@@ -67,6 +67,27 @@ def clean_head_url() -> Iterator[str]:
     with throwaway_database() as url:
         command.upgrade(alembic_config(url), "head")
         yield url
+
+
+CleanAt = Callable[[str], str]
+
+
+@pytest.fixture(scope="session")
+def clean_at() -> Iterator[CleanAt]:
+    """URL of a database migrated to the given revision that no test writes to (built once per revision). For the
+    upgrade tests: a database at revision R is compared with a clean one at R, never with a newer one."""
+    stack = ExitStack()
+    urls: dict[str, str] = {}
+
+    def at(revision: str) -> str:
+        if revision not in urls:
+            url = stack.enter_context(throwaway_database())
+            command.upgrade(alembic_config(url), revision)
+            urls[revision] = url
+        return urls[revision]
+
+    yield at
+    stack.close()
 
 
 @pytest.fixture

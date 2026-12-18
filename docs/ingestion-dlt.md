@@ -142,9 +142,12 @@ SET LOCAL TimeZone = 'UTC';
 SET LOCAL DateStyle = 'ISO, MDY';
 SET LOCAL cem.actor = 'operator:register-dlt-feeds';
 
-INSERT INTO core.source_system (code, name, domain) VALUES
-  ('salesforce', 'Salesforce', 'crm'),
-  ('servicenow', 'ServiceNow', 'ticketing')
+-- key_format says how the keys of a system are compared when an id is looked up across systems: 'plain'
+-- (case-insensitively, the default) or 'sf_id' (Salesforce-style ids, matched by their 15- and 18-character
+-- forms). It is a property of the system, not of its code: set it on every system whose keys are such ids.
+INSERT INTO core.source_system (code, name, domain, key_format) VALUES
+  ('salesforce', 'Salesforce', 'crm', 'sf_id'),
+  ('servicenow', 'ServiceNow', 'ticketing', 'plain')
 ON CONFLICT (code) DO NOTHING;
 
 INSERT INTO landing.feed

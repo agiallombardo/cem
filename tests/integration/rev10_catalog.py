@@ -214,6 +214,7 @@ INGEST_FUNCTIONS = (
     "landing.empty_payload_hash()",
     "landing.full_compare_candidates(bigint,smallint,text,timestamp with time zone)",
     "landing.full_compare_sweep(bigint,smallint,text,bigint,timestamp with time zone,text,integer,numeric,bigint)",
+    "landing.ingest_job_refuse_attempt_edit()",
     "landing.ingest_job_refuse_reopen()",
     "landing.parity_close_with_job()",
     "landing.parity_refuse_purged_shadow()",

@@ -16,6 +16,8 @@ Revision 9 applies the findings of the second pre-push review, which reviewed re
 Revision 10 applies the findings of the third pre-push review, which reviewed revision 9 (section 13.1): the cut-over dates refresh only for the account families a transaction touched, a customer lock replaces the share lock on the customer row, the rebuild queue and the refresh requests cannot be edited, and the queue now sees every change that moves a ticket, an alert or a service-target result.
 A fourth review of that work (13.1) found 11 more findings and three of the third review's fixes only partly done; this revision 10 also applies them (the "fix round" table in 13.1): one commit-time refresh per transaction, row locks instead of an advisory lock per customer, a scoped refresh that is faster than the full one, the old root of a re-parented family locked, one lock for every edit of a cut-over row (the V round, an owner decision), and the small ones.
 
+Migration 0010 (2026-12-18, section 13.4) applies five fixes from the architecture review, with the owner's leave to change tables: a scoped `summary.claim_rebuild(text[])`, assignee audit rows without e-mail, name and user name, a finished ingest job keeps its attempt record, `stopped` in `landing.v_feed_run_daily`, and `core.source_system.key_format` in place of the `'salesforce'` code test. The draft DDL carries the same state.
+
 ## 1. Intent
 
 CEM (Customer Enterprise Management) is a PostgreSQL hub that gives one view of every customer across
@@ -1722,6 +1724,18 @@ contract status for all families 0.7 s; lookup by ID 9 ms.
 | WARN: foreign key not indexed — `source_cutover.legacy_source_system_id` | False positive. It leads the unique key, which the linter does not read |
 | INFO: identity column on partitioned table needs PG17+ | Accepted; minimum version is 17 |
 | INFO: no `created_at` | Accepted. Sourced rows carry `first_seen_at`, `source_updated_at` or `loaded_at` |
+
+### 13.4 Migration 0010: review fixes (2026-12-18)
+
+Five fixes from the architecture review, in one migration (`migrations/sql/0010_review_fixes.sql`, plus the companion `migrations/sql/0010_review_fixes_key_format.sql` that runs first). The owner lifted the hold on table changes for them; no feature table and no landing-to-core mapping came with them. Forward-fix only, like 0008 and 0009. The migration runs in two transactions (`key_format` on `core.source_system` first and committed, then the rest) so that an `ACCESS EXCLUSIVE` lock on `core.source_system` is never held together with a lock on `landing.ingest_job`; drain the ingest workers for the whole run.
+
+| # | Decision | Why |
+|---|---|---|
+| 1 | `summary.claim_rebuild(p_scopes text[])` claims only the named scopes, oldest first, with `FOR UPDATE SKIP LOCKED`; an unknown or NULL scope raises, an empty list claims nothing. `claim_rebuild()` is unchanged | The zero-argument claim marks every unprocessed row, so two rollup workers (or a worker that handles only the ticket scopes) cannot share the queue. The scope list is a copy of `rebuild_queue_scope_check`; a test compares the two |
+| 2 | `core.audit_row()` reads a literal `--omit` argument: the arguments before it are the key columns, those after it are left out of before/after. The three `core.assignee` triggers omit `email`, `display_name` and `username` | Audit rows copied staff e-mail, names and user names (often `first.last`) into an append-only log. A misspelled omit name is ignored by jsonb, and the function must not fail an audit write, so a test checks every omit name of every trigger against its table. Existing audit rows are not rewritten (known leftover). No other trigger changes |
+| 3 | `landing.ingest_job_refuse_attempt_edit` refuses a change to `attempts` or `last_error` when the old row is `succeeded`, `failed` or `cancelled` | A finished job is history. No code writes either column on a finished row (checked in `jobs.py`, `store.py`, migrations 0003-0007); the shadow purge stamps other columns, which stay open |
+| 4 | `landing.v_feed_run_daily.stopped`, the last column | `runs` counted stopped batches that were in neither `succeeded` nor `failed`. The view is not modelled in `cube/` |
+| 5 | `core.source_system.key_format` (`'plain'` or `'sf_id'`, default `'plain'`); `core.lookup_by_any_id` tests it instead of `code = 'salesforce'`. The row coded `salesforce` is set to `sf_id` by the migration | CEM is a framework: matching must not name one vendor. `key_format` is a property of the system, whatever its code: a system registered later (Salesforce is only the example) states `key_format = 'sf_id'` itself, or its ids match as `plain`. The registration snippet in `docs/ingestion-dlt.md` and the README do so |
 
 ## 14. Later plans (not this build)
 

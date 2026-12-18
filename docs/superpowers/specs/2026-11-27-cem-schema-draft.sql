@@ -270,21 +270,33 @@ CREATE TRIGGER audit_log_no_truncate BEFORE TRUNCATE ON core.audit_log
 CREATE TRIGGER audit_log_no_truncate BEFORE TRUNCATE ON fin.audit_log
   FOR EACH STATEMENT EXECUTE FUNCTION core.refuse_truncate();
 
--- Trigger args = the primary key column(s). Rows of fin tables are written to fin.audit_log.
+-- Trigger args = the primary key column(s); a literal '--omit' ends them and every argument after it is a column
+-- left out of the before/after JSON. Rows of fin tables are written to fin.audit_log.
 CREATE FUNCTION core.audit_row() RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
   v_before jsonb; v_after jsonb; v_row jsonb; v_pk text := ''; v_col text;
+  v_omit text[] := '{}'; v_omitting boolean := false;
   v_actor text := COALESCE(NULLIF(current_setting('cem.actor', true), ''), session_user);
 BEGIN
   IF TG_OP <> 'INSERT' THEN v_before := to_jsonb(OLD); END IF;
   IF TG_OP <> 'DELETE' THEN v_after  := to_jsonb(NEW); END IF;
   v_row := COALESCE(v_after, v_before);
   FOREACH v_col IN ARRAY TG_ARGV LOOP
-    v_pk := v_pk || CASE WHEN v_pk = '' THEN '' ELSE '|' END || COALESCE(v_row ->> v_col, '');
+    IF v_col = '--omit' THEN
+      v_omitting := true;
+    ELSIF v_omitting THEN
+      v_omit := v_omit || v_col;
+    ELSE
+      v_pk := v_pk || CASE WHEN v_pk = '' THEN '' ELSE '|' END || COALESCE(v_row ->> v_col, '');
+    END IF;
   END LOOP;
+  IF cardinality(v_omit) > 0 THEN
+    v_before := v_before - v_omit;
+    v_after  := v_after  - v_omit;
+  END IF;
   IF TG_TABLE_SCHEMA = 'fin' THEN
     INSERT INTO fin.audit_log (table_name, row_pk, action, actor, db_user, before_row, after_row)
     VALUES (TG_TABLE_SCHEMA || '.' || TG_TABLE_NAME, v_pk, TG_OP, v_actor, session_user, v_before, v_after);
@@ -310,6 +322,9 @@ CREATE TABLE core.source_system (
   record_url_template        text CHECK (record_url_template IS NULL OR record_url_template ~* '^https?://'),   -- e.g. https://x.service-now.com/incident.do?sys_id={key}
   created_at                 timestamptz NOT NULL DEFAULT now(),
   updated_at                 timestamptz NOT NULL DEFAULT now(),
+  -- how the keys of this system are compared by core.lookup_by_any_id: 'plain' = case-insensitively; 'sf_id' =
+  -- Salesforce ids, in their 18-character form, lower-cased. (Last column: the migration appends it.)
+  key_format                 text NOT NULL DEFAULT 'plain' CHECK (key_format IN ('plain', 'sf_id')),
   CHECK (successor_source_system_id IS NULL OR successor_source_system_id <> source_system_id)
 );
 CREATE INDEX source_system_successor_idx ON core.source_system (successor_source_system_id)
@@ -1028,15 +1043,18 @@ CREATE INDEX assignee_team_idx ON core.assignee (team_id);
 CREATE TRIGGER assignee_updated BEFORE UPDATE ON core.assignee
   FOR EACH ROW EXECUTE FUNCTION core.set_updated_at();
 -- Audited where a steward decides (team_id: on insert when it is set, and when it changes) and on delete; a loader
--- refreshing names, or inserting an assignee with no team, does not write audit rows.
+-- refreshing names, or inserting an assignee with no team, does not write audit rows. The e-mail address and the
+-- display name and the user name are staff PII and are left out of the audit row.
 CREATE TRIGGER assignee_audit_ins AFTER INSERT ON core.assignee
   FOR EACH ROW WHEN (NEW.team_id IS NOT NULL)
-  EXECUTE FUNCTION core.audit_row('assignee_id');
+  EXECUTE FUNCTION core.audit_row('assignee_id', '--omit', 'email', 'display_name', 'username');
+
 CREATE TRIGGER assignee_audit_upd AFTER UPDATE ON core.assignee
   FOR EACH ROW WHEN (NEW.team_id IS DISTINCT FROM OLD.team_id)
-  EXECUTE FUNCTION core.audit_row('assignee_id');
+  EXECUTE FUNCTION core.audit_row('assignee_id', '--omit', 'email', 'display_name', 'username');
+
 CREATE TRIGGER assignee_audit_del AFTER DELETE ON core.assignee
-  FOR EACH ROW EXECUTE FUNCTION core.audit_row('assignee_id');
+  FOR EACH ROW EXECUTE FUNCTION core.audit_row('assignee_id', '--omit', 'email', 'display_name', 'username');
 
 -- ===========================================================================
 -- CORE: catalog (family = business unit -> offering -> SKU)
@@ -3017,10 +3035,10 @@ WHERE g.customer_count <> 1 OR m.customer_id IS NULL;
 
 -- Look up by ANY id from ANY system: returns every identity of the customer that id belongs to.
 -- If the id's link was ended (an offboarded customer), the last customer is used and flagged.
--- Salesforce ids (source system code 'salesforce') match as lower(core.sf_id18(id)) on both sides, stored
+-- Ids of a system whose core.source_system.key_format is 'sf_id' (Salesforce ids) match as lower(core.sf_id18(id)) on both sides, stored
 -- 15-character keys included: a 15-character id finds its 18-character twin in any case, and two 15-character
 -- ids that differ only by case stay apart (the checksum differs). Served by source_identity_sfkey_idx.
--- Keys in every other system match case-insensitively.
+-- Keys in every other system ('plain') match case-insensitively.
 -- No SET search_path here, by measurement: with the clause, 300 lookups took 5.3 s instead of 1.5 s (the planner no longer
 -- sees the key as a constant of the calling query). It applies no polymorphic built-in to a row and names every object
 -- with its schema, so a planted function has nothing to take over.
@@ -3036,7 +3054,7 @@ LANGUAGE sql STABLE AS $$
     JOIN core.source_system hs ON hs.source_system_id = si.source_system_id
     WHERE (lower(si.source_key) IN (lower(p_key), lower(core.sf_id18(p_key)))      -- candidates: both indexes, one scan
            OR lower(core.sf_id18(si.source_key)) = lower(core.sf_id18(p_key)))
-      AND CASE WHEN hs.code = 'salesforce'
+      AND CASE WHEN hs.key_format = 'sf_id'
                THEN lower(core.sf_id18(si.source_key)) = lower(core.sf_id18(p_key))
                ELSE lower(si.source_key) IN (lower(p_key), lower(core.sf_id18(p_key))) END
   ),
@@ -4698,6 +4716,62 @@ AS $$
   GROUP BY c.scope, c.source_identity_id, CASE WHEN c.source_identity_id IS NULL THEN c.customer_id END
 $$;
 
+-- Claims the unprocessed rows of the named scopes only, oldest first, skipping a row that another claim holds
+-- (FOR UPDATE SKIP LOCKED: it is claimed by whoever holds it, or by the next call). Same coalescing as
+-- summary.claim_rebuild(): one row per scope and target, the earliest from_day (NULL when any row asks for the
+-- whole history), and the number of queue rows behind it. The scope list is the one of rebuild_queue_scope_check;
+-- a scope added there must be added here (the integration test compares the two).
+-- Interplay with claim_rebuild(): a scoped claimer holds its rows until its transaction ends (the job rebuilds in
+-- the same transaction), so during a long rebuild a concurrent zero-argument claim_rebuild() WAITS on those rows
+-- (it has no SKIP LOCKED) until the scoped claimer commits, then skips them as processed. It never claims a row
+-- twice. Use one style of claim per deployment, or accept that wait. SECURITY INVOKER like the
+-- original: the caller needs SELECT and UPDATE (processed_at) on summary.rebuild_queue (group job_claim).
+CREATE FUNCTION summary.claim_rebuild(p_scopes text[])
+RETURNS TABLE (scope text, source_identity_id bigint, customer_id bigint, from_day date, queued_rows bigint)
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
+#variable_conflict use_column
+DECLARE
+  v_known text[] := ARRAY['identity', 'customer', 'ticket_day', 'ticket_noid_day', 'ticket_all_day',
+                          'alert_day', 'alert_noid_day', 'alert_all_day', 'all_sold'];
+  v_bad   text;
+BEGIN
+  IF p_scopes IS NULL THEN
+    RAISE EXCEPTION 'summary.claim_rebuild: the scope list must not be NULL (use claim_rebuild() to claim every scope)'
+      USING ERRCODE = '22023';
+  END IF;
+  SELECT pg_catalog.string_agg(pg_catalog.format('%L', u.s), ', ') INTO v_bad
+  FROM (SELECT DISTINCT s FROM pg_catalog.unnest(p_scopes) AS t(s)
+        WHERE s IS NULL OR s <> ALL (v_known)) AS u;
+  IF v_bad IS NOT NULL THEN
+    RAISE EXCEPTION 'summary.claim_rebuild: unknown rebuild scope(s): %', v_bad
+      USING ERRCODE = '22023';
+  END IF;
+  RETURN QUERY
+  WITH picked AS (
+    SELECT q.rebuild_id
+    FROM summary.rebuild_queue q
+    WHERE q.processed_at IS NULL AND q.scope = ANY (p_scopes)
+    ORDER BY q.rebuild_id
+    FOR UPDATE OF q SKIP LOCKED
+  ),
+  claimed AS (
+    UPDATE summary.rebuild_queue q
+    SET processed_at = pg_catalog.now()
+    FROM picked p
+    WHERE q.rebuild_id = p.rebuild_id
+    RETURNING q.scope, q.source_identity_id, q.customer_id, q.from_day
+  )
+  SELECT c.scope,
+         c.source_identity_id,
+         CASE WHEN c.source_identity_id IS NULL THEN c.customer_id END,
+         CASE WHEN pg_catalog.bool_or(c.from_day IS NULL) THEN NULL ELSE pg_catalog.min(c.from_day) END,
+         pg_catalog.count(*)
+  FROM claimed c
+  GROUP BY c.scope, c.source_identity_id, CASE WHEN c.source_identity_id IS NULL THEN c.customer_id END;
+END $$;
+
 -- Overages for sales follow-up: latest COMPLETE day, judged on the whole account family.
 CREATE VIEW summary.v_current_overage AS
 SELECT d.*
@@ -4882,7 +4956,8 @@ SELECT fd.feed_id, ss.code AS source_system, fd.entity,
        sum(b.rows_changed)                       AS rows_changed,
        sum(b.rows_rejected)                      AS rows_rejected,
        round(avg(EXTRACT(EPOCH FROM (b.finished_at - b.started_at))))::bigint AS avg_run_seconds,
-       round(max(EXTRACT(EPOCH FROM (b.finished_at - b.started_at))))::bigint AS max_run_seconds
+       round(max(EXTRACT(EPOCH FROM (b.finished_at - b.started_at))))::bigint AS max_run_seconds,
+       count(*) FILTER (WHERE b.status = 'stopped')   AS stopped
 FROM landing.load_batch b
 JOIN landing.feed fd ON fd.source_system_id = b.source_system_id AND fd.entity = b.entity
 JOIN core.source_system ss ON ss.source_system_id = fd.source_system_id

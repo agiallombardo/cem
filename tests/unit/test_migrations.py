@@ -1092,12 +1092,9 @@ def test_0008_follows_0007() -> None:
     assert (mod.revision, mod.down_revision) == ("0008", "0007")
 
 
-def test_0009_runs_one_file_in_the_alembic_transaction_is_forward_only_and_is_the_only_head(
+def test_0009_runs_one_file_in_the_alembic_transaction_and_is_forward_only(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from alembic.config import Config
-    from alembic.script import ScriptDirectory
-
     spec = importlib.util.spec_from_file_location(
         "mig0009", REPO / "migrations" / "versions" / "0009_extensions.py"
     )
@@ -1105,8 +1102,6 @@ def test_0009_runs_one_file_in_the_alembic_transaction_is_forward_only_and_is_th
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     assert (mod.revision, mod.down_revision) == ("0009", "0008")
-    script = ScriptDirectory.from_config(Config(str(REPO / "alembic.ini")))
-    assert script.get_heads() == ["0009"]
 
     statements: list[str] = []
 
@@ -1134,6 +1129,86 @@ def test_0009_runs_one_file_in_the_alembic_transaction_is_forward_only_and_is_th
     ]
     assert _SESSION_STATE.search(code) is None
     assert not re.search(r"(?im)^\s*(BEGIN|COMMIT|ROLLBACK)\b", code)
+    with pytest.raises(NotImplementedError, match="forward-fix only"):
+        mod.downgrade()
+
+
+def test_0010_runs_two_files_in_two_transactions_validating_between_them_and_is_the_only_head(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    spec = importlib.util.spec_from_file_location(
+        "mig0010", REPO / "migrations" / "versions" / "0010_review_fixes.py"
+    )
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert (mod.revision, mod.down_revision) == ("0010", "0009")
+    script = ScriptDirectory.from_config(Config(str(REPO / "alembic.ini")))
+    assert script.get_heads() == ["0010"]
+
+    statements: list[str] = []
+    in_autocommit: list[bool] = []
+    state = {"autocommit": False}
+
+    class Cursor:
+        def execute(self, sql: str) -> None:
+            statements.append(sql)
+            in_autocommit.append(state["autocommit"])
+
+        def __enter__(self) -> Cursor:
+            return self
+
+        def __exit__(self, *exc: Any) -> None:
+            return None
+
+    class Bind:
+        connection = SimpleNamespace(driver_connection=SimpleNamespace(cursor=Cursor))
+
+    class Context:
+        @contextmanager
+        def autocommit_block(self) -> Iterator[None]:
+            state["autocommit"] = True
+            try:
+                yield
+            finally:
+                state["autocommit"] = False
+
+    def execute(sql: str) -> None:
+        statements.append(str(sql))
+        in_autocommit.append(state["autocommit"])
+
+    monkeypatch.setattr(
+        mod,
+        "op",
+        SimpleNamespace(get_bind=lambda: Bind(), get_context=lambda: Context(), execute=execute),
+    )
+    mod.upgrade()
+    assert len(statements) == 3
+    # the source_system file commits (autocommit_block ends its transaction), VALIDATE runs outside any
+    # transaction, then the main file runs in a new one: no lock of the first is held by the second
+    assert in_autocommit == [False, True, False]
+    assert re.findall(r"VALIDATE CONSTRAINT (\w+)", statements[1]) == [
+        "source_system_key_format_check"
+    ]
+    first, _, main = (re.sub(r"(?m)--.*$", "", x) for x in statements)
+    assert "ALTER TABLE core.source_system" in first
+    assert "ALTER TABLE core.source_system" not in main
+    assert "landing.ingest_job" not in first
+    for code in (first, main):
+        # a lock_timeout before the first statement that takes a table lock
+        assert code.index("SET LOCAL lock_timeout") < min(
+            code.index(w) for w in ("ALTER TABLE", "CREATE OR REPLACE TRIGGER") if w in code
+        )
+        # no session-level SET / RESET at the start of a line (a function's own `SET search_path` is not one)
+        top_level = re.findall(r"(?im)^(?:RESET\b.*|SET\s+(?!LOCAL\b).*)$", code)
+        assert {t.strip() for t in top_level} <= {"SET search_path = pg_catalog, pg_temp"}
+        assert not re.search(r"(?im)^\s*(BEGIN\s*;|START\s+TRANSACTION|COMMIT|ROLLBACK)\b", code)
+        assert "CONCURRENTLY" not in code
+    assert first.count("'salesforce'") == 1  # only the data fix
+    assert "'salesforce'" not in main
     with pytest.raises(NotImplementedError, match="forward-fix only"):
         mod.downgrade()
 

@@ -22,9 +22,9 @@ from alembic import command
 from alembic.util import CommandError
 from sqlalchemy import make_url
 
-from tests.integration.conftest import REPO_ROOT, alembic_config, throwaway_database
-from tests.integration.rev10_catalog import compare, libpq_url, snapshot
+from tests.integration.conftest import REPO_ROOT, CleanAt, alembic_config, throwaway_database
 from tests.integration.test_upgrade_rev10_db import (
+    _equals_a_clean_at_its_revision,
     connect,
     one,
     revision_of,
@@ -429,7 +429,7 @@ def test_a_reader_of_any_required_view_arriving_at_any_point_of_the_lock_block_n
 
 
 def test_readers_polling_the_views_during_the_upgrade_get_no_deadlock_and_the_upgrade_passes(
-    clean_head_url: str,
+    clean_at: CleanAt,
 ) -> None:
     stop = threading.Event()
     errors: list[str] = []
@@ -462,7 +462,7 @@ def test_readers_polling_the_views_during_the_upgrade_get_no_deadlock_and_the_up
         assert errors == []
         assert polls["n"] > 20
         assert revision_of(url) == "0008"
-        assert compare(snapshot(libpq_url(clean_head_url)), snapshot(libpq_url(url))) == []
+        _equals_a_clean_at_its_revision(url, clean_at)
 
 
 # ---- overlapping upgrades and the final check -----------------------------------------------------
@@ -497,7 +497,7 @@ def indexes_complete(url: str) -> list[str]:
 
 @pytest.mark.parametrize("round_", range(4))
 def test_two_upgrades_started_at_once_never_leave_a_stamped_database_without_its_indexes(
-    round_: int, clean_head_url: str
+    round_: int, clean_at: CleanAt
 ) -> None:
     with seeded_0007() as url:
         procs = [
@@ -519,7 +519,7 @@ def test_two_upgrades_started_at_once_never_leave_a_stamped_database_without_its
             upgrade(url)  # a re-run repairs whatever the failed one left
             assert revision_of(url) == "0008"
         assert indexes_complete(url) == []
-        assert compare(snapshot(libpq_url(clean_head_url)), snapshot(libpq_url(url))) == []
+        _equals_a_clean_at_its_revision(url, clean_at)
 
 
 def _call_build_index(url: str, name: str) -> None:
@@ -644,7 +644,7 @@ def test_an_index_another_login_role_is_building_is_left_alone_too() -> None:
 
 
 def test_a_database_default_search_path_neither_rebuilds_an_index_nor_fails_the_final_check(
-    clean_head_url: str,
+    clean_at: CleanAt,
 ) -> None:
     """pg_get_indexdef spells core.sf_id18 without its schema for a caller that has core on its search_path:
     the build step must still see the index as the draft's (not drop it and build it again), and the final check
@@ -670,10 +670,10 @@ def test_a_database_default_search_path_neither_rebuilds_an_index_nor_fails_the_
             assert (
                 one(conn, "SELECT 'core.source_identity_sfkey_idx'::regclass::oid::int") == before
             )
-        assert compare(snapshot(libpq_url(clean_head_url)), snapshot(libpq_url(url))) == []
+        _equals_a_clean_at_its_revision(url, clean_at)
 
 
-def test_a_same_named_index_with_another_definition_is_replaced(clean_head_url: str) -> None:
+def test_a_same_named_index_with_another_definition_is_replaced(clean_at: CleanAt) -> None:
     with seeded_0007() as url:
         with connect(url) as conn:
             conn.autocommit = True
@@ -687,7 +687,7 @@ def test_a_same_named_index_with_another_definition_is_replaced(clean_head_url: 
         upgrade(url)
         assert revision_of(url) == "0008"
         assert indexes_complete(url) == []
-        assert compare(snapshot(libpq_url(clean_head_url)), snapshot(libpq_url(url))) == []
+        _equals_a_clean_at_its_revision(url, clean_at)
 
 
 @pytest.fixture
@@ -749,7 +749,7 @@ def test_the_final_check_keeps_the_version_at_0007_and_a_rerun_repairs(
     sql: str,
     message: str,
     verify_hook: Callable[[Callable[[], None]], None],
-    clean_head_url: str,
+    clean_at: CleanAt,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     with seeded_0007() as url:
@@ -768,7 +768,7 @@ def test_the_final_check_keeps_the_version_at_0007_and_a_rerun_repairs(
         upgrade(url)
         assert revision_of(url) == "0008"
         assert indexes_complete(url) == []
-        assert compare(snapshot(libpq_url(clean_head_url)), snapshot(libpq_url(url))) == []
+        _equals_a_clean_at_its_revision(url, clean_at)
 
 
 # ---- a second upgrade that overlaps the first (the version row lock) --------------------------------------------
@@ -837,7 +837,7 @@ B_STOPPED = (
 
 
 def test_a_second_upgrade_that_wakes_up_after_the_first_stamped_0008_changes_nothing(
-    clean_head_url: str,
+    clean_at: CleanAt,
 ) -> None:
     """B passes the unique index step and stops (a slow session); A runs the whole upgrade and stamps 0008; B goes on.
     Without the version lock B ran the file again (its checks are NOT VALID again) and was killed in VALIDATE: a
@@ -871,11 +871,11 @@ def test_a_second_upgrade_that_wakes_up_after_the_first_stamped_0008_changes_not
         assert str(errors["B"]) == B_STOPPED
         assert revision_of(url) == "0008"
         assert indexes_complete(url) == []  # no unvalidated check at a stamped version
-        assert compare(snapshot(libpq_url(clean_head_url)), snapshot(libpq_url(url))) == []
+        _equals_a_clean_at_its_revision(url, clean_at)
 
 
 def test_a_second_upgrade_whose_file_committed_before_the_final_check_makes_the_first_one_raise(
-    monkeypatch: pytest.MonkeyPatch, clean_head_url: str
+    monkeypatch: pytest.MonkeyPatch, clean_at: CleanAt
 ) -> None:
     """B's file commits between A's last VALIDATE and A's final check, and B dies in VALIDATE: A sees B's NOT VALID
     checks, raises and stays at 0007; a re-run ends right."""
@@ -910,7 +910,7 @@ def test_a_second_upgrade_whose_file_committed_before_the_final_check_makes_the_
         upgrade(url)
         assert revision_of(url) == "0008"
         assert indexes_complete(url) == []
-        assert compare(snapshot(libpq_url(clean_head_url)), snapshot(libpq_url(url))) == []
+        _equals_a_clean_at_its_revision(url, clean_at)
 
 
 @pytest.mark.parametrize("default_isolation", ["read committed", "repeatable read", "serializable"])

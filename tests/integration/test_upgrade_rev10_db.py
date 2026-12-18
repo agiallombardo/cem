@@ -20,7 +20,7 @@ from alembic import command
 from alembic.util import CommandError
 from sqlalchemy import make_url
 
-from tests.integration.conftest import REPO_ROOT, alembic_config, throwaway_database
+from tests.integration.conftest import REPO_ROOT, CleanAt, alembic_config, throwaway_database
 from tests.integration.rev10_catalog import compare, libpq_url, snapshot
 
 pytestmark = pytest.mark.integration
@@ -209,9 +209,9 @@ def test_every_constraint_is_validated_and_every_index_is_valid(upgraded: Upgrad
     assert bad_indexes == []
 
 
-def test_one_upgrade_from_0006_to_head_runs_0007_then_0008_then_0009() -> None:
+def test_one_upgrade_from_0006_to_head_runs_0007_then_0008_then_0009_then_0010() -> None:
     """The combined run the runbooks tell nobody to do, but a bare ``cem db upgrade`` is: 0007's index over
-    duplicate open rejects, then 0008 and 0009, in one call."""
+    duplicate open rejects, then 0008, 0009 and 0010, in one call."""
     with throwaway_database() as url:
         upgrade(url, "0006")
         with connect(url) as conn:
@@ -224,7 +224,7 @@ def test_one_upgrade_from_0006_to_head_runs_0007_then_0008_then_0009() -> None:
                     (system_id,),
                 )
         upgrade(url, "head")
-        assert revision_of(url) == "0009"
+        assert revision_of(url) == "0010"
         with connect(url) as conn:
             index_states = rows(
                 conn,
@@ -288,7 +288,7 @@ def test_a_combined_run_that_fails_in_0008_keeps_0007_and_finishes_on_the_next_r
                 "WHERE source_key = 'T-100'"
             )
         upgrade(url, "head")
-        assert revision_of(url) == "0009"
+        assert revision_of(url) == "0010"
 
 
 def test_existing_rows_are_untouched(upgraded: Upgraded) -> None:
@@ -523,12 +523,14 @@ def no_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(alembic.util, "load_python_file", load)
 
 
-def _equals_a_clean_head(url: str, clean_head_url: str) -> None:
-    assert compare(snapshot(libpq_url(clean_head_url)), snapshot(libpq_url(url))) == []
+def _equals_a_clean_at_its_revision(url: str, clean_at: CleanAt) -> None:
+    """The database, untouched, equals a clean database upgraded to the SAME revision (so a later migration that
+    replaces an object cannot hide a drift of this one)."""
+    assert compare(snapshot(libpq_url(clean_at(revision_of(url)))), snapshot(libpq_url(url))) == []
 
 
 def test_a_bad_url_fails_validation_after_the_file_committed_and_a_rerun_finishes(
-    clean_head_url: str, no_preflight: None
+    clean_at: CleanAt, no_preflight: None
 ) -> None:
     with seeded_0007() as url:
         with connect(url) as conn:
@@ -556,11 +558,11 @@ def test_a_bad_url_fails_validation_after_the_file_committed_and_a_rerun_finishe
             conn.commit()
         upgrade(url)
         assert revision_of(url) == "0008"
-        _equals_a_clean_head(url, clean_head_url)
+        _equals_a_clean_at_its_revision(url, clean_at)
 
 
 def test_a_duplicate_proposal_fails_the_index_build_and_leaves_no_invalid_index(
-    clean_head_url: str, no_preflight: None
+    clean_at: CleanAt, no_preflight: None
 ) -> None:
     with seeded_0007() as url:
         with connect(url) as conn:
@@ -585,11 +587,11 @@ def test_a_duplicate_proposal_fails_the_index_build_and_leaves_no_invalid_index(
             conn.commit()
         upgrade(url)
         assert revision_of(url) == "0008"
-        _equals_a_clean_head(url, clean_head_url)
+        _equals_a_clean_at_its_revision(url, clean_at)
 
 
 def test_a_lock_held_by_another_session_stops_the_file_before_it_changes_anything(
-    clean_head_url: str,
+    clean_at: CleanAt,
 ) -> None:
     with seeded_0007() as url:
         holder = connect(url)
@@ -612,11 +614,11 @@ def test_a_lock_held_by_another_session_stops_the_file_before_it_changes_anythin
             )
         upgrade(url)
         assert revision_of(url) == "0008"
-        _equals_a_clean_head(url, clean_head_url)
+        _equals_a_clean_at_its_revision(url, clean_at)
 
 
 def test_a_failure_inside_the_file_rolls_the_whole_file_back(
-    clean_head_url: str, no_preflight: None
+    clean_at: CleanAt, no_preflight: None
 ) -> None:
     """The file runs in the migration's one transaction: a dependent view that blocks DROP VIEW (no
     CASCADE) stops it halfway, and the column added at its start is gone again. (The pre-flight names such a view
@@ -638,11 +640,11 @@ def test_a_failure_inside_the_file_rolls_the_whole_file_back(
             conn.execute("DROP VIEW public.blocker")
             conn.commit()
         upgrade(url)
-        _equals_a_clean_head(url, clean_head_url)
+        _equals_a_clean_at_its_revision(url, clean_at)
 
 
 def test_a_writer_that_arrives_between_the_preflight_and_the_validation_is_caught(
-    clean_head_url: str, monkeypatch: pytest.MonkeyPatch
+    clean_at: CleanAt, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The real race: the pre-flight passes, then another session writes a bad URL (the NOT VALID check is
     not there yet while the unique index builds), and VALIDATE refuses it. Re-run after the repair."""
@@ -683,7 +685,7 @@ def test_a_writer_that_arrives_between_the_preflight_and_the_validation_is_caugh
             )
             conn.commit()
         upgrade(url)
-        _equals_a_clean_head(url, clean_head_url)
+        _equals_a_clean_at_its_revision(url, clean_at)
 
 
 # ---- more pre-flight predicates, a re-run, the half state ----------------------------------------
@@ -724,7 +726,7 @@ def test_the_windows_are_filled_directly_without_per_identity_rebuild_rows(
 
 
 def test_a_rerun_adds_one_rebuild_row_per_scope_at_most_and_changes_no_converted_row(
-    clean_head_url: str,
+    clean_at: CleanAt,
 ) -> None:
     with seeded_0007() as url:
         upgrade(url)
@@ -744,7 +746,7 @@ def test_a_rerun_adds_one_rebuild_row_per_scope_at_most_and_changes_no_converted
             assert rows(conn, "SELECT * FROM core.v_cutover_window_drift") == []
         assert per_scope == [("alert_all_day", 1), ("all_sold", 1), ("ticket_all_day", 1)]
         assert after == before  # nothing added, nothing converted twice, queued_xid unchanged
-        _equals_a_clean_head(url, clean_head_url)
+        _equals_a_clean_at_its_revision(url, clean_at)
 
 
 @pytest.mark.parametrize("scope", ["ticket_day", "alert_day"])
@@ -995,7 +997,7 @@ def test_a_database_default_isolation_does_not_hide_the_rows_of_the_writers_the_
     isolation: str,
     writer: Any,
     monkeypatch: pytest.MonkeyPatch,
-    clean_head_url: str,
+    clean_at: CleanAt,
 ) -> None:
     """The file waits for a READ COMMITTED writer that began after the unique index was built, and that commits
     while it waits. At REPEATABLE READ or SERIALIZABLE (the database default) the file would otherwise take its
@@ -1083,7 +1085,7 @@ def test_a_database_default_isolation_does_not_hide_the_rows_of_the_writers_the_
         assert revision_of(url) == "0008"
         with connect(url) as conn:
             assert rows(conn, "SELECT * FROM core.v_cutover_window_drift") == []
-        _equals_a_clean_head(url, clean_head_url)
+        _equals_a_clean_at_its_revision(url, clean_at)
 
 
 # ---- objects of the operator that depend on what the file drops ---------------------------------------------------
@@ -1327,7 +1329,7 @@ _SEVEN_INDEXES = (
 
 
 def test_a_database_default_of_quote_all_identifiers_changes_nothing_in_the_upgrade(
-    clean_head_url: str,
+    clean_at: CleanAt,
 ) -> None:
     """With the default on, the catalog functions quote every name: the pre-flight must still find nothing on a clean
     0007 (it compares the names of the file's own views), the final check must still accept the indexes, and a re-run
@@ -1348,7 +1350,7 @@ def test_a_database_default_of_quote_all_identifiers_changes_nothing_in_the_upgr
         with connect(url) as conn:
             conn.execute(f'ALTER DATABASE "{name}" RESET quote_all_identifiers')  # type: ignore[arg-type]
             conn.commit()
-        _equals_a_clean_head(url, clean_head_url)
+        _equals_a_clean_at_its_revision(url, clean_at)
 
 
 def _index_oids(url: str) -> dict[str, int]:
@@ -1398,7 +1400,7 @@ def test_the_preflight_caps_the_names_at_ten() -> None:
 
 
 def test_views_on_objects_the_file_only_replaces_do_not_block_and_a_rerun_reports_nothing(
-    clean_head_url: str,
+    clean_at: CleanAt,
 ) -> None:
     """A view over core.v_ticket_live (replaced, not dropped) is no dependent in the sense of the pre-flight. A re-run
     of a finished upgrade (the dropped objects are gone, three views were created again) finds nothing either."""
@@ -1415,7 +1417,7 @@ def test_views_on_objects_the_file_only_replaces_do_not_block_and_a_rerun_report
         command.stamp(alembic_config(url), "0007")
         upgrade(url)  # the pre-flight runs again at head: nothing to report
         assert revision_of(url) == "0008"
-        _equals_a_clean_head(url, clean_head_url)
+        _equals_a_clean_at_its_revision(url, clean_at)
 
 
 def test_the_preflight_of_a_rerun_at_head_names_an_object_over_a_recreated_view() -> None:
@@ -1634,7 +1636,7 @@ def _cli(url: str, command_line: str) -> subprocess.CompletedProcess[str]:
     ],
 )
 def test_a_version_table_changed_during_the_run_is_restored_as_the_readme_says(
-    monkeypatch: pytest.MonkeyPatch, clean_head_url: str, step: str, how: str, found: str
+    monkeypatch: pytest.MonkeyPatch, clean_at: CleanAt, step: str, how: str, found: str
 ) -> None:
     """The run started because Alembic read 0007, so the schema is at least 0007 whatever the table holds afterwards:
     "alembic stamp 0001" (the psql-baseline recipe) is wrong here. The README's own commands repair it."""
@@ -1674,5 +1676,13 @@ def test_a_version_table_changed_during_the_run_is_restored_as_the_readme_says(
         assert revision_of(url) == "0007"
         rerun = _cli(url, "uv run cem db upgrade")
         assert rerun.returncode == 0, rerun.stderr
-        assert revision_of(url) == "0009"  # the README's bare re-run goes on past 0008
-        _equals_a_clean_head(url, clean_head_url)
+        assert revision_of(url) == "0010"  # the README's bare re-run goes on past 0008
+        _equals_a_clean_at_its_revision(url, clean_at)
+
+
+def test_a_seeded_0007_database_upgraded_to_head_equals_a_clean_0010(clean_at: CleanAt) -> None:
+    """0009 and 0010 end to end over data: the seeded database goes from 0007 to head in one call."""
+    with seeded_0007() as url:
+        upgrade(url, "head")
+        assert revision_of(url) == "0010"
+        _equals_a_clean_at_its_revision(url, clean_at)

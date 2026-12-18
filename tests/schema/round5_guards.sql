@@ -27,8 +27,8 @@ BEGIN
   RETURN t;
 END $$;
 
-INSERT INTO core.source_system (code,name,domain) VALUES
-  ('salesforce','Salesforce','crm'),('tix','Ticketing','ticketing'),('tix2','Ticketing 2','ticketing');
+INSERT INTO core.source_system (code,name,domain,key_format) VALUES
+  ('salesforce','Salesforce','crm','sf_id'),('tix','Ticketing','ticketing','plain'),('tix2','Ticketing 2','ticketing','plain');
 SELECT source_system_id AS sf FROM core.source_system WHERE code = 'salesforce' \gset
 SELECT source_system_id AS tix FROM core.source_system WHERE code = 'tix' \gset
 SELECT source_system_id AS tix2 FROM core.source_system WHERE code = 'tix2' \gset

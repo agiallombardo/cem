@@ -257,6 +257,6 @@ SELECT pg_temp.clear();
 SELECT count(*) = 2 AS ok_both_alert_triggers_present FROM pg_trigger WHERE tgrelid = 'core.alert'::regclass AND tgname IN ('alert_rebuild_ins', 'alert_rebuild_upd');
 
 \echo ######## the new function carries a pinned search_path
-SELECT pg_get_functiondef('summary.claim_rebuild'::regproc) LIKE '%SET search_path TO ''pg_catalog'', ''pg_temp''%' AS ok_claim_pinned,
+SELECT pg_get_functiondef('summary.claim_rebuild()'::regprocedure) LIKE '%SET search_path TO ''pg_catalog'', ''pg_temp''%' AS ok_claim_pinned,
        pg_get_functiondef('core.queue_alert_rebuild'::regproc) LIKE '%SET search_path TO ''pg_catalog'', ''pg_temp''%' AS ok_alert_fn_pinned;
 \echo END_OF_SCRIPT

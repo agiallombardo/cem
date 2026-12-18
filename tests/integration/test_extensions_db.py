@@ -50,7 +50,7 @@ def _state(url: str) -> tuple[str, set[str]]:
 
 def test_upgrade_creates_the_extensions(bare_url: str) -> None:
     command.upgrade(alembic_config(bare_url), "head")
-    assert _state(bare_url) == ("0009", {"timescaledb", "vector", "age"})
+    assert _state(bare_url) == ("0010", {"timescaledb", "vector", "age"})
     # enabled only: no graph, and AGE leaves the search_path alone
     with psycopg.connect(_libpq(bare_url)) as conn:
         assert conn.execute("SELECT count(*) FROM ag_catalog.ag_graph").fetchone() == (0,)
@@ -84,7 +84,7 @@ def test_a_refused_extension_leaves_none_and_a_rerun_finishes(bare_url: str) -> 
     with psycopg.connect(_libpq(bare_url), autocommit=True) as conn:
         conn.execute("DROP SCHEMA ag_catalog CASCADE")
     command.upgrade(alembic_config(bare_url), "head")
-    assert _state(bare_url) == ("0009", {"timescaledb", "vector", "age"})
+    assert _state(bare_url) == ("0010", {"timescaledb", "vector", "age"})
 
 
 def test_the_extensions_go_to_public_whatever_the_search_path_says(bare_url: str) -> None:

@@ -1214,6 +1214,19 @@ If `timescaledb` is not preloaded, the server ends the connection, so the CLI pr
 `error: database_unavailable: OperationalError` (exit 3); the server log says `extension "timescaledb" must be
 preloaded`. Retrying does not help: fix the setting.
 
+#### Migration 0010: review fixes
+
+0010 is five small schema fixes (scoped `summary.claim_rebuild(text[])`, assignee audit rows without e-mail, name and
+user name, finished ingest jobs keep `attempts` and `last_error`, `stopped` in `landing.v_feed_run_daily`, and
+`core.source_system.key_format`). It runs in two transactions; **drain the ingest workers for the whole run** (the
+`ADD COLUMN` on `core.source_system` queues behind every insert that checks a source system). Forward fix only.
+
+**Register every source system with its `key_format`.** It says how the keys of that system are compared by
+`core.lookup_by_any_id`: `plain` (case-insensitively, the default) or `sf_id` (Salesforce-style ids, matched by both
+their 15- and 18-character forms). It belongs to the system, not to its code: Salesforce is only the example. The
+migration sets `sf_id` on an existing row coded `salesforce`; a system registered after it, under any code, states its
+own `key_format`, or its ids match as `plain`.
+
 Run the background processes in separate shells: `uv run cem ingest scheduler` and `uv run cem ingest worker`.
 
 ## Layout
@@ -1231,7 +1244,7 @@ migrations/
   sql/            numbered SQL migrations (0001 baseline, 0002 ingest control, 0003 stopped runs,
                   0004 full_compare, 0005 purge / parity locks, 0006 job control log,
                   0007 reject dedupe,
-                  0008 hub schema revision 10, 0009 extensions)
+                  0008 hub schema revision 10, 0009 extensions, 0010 review fixes)
   versions/       Alembic revisions that apply them
   env.py
 tests/

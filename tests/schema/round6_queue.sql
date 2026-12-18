@@ -511,9 +511,10 @@ FROM claimed;
 SELECT count(*) = 0 AS ok_second_claim_empty FROM summary.claim_rebuild();
 
 \echo ######## the new functions carry a pinned search_path
-SELECT bool_and(p.proconfig @> ARRAY['search_path=pg_catalog, pg_temp']) AS ok_all_new_functions_pinned, count(*) = 9 AS ok_nine_functions_checked
+SELECT bool_and(p.proconfig @> ARRAY['search_path=pg_catalog, pg_temp']) AS ok_all_new_functions_pinned, count(*) = 10 AS ok_ten_functions_checked
 FROM pg_proc p
 WHERE p.oid IN ('core.queue_ticket_rebuild'::regproc, 'core.queue_ticket_sla_rebuild'::regproc, 'core.queue_alert_rebuild'::regproc,
                 'core.queue_identity_days'::regproc, 'core.ticket_chain_identities'::regproc, 'summary.rebuild_queue_force_xid'::regproc,
-                'summary.purge_rebuild_queue'::regproc, 'summary.claim_rebuild'::regproc, 'core.row_compare_sql'::regproc);
+                'summary.purge_rebuild_queue'::regproc, 'summary.claim_rebuild()'::regprocedure, 'summary.claim_rebuild(text[])'::regprocedure,
+                'core.row_compare_sql'::regproc);
 \echo END_OF_SCRIPT
