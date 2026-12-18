@@ -115,7 +115,7 @@
    "id": "raw",
    "type": "database",
    "label": "dlt destination",
-   "sublabel": "dataset dlt_raw",
+   "sublabel": "dlt_raw, in postgres",
    "sources": [
     {
      "path": "docker-compose.yml",

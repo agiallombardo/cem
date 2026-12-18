@@ -646,10 +646,11 @@ one-line JSON events (`CEM_LOG_JSON=false` for a console renderer) with `timesta
 
 **Docker.** `docker compose --profile app up --build` (or `podman compose`) starts PostgreSQL, applies the
 migrations, then runs the API on `http://127.0.0.1:8000` (`CEM_API_PORT` moves it), the worker and the
-scheduler, all with `CEM_ENVIRONMENT=dev`. Set `CEM_API_KEYS` in `.env` or the shell first; of the other
-settings in `.env` only `CEM_OPENROUTER_*` reach the containers. For the dlt feeds, copy `.env.ingest.example`
-to `.env.ingest` (optional; read by the worker only) and [register the feeds](docs/ingestion-dlt.md).
-Stop with `docker compose --profile app down` (the data volume stays).
+scheduler, all with `CEM_ENVIRONMENT=dev`. This needs Docker Compose 2.24+ (with podman-compose only 1.6.0 is
+verified); an older Docker Compose cannot parse the file at all, so `make db-up` fails too. Set `CEM_API_KEYS`
+in `.env` or the shell first; of the other settings in `.env` only `CEM_OPENROUTER_*` reach the containers. For
+the dlt feeds, copy `.env.ingest.example` to `.env.ingest` (optional; read by the worker only) and
+[register the feeds](docs/ingestion-dlt.md). Stop with `docker compose --profile app down` (the data volume stays).
 
 **Azure App Service.** Azure runs the source on its built-in Python runtime, not the image: see
 [docs/deploy-azure-app-service.md](docs/deploy-azure-app-service.md) (its steps are untested). Both ways start
