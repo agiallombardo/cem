@@ -53,6 +53,7 @@ pytestmark = pytest.mark.integration
 # the reason. The tables are named one by one (``core.alert_20??`` for the partitions, which the clock makes): a pattern that
 # also matches a table the reason does not cover would hide a later omission there. A line or a table that no longer matches
 # anything fails the test.
+_SERVICE_TABLES = "service tables written by CEM's own processes; the API's least-privilege grants are defined by the Database roles section"
 EXCLUDED: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
     (
         ("core.alert_20??",),
@@ -76,12 +77,14 @@ EXCLUDED: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
     (
         (
             "core.assignee",
+            "core.code_map",
             "core.customer",
             "core.deal_offering_override",
             "core.identity_allocation",
             "core.identity_link",
             "core.identity_xref",
             "core.measure_definition",
+            "core.product_map",
             "core.shared_key_rule",
             "core.sku",
             "core.sku_offering_map",
@@ -94,10 +97,10 @@ EXCLUDED: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
         "audit_core, pass without USAGE on fin)",
     ),
     (
-        ("fin.cost_entry", "fin.fx_rate", "fin.sold_line_price"),
+        ("fin.cost_entry", "fin.fx_rate", "fin.labor_rate", "fin.sold_line_price"),
         ("core.audit_log", "schema core"),
         "core.audit_row inserts into core.audit_log only for a table that is not in fin (writers cost_entry, "
-        "fx_rate, sold_line_price pass without USAGE on core)",
+        "fx_rate, labor_rate, sold_line_price pass without USAGE on core)",
     ),
     (
         (
@@ -149,6 +152,21 @@ EXCLUDED: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
         "have it in cutover_read)",
     ),
     (
+        ("landing.feed",),
+        ("core.audit_log", "fin.audit_log", "schema core", "schema fin"),
+        _SERVICE_TABLES,
+    ),
+    (
+        ("landing.ingest_job",),
+        ("landing.ingest_job", "landing.parity_run"),
+        _SERVICE_TABLES,
+    ),
+    (
+        ("landing.parity_run",),
+        ("landing.ingest_job",),
+        _SERVICE_TABLES,
+    ),
+    (
         ("core.identity_allocation",),
         ("core.identity_allocation",),
         "the share check (a deferred trigger) reads the allocations of the identity: a writer needs SELECT on the columns "
@@ -177,7 +195,8 @@ def _documented(w: Writer, table: str, *, own: bool = False) -> set[str]:
     right). With ``own`` (the per-writer check of that read) it also counts when the writer holds table-level SELECT in its
     base rights: column-level rights on the table do not count."""
     groups = readme_groups()
-    names = {n for n in body_names(w.base) if n.startswith("schema ") or n in w.tables} - {table}
+    own_schemas = {f"schema {t.split('.')[0]}" for t in w.tables}
+    names = {n for n in body_names(w.base) if n in own_schemas or n in w.tables} - {table}
     if own and any(
         priv == "SELECT" and obj == table
         for body in w.base
@@ -241,7 +260,8 @@ def test_every_need_of_a_writer_is_a_documented_privilege_or_an_explained_exclus
     ws = writers(dict.fromkeys(ID_KEYS, 1))
     assert "core.alert_2029" in head_catalog.base_tables()
     by_table = _writer_tables(ws, head_catalog)
-    needed = {t: n for t, n in all_needs(head_catalog).items() if t in by_table}
+    # every table whose triggers reach something: a table nobody here writes must be explained by an exclusion
+    needed = all_needs(head_catalog)
     used: set[tuple[str, tuple[str, ...]]] = set()
     missing: list[str] = []
     for table, names in sorted(needed.items()):
@@ -270,14 +290,7 @@ def test_every_need_of_a_writer_is_a_documented_privilege_or_an_explained_exclus
             if table not in _documented(w, table, own=True)
         ]
     assert own == [], f"writers that read their own table and document no right to read it: {own}"
-    # (the exclusions of tables that nobody writes, only their triggers, are checked by the test of the queue tables)
-    written = [t for t in by_table]
-    stale = [
-        (pattern, e[1])
-        for e in EXCLUDED
-        for pattern in e[0]
-        if (pattern, e[1]) not in used and any(fnmatch.fnmatch(t, pattern) for t in written)
-    ]
+    stale = [(pattern, e[1]) for e in EXCLUDED for pattern in e[0] if (pattern, e[1]) not in used]
     assert stale == [], f"exclusions that match no need any more: {stale}"
 
 
@@ -484,7 +497,10 @@ def test_each_queue_column_of_a_qcols_writer_is_needed(world: World) -> None:
                 ]
                 assert refused, f"{w.name}: {priv} ({column}) on the queue is not needed"
                 checked += 1
-    assert checked > 0
+    # the cut-over's QMIN entry only builds its variants (that writer holds the group queue): every other column is checked
+    assert checked == sum(
+        len(a) + len(b) for k, (a, b) in QMIN.items() if k != "source_cutover_qcols"
+    )
 
 
 def test_a_source_cutover_writer_without_queue_is_refused(world: World) -> None:

@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from sqlalchemy.exc import IntegrityError
 from typer.testing import CliRunner
 
 from cem import cli
@@ -140,3 +141,57 @@ def _run(fn: Any) -> Any:
     import asyncio
 
     return asyncio.run(fn(object()))
+
+
+class _Orig(Exception):
+    def __init__(self, sqlstate: str) -> None:
+        super().__init__(sqlstate)
+        self.sqlstate = sqlstate
+
+
+class _RacingConn(_Conn):
+    """The first ``fails`` CREATE EXTENSION statements lose a race with a concurrent run (unique violation 23505); after the
+    first loss the extension exists, as a concurrent creator left it."""
+
+    def __init__(self, engine: _RacingEngine) -> None:
+        super().__init__(engine.log)
+        self.engine = engine
+
+    async def execute(self, statement: Any, params: Any = None) -> _Result:
+        sql = str(statement)
+        if sql.startswith("CREATE EXTENSION") and self.engine.lost < self.engine.fails:
+            self.engine.lost += 1
+            self.log.append(sql)
+            raise IntegrityError(sql, {}, _Orig(self.engine.sqlstate))
+        if "pg_extension" in sql and self.engine.lost and self.engine.visible:
+            return _Result([("vector",)])  # the concurrent run created it
+        return await super().execute(statement, params)
+
+
+class _RacingEngine(_Engine):
+    def __init__(self, fails: int, sqlstate: str = "23505", visible: bool = True) -> None:
+        super().__init__()
+        self.fails, self.lost, self.sqlstate, self.visible = fails, 0, sqlstate, visible
+
+    def connect(self) -> _RacingConn:  # type: ignore[override]
+        return _RacingConn(self)
+
+    begin = connect  # type: ignore[assignment]
+
+
+async def test_a_lost_create_race_is_repeated_once_and_reports_already_enabled() -> None:
+    engine = _RacingEngine(fails=1)
+    done = await extensions.enable(engine, extensions.choose(["vector"]))  # type: ignore[arg-type]
+    assert done == [("vector", False)]
+    assert engine.lost == 1
+
+
+async def test_a_second_lost_race_and_any_other_database_error_are_raised() -> None:
+    with pytest.raises(IntegrityError):
+        await extensions.enable(
+            _RacingEngine(fails=2, visible=False), extensions.choose(["vector"])
+        )  # type: ignore[arg-type]
+    with pytest.raises(IntegrityError):
+        await extensions.enable(
+            _RacingEngine(fails=1, sqlstate="23503"), extensions.choose(["vector"])
+        )  # type: ignore[arg-type]

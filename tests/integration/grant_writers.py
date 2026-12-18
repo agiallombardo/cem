@@ -790,6 +790,45 @@ def writers(i: dict[str, int]) -> list[Writer]:
             [CORE, "INSERT ON core.shared_key_rule"],
             ["audit_core"],
         ),
+        Writer(  # a curated mapping table: code_kind 'severity' needs exactly norm_severity
+            "code_map",
+            ("core.code_map",),
+            [
+                ins(
+                    "core.code_map",
+                    "source_system_id, entity, code_kind, source_value, norm_severity",
+                    f"{i['sid_new']}, 'ticket', 'severity', 'g-sev', 'high'",
+                )
+            ],
+            [CORE, "INSERT ON core.code_map"],
+            ["audit_core"],
+        ),
+        Writer(
+            "product_map",
+            ("core.product_map",),
+            [
+                ins(
+                    "core.product_map",
+                    "source_system_id, source_product, map_status",
+                    f"{i['sid_new']}, 'g-product', 'unmapped'",
+                )
+            ],
+            [CORE, "INSERT ON core.product_map"],
+            ["audit_core"],
+        ),
+        Writer(
+            "labor_rate",
+            ("fin.labor_rate",),
+            [
+                ins(
+                    "fin.labor_rate",
+                    "team_id, currency, hourly_rate, valid_from, entered_by",
+                    f"{i['team1']}, 'USD', 50, '2026-01-01', 'g'",
+                )
+            ],
+            [FIN, "INSERT ON fin.labor_rate"],
+            ["audit_fin"],
+        ),
         Writer(
             "sla_policy",
             ("core.sla_policy",),
@@ -1597,9 +1636,12 @@ def writers(i: dict[str, int]) -> list[Writer]:
         ):
             if marker in bodies and group not in w.groups:
                 w.groups = [*w.groups, group]
-        if "core.sold_line" in w.tables and "deal_read" not in w.groups:
+        if (
+            re.fullmatch(r"sold_line(_col|_qcols|_xid|_tsel)?", w.name)
+            and "deal_read" not in w.groups
+        ):
             w.groups = [*w.groups, "deal_read"]
-            w.base = [b for b in w.base if not b.endswith("ON core.deal")]
+            w.base = [b for b in w.base if b != "SELECT ON core.deal"]
         given = {pair for g in w.groups for stmt in groups[g] for pair in privileges(stmt)}
         w.base = [
             b

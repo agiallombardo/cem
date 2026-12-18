@@ -744,7 +744,7 @@ example `error: extension_unavailable: vector: not available on this server (ins
 the azure.extensions server parameter)` or `timescaledb: not in shared_preload_libraries (add it to the server setting
 and restart the server)`. A role that may not create the extension (a database owner without superuser, for `vector` and `age`;
 `timescaledb` is trusted) is refused by the server: `error: database_error: ProgrammingError [42501]`, exit 1, nothing
-created; run the command as a role that may. Names are case-insensitive. On Azure the prerequisites are in the [deployment guide](docs/deploy-azure-app-service.md).
+created; run the command as a role that may. When the role also cannot read `shared_preload_libraries` and `timescaledb` is not preloaded, the command cannot say so up front: `CREATE EXTENSION` fails with timescaledb's own error as `database_error`, exit 1. Names are case-insensitive. On Azure the prerequisites are in the [deployment guide](docs/deploy-azure-app-service.md).
 While `age` is preloaded, a database that does not have the extension refuses `TRUNCATE` with
 `schema "ag_catalog" does not exist` (seen locally with AGE 1.8.0): on such a server run the command in every database
 on it, or do not preload `age`.
@@ -800,9 +800,9 @@ calls) and run these very statements as roles that hold exactly these groups (`t
 | `core.identity_link` (confirmed links, status changes, ending a link) | `queue`, `audit_core`, `cutover_read`, `cutover_new`, and `GRANT UPDATE (created_at) ON core.customer` |
 | `core.customer` (parent change, merge; a rename needs nothing; `merge_cols` too for a role with column-level `UPDATE` that calls `core.merge_customer()`; a merge also writes `core.identity_link`: table rights on it) | `queue`, `audit_core`, `cutover_read`, `cutover_new` |
 | `core.source_cutover` | `audit_core`, `cutover_read`, `cutover_new`, and `queue` unless the writer holds table-level `SELECT` and `INSERT` on `summary.rebuild_queue` (see the second note) |
-| `core.assignee`, `shared_key_rule`, `sla_policy`, `identity_xref` | `audit_core` |
+| `core.assignee`, `shared_key_rule`, `sla_policy`, `identity_xref`, `code_map`, `product_map` | `audit_core` |
 | `core.sku`, `measure_definition`, `unit_conversion` | `audit_core`, and `queue` for a writer that does not hold table-level `SELECT` on `summary.rebuild_queue` (see the first note) |
-| `fin.fx_rate`, `fin.sold_line_price` | `audit_fin` |
+| `fin.fx_rate`, `fin.sold_line_price`, `fin.labor_rate` | `audit_fin` |
 | `fin.cost_entry` (a superseding insert needs `UPDATE (is_superseded)` on the table), with `SELECT` on the table | `audit_fin` |
 | `fin.cost_entry`, a superseding insert, with column-level `SELECT` only | `audit_fin`, `cost_entry_read` |
 | `core.deal`, `core.deal_offering_override`, `core.identity_allocation`, `core.sku_offering_map`, `core.sold_line` | `audit_core` for all but `core.deal` and `core.sold_line`; `deal_read` for `core.sold_line`; and `queue` for a writer that does not hold table-level `SELECT` on `summary.rebuild_queue` (see the first note) |
@@ -839,8 +839,8 @@ GRANT SELECT ON core.ticket TO <role>;
 GRANT SELECT ON core.customer, core.identity_link, core.source_cutover, core.ticket, summary.day_state TO <role>;
 -- group audit_core: the audit log of core
 GRANT INSERT ON core.audit_log TO <role>;
--- group deal_read: a sold line's triggers read its deal
-GRANT SELECT ON core.deal TO <role>;
+-- group deal_read: a sold line's triggers read its deal: the key and the identity
+GRANT SELECT (deal_id, source_identity_id) ON core.deal TO <role>;
 -- group audit_fin: the audit log of fin
 GRANT INSERT ON fin.audit_log TO <role>;
 -- group cost_entry_read: a superseding insert reads the flag and the link of cost entries; for a role without table-level SELECT
@@ -871,7 +871,7 @@ nobody sees), **and never `UPDATE` or `DELETE` on `core.audit_log` or `fin.audit
 
 - `queue`: can read every queued identity and customer and add rebuild rows (extra work for the rebuild job, nothing hidden).
 - `queue_xid`: reads the transaction id of each queue row, nothing else.
-- `deal_read`: reads every column of every deal (grant to roles that already write sold lines).
+- `deal_read`: reads two columns of every deal (key and identity), nothing else.
 - `ticket_read`, `sla_result`: read every column of every ticket (both are `SELECT` on `core.ticket`; grant to roles that already write tickets or SLA results).
 - `ticket_read_cols`: reads six columns of every ticket (key, migration link, chain root and depth, open time, identity), nothing else.
 - `merge_cols`: can set the override origin (`steward` or `merge`) of any customer. A holder who sets `merge` on a steward's parent
