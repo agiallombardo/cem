@@ -1,5 +1,5 @@
--- EXAMPLE seed data: the kinds of work a team does (core.team_function). Copy this file, edit the rows to match
--- your organisation and apply it with `cem db seed example`. Idempotent: a code that exists is left alone.
+-- EXAMPLE seed data: the kinds of work a team does (core.team_function). Edit the rows to match your
+-- organisation in a source checkout and apply the pack with `cem db seed example`, or apply an edited copy with psql. Idempotent: a code that exists is left alone.
 
 INSERT INTO core.team_function (code, name) VALUES
 	('support', 'Support'),

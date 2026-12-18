@@ -829,7 +829,8 @@ extends are lookup tables, not `CHECK` lists: `core.source_domain` (the kinds of
 (what a team does), `core.unit`, `fin.cost_category`; add a row to extend one. The baseline seeds the eight source
 domains, one team function (`other`) and one unit (`each`); every row that describes one organisation (units such as
 `endpoint` and their conversions, cost categories, team functions such as `soc`) is an **example** in `seeds/example/`.
-Copy the files, edit them to match the organisation and apply them with
+Edit the files in a source checkout to match the organisation (or copy and edit them, and apply your copy with `psql -f`) and
+apply the pack with
 
 ```
 uv run cem db seed example           # one transaction; safe to run again (INSERT ... ON CONFLICT DO NOTHING)
@@ -837,7 +838,8 @@ uv run cem db seed example --print   # write the SQL to stdout, connect nowhere
 ```
 
 It prints `example: 3 files applied`, records the rows in the audit log under `cli/<person>` (`--actor` as for the other
-commands) and, like `cem db extensions enable`, is not a migration. Nothing in the schema or the code needs these rows.
+commands) and, like `cem db extensions enable`, is not a migration. `cem db seed example` reads only the fixed `seeds/example/` directory. Nothing needs these rows to start,
+except that entering costs needs at least one `fin.cost_category` row (the pack provides examples).
 
 ### What the schema does that a caller must know
 

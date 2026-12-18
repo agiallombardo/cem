@@ -1,11 +1,13 @@
 # Example seed data
 
 CEM is a framework: the baseline seeds only the lookup rows that fit any installation. The files here are an
-**example** of the rows an installation adds on top: copy them, edit them to match the organisation, and apply
-them with `cem db seed example` (or `cem db seed example --print` to read the SQL first).
+**example** of the rows an installation adds on top. `cem db seed example` applies exactly the files in this directory
+(it reads no other path), so to use your own rows edit the files in a source checkout, or copy them, edit them and apply
+your copy with `psql -f`. `cem db seed example --print` writes the SQL, to read it first or to pipe it into `psql`.
 
 Every file is idempotent (`INSERT ... ON CONFLICT DO NOTHING`), so it can be applied twice. Files are applied in
-name order. Nothing in the schema or the code needs these rows; the schema tests load them explicitly.
+name order. Nothing needs these rows to start, with one exception: entering costs (`fin.cost_entry`) needs at least one
+`fin.cost_category` row, and the pack provides examples. The schema tests that use these rows load them explicitly.
 
 | File | Table | Rows |
 | --- | --- | --- |
