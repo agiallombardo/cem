@@ -1,6 +1,6 @@
 -- EXAMPLE seed data: the units of sale and of measurement of a managed-endpoint business (core.unit) and the
 -- conversions between them (core.unit_conversion). Edit it to match your organisation in a source checkout and
--- apply the pack with `cem db seed example`, or apply an edited copy with psql. Idempotent: a unit or a conversion that exists is left alone.
+-- apply the pack with `cem db seed example`, or apply an edited copy through the header that `cem db seed example --print` writes. Idempotent: a unit or a conversion that exists is left alone.
 -- (The baseline seeds only the unit 'each', which fits any installation, and is the default unit of an offering.)
 
 INSERT INTO core.unit (unit_code, description) VALUES

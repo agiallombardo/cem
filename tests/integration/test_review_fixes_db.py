@@ -225,6 +225,21 @@ def test_assignee_insert_with_a_team_is_audited_without_pii(url: str) -> None:
     assert not {"email", "display_name", "username"} & set(after) and after["team_id"] == team
 
 
+def test_load_example_seeds_leaves_the_callers_transaction_open(url: str) -> None:
+    with connect(url) as conn:
+        load_example_seeds(conn)
+        assert conn.info.transaction_status == psycopg.pq.TransactionStatus.INTRANS
+        assert (
+            one(conn, "SHOW TimeZone") == "UTC"
+        )  # the transaction-local settings were not dropped
+        assert one(conn, "SELECT current_setting('cem.actor')") == "test"
+        assert one(conn, "SELECT count(*) FROM core.unit WHERE unit_code = 'endpoint'") == 1
+        conn.rollback()
+        assert (
+            one(conn, "SELECT count(*) FROM core.unit WHERE unit_code = 'endpoint'") == 0
+        )  # undone, not leaked
+
+
 def test_another_audited_table_keeps_its_whole_row(url: str) -> None:
     with connect(url) as conn:
         load_example_seeds(conn)  # the baseline has no unit conversion; the example pack has two

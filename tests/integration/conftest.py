@@ -59,10 +59,11 @@ def load_example_seeds(conn: Any) -> None:
     """Apply the example seed pack (seeds/example/*.sql) on a psycopg connection, inside its transaction.
 
     The baseline seeds only what fits any installation; a test that needs a unit such as ``endpoint``, a cost
-    category or a team function loads the pack explicitly (the connection's session must be UTC / ISO)."""
+    category or a team function loads the pack explicitly (the connection's session must be UTC / ISO). The wrapper-free
+    ``pack_body`` is used: ``pack_sql``'s COMMIT would end the caller's transaction and its settings."""
     from cem.db import seeds
 
-    conn.execute(seeds.pack_sql())
+    conn.execute(seeds.pack_body())  # no BEGIN/COMMIT: the caller's transaction stays open
 
 
 @pytest.fixture(scope="session")

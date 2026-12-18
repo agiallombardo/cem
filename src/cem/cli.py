@@ -384,9 +384,13 @@ def _configure(settings: Settings, service: str, instance: str | None = None) ->
 def _setup(service: str = SERVICE_CLI, instance: str | None = None) -> Settings:
     settings = get_settings_or_exit()
     _configure(settings, service, instance)
-    from cem.ingestion.registry import load_sources
+    from cem.ingestion.registry import SourceModuleError, load_sources
 
-    load_sources()
+    try:
+        load_sources()
+    except SourceModuleError as exc:
+        _echo_err(f"error: invalid configuration: {exc}")
+        raise typer.Exit(EXIT_BAD_INPUT) from exc
     return settings
 
 
@@ -551,7 +555,7 @@ def serve(
 @ingest_app.command("list")
 def ingest_list(as_json: JsonOpt = False) -> None:
     """List registered loaders."""
-    from cem.ingestion.registry import all_loaders, load_sources
+    from cem.ingestion.registry import SourceModuleError, all_loaders, load_sources
 
     # config-free: a missing or invalid configuration lists the built-in loaders only (never a traceback or a value)
     try:
@@ -559,7 +563,11 @@ def ingest_list(as_json: JsonOpt = False) -> None:
     except (ValidationError, SettingsError):
         modules = []
         _echo_err("note: adopter source modules not loaded: invalid configuration")
-    load_sources(modules=modules)
+    try:
+        load_sources(modules=modules)
+    except SourceModuleError as exc:
+        _echo_err(f"error: invalid configuration: {exc}")
+        raise typer.Exit(EXIT_BAD_INPUT) from exc
     loaders = all_loaders()
     if as_json:
         _echo_json(
@@ -1148,8 +1156,8 @@ def db_api_role_grant(
 
     Run it with the OWNER's CEM_DATABASE_URL, after `cem db upgrade`. It creates no role and no password
     (the operator does), can be repeated, and never grants DDL, TRUNCATE or anything on fin, summary or
-    the record tables. It converges: it first revokes everything the role holds in core, landing, fin and
-    summary, so privileges added by hand are removed (see --print). Then set CEM_API_DATABASE_URL for the
+    the record tables. It converges: it first revokes everything the owner granted the role in core, landing,
+    fin and summary, so privileges the owner added by hand are removed (see --print). Then set CEM_API_DATABASE_URL for the
     API to that role."""
     from cem.db import roles
 
@@ -1172,7 +1180,7 @@ def db_api_role_grant(
         except roles.InvalidRoleError as exc:
             _echo_err(f"error: invalid_input: {exc}")
             raise typer.Exit(EXIT_BAD_INPUT) from exc
-        typer.echo(f"api role {role}: {revoked} revokes, {granted} grants applied")
+        typer.echo(f"api role {role}: {revoked} revoke and {granted} grant statements applied")
 
     _with_engine(settings, _go)
 
@@ -1194,7 +1202,8 @@ def db_seed_example(
 
     try:
         if print_sql:
-            typer.echo(seeds.pack_sql(), nl=False)
+            who_print = _actor(actor) if actor is not None else seeds.PSQL_ACTOR
+            typer.echo(seeds.pack_sql(actor=who_print), nl=False)
             return
         seeds.pack_files()  # a missing pack is refused before anything connects
     except seeds.SeedPackNotFoundError as exc:

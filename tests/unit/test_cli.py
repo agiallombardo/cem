@@ -8,6 +8,7 @@ import json
 import socket
 import ssl
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any, get_args
 
 import pytest
@@ -1575,10 +1576,13 @@ def test_the_best_effort_stream_still_raises_an_encoding_error() -> None:
         _BestEffortStream(ascii_only).write("é")
 
 
-def test_ingest_list_needs_no_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_ingest_list_needs_no_configuration(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """`cem ingest list` stays config-free: with CEM_ENVIRONMENT unset it lists the built-ins, exit 0."""
     from cem.config import get_settings
 
+    monkeypatch.chdir(tmp_path)  # Settings reads .env from the cwd: none here
     monkeypatch.delenv("CEM_ENVIRONMENT", raising=False)
     monkeypatch.setenv("CEM_INGEST_SOURCE_MODULES", "secret_module_name_x")
     get_settings.cache_clear()
@@ -1590,3 +1594,36 @@ def test_ingest_list_needs_no_configuration(monkeypatch: pytest.MonkeyPatch) -> 
     assert "example_http" in r.stdout
     assert "Traceback" not in r.output and "secret_module_name_x" not in r.output
     assert "note: adopter source modules not loaded: invalid configuration" in r.stderr
+
+
+def test_ingest_list_with_an_unimportable_source_module_exits_2(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cem.ingestion import registry
+
+    def boom(*a: Any, **k: Any) -> None:
+        raise registry.SourceModuleError(
+            "cannot import source module 'nope_mod' (CEM_INGEST_SOURCE_MODULES)"
+        )
+
+    monkeypatch.setattr(registry, "load_sources", boom)
+    r = runner.invoke(cli.app, ["ingest", "list"])
+    assert r.exit_code == 2, r.output
+    assert "error: invalid configuration: cannot import source module 'nope_mod'" in r.stderr
+    assert "Traceback" not in r.output
+
+
+def test_setup_with_an_unimportable_source_module_exits_2(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cem.ingestion import registry
+
+    def boom(*a: Any, **k: Any) -> None:
+        raise registry.SourceModuleError(
+            "cannot import source module 'nope_mod' (CEM_INGEST_SOURCE_MODULES)"
+        )
+
+    monkeypatch.setattr(cli, "get_settings_or_exit", lambda: object())
+    monkeypatch.setattr(cli, "_configure", lambda *a, **k: None)
+    monkeypatch.setattr(registry, "load_sources", boom)
+    with pytest.raises(typer.Exit) as ei:
+        cli._setup()
+    assert ei.value.exit_code == 2

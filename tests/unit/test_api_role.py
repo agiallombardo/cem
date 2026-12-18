@@ -231,7 +231,7 @@ def test_the_command_reports_the_count(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cli, "_with_engine", lambda settings, fn: _run(fn))
     r = runner.invoke(cli.app, ["db", "api-role", "grant", "cem_api"])
     assert r.exit_code == 0, r.output
-    assert r.output.splitlines() == ["api role cem_api: 24 revokes, 16 grants applied"]
+    assert r.output.splitlines() == ["api role cem_api: 24 revoke and 16 grant statements applied"]
 
 
 @pytest.mark.parametrize(

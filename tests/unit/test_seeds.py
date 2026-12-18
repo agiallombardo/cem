@@ -100,3 +100,29 @@ def test_the_printed_script_is_one_utc_transaction_with_an_actor(tmp_path: Path)
     assert "SELECT set_config('cem.actor', 'cli/psql', true);" in lines
     assert lines.index("SET LOCAL TimeZone = 'UTC';") < lines.index("-- 010_x.sql")
     assert "set_config('cem.actor', 'o''x', true)" in seeds.pack_sql(tmp_path, actor="o'x")
+
+
+def test_pack_body_has_no_transaction_wrapper(tmp_path: Path) -> None:
+    (tmp_path / "010_x.sql").write_text("SELECT 1;\n")
+    body = seeds.pack_body(tmp_path)
+    assert "BEGIN" not in body and "COMMIT" not in body and "-- 010_x.sql" in body
+    assert seeds.pack_sql(tmp_path).endswith(f"{body}\nCOMMIT;\n")
+
+
+def test_a_file_without_a_trailing_semicolon_does_not_run_into_commit(tmp_path: Path) -> None:
+    (tmp_path / "010_x.sql").write_text("SELECT 1")
+    (tmp_path / "020_y.sql").write_text("SELECT 2 -- no newline, no semicolon")
+    sql = seeds.pack_sql(tmp_path)
+    assert "SELECT 1\n;\n" in sql
+    assert "SELECT 2 -- no newline, no semicolon\n;\n" in sql
+    assert sql.splitlines()[-1] == "COMMIT;" and sql.splitlines()[-3] == ";"
+
+
+def test_print_uses_the_given_actor(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    (tmp_path / "010_x.sql").write_text("SELECT 1;\n")
+    monkeypatch.setattr(seeds, "EXAMPLE_DIR", tmp_path)
+    r = runner.invoke(cli.app, ["db", "seed", "example", "--print", "--actor", "alice"])
+    assert r.exit_code == 0, r.output
+    assert "set_config('cem.actor', 'cli/alice', true)" in r.output
+    r = runner.invoke(cli.app, ["db", "seed", "example", "--print"])
+    assert "set_config('cem.actor', 'cli/psql', true)" in r.output

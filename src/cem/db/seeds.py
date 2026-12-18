@@ -33,6 +33,20 @@ def pack_files(directory: Path | None = None) -> list[Path]:
 PSQL_ACTOR = "cli/psql"
 
 
+def pack_body(directory: Path | None = None) -> str:
+    """The pack's files only, each under its own name, with no transaction wrapper: for a caller that already
+    holds a transaction (a COMMIT inside it would end that transaction). Each file ends in a newline and an
+    extra ``;`` (an empty statement when the file already ends in one), so a file without a trailing ``;``
+    never runs into the next statement."""
+    parts = []
+    for f in pack_files(directory):
+        text = f.read_text(encoding="utf-8")
+        if not text.endswith("\n"):
+            text += "\n"
+        parts.append(f"-- {f.name}\n{text};\n")
+    return "\n".join(parts)
+
+
 def pack_sql(directory: Path | None = None, actor: str = PSQL_ACTOR) -> str:
     """The whole pack as one script for ``psql`` (``--print``): all or none, with the session settings that
     ``cem.db.transaction`` applies (the tables refuse a non-UTC session, and the audited tables record
@@ -45,8 +59,7 @@ def pack_sql(directory: Path | None = None, actor: str = PSQL_ACTOR) -> str:
         "-- the audit actor of these rows; change it to who is applying the pack\n"
         f"SELECT set_config('cem.actor', {quoted}, true);\n"
     )
-    body = "\n".join(f"-- {f.name}\n{f.read_text(encoding='utf-8')}" for f in pack_files(directory))
-    return f"{head}\n{body}\nCOMMIT;\n"
+    return f"{head}\n{pack_body(directory)}\nCOMMIT;\n"
 
 
 async def apply(engine: AsyncEngine, actor: str, directory: Path | None = None) -> int:
