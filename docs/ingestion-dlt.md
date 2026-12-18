@@ -175,7 +175,7 @@ cem ingest start salesforce account
 cem ingest start servicenow ticket
 ```
 
-`cem ingest run` (no job) works only for the ticket feed: `full_compare` needs a job.
+`cem ingest run` (a manual job run in-process) works only for the ticket feed: `full_compare` needs a job.
 
 A run fails without marking anything deleted when the Salesforce extract returns no records, or
 when a staged load is missing or incomplete.

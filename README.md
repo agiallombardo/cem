@@ -412,8 +412,8 @@ gives every live key that was not seen a deleted version (empty payload, `is_del
 A key that comes back later gets a new live version. Keys written after the run started (by another lane) are never swept.
 The run counts as one `full_compare` batch, `rows_changed` includes the keys marked deleted, and the cursor advances at the end.
 
-- **Needs a job.** Start it with `cem ingest start` (or the scheduler). `cem ingest run` refuses (exit 2): it has no job
-  to checkpoint. A `backfill` job of a full_compare loader is an ordinary backfill: no seen keys, no sweep.
+- **Needs a job.** Start it with `cem ingest start` (or the scheduler). `cem ingest run` refuses (exit 2): a worker must run
+  and resume it. A `backfill` job of a full_compare loader is an ordinary backfill: no seen keys, no sweep.
 - **Safety ratio.** If the sweep would mark more than `CEM_INGEST_FULL_COMPARE_MAX_DELETE_RATIO` (default 0.2) of the
   feed's live records, or the source returned nothing while live records exist, the job FAILS (not retried) and marks nothing
   (`full_compare would mark 812 of 1000 live records deleted (81.2%), above the limit of 20%; nothing was marked`). For a planned
@@ -482,7 +482,7 @@ A side is a feed's current landing state or a shadow job.
 **Operating from the CLI.** `cem ingest` commands: `list`, `run`, `scheduler`, `worker`, `start`,
 `parity`, `jobs`, `status`, `pause`, `resume`, `cancel`, `controls`, `purge-shadow`, `purge-seen`, `feed-pause`, `feed-resume`
 (see `uv run cem ingest --help`) plus `parity-show` (`PARITY_ID` or `--job JOB_ID`) and `parity-diffs`.
-`cem ingest run SOURCE ENTITY` runs a loader once, directly, with no job row (so no pause or resume).
+`cem ingest run SOURCE ENTITY` runs a loader once, in this process, as a `manual` job it owns (so it can be paused or cancelled like any job, and a worker never runs the feed's delta lane at the same time). While any job of the feed's delta lane is queued, running or paused it is refused (exit 2, `conflicting_active_job`, naming the job) and does nothing. A failed run ends its job `failed` (exit 1); Ctrl-C puts the job back to `queued` for a worker to resume. It takes `--actor` like the other write commands. A failed run is a failed delta-lane job, so it counts toward the scheduler's retry hold-off for that feed, like an API-started manual job. A run that ends paused, cancelled or lost exits 1; SIGTERM (like Ctrl-C) returns the job to `queued` (exit 143 for SIGTERM). A feed that is paused until a future time (`feed-pause --until`) can still be run this way; a switched-off or retired feed cannot. If the refusing job is stale, because nothing runs workers or the process that held it died, the refusal says how to clear it: `cem ingest cancel JOB_ID` frees the lane of a queued or paused job without a worker (`resume` only queues a paused job for a worker). For a running job whose lease has expired, `cem ingest worker --once` reclaims it (back to queued, or failed when its attempts are used up; it runs it again only if the feed is due and not paused), and `cancel` then frees the lane if it is still queued. Nothing reclaims an expired lease except a worker.
 Write commands take `--actor` (the person); the audit actor is `cli/<person>`, default `cli/<OS user>`.
 `list`, `status`, `jobs`, `parity-show`, `parity-diffs` and `controls` take `--json`. `jobs` filters by `--status`,
 `--kind`, `--source-system`, `--entity` and pages with `--cursor` (the next cursor is the last line printed on stdout).
@@ -500,6 +500,7 @@ the `changed_fields` of a `merge` row.
 | 2 | bad input or configuration (including `invalid_cursor`, a bad `--actor`, a missing `CEM_ENVIRONMENT` and domain refusals such as `conflicting_active_job`); `cem db upgrade` also exits 2 as `error: migration_error: ...` on an Alembic refusal; `cem ingest worker` exits 2 when `CEM_DB_POOL_SIZE + CEM_DB_MAX_OVERFLOW` is below `concurrency * (CEM_INGEST_BUNDLE_MAX + 1) + 1` (defaults 10 + 10 allow `--concurrency` up to 3) |
 | 3 | the database is unavailable: cannot connect, timed out (`error: database_unavailable: <class>`; the API's 503 rule); this covers a TLS verification failure at connect time too |
 | 4 | transient, try again (`job_busy`: a worker holds the job's row; `pause`, `resume` and `cancel` are retried for about 6 seconds first; `start` and `parity` give up after about 2 seconds when the queued job they must merge into stays locked by another transaction) |
+| 143 | `cem ingest run` was terminated by SIGTERM; its job was returned to the queue when possible (the message says which) |
 | 141 | a closed stdout (`cem ... \| head`) ends an interactive command quietly, including `ingest list` and the job line of `start` and `parity` (not `--help`, which click prints before any command runs); the worker and scheduler log their crash event instead. A stderr that is closed (`2>&-`), whose reader went away or that fails on write (EPIPE, EIO, EBADF, a full disk) does not change the exit code of any command, an exception that escapes a command included: its messages are lost and nothing goes to stdout instead. Under `2>&-` fd 2 is pointed at /dev/null for the process, so prompts can be answered and `serve` starts |
 
 ## Retention

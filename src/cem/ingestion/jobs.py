@@ -92,6 +92,7 @@ _INSERT_JOB = text(
 # and ON CONFLICT DO NOTHING in _INSERT_JOB decide, and the loop in ``enqueue`` re-reads.
 _ACTIVE_IN_LANE_SQL = (
     "SELECT job_id, kind, status, start_watermark, window_from, window_to, params, "
+    "(status = 'running' AND lease_until < now()) AS lease_expired, "
     "EXISTS (SELECT 1 FROM landing.ingest_checkpoint c WHERE c.job_id = ingest_job.job_id) "
     "AS has_checkpoint FROM landing.ingest_job "
     "WHERE source_system_id = :ssid AND entity = :entity AND lane = "
@@ -149,6 +150,18 @@ _CLAIM = text(
     "WHERE job_id IN (SELECT j.job_id " + _DUE + " "
     "AND j.source_system_id = (SELECT source_system_id FROM anchor) "
     "ORDER BY j.priority DESC, j.not_before, j.job_id FOR UPDATE OF j SKIP LOCKED LIMIT :n) "
+    f"RETURNING {_RETURNING}"
+)
+# One named job, claimed by the caller that just created it (``cem ingest run``): the same lease
+# fields as _CLAIM, without its due / feed-state conditions (the creator holds
+# the row's transaction, so no worker can have claimed it first). ``start_job`` refused a feed that
+# is switched off or retired; a feed paused until a future time (``paused_until``) is NOT refused
+# and is not checked here, so ``cem ingest run`` loads it, as the direct run it replaces did.
+_CLAIM_ONE = text(
+    "UPDATE landing.ingest_job SET status = 'running', lease_owner = :owner, "
+    "lease_until = now() + make_interval(secs => CAST(:lease_s AS double precision)), "
+    "started_at = COALESCE(started_at, now()) "
+    "WHERE job_id = :job_id AND status = 'queued' "
     f"RETURNING {_RETURNING}"
 )
 # Leaving 'running' for any non-running state clears the lease; a control request that arrived while
@@ -301,7 +314,13 @@ _DROP_PAUSE = text(
     + "SELECT 1"
 )
 _GET = text(f"SELECT {_RETURNING} FROM landing.ingest_job WHERE job_id = :job_id")
-_GET_LOCK = text(f"SELECT {_RETURNING} FROM landing.ingest_job WHERE job_id = :job_id FOR UPDATE")
+# FOR NO KEY UPDATE like the rest of the module: every statement under this lock (control's
+# UPDATEs of status, control_request, control_requested_by, not_before and the control-log INSERT)
+# leaves the key columns alone and nothing deletes the row, so FOR KEY SHARE (the foreign-key checks
+# of ingest_checkpoint / ingest_job_control / ingest_job_batch inserts) need not be blocked.
+_GET_LOCK = text(
+    f"SELECT {_RETURNING} FROM landing.ingest_job WHERE job_id = :job_id FOR NO KEY UPDATE"
+)
 _LOCK_TIMEOUT = text("SET LOCAL lock_timeout = '2s'")
 
 ControlAction = Literal["pause", "resume", "cancel"]
@@ -422,6 +441,25 @@ class ControlResult:
     error: IngestError | None = None
 
 
+def _refusal_message(job_id: int, status: str, lease_expired: bool) -> str:
+    """Why a run was refused, and (value-free) what clears the lane, using real commands."""
+    msg = f"job {job_id} ({status}) already holds this feed's lane; nothing was started"
+    if status == "queued":
+        return f"{msg}. `cem ingest cancel {job_id}` frees the lane without a worker"
+    if status == "running" and lease_expired:
+        return (
+            f"{msg}. Its lease has expired (the process that ran it is gone): "
+            "`cem ingest worker --once` reclaims it (back to queued, or failed when its attempts "
+            f"are used up); if it is then still queued, `cem ingest cancel {job_id}` frees the lane"
+        )
+    if status == "paused":
+        return (
+            f"{msg}. `cem ingest resume {job_id}` only queues it for a worker; "
+            f"`cem ingest cancel {job_id}` frees the lane without one"
+        )
+    return msg
+
+
 def _active_jobs(rows: Sequence[Any]) -> list[ActiveJob]:
     return [
         ActiveJob(
@@ -481,6 +519,7 @@ class JobStore:
         max_attempts: int = 5,
         params: dict[str, Any] | None = None,
         lock_tries: int = ENQUEUE_TRIES,
+        refuse_active: bool = False,
     ) -> EnqueueResult:
         """Create a job, or coalesce into the feed's active job in the same lane.
 
@@ -495,6 +534,10 @@ class JobStore:
         or a new job if that insert rolled back). A merge keeps the original requester, and when
         it changes the job (``EnqueueResult.merged_fields``) it appends a 'merge' row to the control
         log in the same transaction (actor = ``requested_by``).
+
+        ``refuse_active``: never coalesce. Any active job in the lane (queued, running or paused,
+        equivalent or not) raises ``ConflictingActiveJobError`` naming it, and nothing is written
+        (no merge): for a caller that must be the only one running in the lane.
         """
         body = params or {}
         sql_params: dict[str, Any] = {
@@ -515,6 +558,15 @@ class JobStore:
             # 1. A plain snapshot: never waits for a worker's row lock.
             active = (await self.conn.execute(_ACTIVE_IN_LANE, sql_params)).mappings().all()
             decision = plan_enqueue(_active_jobs(active), request)
+            if refuse_active and decision.action != "create":
+                assert decision.job_id is not None  # noqa: S101
+                holder = next(r for r in active if r["job_id"] == decision.job_id)
+                raise ConflictingActiveJobError(
+                    _refusal_message(
+                        decision.job_id, holder["status"], bool(holder["lease_expired"])
+                    ),
+                    decision.job_id,
+                )
             if decision.action == "merge":
                 # 2. Only a merge writes to the row: take its lock (bounded) and plan again on what
                 # is really there (a claim or another merge may have got in first).
@@ -611,6 +663,20 @@ class JobStore:
         rows = (await self.conn.execute(_CLAIM, params)).mappings().all()
         jobs = [JobRow.from_mapping(r) for r in rows]
         return sorted(jobs, key=lambda j: (-j.priority, j.job_id))
+
+    async def claim_job(self, job_id: int, owner: str, lease_s: float) -> JobRow | None:
+        """Claim ONE queued job by id (the caller created it, in this transaction or just before):
+        running under ``owner``'s lease, no attempt counted. None when it is not queued any more."""
+        row = (
+            (
+                await self.conn.execute(
+                    _CLAIM_ONE, {"job_id": job_id, "owner": owner, "lease_s": lease_s}
+                )
+            )
+            .mappings()
+            .first()
+        )
+        return JobRow.from_mapping(row) if row else None
 
     async def heartbeat(self, owner: str, job_ids: Sequence[int], lease_s: float) -> set[int]:
         """Renew the leases; returns the jobs still ours. A row locked by a page transaction is

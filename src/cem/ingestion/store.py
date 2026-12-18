@@ -85,9 +85,12 @@ _FINISH_BATCH = text(
     "watermark_to = :watermark_to, error = :error "
     "WHERE load_batch_id = :id AND status = 'running'"  # a closed batch is never rewritten
 )
+# last_success_at is the DATABASE clock (now(), the page transaction's start), like the other
+# timestamps of this schema, not the app host's clock (which can drift from the database's). The
+# scheduler and landing.v_feed_health read load_batch.finished_at, not this column.
 _SAVE_CURSOR = text(
     "INSERT INTO landing.source_cursor (source_system_id, entity, watermark, last_success_at) "
-    "VALUES (:ssid, :entity, :watermark, :now) "
+    "VALUES (:ssid, :entity, :watermark, now()) "
     "ON CONFLICT (source_system_id, entity) DO UPDATE SET "
     "watermark = EXCLUDED.watermark, last_success_at = EXCLUDED.last_success_at"
 )
@@ -616,15 +619,10 @@ class LandingStore:
         )
         return bool(result.rowcount)
 
-    async def save_cursor(self, feed: FeedInfo, watermark: str, now: datetime) -> None:
+    async def save_cursor(self, feed: FeedInfo, watermark: str) -> None:
         await self.conn.execute(
             _SAVE_CURSOR,
-            {
-                "ssid": feed.source_system_id,
-                "entity": feed.entity,
-                "watermark": watermark,
-                "now": now,
-            },
+            {"ssid": feed.source_system_id, "entity": feed.entity, "watermark": watermark},
         )
 
     async def current_state(

@@ -53,6 +53,7 @@ from cem.logging import configure_logging, error_fields
 from cem.schemas.pagination import InvalidCursorError
 
 EXIT_OK, EXIT_FAILED, EXIT_BAD_INPUT, EXIT_DB_UNAVAILABLE, EXIT_TRANSIENT = 0, 1, 2, 3, 4
+EXIT_TERMINATED = 143  # 128 + SIGTERM
 EXIT_BROKEN_PIPE = 141  # 128 + SIGPIPE: what a shell reports for a process killed by a closed pipe
 
 log = structlog.get_logger(__name__)
@@ -505,7 +506,7 @@ def _stop_event() -> asyncio.Event:
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, stop.set)
+        loop.add_signal_handler(sig, stop.set)  # Unix only: the daemons run in Linux containers
     return stop
 
 
@@ -553,15 +554,30 @@ def ingest_list(as_json: JsonOpt = False) -> None:
         typer.echo(f"{cls.source_system}\t{cls.entity}\t{cls.load_kind}\t{cls.__name__}")
 
 
+def _terminated_outcome(progress: Any) -> str:
+    """What happened to the job of an ``ingest run`` that SIGTERM stopped (value-free)."""
+    if progress.job_id is None:
+        return "before the job was started; check `cem ingest jobs` for a job it may have created"
+    if progress.released:
+        return f"job {progress.job_id} was returned to the queue"
+    if progress.not_ours:
+        return f"job {progress.job_id} is no longer held by this run (a worker has it)"
+    return f"job {progress.job_id} was left to its lease (a worker reclaims it)"
+
+
 @ingest_app.command("run")
-def ingest_run(source_system: str, entity: str) -> None:
-    """Run one loader once, directly (no job row, no pause/resume). Exits 1 if it failed."""
+def ingest_run(source_system: str, entity: str, actor: ActorOpt = None) -> None:
+    """Run one loader once, in this process, as a manual job it owns (so a worker never runs the
+    feed's lane at the same time). Refused (exit 2, naming the job, nothing done) while any job of
+    the feed's delta lane is queued, running or paused. Ends the job: failed after a failed run (exit
+    1), queued again after Ctrl-C (a worker resumes it from its checkpoint)."""
     from cem.ingestion.registry import UnknownLoaderError, get_loader
-    from cem.ingestion.runner import run_loader
+    from cem.ingestion.service import ManualProgress, run_manual_job
     from cem.ingestion.session import SessionPool
 
     _check_args(source_system=source_system, entity=entity)
     settings = _setup()
+    who = _actor(actor)
     try:
         loader_cls = get_loader(source_system, entity)
     except UnknownLoaderError as exc:
@@ -570,13 +586,48 @@ def ingest_run(source_system: str, entity: str) -> None:
 
     async def _run(engine: AsyncEngine) -> int:
         pool = SessionPool(settings)
-        try:
-            result = await run_loader(
-                loader_cls(),
+        progress = ManualProgress()
+        work = asyncio.ensure_future(
+            run_manual_job(
                 engine,
-                session=pool.session_for(loader_cls),
+                who,
+                loader_cls(),
+                pool.session_for(loader_cls),
                 batch_size=settings.ingest_batch_size,
+                progress=progress,
             )
+        )
+        terminated = False
+
+        def _terminate() -> None:
+            # SIGINT cancels this task (asyncio.run) and so the run; SIGTERM cancels the run the
+            # same way, so the job is released instead of waiting for its lease to expire. Only the
+            # run is cancelled, and only once: a repeat, or a signal after the run ended (cleanup),
+            # must not interrupt the release or the report.
+            nonlocal terminated
+            if terminated or work.done():
+                return
+            terminated = True
+            work.cancel()
+
+        try:
+            asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, _terminate)
+        except (NotImplementedError, RuntimeError):  # Windows, or not the main thread
+            log.debug("sigterm_handler_not_installed", command="ingest_run")
+        try:
+            result = await work
+        except asyncio.CancelledError:
+            if not terminated:
+                raise
+            _echo_err(f"error: terminated: {_terminated_outcome(progress)}")
+            return EXIT_TERMINATED
+        except Exception as exc:
+            if not terminated:
+                raise
+            # The release itself failed (the database went away during shutdown): say what is known.
+            log.error("manual_run_release_failed", **error_fields(exc), exc_info=exc)
+            _echo_err(f"error: terminated: {_terminated_outcome(progress)}")
+            return EXIT_TERMINATED
         finally:
             await pool.aclose()
         typer.echo(

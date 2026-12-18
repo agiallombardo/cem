@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import secrets
+import time
 from collections.abc import Awaitable, Callable, MutableMapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -12,8 +15,9 @@ import structlog
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from cem.config import get_settings
+from cem.config import Settings, get_settings
 from cem.db.transaction import transaction
+from cem.ingestion.base import Loader
 from cem.ingestion.errors import (
     FeedDisabledError,
     FeedNotRegisteredError,
@@ -27,7 +31,9 @@ from cem.ingestion.jobs import ControlAction, JobStore
 from cem.ingestion.parity import get_key_map
 from cem.ingestion.parity_store import ParityStore, Side
 from cem.ingestion.registry import UnknownLoaderError, get_loader
-from cem.ingestion.store import JobRow, LandingStore
+from cem.ingestion.runner import RunResult, describe_error, run_job
+from cem.ingestion.session import SourceSession
+from cem.ingestion.store import JobRow, LandingStore, sql_unit_of_work
 from cem.logging import audit_event, error_fields
 from cem.schemas.types import (
     MAX_NAME_LENGTH,
@@ -262,8 +268,12 @@ async def start_job(
     parity: ParitySpec | None = None,
     wide_event: MutableMapping[str, Any] | None = None,
     read_job: JobReader | None = None,
+    refuse_active: bool = False,
 ) -> StartResult:
     """Enqueue a manual / backfill / shadow / parity job.
+
+    ``refuse_active``: any active job in the lane is a ``ConflictingActiveJobError`` naming it,
+    never a coalesce or a merge (see ``JobStore.enqueue``).
 
     An equivalent request coalesces into the feed's active job in the lane; a different one makes
     ``JobStore.enqueue`` raise ``ConflictingActiveJobError`` (409), which propagates. The parity run
@@ -351,6 +361,7 @@ async def start_job(
             window_to=window_to,
             max_attempts=max_attempts if max_attempts is not None else settings.ingest_max_attempts,
             params=_parity_params(left, right, parity) if parity is not None else None,
+            refuse_active=refuse_active,
         )
         if parity is not None and result.created:
             assert left is not None and right is not None  # noqa: S101
@@ -383,6 +394,135 @@ async def start_job(
         tuple(result.merged_fields),
         view,
     )
+
+
+async def _manual_heartbeat(
+    engine: AsyncEngine,
+    actor: str,
+    job_id: int,
+    owner: str,
+    settings: Settings,
+    run: asyncio.Future[RunResult],
+    lost: asyncio.Event,
+) -> None:
+    """Renew the run's lease every ``ingest_heartbeat_s`` while the source is being read (the
+    lease is renewed at the end of a page's transaction only). A job no longer ours (reclaimed), or
+    a lease that went a whole period without a renewal, stops the run: it must not write on."""
+    last_ok = time.monotonic()
+    while True:
+        await asyncio.sleep(settings.ingest_heartbeat_s)
+        try:
+            async with (
+                asyncio.timeout(settings.ingest_heartbeat_s),
+                transaction(engine, actor) as conn,
+            ):
+                alive = await JobStore(conn).heartbeat(owner, [job_id], settings.ingest_lease_s)
+        except Exception as exc:
+            log.warning("heartbeat_failed", job_id=job_id, **error_fields(exc))
+            alive = {job_id} if time.monotonic() - last_ok < settings.ingest_lease_s else set()
+        else:
+            if job_id in alive:
+                last_ok = time.monotonic()
+        if job_id not in alive:
+            log.warning("lease_not_renewed", job_id=job_id)
+            lost.set()
+            run.cancel()
+            return
+
+
+async def _end_manual_job(
+    engine: AsyncEngine, actor: str, job_id: int, owner: str, error: str, *, release: bool = False
+) -> bool:
+    """Leave the lane free after a run that did not end its own job: ``failed`` (owner-fenced, an
+    attempt is counted), or ``release`` = back to queued for the next worker, nothing counted.
+    Returns whether the owner fence matched (False: the job is no longer this run's)."""
+    async with transaction(engine, actor) as conn:
+        store = JobStore(conn)
+        if release:
+            return await store.release_after_cancel(job_id, owner)
+        return await store.fail(job_id, owner, error)
+
+
+@dataclass(slots=True)
+class ManualProgress:
+    """What ``run_manual_job`` has done so far, for a caller that is interrupted: the job id once
+    the job exists (None before), and the outcome of an interrupt's release: ``released`` (the job is
+    back in the queue) or ``not_ours`` (the owner fence matched nothing: a worker has the job).
+    Neither = the release did not complete (the job is left to its lease)."""
+
+    job_id: int | None = None
+    released: bool = False
+    not_ours: bool = False
+
+
+async def run_manual_job(
+    engine: AsyncEngine,
+    actor: str,
+    loader: Loader,
+    session: SourceSession,
+    *,
+    batch_size: int = 500,
+    progress: ManualProgress | None = None,
+) -> RunResult:
+    """``cem ingest run``: run one loader once, in this process, as a ``manual`` job that this
+    process owns (claimed in the transaction that creates it, under a lease it keeps renewing).
+
+    It is subject to the same lane exclusivity as every other run: the unique index allows one
+    active job per feed and lane, and every write is fenced by the lease gate. If a job (queued,
+    running or paused) already holds the feed's delta lane, ``ConflictingActiveJobError`` names it
+    and nothing is created, merged or read. The job always ends: succeeded / paused / cancelled by
+    the run itself, ``failed`` after a failed run (a retryable one too: nothing retries it behind the
+    operator's back), back to ``queued`` after an interrupt (a worker resumes it from its checkpoint),
+    and left to its lease when this process is killed outright (a worker reclaims it)."""
+    if loader.load_kind == "full_compare":
+        raise InvalidJobRequestError("full_compare needs a job: use `cem ingest start`")
+    settings = get_settings()
+    owner = f"cli:{os.getpid()}:{secrets.token_hex(4)}"
+
+    async def claim(conn: AsyncConnection, job_id: int) -> JobRow:
+        job = await JobStore(conn).claim_job(job_id, owner, settings.ingest_lease_s)
+        if job is None:  # created in this very transaction: nothing can have claimed it
+            raise RuntimeError("a job created by this call is not queued")
+        return job
+
+    started = await start_job(
+        engine, actor, kind="manual", source_system=loader.source_system, entity=loader.entity,
+        read_job=claim, refuse_active=True,
+    )  # fmt: skip
+    job: JobRow = started.job
+    progress = progress if progress is not None else ManualProgress()
+    progress.job_id = job.job_id
+    log.info(
+        "manual_job_claimed", job_id=job.job_id, feed=f"{loader.source_system}/{loader.entity}"
+    )
+
+    lost = asyncio.Event()
+    run: asyncio.Future[RunResult] = asyncio.ensure_future(
+        run_job(loader, job, sql_unit_of_work(engine), session, batch_size=batch_size)
+    )
+    beat = asyncio.create_task(
+        _manual_heartbeat(engine, actor, job.job_id, owner, settings, run, lost)
+    )
+    try:
+        result = await run
+    except asyncio.CancelledError:
+        if lost.is_set():  # the heartbeat stopped the run: the job is another worker's now
+            return RunResult(None, "lost", 0, 0, 0, None, "lease lost", False)
+        # An interrupt: give the job back (shielded: the cancel must not cut the release short).
+        matched = await asyncio.shield(
+            _end_manual_job(engine, actor, job.job_id, owner, "interrupted", release=True)
+        )
+        # Not reached when the release failed or was cut short.
+        progress.released, progress.not_ours = matched, not matched
+        raise
+    except Exception as exc:
+        await _end_manual_job(engine, actor, job.job_id, owner, describe_error(exc))
+        raise
+    finally:
+        beat.cancel()
+    if result.status == "failed":
+        await _end_manual_job(engine, actor, job.job_id, owner, result.error or "failed")
+    return result
 
 
 #: The shared ``outcome`` enum of the logging standard, for each control outcome (the domain value

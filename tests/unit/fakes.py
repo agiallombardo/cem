@@ -345,7 +345,7 @@ class FakeStore:
         self._log(f"finish:{kw['status']}")
         return True
 
-    async def save_cursor(self, feed: FeedInfo, watermark: str, now: datetime) -> None:
+    async def save_cursor(self, feed: FeedInfo, watermark: str) -> None:
         self.ops.append(lambda: setattr(self.world, "cursor", watermark))
         self._log(f"cursor:{watermark}")
 

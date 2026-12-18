@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import json
 import socket
@@ -487,6 +488,189 @@ def test_ingest_run_of_a_full_compare_loader_exits_2_and_names_the_way(
     result = runner.invoke(cli.app, ["ingest", "run", "sf", "account"])
     assert result.exit_code == 2
     assert "cem ingest start" in result.output
+
+
+def _manual_loader(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cem.ingestion.base import Loader
+
+    class Delta(Loader):
+        source_system = "sf"
+        entity = "account"
+        load_kind = "delta"
+
+        async def fetch_page(self, ctx: Any) -> Any:
+            raise AssertionError("the command must not read the source itself")
+
+    monkeypatch.setattr("cem.ingestion.registry.get_loader", lambda s, e: Delta)
+    _use_engine(monkeypatch, _Engine())
+
+
+def test_ingest_run_runs_the_loader_as_a_manual_job_of_the_actor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cem.ingestion.runner import RunResult
+
+    _manual_loader(monkeypatch)
+    seen: dict[str, Any] = {}
+
+    async def fake(
+        engine: Any, actor: str, loader: Any, session: Any, *, batch_size: int, **kw: Any
+    ) -> Any:
+        seen.update(actor=actor, entity=loader.entity, batch_size=batch_size)
+        return RunResult(7, "succeeded", 3, 2, 1, "wm", None, False)
+
+    monkeypatch.setattr("cem.ingestion.service.run_manual_job", fake)
+    result = runner.invoke(cli.app, ["ingest", "run", "sf", "account", "--actor", "jane"])
+    assert result.exit_code == 0
+    assert "batch=7 status=succeeded received=3 changed=2 rejected=1" in result.output
+    assert seen["actor"] == "cli/jane" and seen["entity"] == "account"
+
+
+def test_ingest_run_of_a_failed_run_exits_1_with_the_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cem.ingestion.runner import RunResult
+
+    _manual_loader(monkeypatch)
+
+    async def fake(*args: Any, **kw: Any) -> Any:
+        return RunResult(7, "failed", 0, 0, 0, None, "OSError", True)
+
+    monkeypatch.setattr("cem.ingestion.service.run_manual_job", fake)
+    result = runner.invoke(cli.app, ["ingest", "run", "sf", "account"])
+    assert (
+        result.exit_code == 1
+        and "status=failed" in result.output
+        and "error=OSError" in result.output
+    )
+
+
+def test_ingest_run_is_refused_while_a_job_holds_the_lane(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cem.ingestion.errors import ConflictingActiveJobError
+
+    _manual_loader(monkeypatch)
+
+    async def fake(*args: Any, **kw: Any) -> Any:
+        raise ConflictingActiveJobError("job 17 (running) already holds this feed's lane", 17)
+
+    monkeypatch.setattr("cem.ingestion.service.run_manual_job", fake)
+    result = runner.invoke(cli.app, ["ingest", "run", "sf", "account"])
+    assert result.exit_code == 2
+    assert "conflicting_active_job" in result.stderr and "job 17" in result.stderr
+    assert "batch=" not in result.output  # nothing ran
+
+
+def _sigterm_run(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    job_id: int | None,
+    outcome: str,
+    second_sigterm: bool = False,
+) -> list[str]:
+    """``ingest run`` whose run gets one SIGTERM. The fake's release (its CancelledError handler)
+    takes several loop turns; ``outcome`` is what it records: ``released``, ``not_ours`` or
+    ``raises`` (the release fails). ``second_sigterm`` sends another signal from inside the release,
+    after the first cancellation was delivered."""
+    import os
+    import signal
+
+    _manual_loader(monkeypatch)
+    events: list[str] = []
+
+    async def fake(*args: Any, progress: Any, **kw: Any) -> Any:
+        progress.job_id = job_id
+        os.kill(os.getpid(), signal.SIGTERM)
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            if second_sigterm:
+                os.kill(os.getpid(), signal.SIGTERM)
+            for _ in range(3):  # the release: a repeated SIGTERM must not cut it short
+                await asyncio.sleep(0.01)
+            if outcome == "raises":
+                raise OSError("database went away") from None
+            progress.released, progress.not_ours = outcome == "released", outcome == "not_ours"
+            events.append("release done")
+            raise
+
+    monkeypatch.setattr("cem.ingestion.service.run_manual_job", fake)
+    return events
+
+
+@pytest.mark.parametrize(
+    ("job_id", "outcome", "text"),
+    [
+        (9, "released", "job 9 was returned to the queue"),
+        (9, "not_ours", "job 9 is no longer held by this run (a worker has it)"),
+        (9, "raises", "job 9 was left to its lease"),
+        (None, "released", "before the job was started"),
+    ],
+)
+def test_ingest_run_on_sigterm_cancels_the_run_and_exits_143(
+    monkeypatch: pytest.MonkeyPatch, job_id: int | None, outcome: str, text: str
+) -> None:
+    events = _sigterm_run(monkeypatch, job_id=job_id, outcome=outcome)
+    result = runner.invoke(cli.app, ["ingest", "run", "sf", "account"])
+    assert events == ([] if outcome == "raises" else ["release done"])
+    assert result.exit_code == 143 and text in result.stderr
+    assert "Traceback" not in result.output and "database_unavailable" not in result.output
+
+
+def test_a_second_sigterm_does_not_interrupt_the_release(monkeypatch: pytest.MonkeyPatch) -> None:
+    events = _sigterm_run(monkeypatch, job_id=9, outcome="released", second_sigterm=True)
+    result = runner.invoke(cli.app, ["ingest", "run", "sf", "account"])
+    assert events == ["release done"]  # the release ran to the end despite the second signal
+    assert result.exit_code == 143 and "job 9 was returned to the queue" in result.stderr
+
+
+def test_a_failure_without_sigterm_is_not_swallowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    _manual_loader(monkeypatch)
+
+    async def fake(*args: Any, **kw: Any) -> Any:
+        raise OSError("boom")
+
+    monkeypatch.setattr("cem.ingestion.service.run_manual_job", fake)
+    result = runner.invoke(cli.app, ["ingest", "run", "sf", "account"])
+    assert result.exit_code != 0 and result.exit_code != 143
+
+
+def test_sigterm_during_cleanup_after_the_run_reports_the_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import signal
+
+    from cem.ingestion.runner import RunResult
+
+    _manual_loader(monkeypatch)
+
+    async def fake(*args: Any, **kw: Any) -> Any:
+        return RunResult(7, "succeeded", 3, 2, 1, "wm", None, False)
+
+    async def slow_close(self: Any) -> None:
+        os.kill(os.getpid(), signal.SIGTERM)  # lands after the run finished
+        await asyncio.sleep(0.05)
+
+    monkeypatch.setattr("cem.ingestion.service.run_manual_job", fake)
+    monkeypatch.setattr("cem.ingestion.session.SessionPool.aclose", slow_close)
+    result = runner.invoke(cli.app, ["ingest", "run", "sf", "account"])
+    assert result.exit_code == 0 and "status=succeeded" in result.output
+    assert "Traceback" not in result.output
+
+
+def test_the_refusal_says_how_to_clear_a_stale_job() -> None:
+    from cem.ingestion.jobs import _refusal_message
+
+    assert "`cem ingest cancel 5` frees the lane without a worker" in _refusal_message(
+        5, "queued", False
+    )
+    expired = _refusal_message(5, "running", True)
+    assert "cem ingest worker --once` reclaims it" in expired and "cem ingest cancel 5" in expired
+    assert "worker" not in _refusal_message(5, "running", False)  # a live job: wait for it
+    paused = _refusal_message(5, "paused", False)
+    assert "resume 5` only queues it" in paused and "cancel 5` frees the lane" in paused
 
 
 def test_purge_seen_command_reports_the_count(monkeypatch: pytest.MonkeyPatch) -> None:
