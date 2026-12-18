@@ -1,7 +1,7 @@
 """Integration fixtures: a uniquely named throwaway database per test session.
 
-``CEM_TEST_DATABASE_URL`` points at a PostgreSQL 17 server (any existing database on it, normally
-``postgres``). The session fixture creates ``cem_it_<random>_test`` there, applies every migration
+``CEM_TEST_DATABASE_URL`` points at a PostgreSQL 18 server with timescaledb, vector and age (any
+existing database on it, normally ``postgres``). The session fixture creates ``cem_it_<random>_test`` there, applies every migration
 through Alembic and drops the database at the end. Nothing in the named database is touched.
 """
 

@@ -86,7 +86,7 @@ def rows(conn: psycopg.Connection[Any], sql: str) -> list[tuple[Any, ...]]:
     return conn.execute(sql).fetchall()  # type: ignore[arg-type]
 
 
-def upgrade(url: str, revision: str = "head") -> None:
+def upgrade(url: str, revision: str = "0008") -> None:
     command.upgrade(alembic_config(url), revision)
 
 
@@ -209,9 +209,9 @@ def test_every_constraint_is_validated_and_every_index_is_valid(upgraded: Upgrad
     assert bad_indexes == []
 
 
-def test_one_upgrade_from_0006_to_head_runs_0007_then_0008() -> None:
+def test_one_upgrade_from_0006_to_head_runs_0007_then_0008_then_0009() -> None:
     """The combined run the runbooks tell nobody to do, but a bare ``cem db upgrade`` is: 0007's index over
-    duplicate open rejects, then 0008, in one call."""
+    duplicate open rejects, then 0008 and 0009, in one call."""
     with throwaway_database() as url:
         upgrade(url, "0006")
         with connect(url) as conn:
@@ -224,7 +224,7 @@ def test_one_upgrade_from_0006_to_head_runs_0007_then_0008() -> None:
                     (system_id,),
                 )
         upgrade(url, "head")
-        assert revision_of(url) == "0008"
+        assert revision_of(url) == "0009"
         with connect(url) as conn:
             index_states = rows(
                 conn,
@@ -288,7 +288,7 @@ def test_a_combined_run_that_fails_in_0008_keeps_0007_and_finishes_on_the_next_r
                 "WHERE source_key = 'T-100'"
             )
         upgrade(url, "head")
-        assert revision_of(url) == "0008"
+        assert revision_of(url) == "0009"
 
 
 def test_existing_rows_are_untouched(upgraded: Upgraded) -> None:
@@ -1674,5 +1674,5 @@ def test_a_version_table_changed_during_the_run_is_restored_as_the_readme_says(
         assert revision_of(url) == "0007"
         rerun = _cli(url, "uv run cem db upgrade")
         assert rerun.returncode == 0, rerun.stderr
-        assert revision_of(url) == "0008"
+        assert revision_of(url) == "0009"  # the README's bare re-run goes on past 0008
         _equals_a_clean_head(url, clean_head_url)

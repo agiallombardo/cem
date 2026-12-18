@@ -44,7 +44,7 @@ testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 markers = [
-    "integration: needs a real PostgreSQL 17 database (set CEM_TEST_DATABASE_URL)",
+    "integration: needs a real PostgreSQL 18 database with timescaledb, vector and age (set CEM_TEST_DATABASE_URL)",
     "keeps_clock_margin: full_compare test that runs with the production clock-skew margin",
 ]
 

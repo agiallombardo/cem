@@ -330,7 +330,9 @@ SELECT bool_and(EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conrelid = f.conre
                         AND pg_get_constraintdef(k.oid) LIKE '%' || a.attname || ' <> %')) AS ok_every_self_reference_has_a_check,
        count(*) >= 14 AS ok_found_the_self_references
 FROM pg_constraint f JOIN pg_attribute a ON a.attrelid = f.conrelid AND a.attnum = f.conkey[1]
-WHERE f.contype = 'f' AND f.conrelid = f.confrelid AND array_length(f.conkey, 1) = 1;
+WHERE f.contype = 'f' AND f.conrelid = f.confrelid AND array_length(f.conkey, 1) = 1
+  -- the hub's schemas only: an installed extension (TimescaleDB) has self-references of its own
+  AND f.connamespace IN (SELECT oid FROM pg_namespace WHERE nspname IN ('core', 'fin', 'landing', 'summary'));
 \echo 'EXPECT 3 refusals (asserted): pointing at itself is refused (by the update trigger, which fires before the CHECK; the CHECK is the net for any path that skips it), a customer under itself, and a two-deal loop'
 INSERT INTO core.deal (source_system_id, source_key, source_identity_id) VALUES (:sf, 'D_SELF', :i1) RETURNING deal_id AS dself \gset
 SELECT pg_temp.err(format($q$UPDATE core.deal SET parent_deal_id = deal_id WHERE deal_id = %s$q$, :dself)) LIKE 'P0001 core.deal: parent_deal_id = % would create a loop%' AS ok_deal_self_parent_refused;

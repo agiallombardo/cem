@@ -238,7 +238,7 @@ INSERT INTO core.alert (received_at, source_system_id, source_key, source_identi
 SELECT pg_temp.clear();
 \echo 'EXPECT a ticket or alert with a Salesforce identity follows the customer''s cut-over: legacy counts before the date (the family row, 30 days back, not the everyone row, 45 back) and not after, successor is a shadow before and counts after'
 SELECT (SELECT string_agg(source_key, ',' ORDER BY source_key) FROM core.v_ticket_effective WHERE source_key LIKE 'X\_T%') = 'X_TA_B,X_TA_M,X_TB_A' AS ok_ticket_with_a_crm_identity_follows_the_window,
-       (SELECT string_agg(source_key, ',' ORDER BY source_key) FROM core.v_alert_effective WHERE source_key LIKE 'X\_AL%') = 'X_AL_B,X_ALB_A' AS ok_alert_with_a_crm_identity_follows_the_window,
+       (SELECT string_agg(source_key, ',' ORDER BY source_key COLLATE "C") FROM core.v_alert_effective WHERE source_key LIKE 'X\_AL%') = 'X_ALB_A,X_AL_B' AS ok_alert_with_a_crm_identity_follows_the_window,
        (SELECT string_agg(source_key, ',' ORDER BY source_key) FROM core.v_after_cutover_record WHERE source_key LIKE 'X\_%') = 'X_AL_A,X_TA_A' AS ok_the_after_cutover_records_are_listed;
 SELECT (SELECT count(*) FROM core.v_cutover_window_drift) = 0 AS ok_drift_empty,
        (SELECT count(*) FROM core.v_ticket_effective) < (SELECT count(*) FROM core.ticket) AS ok_the_fixture_excludes_some_tickets,

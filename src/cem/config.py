@@ -254,6 +254,12 @@ class Settings(BaseSettings):
     example_http_url: str | None = None
     example_http_token: SecretStr | None = None  # sent as a Bearer header; never put it in the URL
 
+    # OpenRouter (cem.llm.openrouter; nothing calls it yet). All optional: a call without the key or
+    # its model fails, the app starts without them.
+    openrouter_api_key: SecretStr | None = None
+    openrouter_chat_model: str | None = None
+    openrouter_embedding_model: str | None = None
+
     _api_keys: dict[str, ApiKey] = PrivateAttr(default_factory=dict)
 
     @field_validator("log_level", mode="before")

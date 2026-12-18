@@ -141,7 +141,9 @@ _QUERIES: dict[str, str] = {
     "schema": """
         SELECT nspname, concat_ws('|', nspacl::text, obj_description(oid, 'pg_namespace'))
         FROM pg_namespace WHERE nspname IN __SCHEMAS__""",
-    "extension": "SELECT extname, extversion FROM pg_extension",
+    # 0009's extensions are not the draft's (test_extensions_db.py covers them)
+    "extension": "SELECT extname, extversion FROM pg_extension "
+    "WHERE extname NOT IN ('timescaledb', 'vector', 'age')",
 }
 
 
