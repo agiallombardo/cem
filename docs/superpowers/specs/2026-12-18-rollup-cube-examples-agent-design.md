@@ -1,0 +1,103 @@
+# Daily rollups, Cube examples and the read-only CEM agent
+
+Date: 2026-12-18 · Status: approved in conversation by the owner ("do this but as simple and vanilla as
+possible"; "build examples"; "do it"). Steward writes are out ("not yet").
+
+Three pieces, one rule between them: **records come from the API, totals come from Cube, and Cube reads only
+`summary`.** Nothing here adds or alters a table.
+
+## 1. Daily rollups (`cem summary rollup`)
+
+Fills `summary.ticket_daily`, `summary.alert_daily` and `summary.alert_step_daily`, and marks each built day
+complete in `summary.day_state`. `customer_offering_daily` and `customer_risk_daily` stay unbuilt (sold vs
+observed and risk are later work).
+
+**Shape.** Plain SQL in one Python module, one statement set per table. A day is built in one transaction:
+delete that day's rows, `INSERT … SELECT … GROUP BY` from the views that already decide what counts, upsert
+`day_state` to `complete`. Readers see the old day or the new day, never half of one. A transaction-level
+advisory lock per (table, day) makes two runners serialize instead of colliding.
+
+**Which days, per table, oldest first, at most `CEM_ROLLUP_MAX_DAYS` (100) a pass, never today (UTC):**
+
+1. every day from the table's start to yesterday that is not `complete` (gaps and never-built days);
+2. every day from the earliest `from_day` of the table's unprocessed queue rows (NULL = from the start);
+3. the last `CEM_ROLLUP_LOOKBACK_DAYS` (3) days, for late-arriving records the triggers do not queue.
+
+The start is `CEM_ROLLUP_START_DATE` when set, else the first ticket open / alert receipt day.
+
+**Queue.** The pass reads the unprocessed `summary.rebuild_queue` rows of its own scopes
+(`ticket_day`, `ticket_noid_day`, `ticket_all_day` → `ticket_daily`; `alert_day`, `alert_noid_day`,
+`alert_all_day` → `alert_daily`), rebuilds whole days (every identity: simpler, and correct), then marks
+exactly the row ids it read as processed. A crash leaves them unprocessed and the next pass redoes the work.
+When the cap stops a pass before yesterday, the same transaction that marks the rows inserts one
+`<entity>_all_day` row from the first unbuilt day, so progress is kept. `identity`, `customer` and
+`all_sold` rows are left for the sold-vs-observed job.
+
+**What each table counts.** Ticket rows come from `core.v_ticket_effective` (migrated chains once, audit mode
+and cut-over shadows out), grouped by source system, identity, offering, class and severity:
+
+| Column | Rule |
+|---|---|
+| `opened_count`, `top_level_opened_count` | `effective_opened_at` on the day (top level: `is_top_level`) |
+| `resolved_count`, `closed_count` | `resolved_at` / `closed_at` on the day |
+| `open_backlog_count` | opened by the end of the day, not resolved or closed by then, status not `cancelled`. Computed from timestamps, so a rebuild gives the same answer unless the records changed |
+| `sum_ack_seconds`, `sum_first_response_seconds` | on the day of the acknowledgement / first response, from `effective_opened_at`, never negative |
+| `sum_resolve_seconds`, `sum_time_worked_seconds` | on the resolve day; time worked is `chain_time_worked_seconds` |
+| `audit_mode_opened_count` | `core.v_ticket_audit_mode` opened on the day; in no other count |
+| `reopened_count`, `sla_met_count`, `sla_missed_count` | 0 (no source yet) |
+
+Alert rows come from `core.v_alert_effective` received on the day (a time range on every query, so one
+partition is read), grouped by source system, identity, offering and severity: received, the five
+disposition counts as they stand when the day is built, and the sum of `disposition_at − received_at` in ms.
+Steps come from `core.alert_step` by `alert_received_at` day (all alerts: the platform's own work), grouped
+by system, kind, job, rule and outcome: count, sum and max duration.
+
+A group with nothing in any column is not written. A missing day is still not a zero day: Cube shows only
+`complete` days.
+
+**Running it.** `cem summary rollup` runs one pass; `--loop` repeats every `CEM_ROLLUP_INTERVAL_S` (3600).
+`scripts/run/rollup.sh` starts the loop. Each pass logs one line per table (days built, rows written,
+queue rows claimed, duration).
+
+**Known limits.** A disposition that lands more than the lookback after receipt is not reflected until that
+day is rebuilt. Ticket days read the whole effective view (about 2 s at 2 million tickets), so a 100-day
+backfill is minutes, not seconds.
+
+## 2. Cube examples (`cube/examples/`)
+
+One JSON file per question: `{"title", "question", "params", "query"}`, where `query` is a Cube REST query
+and `"$name"` strings are parameters. They cover ticket trends, current backlog, mean resolve time,
+the alert automation funnel, contract status, current overage (always sliced by unit) and feed health.
+`cube/examples/README.md` shows each through the REST API (curl) and the SQL API. An offline test checks
+every member exists, every time dimension has a range, overage always has `unit_code`, and backlog is
+never summed across days.
+
+The agent's totals tools are these files: one source for every number.
+
+## 3. The read-only agent (`cem.agent`)
+
+**Tools.** Records: thin HTTP calls to the CEM API with the agent's own `read` key
+(`CEM_AGENT_API_URL`, `CEM_AGENT_API_KEY`). Totals: the Cube examples sent to Cube's REST API with a
+short-lived HS256 token signed with `CEM_CUBE_API_SECRET` (`CEM_CUBE_API_URL`). The model never writes SQL or
+Cube queries; it picks a tool and fills typed parameters.
+
+New read endpoints the record tools need, over views that exist (no schema change):
+
+| Endpoint | Reads |
+|---|---|
+| `GET /api/v1/customers/{customer_id}/tickets` (keyset paged) | `core.v_ticket_effective` for the customer's identities |
+| `GET /api/v1/customers/{customer_id}/contracts` | `core.v_contract` |
+| `GET /api/v1/customers/{customer_id}/offboarding-gaps` | `core.v_offboarding_gap` |
+| `GET /api/v1/offboarding/due` | `core.v_offboarding_due` |
+
+**Loop.** OpenRouter chat with function tools (the provider this repo already uses), at most 6 tool rounds.
+The model's final answer is a short text plus which tool results to show.
+
+**Output.** Server code, not the model, turns each chosen tool result into A2UI messages
+(`createSurface`, `updateComponents`, `updateDataModel`) using catalog components from the catalog design:
+`IdentityRow`, `TicketRow`, `ContractCard`, `OffboardingChecklist`, `FeedHealthRow`, `TicketTrend`,
+`AutomationFunnel`, `OverageCard`, `StatTile`, `DataFreshness`. Every emitted component is checked against
+that closed list. No action that writes is emitted (`OverageCard` has no send-to-sales).
+
+**Entry points.** `POST /api/v1/agent/ask` (read key) returns `{"text", "messages"}`; `cem agent ask "…"`
+prints the same JSON. No renderer or app shell (the client framework is still an open question).
