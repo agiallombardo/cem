@@ -6343,11 +6343,11 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
         </g>
         <g data-graph-role="automatic-crossover" style="--step:5">
           <path data-graph-role="automatic-crossover-underlay" d="M 175.5 398.05 L 302.2 398.05" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="worker" data-edge-to="sources" data-edge-label="not configured" data-edge-key="5" data-edge-id="worker-sources" data-composition-points="175.5,398.05;302.2,398.05" data-composition-crossover="halo" data-composition-independent="true" d="M 175.5 398.05 L 302.2 398.05" class="a-dashed" data-animate="edge" style="--step:5" stroke-width="1.5" marker-end="url(#arrowhead-dashed)"/>
+          <path data-edge-from="worker" data-edge-to="sources" data-edge-label="optional" data-edge-key="5" data-edge-id="worker-sources" data-composition-points="175.5,398.05;302.2,398.05" data-composition-crossover="halo" data-composition-independent="true" d="M 175.5 398.05 L 302.2 398.05" class="a-dashed" data-animate="edge" style="--step:5" stroke-width="1.5" marker-end="url(#arrowhead-dashed)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:6">
           <path data-graph-role="automatic-crossover-underlay" d="M 115.5 420 L 115.5 516" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="worker" data-edge-to="raw" data-edge-label="not configured" data-edge-key="6" data-edge-id="worker-raw" data-composition-points="115.5,420;115.5,516" data-composition-crossover="halo" data-composition-independent="true" d="M 115.5 420 L 115.5 516" class="a-dashed" data-animate="edge" style="--step:6" stroke-width="1.5" marker-end="url(#arrowhead-dashed)"/>
+          <path data-edge-from="worker" data-edge-to="raw" data-edge-label="optional" data-edge-key="6" data-edge-id="worker-raw" data-composition-points="115.5,420;115.5,516" data-composition-crossover="halo" data-composition-independent="true" d="M 115.5 420 L 115.5 516" class="a-dashed" data-animate="edge" style="--step:6" stroke-width="1.5" marker-end="url(#arrowhead-dashed)"/>
         </g>
 
         <!-- Components -->
@@ -6464,13 +6464,13 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
           <rect x="575.4000000000001" y="300" width="43.6" height="14" rx="3" class="c-mask"/>
           <text x="597.2" y="310" class="t-edge-default" font-size="10" font-weight="500" textLength="39.6" lengthAdjust="spacingAndGlyphs" text-anchor="middle">upgrade</text>
         </g>
-        <g data-detail="context" data-edge-from="worker" data-edge-to="sources" data-edge-label="not configured" data-edge-key="5" data-edge-id="worker-sources">
-          <rect x="200.25" y="378.05" width="77.2" height="14" rx="3" class="c-mask"/>
-          <text x="238.85" y="388.05" class="t-edge-dashed" font-size="10" font-weight="500" textLength="73.2" lengthAdjust="spacingAndGlyphs" text-anchor="middle">not configured</text>
+        <g data-detail="context" data-edge-from="worker" data-edge-to="sources" data-edge-label="optional" data-edge-key="5" data-edge-id="worker-sources">
+          <rect x="214.65" y="378.05" width="48.4" height="14" rx="3" class="c-mask"/>
+          <text x="238.85" y="388.05" class="t-edge-dashed" font-size="10" font-weight="500" textLength="44.4" lengthAdjust="spacingAndGlyphs" text-anchor="middle">optional</text>
         </g>
-        <g data-detail="context" data-edge-from="worker" data-edge-to="raw" data-edge-label="not configured" data-edge-key="6" data-edge-id="worker-raw">
-          <rect x="32.300000000000004" y="461" width="77.2" height="14" rx="3" class="c-mask"/>
-          <text x="70.9" y="471" class="t-edge-dashed" font-size="10" font-weight="500" textLength="73.2" lengthAdjust="spacingAndGlyphs" text-anchor="middle">not configured</text>
+        <g data-detail="context" data-edge-from="worker" data-edge-to="raw" data-edge-label="optional" data-edge-key="6" data-edge-id="worker-raw">
+          <rect x="61.099999999999994" y="461" width="48.4" height="14" rx="3" class="c-mask"/>
+          <text x="85.3" y="471" class="t-edge-dashed" font-size="10" font-weight="500" textLength="44.4" lengthAdjust="spacingAndGlyphs" text-anchor="middle">optional</text>
         </g>
 
         <!-- Boundary labels (foreground masks keep routes out of titles) -->
@@ -6726,11 +6726,11 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
       <div class="card">
         <div class="card-header">
           <div class="card-dot rose"></div>
-          <h3>dlt feeds fail here</h3>
+          <h3>dlt feeds: optional</h3>
         </div>
         <ul>
-          <li>Compose passes no DESTINATION_* or SOURCES__*</li>
-          <li>.dockerignore excludes .dlt/ and .env from the image</li>
+          <li>The worker reads .env.ingest; without it the dlt feeds fail</li>
+          <li>The example stages into dlt_raw on postgres; feeds need registering</li>
         </ul>
       </div>
     </div>

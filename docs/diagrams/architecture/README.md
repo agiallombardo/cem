@@ -46,8 +46,8 @@ The deployment. Steps: [deploy guide](../../deploy-azure-app-service.md).
 
 [![Local stack](local.svg)](local.svg)
 
-- The dlt feeds fail here: compose passes no `DESTINATION_*` or `SOURCES__*`, and `.dockerignore` excludes `.dlt/` and `.env`.
-- Dashed arrows mean not configured, so not working.
+- The dlt feeds need `.env.ingest` (optional, read by the worker only; copy `.env.ingest.example`) and [registered feeds](../../ingestion-dlt.md#register-the-source-systems-and-feeds); without the file they fail.
+- Dashed arrows are optional: they work only when that file is filled in.
 - Ports listen on loopback only.
 
 [Interactive HTML](local.html) · [Source](local.archify.json)

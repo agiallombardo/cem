@@ -167,14 +167,14 @@
    "id": "worker-sources",
    "from": "worker",
    "to": "sources",
-   "label": "not configured",
+   "label": "optional",
    "variant": "dashed"
   },
   {
    "id": "worker-raw",
    "from": "worker",
    "to": "raw",
-   "label": "not configured",
+   "label": "optional",
    "variant": "dashed"
   }
  ],
@@ -204,10 +204,10 @@
   },
   {
    "dot": "rose",
-   "title": "dlt feeds fail here",
+   "title": "dlt feeds: optional",
    "items": [
-    "Compose passes no DESTINATION_* or SOURCES__*",
-    ".dockerignore excludes .dlt/ and .env from the image"
+    "The worker reads .env.ingest; without it the dlt feeds fail",
+    "The example stages into dlt_raw on postgres; feeds need registering"
    ]
   }
  ]
