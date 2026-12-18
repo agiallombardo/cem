@@ -86,3 +86,17 @@ def _run(fn: Any) -> Any:
     import asyncio
 
     return asyncio.run(fn(object()))
+
+
+def test_the_printed_script_is_one_utc_transaction_with_an_actor(tmp_path: Path) -> None:
+    (tmp_path / "010_x.sql").write_text(
+        "INSERT INTO core.team_function (code, name) VALUES ('a', 'A');\n"
+    )
+    sql = seeds.pack_sql(tmp_path)
+    lines = sql.splitlines()
+    assert lines[0] == "BEGIN;" and lines[-1] == "COMMIT;"
+    assert "SET LOCAL TimeZone = 'UTC';" in lines
+    assert "SET LOCAL DateStyle = 'ISO, MDY';" in lines
+    assert "SELECT set_config('cem.actor', 'cli/psql', true);" in lines
+    assert lines.index("SET LOCAL TimeZone = 'UTC';") < lines.index("-- 010_x.sql")
+    assert "set_config('cem.actor', 'o''x', true)" in seeds.pack_sql(tmp_path, actor="o'x")

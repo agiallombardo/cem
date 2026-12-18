@@ -112,8 +112,9 @@ it (this is not part of CEM: choose the password, and keep it in app settings or
 CREATE ROLE cem_api LOGIN PASSWORD '<password>';
 ```
 
-After the migrations, with the owner's `CEM_DATABASE_URL`, grant it what the routes use and nothing else (safe to repeat;
-`--print` shows the SQL instead of running it, for an administrator to review or run):
+After the migrations, with the owner's `CEM_DATABASE_URL`, grant it what the routes use and nothing else (it can be repeated; it
+converges: it first revokes everything the role holds in `core`, `landing`, `fin` and `summary`, so privileges added by
+hand are removed. `--print` shows the SQL instead of running it, for an administrator to review or run):
 
 ```
 PYTHONPATH=src python -m cem db api-role grant cem_api

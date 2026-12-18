@@ -103,7 +103,9 @@ def create_app(settings: Settings | None = None, *, configure_logs: bool = True)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        load_sources()  # registers loaders so job requests can be validated
+        load_sources(
+            modules=settings.source_modules()
+        )  # registers loaders so job requests can be validated
         try:
             engine = create_api_engine(settings)  # lazy: connects on first use
         except Exception as exc:

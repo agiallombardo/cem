@@ -30,9 +30,23 @@ def pack_files(directory: Path | None = None) -> list[Path]:
     return files
 
 
-def pack_sql(directory: Path | None = None) -> str:
-    """The whole pack as one SQL text, each file under its own name."""
-    return "\n".join(f"-- {f.name}\n{f.read_text(encoding='utf-8')}" for f in pack_files(directory))
+PSQL_ACTOR = "cli/psql"
+
+
+def pack_sql(directory: Path | None = None, actor: str = PSQL_ACTOR) -> str:
+    """The whole pack as one script for ``psql`` (``--print``): all or none, with the session settings that
+    ``cem.db.transaction`` applies (the tables refuse a non-UTC session, and the audited tables record
+    ``cem.actor``), then each file under its own name."""
+    quoted = "'" + actor.replace("'", "''") + "'"
+    head = (
+        "BEGIN;\n"
+        "SET LOCAL TimeZone = 'UTC';\n"
+        "SET LOCAL DateStyle = 'ISO, MDY';\n"
+        "-- the audit actor of these rows; change it to who is applying the pack\n"
+        f"SELECT set_config('cem.actor', {quoted}, true);\n"
+    )
+    body = "\n".join(f"-- {f.name}\n{f.read_text(encoding='utf-8')}" for f in pack_files(directory))
+    return f"{head}\n{body}\nCOMMIT;\n"
 
 
 async def apply(engine: AsyncEngine, actor: str, directory: Path | None = None) -> int:
@@ -43,6 +57,9 @@ async def apply(engine: AsyncEngine, actor: str, directory: Path | None = None) 
     files = pack_files(directory)
     async with transaction(engine, actor) as conn:
         for f in files:
-            # the files are the repository's own, never a caller's input; no parameters, so no escaping applies
-            await conn.exec_driver_sql(f.read_text(encoding="utf-8"))
+            # the files are the repository's own, never a caller's input. no_parameters sends the text to the driver
+            # without a parameter set, so psycopg does not scan it for % placeholders: a literal '50%' stays as written
+            await conn.exec_driver_sql(
+                f.read_text(encoding="utf-8"), execution_options={"no_parameters": True}
+            )
     return len(files)

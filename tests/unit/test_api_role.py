@@ -222,16 +222,16 @@ def _run(fn: Any) -> Any:
 
 
 def test_the_command_reports_the_count(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def granted(engine: Any, role: str) -> int:
+    async def granted(engine: Any, role: str) -> tuple[int, int]:
         assert role == "cem_api"
-        return 16
+        return 24, 16
 
     monkeypatch.setattr(roles, "grant", granted)
     monkeypatch.setattr(cli, "_setup", lambda *a, **k: object())
     monkeypatch.setattr(cli, "_with_engine", lambda settings, fn: _run(fn))
     r = runner.invoke(cli.app, ["db", "api-role", "grant", "cem_api"])
     assert r.exit_code == 0, r.output
-    assert r.output.splitlines() == ["api role cem_api: 16 grants applied"]
+    assert r.output.splitlines() == ["api role cem_api: 24 revokes, 16 grants applied"]
 
 
 @pytest.mark.parametrize(
@@ -287,8 +287,9 @@ def test_grant_runs_every_statement_in_one_transaction() -> None:
 
     conn.execute = spy  # type: ignore[method-assign]
     engine = FakeEngine(conn)
-    count = asyncio.run(roles.grant(engine, "cem_api"))  # type: ignore[arg-type]
+    revoked, count = asyncio.run(roles.grant(engine, "cem_api"))  # type: ignore[arg-type]
     assert count == len(roles.GRANT_TEMPLATES)
+    assert revoked == len(roles.REVOKE_TEMPLATES)
     assert sum(s.startswith("GRANT ") for s in seen) == count
     firsts = [s for s in seen if s.startswith(("REVOKE ", "GRANT "))]
     assert all(s.startswith("REVOKE ") for s in firsts[: len(roles.REVOKE_TEMPLATES)])
@@ -408,3 +409,19 @@ def test_the_audit_grant_is_the_readmes_audit_core_group() -> None:
     block = readme.split("-- group audit_core:", 1)[1].split("\n", 2)[1]
     assert block == roles.GRANT_TEMPLATES[-1][1].format(role="<role>") + ";"
     assert "-- group api" not in readme  # the API's grants are not a README group
+
+
+def test_the_app_loads_the_source_modules_of_the_settings_it_was_given(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from cem import main
+
+    _urls(monkeypatch)
+    seen: list[Any] = []
+    monkeypatch.setattr(main, "load_sources", lambda **kw: seen.append(kw.get("modules")))
+    app = create_app(_settings(ingest_source_modules="acme_a, acme_b"), configure_logs=False)
+    with TestClient(app):
+        pass
+    assert seen == [["acme_a", "acme_b"]]

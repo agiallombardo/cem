@@ -39,13 +39,14 @@ import psycopg
 import structlog
 import typer
 from pydantic import ValidationError
+from pydantic_settings.exceptions import SettingsError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine
 from typer.core import TyperGroup
 
 from cem import __version__
 from cem.audit_actor import person_problem
-from cem.config import Settings, get_settings_or_exit
+from cem.config import Settings, get_settings, get_settings_or_exit
 from cem.db.errors import db_error_details, is_db_unavailable
 from cem.ingestion.errors import IngestError, InvalidJobRequestError, JobBusyError
 from cem.ingestion.jobs import ControlAction
@@ -552,7 +553,13 @@ def ingest_list(as_json: JsonOpt = False) -> None:
     """List registered loaders."""
     from cem.ingestion.registry import all_loaders, load_sources
 
-    load_sources()
+    # config-free: a missing or invalid configuration lists the built-in loaders only (never a traceback or a value)
+    try:
+        modules: list[str] | None = get_settings().source_modules()
+    except (ValidationError, SettingsError):
+        modules = []
+        _echo_err("note: adopter source modules not loaded: invalid configuration")
+    load_sources(modules=modules)
     loaders = all_loaders()
     if as_json:
         _echo_json(
@@ -1140,8 +1147,10 @@ def db_api_role_grant(
     """Grant the API role the rights its routes need (and nothing else), in one transaction.
 
     Run it with the OWNER's CEM_DATABASE_URL, after `cem db upgrade`. It creates no role and no password
-    (the operator does), is safe to repeat, and never grants DDL, TRUNCATE or anything on fin, summary or
-    the record tables. Then set CEM_API_DATABASE_URL for the API to that role."""
+    (the operator does), can be repeated, and never grants DDL, TRUNCATE or anything on fin, summary or
+    the record tables. It converges: it first revokes everything the role holds in core, landing, fin and
+    summary, so privileges added by hand are removed (see --print). Then set CEM_API_DATABASE_URL for the
+    API to that role."""
     from cem.db import roles
 
     try:
@@ -1156,14 +1165,14 @@ def db_api_role_grant(
 
     async def _go(engine: AsyncEngine) -> None:
         try:
-            count = await roles.grant(engine, role)
+            revoked, granted = await roles.grant(engine, role)
         except roles.RoleNotFoundError as exc:
             _echo_err(f"error: role_not_found: {exc}")
             raise typer.Exit(EXIT_BAD_INPUT) from exc
         except roles.InvalidRoleError as exc:
             _echo_err(f"error: invalid_input: {exc}")
             raise typer.Exit(EXIT_BAD_INPUT) from exc
-        typer.echo(f"api role {role}: {count} grants applied")
+        typer.echo(f"api role {role}: {revoked} revokes, {granted} grants applied")
 
     _with_engine(settings, _go)
 

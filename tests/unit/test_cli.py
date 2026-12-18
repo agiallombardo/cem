@@ -1573,3 +1573,20 @@ def test_the_best_effort_stream_still_raises_an_encoding_error() -> None:
     ascii_only = io.TextIOWrapper(io.BytesIO(), encoding="ascii", errors="strict")
     with pytest.raises(UnicodeEncodeError):
         _BestEffortStream(ascii_only).write("é")
+
+
+def test_ingest_list_needs_no_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`cem ingest list` stays config-free: with CEM_ENVIRONMENT unset it lists the built-ins, exit 0."""
+    from cem.config import get_settings
+
+    monkeypatch.delenv("CEM_ENVIRONMENT", raising=False)
+    monkeypatch.setenv("CEM_INGEST_SOURCE_MODULES", "secret_module_name_x")
+    get_settings.cache_clear()
+    try:
+        r = runner.invoke(cli.app, ["ingest", "list"])
+    finally:
+        get_settings.cache_clear()
+    assert r.exit_code == 0, r.output
+    assert "example_http" in r.stdout
+    assert "Traceback" not in r.output and "secret_module_name_x" not in r.output
+    assert "note: adopter source modules not loaded: invalid configuration" in r.stderr

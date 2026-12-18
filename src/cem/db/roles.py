@@ -175,9 +175,9 @@ def render_sql(role: str) -> str:
     return "\n".join(out) + "\n"
 
 
-async def grant(engine: AsyncEngine, role: str) -> int:
+async def grant(engine: AsyncEngine, role: str) -> tuple[int, int]:
     """Grant the API's rights to an EXISTING role in one transaction (idempotent: a ``GRANT`` of a
-    privilege already held changes nothing). Returns the number of grants (after the revokes that make the role match them).
+    privilege already held changes nothing). Returns ``(revokes, grants)``: the number of REVOKE and of GRANT statements applied.
 
     Raises ``InvalidRoleError`` (also for the owner, a superuser, a BYPASSRLS role or a member of the
     owner: the API must not hold owner rights) or ``RoleNotFoundError``."""
@@ -210,4 +210,4 @@ async def grant(engine: AsyncEngine, role: str) -> int:
             )
         for sql in (*p.revokes, *p.statements):
             await conn.execute(text(sql))
-    return len(p.statements)
+    return len(p.revokes), len(p.statements)

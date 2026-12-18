@@ -155,3 +155,52 @@ def test_an_offering_without_a_unit_gets_each(fresh_url: str) -> None:
             "SELECT default_unit_code FROM core.offering WHERE code = 'o'"
         ).fetchone() == ("each",)
         conn.rollback()
+
+
+def _apply_dir(url: str, directory: Path) -> None:
+    async def go() -> None:
+        engine = create_async_engine(url, connect_args={"prepare_threshold": None})
+        try:
+            await seeds.apply(engine, "cli/test", directory)
+        finally:
+            await engine.dispose()
+
+    asyncio.run(go())
+
+
+def test_a_percent_sign_in_a_seed_row_is_stored_as_written(fresh_url: str, tmp_path: Path) -> None:
+    """The driver must not read % in the file as a placeholder: '50% of labor' applies, and '%%' stays '%%'."""
+    (tmp_path / "010_pct.sql").write_text(
+        "INSERT INTO core.team_function (code, name) VALUES ('pct', '50% of labor'), ('pct2', '100%%') "
+        "ON CONFLICT DO NOTHING;\n"
+    )
+    _apply_dir(fresh_url, tmp_path)
+    rows = _rows(
+        fresh_url, "SELECT name FROM core.team_function WHERE code LIKE 'pct%' ORDER BY code"
+    )
+    assert rows == [("50% of labor",), ("100%%",)]
+
+
+def test_the_printed_script_applies_through_a_plain_session_on_a_non_utc_server(
+    fresh_url: str, tmp_path: Path
+) -> None:
+    """What `--print | psql` runs: no cem session set up, a server whose time zone is not UTC."""
+    (tmp_path / "010_x.sql").write_text(
+        "INSERT INTO core.team_function (code, name) VALUES ('viapsql', '50% via psql') ON CONFLICT DO NOTHING;\n"
+    )
+    script = seeds.pack_sql(tmp_path, actor="cli/psql-test")
+    with psycopg.connect(libpq_url(fresh_url), autocommit=True) as conn:
+        dbname = conn.execute("SELECT current_database()").fetchone()[0]  # type: ignore[index]
+        conn.execute(f"ALTER DATABASE \"{dbname}\" SET timezone = 'America/New_York'")  # type: ignore[arg-type]
+    with psycopg.connect(libpq_url(fresh_url), autocommit=True) as conn:
+        assert conn.execute("SHOW timezone").fetchone() == ("America/New_York",)
+        conn.execute(script)  # type: ignore[arg-type]
+    with psycopg.connect(libpq_url(fresh_url)) as conn:
+        conn.execute("SET timezone = 'UTC'")
+        assert conn.execute(
+            "SELECT name FROM core.team_function WHERE code = 'viapsql'"
+        ).fetchall() == [("50% via psql",)]
+        assert conn.execute(
+            "SELECT DISTINCT actor FROM core.audit_log WHERE table_name = 'core.team_function' "
+            "AND row_pk::text LIKE '%viapsql%'"
+        ).fetchall() == [("cli/psql-test",)]
