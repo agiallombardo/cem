@@ -5,6 +5,11 @@
 -- (a failed backfill among them).
 SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY';
 SELECT set_config('cem.actor', 'seed', true);
+-- Fixture lookup rows of its own (not seeds/example, which an operator may edit): the baseline has only the unit 'each'.
+INSERT INTO core.unit (unit_code, description) VALUES ('endpoint', 'fixture'), ('server', 'fixture');
+INSERT INTO core.unit_conversion (offering_id, from_unit_code, to_unit_code, factor, valid_from)
+VALUES (NULL, 'server', 'endpoint', 1, '1900-01-01');
+INSERT INTO fin.cost_category (code, name, cost_class) VALUES ('analyst_labor', 'fixture', 'operational');
 INSERT INTO core.source_system (code, name, domain) VALUES
   ('s_old', 'Old ticketing', 'ticketing'), ('s_new', 'New ticketing', 'ticketing'), ('s_crm', 'CRM', 'crm');
 UPDATE core.source_system SET successor_source_system_id = (SELECT source_system_id FROM core.source_system WHERE code = 's_new'),

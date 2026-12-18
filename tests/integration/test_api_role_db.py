@@ -556,40 +556,89 @@ async def _parity_run(owner: AsyncEngine, feed: Feed, other: Feed, status: str) 
     ],
 )
 async def test_a_closed_parity_run_cannot_be_rewritten(
-    as_role: AsyncEngine, owner: AsyncEngine, status: str, assignment: str
+    owner: AsyncEngine, status: str, assignment: str
 ) -> None:
+    """The guard binds every role, the owner included (the API role has no UPDATE on the table at all)."""
     feed, other = await register_feed(owner), await register_feed(owner)
     run = await _parity_run(owner, feed, other, status)
     state = await _forged(
-        as_role,
+        owner,
         f"UPDATE landing.parity_run SET {assignment} WHERE parity_id = :p",  # noqa: S608 (test constants)
         p=run,
     )
     assert state == RAISE_EXCEPTION
 
 
-async def test_an_open_parity_run_can_still_be_closed_and_a_closed_one_touched_harmlessly(
+async def test_the_role_cannot_write_a_parity_result(
     as_role: AsyncEngine, owner: AsyncEngine
 ) -> None:
     feed, other = await register_feed(owner), await register_feed(owner)
-    open_run = await _parity_run(owner, feed, other, "running")
-    close = "UPDATE landing.parity_run SET status = 'failed', finished_at = now(), error = 'x' WHERE parity_id = :p"
-    assert await _forged(as_role, close, p=open_run) is None
-    # the same values again change nothing and pass; truncated is not part of the result
+    run = await _parity_run(owner, feed, other, "running")
+    for assignment in (
+        "status = 'completed', finished_at = now()",
+        "error = 'x'",
+        "truncated = true",
+        "matched = 5",
+    ):
+        state = await _forged(
+            as_role,
+            f"UPDATE landing.parity_run SET {assignment} WHERE parity_id = :p",  # noqa: S608
+            p=run,
+        )
+        assert state == INSUFFICIENT_PRIVILEGE, assignment
+
+
+async def test_ending_a_parity_job_as_the_role_closes_its_run_through_the_definer_trigger(
+    as_role: AsyncEngine, owner: AsyncEngine
+) -> None:
+    feed, other = await register_feed(owner), await register_feed(owner)
+    run = await _parity_run(owner, feed, other, "running")
+    async with transaction(owner, "test") as conn:
+        job = (
+            await conn.execute(
+                text("SELECT job_id FROM landing.parity_run WHERE parity_id = :p"), {"p": run}
+            )
+        ).scalar_one()
     assert (
         await _forged(
-            owner, "UPDATE landing.parity_run SET truncated = true WHERE parity_id = :p", p=open_run
+            as_role,
+            "UPDATE landing.ingest_job SET status = 'cancelled', finished_at = now() WHERE job_id = :j",
+            j=job,
         )
         is None
     )
-    assert (
-        await _forged(
-            owner,
-            "UPDATE landing.parity_run SET status = status, error = error WHERE parity_id = :p",
-            p=open_run,
-        )
-        is None
-    )
+    async with transaction(owner, "test") as conn:
+        row = (
+            await conn.execute(
+                text(
+                    "SELECT status, finished_at IS NOT NULL, error FROM landing.parity_run WHERE parity_id = :p"
+                ),
+                {"p": run},
+            )
+        ).one()
+    assert row[0] == "failed" and row[1] is True and "cancelled" in row[2]
+
+
+async def test_finish_run_refuses_a_run_that_was_not_running(owner: AsyncEngine) -> None:
+    """A result written by someone else is not overwritten and the job must not end 'succeeded' over it."""
+    from cem.ingestion.parity_store import ParityFailure, ParityStore
+
+    feed, other = await register_feed(owner), await register_feed(owner)
+    closed = await _parity_run(owner, feed, other, "completed")
+    with pytest.raises(ParityFailure, match="was not running"):
+        async with transaction(owner, "test") as conn:
+            await ParityStore(conn).finish_run(closed, status="completed")
+    async with transaction(owner, "test") as conn:  # the failure and cancel paths leave it alone
+        await ParityStore(conn).finish_run(closed, status="failed", strict=False)
+        status = (
+            await conn.execute(
+                text("SELECT status FROM landing.parity_run WHERE parity_id = :p"), {"p": closed}
+            )
+        ).scalar_one()
+    assert status == "completed"
+    open_run = await _parity_run(owner, await register_feed(owner), other, "running")
+    async with transaction(owner, "test") as conn:
+        await ParityStore(conn).finish_run(open_run, status="completed")
 
 
 async def test_the_role_holds_no_privilege_on_a_record_partition(

@@ -24,7 +24,7 @@ import pytest
 from alembic import command
 from sqlalchemy import create_engine, make_url, text
 
-from tests.integration.conftest import alembic_config, load_example_seeds, throwaway_database
+from tests.integration.conftest import alembic_config, throwaway_database
 from tests.integration.grant_analysis import Catalog, all_needs, queue_tables
 from tests.integration.grant_writers import (
     ID_KEYS,
@@ -435,12 +435,6 @@ def world() -> Iterator[World]:
     try:
         with head_database() as url:
             with connect(url) as c:
-                # the seed and the writers use the example units (endpoint, server): the baseline has only 'each'
-                c.execute(  # type: ignore[arg-type]
-                    "SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; "
-                    "SELECT set_config('cem.actor', 'seed', true)"
-                )
-                load_example_seeds(c)
                 c.execute(SEED.read_text(encoding="utf-8"))  # type: ignore[arg-type]
             ids = helper_rows(url)
             ws = writers(ids)

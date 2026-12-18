@@ -797,7 +797,6 @@ What the role holds (nothing else; no `ALL`, `CREATE`, `TRUNCATE`, `DELETE`, `TR
 | `landing.ingest_job` | `UPDATE (kind, status, priority, start_watermark, not_before, control_request, control_requested_by, finished_at)` | a start that merges into a queued job; `POST /ingest/jobs/{id}/pause`, `/resume`, `/cancel` |
 | `landing.ingest_job_control` | `INSERT` (the six request columns, never `at`) | the same two |
 | `landing.parity_run` | `INSERT` (the request columns) | `POST /ingest/jobs` with `kind=parity` |
-| `landing.parity_run` | `UPDATE (status, finished_at, error)` | cancelling a parity job: trigger `parity_close_with_job` closes its run as the caller |
 | `core.audit_log` | `INSERT` (group `audit_core`) | pausing or resuming a feed: trigger `feed_audit` writes its row as the caller |
 
 **Column grants cannot restrict values; the schema refuses the ones that would corrupt job state.** A caller that has raw
@@ -805,7 +804,11 @@ SQL as this role (the API itself does not run any) is held by three guards that 
 a job holds a lease exactly while it is `running` (CHECK `ingest_job_check3`), so it cannot be marked `succeeded` or
 `failed` while the worker's lease and `load_batch` still say it runs; only a `running` job can become `succeeded` (trigger
 `ingest_job_refuse_unearned_success`: a queued or paused job cannot be forged finished); and a parity run that is
-`completed` or `failed` keeps its `status`, `finished_at` and `error` (trigger `parity_refuse_closed_edit`). A finished job
+`completed` or `failed` keeps its `status`, `finished_at` and `error` (trigger `parity_refuse_closed_edit`). The role holds no
+right on `landing.parity_run` beyond `SELECT` and the request columns of `INSERT`, so it cannot write a result at all: cancelling
+a parity job closes its run through the trigger `parity_close_with_job`, which is `SECURITY DEFINER` (the one function that is;
+search path pinned, names schema-qualified, reachable only as that trigger), and the worker fails a job whose run was not
+running when it finished instead of ending it `succeeded`. A finished job
 already could not reopen or change its attempt record. **Still not refused:** the role can set `status` among the non-running
 values and `finished_at` on a queued or paused job (cancel it, mark it failed without an attempt), insert jobs with any
 `priority`, `max_attempts` or `requested_by`, set `priority` or `not_before` on a queued job, and write `core.audit_log`

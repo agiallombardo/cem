@@ -104,11 +104,6 @@ GRANT_TEMPLATES: tuple[tuple[str, str], ...] = (
         "ON landing.parity_run TO {role}",
     ),
     (
-        "POST /ingest/jobs/*/cancel of a parity job: trigger parity_close_with_job closes the run "
-        "as the caller",
-        "GRANT UPDATE (status, finished_at, error) ON landing.parity_run TO {role}",
-    ),
-    (
         "POST /feeds/*/pause|resume: trigger feed_audit writes the audit row as the caller "
         "(README group audit_core)",
         "GRANT INSERT ON core.audit_log TO {role}",

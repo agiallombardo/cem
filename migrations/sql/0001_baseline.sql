@@ -13,7 +13,7 @@
 -- Philosophy: metadata + correlation + link back to the source. No ticket/alert/finding content, and no
 -- personal data of customers' staff. Access control (roles, grants, network) is set up by infrastructure
 -- outside this file; money tables sit in their own schema (fin) so they can be restricted in one step.
--- Nothing here is SECURITY DEFINER. Everything is UTC: every instant is timestamptz, every "day" is a UTC
+-- Nothing here is SECURITY DEFINER except landing.parity_close_with_job. Everything is UTC: every instant is timestamptz, every "day" is a UTC
 -- day, and a guard trigger on every table and every partition refuses a write from a session whose time
 -- zone is not UTC or whose DateStyle is not ISO. Everything is retained: this schema drops no partition.
 -- Reporting currency is USD (fin.fx_rate); money is numeric(18,2), unit prices numeric(18,4).
@@ -2128,8 +2128,12 @@ END $$;
 -- finishing the compare), the run is closed 'failed' in the same transaction. Its scratch pairs are
 -- NOT deleted here (this fires inside claim and cancel transactions; a run may hold tens of millions
 -- of pairs): landing.purge_parity_pairs removes the pairs of closed runs in key batches.
+-- SECURITY DEFINER (the one function that is): a cancel runs as the API role, which holds no UPDATE on
+-- parity_run (a column grant would let it write a result), and the trigger closes the run as the owner.
+-- Search path pinned, every name schema-qualified; it takes no argument and is reachable only as a trigger.
 CREATE FUNCTION landing.parity_close_with_job() RETURNS trigger
     LANGUAGE plpgsql
+    SECURITY DEFINER
     SET search_path TO 'pg_catalog', 'pg_temp'
     AS $$
 BEGIN
