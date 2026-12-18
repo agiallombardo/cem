@@ -76,7 +76,7 @@
    "id": "db",
    "type": "database",
    "label": "PostgreSQL 18",
-   "sublabel": "landing core summary fin",
+   "sublabel": "stage 2: landing",
    "sources": [
     {
      "path": "migrations/sql/0009_extensions.sql",
@@ -140,10 +140,23 @@
    ]
   },
   {
+   "id": "dlt",
+   "type": "backend",
+   "label": "dlt extract",
+   "sublabel": "in the worker",
+   "sources": [
+    {
+     "path": "src/cem/ingestion/extract/staging.py",
+     "line": 172,
+     "end_line": 227
+    }
+   ]
+  },
+  {
    "id": "raw",
    "type": "database",
-   "label": "dlt destination",
-   "sublabel": "dataset dlt_raw",
+   "label": "Stage 1: dlt_raw",
+   "sublabel": "dlt destination",
    "sources": [
     {
      "path": "src/cem/ingestion/extract/staging.py",
@@ -183,7 +196,7 @@
    "id": "worker-db",
    "from": "worker",
    "to": "db",
-   "label": "claim, write",
+   "label": "4 claim, land",
    "variant": "emphasis"
   },
   {
@@ -194,30 +207,31 @@
    "variant": "dashed"
   },
   {
-   "id": "worker-sources",
-   "from": "worker",
-   "to": "sources",
-   "label": "pull",
+   "id": "sources-dlt",
+   "from": "sources",
+   "to": "dlt",
+   "label": "1 extract",
    "variant": "emphasis"
   },
   {
-   "id": "worker-raw",
-   "from": "worker",
+   "id": "dlt-raw",
+   "from": "dlt",
    "to": "raw",
-   "label": "stage, read"
+   "label": "2 stage",
+   "variant": "emphasis"
   },
   {
-   "id": "cli-sources",
-   "from": "cli",
-   "to": "sources",
-   "label": "ingest run: pull",
-   "variant": "dashed"
+   "id": "raw-worker",
+   "from": "raw",
+   "to": "worker",
+   "label": "3 read back",
+   "variant": "emphasis"
   },
   {
-   "id": "cli-raw",
+   "id": "cli-dlt",
    "from": "cli",
-   "to": "raw",
-   "label": "ingest run: stage",
+   "to": "dlt",
+   "label": "ingest run",
    "variant": "dashed"
   }
  ],
