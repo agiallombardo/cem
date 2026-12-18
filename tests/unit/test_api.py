@@ -475,6 +475,7 @@ def test_docs_are_disabled_outside_dev() -> None:
         database_url=(
             "postgresql+psycopg://cem:pw@db.example.com/cem?sslmode=verify-full&sslrootcert=system"
         ),
+        api_database_url_fallback="allow",  # outside dev the API otherwise needs its own role
     )
     with TestClient(create_app(s, configure_logs=False)) as c:
         for path in ("/docs", "/redoc", "/openapi.json"):

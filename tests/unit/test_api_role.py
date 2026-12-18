@@ -12,7 +12,7 @@ from pydantic import ValidationError
 from typer.testing import CliRunner
 
 from cem import cli
-from cem.config import Settings, describe_config_error, get_settings
+from cem.config import Settings, api_fallback_reason, describe_config_error, get_settings
 from cem.db import engine as engines
 from cem.db import roles
 from cem.main import create_app
@@ -90,7 +90,7 @@ def test_startup_warns_once_without_a_value_when_the_api_url_is_unset(
     cap = log_capture("INFO")
     create_app(_settings(api_keys=key, database_url=OWNER_URL), configure_logs=False)
     (event,) = cap.named("api_db_url_fallback")
-    assert event["level"] == "warning"
+    assert event["level"] == "warning" and event["reason"] == "unset"
     assert "owner-pw" not in cap.text and "CEM_API_DATABASE_URL" in event["hint"]
     cap = log_capture("INFO")
     create_app(_settings(api_keys=key, api_database_url=API_URL), configure_logs=False)
@@ -203,7 +203,12 @@ def test_print_emits_the_sql_without_a_connection(monkeypatch: pytest.MonkeyPatc
     grants = [ln for ln in lines if ln.startswith("GRANT ")]
     assert len(grants) == len(roles.GRANT_TEMPLATES)
     assert all(ln.endswith(";") and ' TO "cem_api";' in ln for ln in grants)
-    assert sum(ln.startswith("-- ") for ln in lines) == len(grants)
+    assert sum(ln.startswith("-- ") for ln in lines) == len(grants) + 1  # + the revokes' heading
+    revokes = [ln for ln in lines if ln.startswith("REVOKE ")]
+    assert len(revokes) == len(roles.REVOKE_TEMPLATES)
+    assert lines.index(revokes[-1]) < lines.index(grants[0])  # converge: revoke first
+    for schema in ("core", "landing", "fin", "summary"):
+        assert f'REVOKE ALL ON ALL TABLES IN SCHEMA {schema} FROM "cem_api";' in revokes
 
 
 def test_a_bad_role_name_exits_2_with_the_value_not_echoed() -> None:
@@ -269,6 +274,9 @@ def test_grant_runs_every_statement_in_one_transaction() -> None:
 
             class _Row:
                 is_owner = False
+                rolsuper = False
+                rolbypassrls = False
+                owner_member = False
 
             class _Res:
                 def first(self) -> Any:
@@ -282,3 +290,121 @@ def test_grant_runs_every_statement_in_one_transaction() -> None:
     count = asyncio.run(roles.grant(engine, "cem_api"))  # type: ignore[arg-type]
     assert count == len(roles.GRANT_TEMPLATES)
     assert sum(s.startswith("GRANT ") for s in seen) == count
+    firsts = [s for s in seen if s.startswith(("REVOKE ", "GRANT "))]
+    assert all(s.startswith("REVOKE ") for s in firsts[: len(roles.REVOKE_TEMPLATES)])
+    assert all(s.startswith("GRANT ") for s in firsts[len(roles.REVOKE_TEMPLATES) :])
+
+
+@pytest.mark.parametrize(
+    ("flag", "message"),
+    [
+        ("rolsuper", "superuser"),
+        ("rolbypassrls", "BYPASSRLS"),
+        ("owner_member", "member of the role that owns the schema"),
+        ("is_owner", "the owner"),
+    ],
+)
+def test_grant_refuses_an_owner_like_role(flag: str, message: str) -> None:
+    from tests.conftest import FakeConn, FakeEngine
+
+    conn = FakeConn([])
+    seen: list[str] = []
+
+    async def spy(statement: Any, params: Any = None) -> Any:
+        seen.append(str(statement))
+        row = type(
+            "Row",
+            (),
+            {"is_owner": False, "rolsuper": False, "rolbypassrls": False, "owner_member": False},
+        )()
+        setattr(row, flag, True)
+        return type("Res", (), {"first": lambda self: row})()
+
+    conn.execute = spy  # type: ignore[method-assign]
+    with pytest.raises(roles.InvalidRoleError, match=message) as caught:
+        asyncio.run(roles.grant(FakeEngine(conn), "cem_api"))  # type: ignore[arg-type]
+    assert "cem_api" not in str(caught.value)
+    assert len(seen) == 1  # nothing was revoked or granted
+
+
+# ---- the API must have its own role outside dev ------------------------------------------------
+
+PROD = {"environment": "prod", "database_url": OWNER_URL + TLS}
+
+
+def test_the_fallback_reason_compares_parsed_identities() -> None:
+    assert api_fallback_reason(_settings(database_url=OWNER_URL)) == "unset"
+    assert api_fallback_reason(_settings(database_url=OWNER_URL, api_database_url=API_URL)) is None
+    same = "postgresql+psycopg://owner:other-pw@DB.internal:5432/cem?application_name=x"
+    # the host is compared as written (DNS names are case-insensitive, but not guessed at)
+    assert api_fallback_reason(_settings(database_url=OWNER_URL, api_database_url=same)) is None
+    same = "postgresql+psycopg://owner:other-pw@db.internal/cem?application_name=x"  # default port
+    assert (
+        api_fallback_reason(_settings(database_url=OWNER_URL, api_database_url=same)) == "same_role"
+    )
+    other_db = "postgresql+psycopg://owner:p@db.internal:5432/cem2"
+    assert api_fallback_reason(_settings(database_url=OWNER_URL, api_database_url=other_db)) is None
+
+
+@pytest.mark.parametrize("api_url", [None, OWNER_URL.replace("owner-pw", "x") + ""])
+def test_outside_dev_startup_refuses_an_api_without_its_own_role(
+    api_url: str | None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    kw: dict[str, Any] = {} if api_url is None else {"api_database_url": api_url + TLS}
+    s = Settings(_env_file=None, api_keys=f"a:read:{'z' * 20}", **PROD, **kw)  # type: ignore[call-arg]
+    with pytest.raises(SystemExit) as caught:
+        create_app(s, configure_logs=False)
+    assert caught.value.code == 2
+    err = capsys.readouterr().err
+    assert "CEM_API_DATABASE_URL" in err and "CEM_API_DATABASE_URL_FALLBACK=allow" in err
+    assert "owner-pw" not in err
+
+
+def test_outside_dev_the_fallback_can_be_allowed_and_then_warns(
+    log_capture: Callable[..., LogCapture],
+) -> None:
+    cap = log_capture("INFO")
+    s = Settings(  # type: ignore[call-arg]
+        _env_file=None, api_keys=f"a:read:{'z' * 20}", api_database_url_fallback="allow", **PROD
+    )
+    create_app(s, configure_logs=False)
+    (event,) = cap.named("api_db_url_fallback")
+    assert event["reason"] == "unset"
+
+
+def test_outside_dev_a_separate_role_starts_without_a_warning(
+    log_capture: Callable[..., LogCapture],
+) -> None:
+    cap = log_capture("INFO")
+    s = Settings(  # type: ignore[call-arg]
+        _env_file=None, api_keys=f"a:read:{'z' * 20}", api_database_url=API_URL + TLS, **PROD
+    )
+    create_app(s, configure_logs=False)
+    assert cap.named("api_db_url_fallback") == []
+
+
+def test_in_dev_the_same_role_only_warns(log_capture: Callable[..., LogCapture]) -> None:
+    cap = log_capture("INFO")
+    create_app(
+        _settings(
+            api_keys=f"a:read:{'z' * 20}", database_url=OWNER_URL, api_database_url=OWNER_URL
+        ),
+        configure_logs=False,
+    )
+    (event,) = cap.named("api_db_url_fallback")
+    assert event["reason"] == "same_role"
+
+
+def test_the_fallback_flag_accepts_only_allow() -> None:
+    assert _settings(api_database_url_fallback="").api_database_url_fallback is None
+    with pytest.raises(ValidationError):
+        _settings(api_database_url_fallback="yes")
+
+
+def test_the_audit_grant_is_the_readmes_audit_core_group() -> None:
+    from pathlib import Path
+
+    readme = (Path(__file__).resolve().parents[2] / "README.md").read_text()
+    block = readme.split("-- group audit_core:", 1)[1].split("\n", 2)[1]
+    assert block == roles.GRANT_TEMPLATES[-1][1].format(role="<role>") + ";"
+    assert "-- group api" not in readme  # the API's grants are not a README group

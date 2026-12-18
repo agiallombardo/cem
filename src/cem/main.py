@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -15,7 +16,7 @@ from cem.api.body_limit import BodyLimitMiddleware
 from cem.api.errors import register_exception_handlers
 from cem.api.middleware import RequestContextMiddleware
 from cem.api.router import api_router
-from cem.config import Settings, get_settings_or_exit
+from cem.config import Settings, api_fallback_reason, get_settings_or_exit
 from cem.db.engine import api_url_is_set, create_api_engine
 from cem.ingestion.registry import load_sources
 from cem.logging import configure_logging, error_fields
@@ -67,12 +68,30 @@ def create_app(settings: Settings | None = None, *, configure_logs: bool = True)
             hint="CEM_API_KEYS is empty: every authenticated call is refused (401); set "
             "name:scope:secret entries",
         )
-    if not api_url_is_set(settings):
+    reason = api_fallback_reason(settings)
+    if reason is not None:
         # Value-free. The API then runs with the owner's rights (everything the worker may do).
+        if not settings.is_dev and settings.api_database_url_fallback != "allow":
+            lines = [
+                "error: invalid configuration",
+                "  CEM_API_DATABASE_URL: "
+                + (
+                    "is unset"
+                    if reason == "unset"
+                    else "names the same role and database as CEM_DATABASE_URL"
+                )
+                + "; the API must connect as its own role (cem db api-role grant) outside "
+                "CEM_ENVIRONMENT=dev, or set CEM_API_DATABASE_URL_FALLBACK=allow to run as the owner",
+            ]
+            log.critical("startup_failed", setting="CEM_API_DATABASE_URL", reason=reason)
+            for line in lines:
+                print(line, file=sys.stderr)
+            raise SystemExit(2)
         log.warning(
             "api_db_url_fallback",
-            hint="CEM_API_DATABASE_URL is unset: the API connects with CEM_DATABASE_URL (the "
-            "owner). Production must set it to a role granted by `cem db api-role grant`",
+            reason=reason,
+            hint="the API connects as the owner (CEM_DATABASE_URL); set CEM_API_DATABASE_URL to a "
+            "role granted by `cem db api-role grant`",
         )
     for key in settings.api_key_entries.values():
         if key.legacy:

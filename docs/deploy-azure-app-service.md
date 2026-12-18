@@ -36,7 +36,7 @@ and the local image does not have it.
 | `SCM_DO_BUILD_DURING_DEPLOYMENT` | `true`: App Service installs the dependencies. |
 | `CEM_ENVIRONMENT` | `prod` (or `staging`). Anything but `dev` demands database TLS and real API keys. |
 | `CEM_DATABASE_URL` | `postgresql+psycopg://<user>:<password>@<server>.postgres.database.azure.com:6432/<db>?sslmode=verify-full&sslrootcert=<CA file>` |
-| `CEM_API_DATABASE_URL` | The API app only: the same form as `CEM_DATABASE_URL`, with the least-privilege API role (step 5, "The API role"). Without it the API runs as the owner and logs `api_db_url_fallback`. The worker and scheduler WebJobs and the migrations keep the owner's `CEM_DATABASE_URL`. |
+| `CEM_API_DATABASE_URL` | The same form as `CEM_DATABASE_URL`, with the least-privilege API role (step 5, "The API role"). Only the API connects with it, but WebJobs share the App Service settings and every process validates it when set, so a malformed value stops the worker and scheduler too (fail loudly). The WebJobs and the migrations keep the owner's `CEM_DATABASE_URL`. Outside `dev` the API refuses to start (exit 2) without it, or with a URL naming the same user, host, port and database as `CEM_DATABASE_URL`, unless `CEM_API_DATABASE_URL_FALLBACK=allow` (then it runs as the owner and logs `api_db_url_fallback`). |
 | `CEM_API_KEYS` | `name:scope:secret` entries, see README "Authentication". |
 | `CEM_OPENROUTER_API_KEY`, `CEM_OPENROUTER_CHAT_MODEL`, `CEM_OPENROUTER_EMBEDDING_MODEL` | Optional. Nothing in CEM calls OpenRouter yet; leave them unset until something does. |
 
@@ -119,7 +119,7 @@ After the migrations, with the owner's `CEM_DATABASE_URL`, grant it what the rou
 PYTHONPATH=src python -m cem db api-role grant cem_api
 ```
 
-Then set `CEM_API_DATABASE_URL` on the **API app** to that role (README "Database roles" lists every privilege). Run the
+Then set `CEM_API_DATABASE_URL` to that role (README "Database roles" lists every privilege). Run the
 grant again after an upgrade that changes the API's tables. The role needs to be able to connect to the database (Azure
 grants `CONNECT` to `PUBLIC` unless you revoked it).
 

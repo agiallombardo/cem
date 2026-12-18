@@ -758,9 +758,13 @@ The app connects as two database identities:
 | Migrations (`cem db upgrade`), the CLI, the ingest worker and scheduler | `CEM_DATABASE_URL` | The **owner**: DDL, partition create and drop for the shadow and record tables, the shadow and parity work. |
 | The API (`cem serve`) | `CEM_API_DATABASE_URL` | A **least-privilege role** that holds only what the routes use (below). |
 
-If `CEM_API_DATABASE_URL` is unset the API falls back to `CEM_DATABASE_URL` (the owner) and logs one warning at startup,
-`api_db_url_fallback` (no value in it). That keeps a development setup working; **production must set it**. The API URL
-follows the same rules as the other (driver, percent-encoding, and outside `dev` `sslmode=verify-full` plus `sslrootcert`).
+The API must have a role of its own. If `CEM_API_DATABASE_URL` is unset, or names the same user, host, port and database as
+`CEM_DATABASE_URL` (compared parsed, not as text), the API would run as the owner: in `CEM_ENVIRONMENT=dev` it then falls
+back to `CEM_DATABASE_URL` and logs one warning at startup, `api_db_url_fallback` (no value in it); **outside `dev` the API
+refuses to start** (exit 2, naming the setting) unless `CEM_API_DATABASE_URL_FALLBACK=allow` is set, which turns the refusal
+into that warning. Every process (API, worker, scheduler, CLI) validates `CEM_API_DATABASE_URL` when it is set, and a bad
+value stops it. The URL follows the same rules as the other (driver, percent-encoding, and outside `dev`
+`sslmode=verify-full` plus `sslrootcert`).
 
 Create the role and its password yourself (the command does neither), run the migrations, then grant it with the owner's
 `CEM_DATABASE_URL`:
@@ -772,8 +776,11 @@ uv run cem db api-role grant cem_api                    # one transaction; safe 
 uv run cem db api-role grant cem_api --print            # the SQL instead, with the reason for each line (no connection)
 ```
 
-Run it again after an upgrade that changes the API's tables. It exits 2 for a bad or unknown role name and for the owner
-itself, 3 when the database is unreachable and 1 for any other database error (for example when the connected role may not
+Run it again after an upgrade that changes the API's tables. It **converges**: in the same transaction it first revokes
+everything the role holds on tables, views, sequences, functions and schemas in `core`, `landing`, `fin` and `summary`
+(column privileges go with their table), then grants the list below, so a privilege added by hand is removed (`--print`
+shows the revokes too). It exits 2 for a bad or unknown role name, for the owner itself and for a role that is a
+superuser, has `BYPASSRLS` or is a member of the role that owns the schema, 3 when the database is unreachable and 1 for any other database error (for example when the connected role may not
 grant). Then set `CEM_API_DATABASE_URL=postgresql+psycopg://cem_api:<password>@<host>/<db>` for the API.
 
 What the role holds (nothing else; no `ALL`, `CREATE`, `TRUNCATE`, `DELETE`, `TRIGGER` or `REFERENCES` anywhere):
@@ -792,6 +799,11 @@ What the role holds (nothing else; no `ALL`, `CREATE`, `TRUNCATE`, `DELETE`, `TR
 | `landing.parity_run` | `INSERT` (the request columns) | `POST /ingest/jobs` with `kind=parity` |
 | `landing.parity_run` | `UPDATE (status, finished_at, error)` | cancelling a parity job: trigger `parity_close_with_job` closes its run as the caller |
 | `core.audit_log` | `INSERT` (group `audit_core`) | pausing or resuming a feed: trigger `feed_audit` writes its row as the caller |
+
+**Column grants cannot restrict values.** A caller that has raw SQL as this role (the API itself does not run any) can set
+`landing.ingest_job.status` and `finished_at` and `landing.parity_run.status`, `finished_at` and `error` to any value, insert
+jobs with any `priority`, `max_attempts` or `requested_by`, and write `core.audit_log` rows. Schema guards for job state
+are planned; until then treat the role's password like the API's own secret.
 
 It has no sequence rights (the ids are identity columns), no `EXECUTE` beyond what `PUBLIC` has, nothing on `fin`, `summary`,
 `landing.source_record*` or `landing.shadow_record*`, and no default privileges are set. The API reads no record table, so a

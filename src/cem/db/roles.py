@@ -115,6 +115,16 @@ GRANT_TEMPLATES: tuple[tuple[str, str], ...] = (
     ),
 )
 
+#: Run first, in the same transaction: the role ends up with exactly the grants above, whatever it held
+#: before (an extra privilege added by hand is removed). Revoking a table's privileges also revokes the
+#: column privileges on it. Only privileges granted by the connected role are removed.
+_SCHEMAS = ("core", "landing", "fin", "summary")
+REVOKE_TEMPLATES: tuple[str, ...] = tuple(
+    f"REVOKE ALL ON {what} IN SCHEMA {schema} FROM {{role}}"
+    for schema in _SCHEMAS
+    for what in ("ALL TABLES", "ALL SEQUENCES", "ALL FUNCTIONS")
+) + tuple(f"REVOKE ALL ON SCHEMA {schema} FROM {{role}}" for schema in _SCHEMAS)
+
 #: Role names are always quoted; this keeps the printed SQL and the error text simple. Azure Entra
 #: roles (``user@tenant``) are not supported by the command: grant them with ``--print``.
 _ROLE = re.compile(r"[A-Za-z_][A-Za-z0-9_$-]{0,62}")
@@ -143,6 +153,7 @@ def validate_role(role: str) -> str:
 @dataclass(frozen=True, slots=True)
 class GrantPlan:
     role: str
+    revokes: tuple[str, ...]
     statements: tuple[str, ...]
     reasons: tuple[str, ...]
 
@@ -151,6 +162,7 @@ def plan(role: str) -> GrantPlan:
     quoted = f'"{validate_role(role)}"'
     return GrantPlan(
         role,
+        tuple(sql.format(role=quoted) for sql in REVOKE_TEMPLATES),
         tuple(sql.format(role=quoted) for _, sql in GRANT_TEMPLATES),
         tuple(why for why, _ in GRANT_TEMPLATES),
     )
@@ -159,7 +171,8 @@ def plan(role: str) -> GrantPlan:
 def render_sql(role: str) -> str:
     """The grants as one SQL script (``--print``): one transaction, each statement with its reason."""
     p = plan(role)
-    out = ["BEGIN;"]
+    out = ["BEGIN;", "-- converge: drop everything the role holds in these schemas first"]
+    out.extend(f"{sql};" for sql in p.revokes)
     for why, sql in zip(p.reasons, p.statements, strict=True):
         out.append(f"-- {why}")
         out.append(f"{sql};")
@@ -169,15 +182,20 @@ def render_sql(role: str) -> str:
 
 async def grant(engine: AsyncEngine, role: str) -> int:
     """Grant the API's rights to an EXISTING role in one transaction (idempotent: a ``GRANT`` of a
-    privilege already held changes nothing). Returns the number of statements run.
+    privilege already held changes nothing). Returns the number of grants (after the revokes that make the role match them).
 
-    Raises ``InvalidRoleError`` (also for the role this command connects as: the API must not be the
-    owner) or ``RoleNotFoundError``."""
+    Raises ``InvalidRoleError`` (also for the owner, a superuser, a BYPASSRLS role or a member of the
+    owner: the API must not hold owner rights) or ``RoleNotFoundError``."""
     p = plan(role)  # validates the name
     async with engine.begin() as conn:
         row = (
             await conn.execute(
-                text("SELECT rolname = current_user AS is_owner FROM pg_roles WHERE rolname = :r"),
+                text(
+                    "SELECT rolname = current_user AS is_owner, rolsuper, rolbypassrls, "
+                    "pg_has_role(rolname, (SELECT relowner FROM pg_class "
+                    "WHERE oid = 'landing.ingest_job'::regclass), 'MEMBER') AS owner_member "
+                    "FROM pg_roles WHERE rolname = :r"
+                ),
                 {"r": role},
             )
         ).first()
@@ -187,6 +205,14 @@ async def grant(engine: AsyncEngine, role: str) -> int:
             raise InvalidRoleError(
                 "the role is the one this command connects as (the owner); give the API its own role"
             )
-        for sql in p.statements:
+        if row.rolsuper:
+            raise InvalidRoleError("the role is a superuser; give the API a plain role")
+        if row.rolbypassrls:
+            raise InvalidRoleError("the role has BYPASSRLS; give the API a plain role")
+        if row.owner_member:
+            raise InvalidRoleError(
+                "the role is a member of the role that owns the schema; give the API a plain role"
+            )
+        for sql in (*p.revokes, *p.statements):
             await conn.execute(text(sql))
     return len(p.statements)

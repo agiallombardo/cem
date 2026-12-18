@@ -226,6 +226,9 @@ class Settings(BaseSettings):
     # startup. Migrations, the worker, the scheduler and the CLI always use ``database_url``. The
     # same URL rules and TLS rules apply to it.
     api_database_url: SecretStr | None = None
+    # Outside dev an API without its own role (unset, or the same role and database as
+    # database_url) is refused at startup, unless this is "allow" (then the startup warning only).
+    api_database_url_fallback: Literal["allow"] | None = None
     # A worker needs db_pool_size + db_max_overflow >= concurrency * (ingest_bundle_max + 1) + 1.
     db_pool_size: int = Field(10, ge=1)
     db_max_overflow: int = Field(10, ge=0)
@@ -321,6 +324,11 @@ class Settings(BaseSettings):
     @classmethod
     def _upper_level(cls, value: object) -> object:
         return value.strip().upper() if isinstance(value, str) else value
+
+    @field_validator("api_database_url_fallback", mode="before")
+    @classmethod
+    def _blank_fallback_is_unset(cls, value: object) -> object:
+        return None if isinstance(value, str) and not value.strip() else value
 
     @field_validator("api_database_url", mode="before")
     @classmethod
@@ -460,6 +468,23 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     return Settings()
+
+
+def _identity(url: str) -> tuple[str | None, str, int, str | None]:
+    u = make_url(url)
+    return (u.username, str(u.query.get("host") or u.host), u.port or 5432, u.database)
+
+
+def api_fallback_reason(settings: Settings) -> Literal["unset", "same_role"] | None:
+    """Why the API has no role of its own: ``CEM_API_DATABASE_URL`` is unset, or it names the same
+    user, host, port and database as ``CEM_DATABASE_URL`` (parsed, not compared as text). None: it
+    has one."""
+    api = settings.api_database_url
+    if api is None:
+        return "unset"
+    if _identity(api.get_secret_value()) == _identity(settings.database_url.get_secret_value()):
+        return "same_role"
+    return None
 
 
 def describe_config_error(exc: ValidationError | SettingsError) -> list[str]:

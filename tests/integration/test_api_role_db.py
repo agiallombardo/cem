@@ -424,20 +424,83 @@ async def test_the_role_holds_no_privilege_on_a_record_partition(
     assert defaults == 0  # the command sets no default privilege
 
 
-async def test_granting_twice_changes_no_privilege(role_env: RoleEnv, owner: AsyncEngine) -> None:
-    snapshot = text(
-        "SELECT n.nspname, c.relname, a.privilege_type, a.is_grantable FROM pg_class c "
-        "JOIN pg_namespace n ON n.oid = c.relnamespace, "
-        "LATERAL aclexplode(c.relacl) a WHERE a.grantee = (SELECT oid FROM pg_roles WHERE rolname = :r) "
-        "ORDER BY 1, 2, 3"
-    )
+_SNAPSHOT = text(
+    "SELECT 'table' AS kind, n.nspname, c.relname, '' AS col, a.privilege_type, a.is_grantable "
+    "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace, LATERAL aclexplode(c.relacl) a "
+    "WHERE a.grantee = (SELECT oid FROM pg_roles WHERE rolname = :r) "
+    "UNION ALL "
+    "SELECT 'column', n.nspname, c.relname, t.attname, a.privilege_type, a.is_grantable "
+    "FROM pg_attribute t JOIN pg_class c ON c.oid = t.attrelid "
+    "JOIN pg_namespace n ON n.oid = c.relnamespace, LATERAL aclexplode(t.attacl) a "
+    "WHERE a.grantee = (SELECT oid FROM pg_roles WHERE rolname = :r) "
+    "UNION ALL "
+    "SELECT 'schema', n.nspname, '', '', a.privilege_type, a.is_grantable "
+    "FROM pg_namespace n, LATERAL aclexplode(n.nspacl) a "
+    "WHERE a.grantee = (SELECT oid FROM pg_roles WHERE rolname = :r) "
+    "ORDER BY 1, 2, 3, 4, 5"
+)
+
+
+async def _acls(owner: AsyncEngine, role: str) -> list[Any]:
     async with transaction(owner, "test") as conn:
-        before = (await conn.execute(snapshot, {"r": role_env.role})).all()
+        return [tuple(r) for r in (await conn.execute(_SNAPSHOT, {"r": role})).all()]
+
+
+async def test_granting_twice_changes_no_privilege(role_env: RoleEnv, owner: AsyncEngine) -> None:
+    before = await _acls(owner, role_env.role)
     again = _cli(role_env.owner_url, "db", "api-role", "grant", role_env.role)
     assert again.returncode == 0, again.stderr
+    assert before and before == await _acls(owner, role_env.role)
+
+
+async def test_a_rerun_removes_what_was_added_by_hand(
+    role_env: RoleEnv, owner: AsyncEngine
+) -> None:
+    """The command converges: whatever else the role holds in core, landing, fin or summary goes."""
+    before = await _acls(owner, role_env.role)
+    n_grants = len(before)
+    extras = [
+        f'GRANT SELECT ON core.ticket TO "{role_env.role}"',  # table-level
+        f'GRANT UPDATE (display_name) ON core.customer TO "{role_env.role}"',  # column-level
+        f'GRANT SELECT (rate_to_usd) ON fin.fx_rate TO "{role_env.role}" ',  # column, other schema
+        f'GRANT USAGE ON SCHEMA fin TO "{role_env.role}"',
+        f'GRANT DELETE ON landing.ingest_job TO "{role_env.role}"',  # widens a granted table
+        f'GRANT SELECT ON summary.rebuild_queue TO "{role_env.role}" WITH GRANT OPTION',
+    ]
     async with transaction(owner, "test") as conn:
-        after = (await conn.execute(snapshot, {"r": role_env.role})).all()
-    assert before and before == after
+        for sql in extras:
+            await conn.execute(text(sql))
+    assert len(await _acls(owner, role_env.role)) > n_grants
+    done = _cli(role_env.owner_url, "db", "api-role", "grant", role_env.role)
+    assert done.returncode == 0, done.stderr
+    assert await _acls(owner, role_env.role) == before
+
+
+@pytest.mark.parametrize(
+    ("attrs", "message"),
+    [
+        ("SUPERUSER", "superuser"),
+        ("BYPASSRLS", "BYPASSRLS"),
+        ("MEMBER", "member of the role that owns"),
+    ],
+)
+async def test_the_command_refuses_a_role_with_owner_power(
+    role_env: RoleEnv, owner: AsyncEngine, attrs: str, message: str
+) -> None:
+    name = f"cem_it_pow_{uuid.uuid4().hex[:8]}"
+    owner_name = make_url(role_env.owner_url).username
+    ddl = f'CREATE ROLE "{name}" LOGIN' + ("" if attrs == "MEMBER" else f" {attrs}")
+    async with owner.execution_options(isolation_level="AUTOCOMMIT").connect() as conn:
+        await conn.execute(text(ddl))
+        try:
+            if attrs == "MEMBER":
+                await conn.execute(text(f'GRANT "{owner_name}" TO "{name}"'))
+            refused = _cli(role_env.owner_url, "db", "api-role", "grant", name)
+            assert refused.returncode == 2, refused.stderr
+            assert message in refused.stderr and name not in refused.stderr
+            assert await _acls(owner, name) == []  # nothing was granted
+        finally:
+            await conn.execute(text(f'DROP ROLE "{name}"'))
 
 
 def test_the_command_refuses_a_missing_role_and_the_owner(role_env: RoleEnv) -> None:
