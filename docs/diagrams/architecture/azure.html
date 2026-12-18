@@ -6713,7 +6713,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
         <ul>
           <li>Built-in Python 3.12, no container: zip deploy or az webapp up</li>
           <li>Migrations are a manual step, never run at app start</li>
-          <li>Allow-list the extensions before the first migration (0001 needs pg_trgm, btree_gist)</li>
+          <li>Allow-list pg_trgm and btree_gist before the first migration (0001 needs them)</li>
           <li>Only for the optional extensions: preload timescaledb and age and restart before cem db extensions enable</li>
         </ul>
       </div>

@@ -100,7 +100,6 @@ jobs:
 
   # Stock PostgreSQL 18 with no TimescaleDB, pgvector or AGE: those extensions are optional, so
   # the schema and the integration tests must work without them (extension tests skip when absent).
-  # EXPECTED TO FAIL until the branch that makes the schema and tests extension-optional is merged.
   stock-postgres:
     runs-on: ubuntu-latest
     timeout-minutes: 30
