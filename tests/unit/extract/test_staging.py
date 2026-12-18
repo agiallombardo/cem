@@ -10,10 +10,11 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from dlt.common.configuration.exceptions import ConfigurationException
 from structlog.testing import capture_logs
 
 from cem.ingestion.extract import REJECT_COLUMN, SALESFORCE_ACCOUNT, DltStaging, Extracted, http
-from cem.ingestion.extract.staging import StagingConfigError, StagingError
+from cem.ingestion.extract.staging import _SOURCES, StagingConfigError, StagingError
 
 needs_destination = pytest.mark.skipif(
     not os.environ.get("DESTINATION_TYPE"), reason="no dlt destination configured"
@@ -66,6 +67,7 @@ def test_source_configuration_error_is_raised_before_dlt_runs(monkeypatch):
     [
         (http.SourceConfigError("sources.x.page_size is wrong"), http.SourceConfigError),
         (http.PagingLoop("page cap reached"), http.PagingLoop),
+        (http.SourceDataError("bad rows"), http.SourceDataError),
         (RuntimeError("row value secret-value"), StagingError),
     ],
 )
@@ -83,6 +85,40 @@ def test_errors_inside_a_dlt_run_are_unwrapped_or_value_free(
         DltStaging(records=failing).extract(SALESFORCE_ACCOUNT, None)
     assert "secret" not in str(e.value)
     assert e.value.__cause__ is None and e.value.__suppress_context__
+
+
+def _no_records(cfg, since):
+    raise AssertionError("the source must not be called")
+
+
+@pytest.mark.parametrize(
+    "cfg, named",
+    [
+        (replace(SALESFORCE_ACCOUNT, entity="contact"), "salesforce/contact"),
+        (replace(SALESFORCE_ACCOUNT, column_types={"source_key": "text"}), "source_name"),
+    ],
+)
+def test_unusable_feed_is_a_configuration_error_naming_it(cfg, named):
+    with pytest.raises(StagingConfigError, match=named) as e:
+        DltStaging(records=_no_records).extract(cfg, None)
+    assert e.value.retryable is False
+
+
+@pytest.mark.parametrize(
+    "error, expected",
+    [
+        (ConfigurationException("secret-value"), StagingConfigError),
+        (RuntimeError("row value secret-value"), StagingError),
+        (http.SourceDataError("bad rows"), http.SourceDataError),
+    ],
+)
+def test_errors_from_the_record_source_call_are_wrapped(error, expected):
+    def raising(cfg, since):
+        raise error
+
+    with pytest.raises(expected) as e:
+        DltStaging(records=raising).extract(SALESFORCE_ACCOUNT, None)
+    assert "secret" not in str(e.value) and e.value.__suppress_context__
 
 
 class _Client:
@@ -128,8 +164,10 @@ def test_purge_failure_is_logged_not_raised():
 
 
 @pytest.fixture
-def feed():
-    return replace(SALESFORCE_ACCOUNT, source=f"roundtrip_{uuid.uuid4().hex[:8]}")
+def feed(monkeypatch):
+    cfg = replace(SALESFORCE_ACCOUNT, source=f"roundtrip_{uuid.uuid4().hex[:8]}")
+    monkeypatch.setitem(_SOURCES, (cfg.source, cfg.entity), records_of())
+    return cfg
 
 
 @needs_destination

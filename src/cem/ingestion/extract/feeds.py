@@ -6,10 +6,14 @@ comments) and no personal data (contact, caller, assignee, e-mail, phone, addres
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 
 REJECT_COLUMN = "reject_reason"
+
+# Names dlt's snake_case convention keeps as they are, also when joined as <source>_<entity>.
+_SNAKE_CASE = re.compile(r"[a-z][a-z0-9]*(_[a-z0-9]+)*")
 
 
 @dataclass(frozen=True)
@@ -24,6 +28,13 @@ class FeedConfig:
     sf_id_fields: tuple[str, ...]
     # field name -> IANA zone of the source's local time
     local_time_fields: Mapping[str, str]
+
+    def __post_init__(self) -> None:
+        # the table is named <source>_<entity>: a name dlt would rewrite makes read and purge
+        # target a different table than the one dlt writes
+        for field, name in (("source", self.source), ("entity", self.entity)):
+            if not _SNAKE_CASE.fullmatch(name):
+                raise ValueError(f"feed {field} must be snake_case: {name!r}")
 
 
 SALESFORCE_ACCOUNT = FeedConfig(

@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 from cem.ingestion.extract.feeds import REJECT_COLUMN, FeedConfig
 
 REJECT_REASON = "row could not be normalised (invalid id, timestamp or nested value)"
+MISSING_KEY_REASON = "row has no source key"
 
 _CHECKSUM_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"
 
@@ -120,6 +121,9 @@ def to_row(record: Mapping[str, Any], cfg: FeedConfig) -> dict[str, Any]:
     """The staged row for one source record: stripped, or a reject row that carries no value
     besides a valid key. Never raises for a bad value, so one row cannot fail an extract."""
     try:
-        return strip(record, cfg)
+        row = strip(record, cfg)
     except Exception:  # any failure rejects the row; its message is never stored
         return {cfg.key_field: _valid_key(record, cfg), REJECT_COLUMN: REJECT_REASON}
+    if row.get(cfg.key_field) is None:
+        return {cfg.key_field: None, REJECT_COLUMN: MISSING_KEY_REASON}
+    return row

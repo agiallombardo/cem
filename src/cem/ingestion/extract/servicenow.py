@@ -16,7 +16,7 @@ No row is read twice except one updated mid-run (it moves later in the order: re
 skipped; the payload hash absorbs the repeat). Paging stops on a short page; a row that does not
 advance the keyset, or more than max_pages requests in all (across groups), raises PagingLoop. A
 short page whose X-Total-Count says more rows match than it returned (page_size above the instance's
-row limit) raises SourceConfigError.
+row limit) raises SourceDataError, as does a row without a usable keyset; both are retryable.
 
 Settings (dlt config / secrets, section `sources.servicenow`): base_url (instance https URL), table
 (default `incident`, [a-z0-9_]+), page_size (1..10000, default 1000), max_pages (default 100000),
@@ -140,7 +140,7 @@ def servicenow_tickets(
             rows.extend(page)
             total = _total(page.response)
         if len(rows) < page_size and total > len(rows):  # a capped page is not the end
-            raise http.SourceConfigError(
+            raise http.SourceDataError(
                 "ServiceNow returned a short page although more rows match (X-Total-Count): lower "
                 "sources.servicenow.page_size to the instance row limit or below, and check the "
                 "integration user can read every matching row"
@@ -165,7 +165,7 @@ def servicenow_tickets(
                     and isinstance(sid, str)
                     and _ID.fullmatch(sid)
                 ):
-                    raise http.SourceConfigError(
+                    raise http.SourceDataError(
                         "ServiceNow row lacks a usable sys_updated_on / sys_id"
                     )
                 if (last is not None and (ts, sid) <= last) or (

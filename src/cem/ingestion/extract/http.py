@@ -30,6 +30,14 @@ class MissingCredentials(SourceConfigError):
     pass
 
 
+class SourceDataError(RuntimeError):
+    """The source returned data that cannot be paged safely. Unlike a configuration error this may
+    pass on a retry. The message never quotes a value."""
+
+    safe_to_store = True  # our own message, no source values
+    retryable = True
+
+
 class UnexpectedNextUrl(RuntimeError):
     """A paging link left the API host or scheme: following it would send credentials there."""
 

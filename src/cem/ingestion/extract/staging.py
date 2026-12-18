@@ -43,7 +43,7 @@ _SOURCES: dict[tuple[str, str], RecordSource] = {
 
 
 class StagingConfigError(LoaderConfigError):
-    """The dlt destination is missing or unusable."""
+    """The feed definition or the dlt configuration is missing or unusable."""
 
 
 class StagingError(RuntimeError):
@@ -90,12 +90,14 @@ def _failure(exc: Exception) -> Exception:
         chain.append(link)
         link = link.__cause__ or link.__context__
     for item in chain:
-        if isinstance(item, LoaderConfigError | http.PagingLoop | http.UnexpectedNextUrl):
+        ours = (LoaderConfigError, http.SourceDataError, http.PagingLoop, http.UnexpectedNextUrl)
+        if isinstance(item, ours):
             return item
     for item in chain:
         if isinstance(item, ConfigurationException | PipelineConfigMissing):
             return StagingConfigError(
-                f"the dlt destination or its credentials are not configured ({type(item).__name__})"
+                "dlt configuration is missing or invalid (destination, source settings or "
+                f"credentials): {type(item).__name__}"
             )
     step = f" in step {exc.step}" if isinstance(exc, PipelineStepFailed) else ""
     status = getattr(getattr(chain[-1], "response", None), "status_code", None)
@@ -122,10 +124,24 @@ class DltStaging(Staging):
             pipelines_dir=pipelines_dir,
         )
 
+    def _check_feed(self, cfg: FeedConfig) -> None:
+        if (cfg.source, cfg.entity) not in _SOURCES:
+            raise StagingConfigError(f"no source is defined for feed {cfg.source}/{cfg.entity}")
+        untyped = sorted(set(cfg.allow) - set(cfg.column_types))
+        if untyped:
+            raise StagingConfigError(
+                f"feed {cfg.source}/{cfg.entity} has no column type for: {', '.join(untyped)}"
+            )
+
     def extract(self, cfg: FeedConfig, since: datetime | None) -> Extracted:
         import dlt
 
-        records = self._records(cfg, since)
+        self._check_feed(cfg)
+        # source settings are validated by this call, before dlt runs
+        try:
+            records = self._records(cfg, since)
+        except Exception as exc:
+            raise _failure(exc) from None
         rows = 0
         consumed = False
 

@@ -3,7 +3,14 @@ from typing import Any
 import pytest
 
 from cem.ingestion.extract import REJECT_COLUMN, SALESFORCE_ACCOUNT, FeedConfig
-from cem.ingestion.extract.transform import REJECT_REASON, sf_id_15_to_18, strip, to_row, to_utc
+from cem.ingestion.extract.transform import (
+    MISSING_KEY_REASON,
+    REJECT_REASON,
+    sf_id_15_to_18,
+    strip,
+    to_row,
+    to_utc,
+)
 
 
 def make_cfg(**kw: Any) -> FeedConfig:
@@ -221,3 +228,29 @@ def test_errors_never_quote_the_value(call):
         call()
     assert "secret" not in str(e.value)
     assert e.value.__suppress_context__ or e.value.__context__ is None
+
+
+def test_to_row_rejects_a_missing_or_none_key():
+    missing = account()
+    del missing["source_key"]
+    for record in (missing, account(source_key=None)):
+        row = to_row(record, SALESFORCE_ACCOUNT)
+        assert row == {"source_key": None, REJECT_COLUMN: MISSING_KEY_REASON}
+
+
+@pytest.mark.parametrize("field", ["source", "entity"])
+@pytest.mark.parametrize(
+    "name", ["", "Account", "lineItem", "a__b", "a_", "_a", "1a", "a-b", "a b"]
+)
+def test_feed_config_refuses_names_dlt_would_rename(field, name):
+    with pytest.raises(ValueError, match=field):
+        make_cfg(**{field: name})
+
+
+@pytest.mark.parametrize("name", ["account", "line_item", "a1", "s3_file", "roundtrip_1a2b3c4d"])
+def test_accepted_names_are_the_table_names_dlt_writes(name):
+    from dlt.common.normalizers.naming.snake_case import NamingConvention
+
+    make_cfg(source=name, entity=name)
+    table = f"{name}_{name}"
+    assert NamingConvention().normalize_table_identifier(table) == table

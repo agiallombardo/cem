@@ -438,7 +438,7 @@ def test_servicenow_every_row_exactly_once(sn_env, monkeypatch, name):
 def test_servicenow_instance_row_cap_below_page_size_fails_loudly(sn_env, monkeypatch, cap):
     monkeypatch.setenv("SOURCES__SERVICENOW__PAGE_SIZE", "10")
     s, t = fake_sn(sn_rows(GROUP_CASES["unique_timestamps"]), row_cap=cap)
-    with pytest.raises(http.SourceConfigError, match="page_size") as e:
+    with pytest.raises(http.SourceDataError, match="page_size") as e:
         pulled(SERVICENOW_TICKET, s)
     assert "u0" not in str(e.value) and len(t.requests) == 1
 
@@ -452,7 +452,7 @@ def test_servicenow_row_cap_inside_a_tie_group_fails_loudly(sn_env, monkeypatch)
         t.row_cap = 4
 
     t.after_request = lower_cap
-    with pytest.raises(http.SourceConfigError, match="page_size"):
+    with pytest.raises(http.SourceDataError, match="page_size"):
         pulled(SERVICENOW_TICKET, s)
     assert len(t.requests) == 2
 
@@ -567,7 +567,7 @@ def test_servicenow_page_cap_counts_group_pages(sn_env, monkeypatch):
 
 def test_servicenow_row_without_keyset_raises(sn_env):
     s, _ = session_with(sn_page(sn_record("a1", sys_updated_on="")))
-    with pytest.raises(http.SourceConfigError):
+    with pytest.raises(http.SourceDataError):
         list(servicenow_tickets(SERVICENOW_TICKET, None, session=s))
 
 
@@ -631,3 +631,13 @@ def test_servicenow_http_error_does_not_echo_credentials(sn_env):
 def test_configuration_errors_are_not_retried_and_are_safe_to_store():
     for cls in (http.SourceConfigError, http.MissingCredentials):
         assert cls.retryable is False and cls.safe_to_store is True
+
+
+@pytest.mark.parametrize("bad", [{"sys_id": "secret value"}, {"sys_updated_on": "secret-value"}])
+def test_servicenow_data_errors_are_retryable_and_value_free(sn_env, bad):
+    s, _ = session_with(sn_page(sn_record(**{"sys_id": "a1", **bad})))
+    with pytest.raises(http.SourceDataError) as e:
+        list(servicenow_tickets(SERVICENOW_TICKET, None, session=s))
+    assert not isinstance(e.value, http.SourceConfigError)
+    assert e.value.retryable is True and e.value.safe_to_store is True
+    assert "secret" not in str(e.value)
