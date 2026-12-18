@@ -1209,13 +1209,13 @@ opened. The complete license is preserved in
         </g>
         </g>
 
-        <g data-edge-from="loader" data-edge-to="run" data-edge-label="gone or partial: fail" data-edge-key="14" data-edge-id="m14">
+        <g data-edge-from="loader" data-edge-to="run" data-edge-label="else gone or partial: fail" data-edge-key="14" data-edge-id="m14">
           <path data-composition-edge-from="loader" data-composition-edge-to="run" data-composition-edge-id="m14" data-composition-points="464,950;307.25,950" d="M 464 950 L 307.25 950" class="a-security" data-animate="edge" style="--step: 12;" stroke-width="1.4" marker-end="url(#arrowhead-security)"/>
         <g>
-          <rect x="310.325" y="930" width="150.6" height="18" rx="3" class="c-mask"/>
-          <text x="385.625" y="940" class="t-edge-security" font-size="11" text-anchor="middle">gone or partial: fail</text>
+          <rect x="293.825" y="930" width="183.6" height="18" rx="3" class="c-mask"/>
+          <text x="385.625" y="940" class="t-edge-security" font-size="11" text-anchor="middle">else gone or partial: fail</text>
         </g>
-        <text x="319.25" y="968" class="t-muted" font-size="7">Non-retryable; no sweep</text>
+        <text x="319.25" y="968" class="t-muted" font-size="7"><tspan x="319.25" dy="0">Every page, first too; no sweep,</tspan><tspan x="319.25" dy="11">no retry</tspan></text>
         </g>
 
         <g data-edge-from="run" data-edge-to="db" data-edge-label="commit page" data-edge-key="15" data-edge-id="m15">
@@ -1232,7 +1232,7 @@ opened. The complete license is preserved in
           <rect x="175.875" y="1090" width="78" height="18" rx="3" class="c-mask"/>
           <text x="214.875" y="1100" class="t-muted" font-size="11" text-anchor="middle">finish job</text>
         </g>
-        <text x="148.5" y="1128" class="t-muted" font-size="7">full_compare sweep, then cursor</text>
+        <text x="148.5" y="1128" class="t-muted" font-size="7">full_compare: sweep first</text>
         </g>
 
         <!-- Segment Labels -->
@@ -1245,8 +1245,8 @@ opened. The complete license is preserved in
           <text x="62" y="671" class="t-muted" font-size="9" font-weight="600">Resume from checkpoint</text>
         </g>
         <g data-graph-role="segment-label" data-segment-id="2">
-          <rect x="56" y="988" width="211.6" height="18" rx="3" class="c-mask"/>
-          <text x="62" y="1001" class="t-muted" font-size="9" font-weight="600">Finish: landing only, no Cube data yet</text>
+          <rect x="56" y="988" width="175.20000000000002" height="18" rx="3" class="c-mask"/>
+          <text x="62" y="1001" class="t-muted" font-size="9" font-weight="600">Finish: records stay in landing</text>
         </g>
 
         <!-- Participants -->
@@ -1284,16 +1284,15 @@ opened. The complete license is preserved in
           <text x="471" y="115" class="t-muted" font-size="7" text-anchor="middle">fetch_page</text>
         </g>
 
-        <g id="node-dlt" data-node-id="dlt" data-node-label="DltStaging" tabindex="0" role="button" aria-label="Focus DltStaging, dlt_raw, Sequence participant" aria-pressed="false" data-node-kind="database" data-node-sublabel="dlt_raw" data-node-context="Sequence participant">
-          <title>DltStaging · dlt_raw · Sequence participant</title>
+        <g id="node-dlt" data-node-id="dlt" data-node-label="DltStaging" tabindex="0" role="button" aria-label="Focus DltStaging, dlt pipeline, Sequence participant" aria-pressed="false" data-node-kind="backend" data-node-sublabel="dlt pipeline" data-node-context="Sequence participant">
+          <title>DltStaging · dlt pipeline · Sequence participant</title>
           <rect x="574.25" y="72" width="135" height="60" rx="6" class="c-mask"/>
-          <rect x="574.25" y="72" width="135" height="60" rx="6" class="c-database" data-animate="node" style="--step: 3; --flow-node-name: archify-relay-node-3;" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(580.25 78) scale(0.6875)">
-            <ellipse cx="8" cy="4" rx="5" ry="2"/>
-            <path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>
+          <rect x="574.25" y="72" width="135" height="60" rx="6" class="c-backend" data-animate="node" style="--step: 3; --flow-node-name: archify-relay-node-3;" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(580.25 78) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
           </g>
           <text data-node-label="" x="641.75" y="101" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">DltStaging</text>
-          <text x="641.75" y="115" class="t-muted" font-size="7" text-anchor="middle">dlt_raw</text>
+          <text x="641.75" y="115" class="t-muted" font-size="7" text-anchor="middle">dlt pipeline</text>
         </g>
 
         <g id="node-api" data-node-id="api" data-node-label="Source API" tabindex="0" role="button" aria-label="Focus Source API, SF or SNOW, Sequence participant" aria-pressed="false" data-node-kind="external" data-node-sublabel="SF or SNOW" data-node-context="Sequence participant">

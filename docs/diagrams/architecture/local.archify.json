@@ -9,7 +9,7 @@
   "repository": {
    "url": "https://github.com/agiallombardo/cem.git",
    "provider": "github",
-   "revision": "6e8abf9bfec217bd360f3dfe02051b33043e0b22"
+   "revision": "98931c6c857d00640cb552a4072f97526e023b9c"
   },
   "feedback_links": false
  },
@@ -27,7 +27,7 @@
    "id": "api",
    "type": "backend",
    "label": "api",
-   "sublabel": "scripts/run/api.sh",
+   "sublabel": "cem:local",
    "sources": [
     {
      "path": "docker-compose.yml",
@@ -92,6 +92,42 @@
      "end_line": 8
     }
    ]
+  },
+  {
+   "id": "sources",
+   "type": "external",
+   "label": "Source APIs",
+   "sublabel": "SF and SNOW",
+   "sources": [
+    {
+     "path": "docker-compose.yml",
+     "line": 7,
+     "end_line": 14
+    },
+    {
+     "path": ".dockerignore",
+     "line": 1,
+     "end_line": 13
+    }
+   ]
+  },
+  {
+   "id": "raw",
+   "type": "database",
+   "label": "dlt destination",
+   "sublabel": "dataset dlt_raw",
+   "sources": [
+    {
+     "path": "docker-compose.yml",
+     "line": 7,
+     "end_line": 14
+    },
+    {
+     "path": ".dockerignore",
+     "line": 1,
+     "end_line": 13
+    }
+   ]
   }
  ],
  "connections": [
@@ -112,7 +148,7 @@
    "id": "sched-pg",
    "from": "sched",
    "to": "pg",
-   "label": "enqueue"
+   "label": "enqueue, purge"
   },
   {
    "id": "worker-pg",
@@ -125,7 +161,20 @@
    "id": "migrate-pg",
    "from": "migrate",
    "to": "pg",
-   "label": "upgrade",
+   "label": "upgrade"
+  },
+  {
+   "id": "worker-sources",
+   "from": "worker",
+   "to": "sources",
+   "label": "not configured",
+   "variant": "dashed"
+  },
+  {
+   "id": "worker-raw",
+   "from": "worker",
+   "to": "raw",
+   "label": "not configured",
    "variant": "dashed"
   }
  ],
@@ -151,6 +200,14 @@
    "title": "Not the deployment",
    "items": [
     "Azure runs the source on built-in Python, not these images"
+   ]
+  },
+  {
+   "dot": "rose",
+   "title": "dlt feeds fail here",
+   "items": [
+    "Compose passes no DESTINATION_* or SOURCES__*",
+    ".dockerignore excludes .dlt/ and .env from the image"
    ]
   }
  ]

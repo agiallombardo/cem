@@ -1,8 +1,11 @@
 # Architecture diagrams
 
 How CEM is put together and the two ways to run it. Drawn with
-[Archify](https://github.com/tt-a1i/archify) from the code at commit `6e8abf9`. They were drawn from
+[Archify](https://github.com/tt-a1i/archify) from the code at commit `98931c6`. They were drawn from
 reading the code and configuration; the Azure one has **not** been checked against a live deployment.
+
+Arrows in these architecture diagrams point from the initiator of a call or connection; the
+[ingestion data flow](../ingestion/README.md) arrows show data direction.
 
 For how the dlt feeds run, see [the ingestion diagrams](../ingestion/README.md). For the database
 tables, see [the schema atlas](../../superpowers/specs/cem-schema-view.html).
@@ -19,6 +22,10 @@ node <archify>/bin/export-svg.mjs <file>.html <new-file>.svg light
 
 [![System overview](system.svg)](system.svg)
 
+- The API, CLI and scheduler queue jobs; `cem ingest run` runs a loader itself, delta feeds only (dashed CLI arrows; the dashed Cube arrow means not yet run).
+- The dlt feeds' records reach `landing` only, so Cube's business cubes (tickets, alerts, contracts, overage) get none of them (feed health does cover them).
+- No Cube server has compiled or queried the models, and nothing calls the OpenRouter client.
+
 [Interactive HTML](system.html) · [Source](system.archify.json)
 
 ## Azure App Service
@@ -27,6 +34,10 @@ The deployment. Steps: [deploy guide](../../deploy-azure-app-service.md).
 
 [![Azure App Service](azure.svg)](azure.svg)
 
+- Not run on a live subscription; the riskiest point is whether a WebJob sees the built app, its packages and settings.
+- Allow-list the extensions before the first migration (`0001` needs `pg_trgm`, `btree_gist`); preload `timescaledb` and `age` and restart right before `0009`.
+- The build installs only `uv.lock`: pick a dlt destination whose driver is already installed (e.g. `sqlalchemy` over `psycopg`, unverified). Destination and source settings come from app settings (not verified on Azure).
+
 [Interactive HTML](azure.html) · [Source](azure.archify.json)
 
 ## Local stack
@@ -34,5 +45,9 @@ The deployment. Steps: [deploy guide](../../deploy-azure-app-service.md).
 `docker compose --profile app up --build`. Not used for deployment.
 
 [![Local stack](local.svg)](local.svg)
+
+- The dlt feeds fail here: compose passes no `DESTINATION_*` or `SOURCES__*`, and `.dockerignore` excludes `.dlt/` and `.env`.
+- Dashed arrows mean not configured, so not working.
+- Ports listen on loopback only.
 
 [Interactive HTML](local.html) · [Source](local.archify.json)
