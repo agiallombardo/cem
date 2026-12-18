@@ -81,6 +81,9 @@ collides with the first. Order is free because every script gets its own databas
    header's field count (so a newline inside a cell cannot end the set early and hide the rows after it), and the
    number of rows it read must equal N. A script must therefore not run `\pset footer off`.
 5. At least one such result set exists.
+6. The number of such result sets equals the count recorded for the script in `expected_sets.txt`.
+7. Nothing on psql's standard error (kept in its own file, apart from the output of rules 2 to 4) is an error, a
+   failed check or a psql message.
 
 Expected failures (a guard refusing a statement) are asserted too: the script runs the statement through
 `pg_temp.err()` and an `ok_*` column compares the result to the expected refusal (SQLSTATE and message prefix; never
@@ -133,15 +136,18 @@ decide a status (`smoke3.sql` T7, the `round5_paths.sql` and `round5_queue.sql` 
 
 ## Known limitations of the test runner and of the tests (documented, not fixed)
 
-- **The runner can leave a result set uncounted (W5).** `run_all.sh` merges psql's standard error into its standard output
-  (`2>&1`). An interleaved `psql:` fragment can be glued to the header line of a result set (seen once in 8 runs of
-  `round7_guards.sql`: `psql:ok_reparent_refused_after_the_mark`); the header is then not recognised and the whole set is
-  silently not counted, so a false cell in it would not fail the run. Seen: totals of 963 instead of 964 twice, and 278
-  instead of 280 for `round8_fixes.sql` in one run; on a plain single run 279 for `round8_fixes.sql` and 31 for `round7_guards.sql`. `ALL PASSED` therefore does not prove that every result set was counted.
-  The fix would be to keep stderr in a separate file, scan both files and assert an expected set count per script.
-- **A timing assertion with little headroom (W3).** `ok_v4_a_10000_row_date_move_after_twenty_small_updates_takes_under_1500_ms`
-  in `round8_fixes.sql` is a wall-clock limit (measured 325 to 395 ms on an idle server, about 1.3 times headroom on a busy
-  one); re-run it alone if it fails under load. The fix would be 2,500 ms or the best of two runs.
+- **The runner could leave a result set uncounted (W5), fixed.** `run_all.sh` used to merge psql's standard error into its
+  standard output, so an interleaved `psql:` fragment could be glued to a result header and the whole set was silently
+  not counted (totals of 963 instead of 964, 278 to 279 instead of 280 for `round8_fixes.sql`). Now standard output and
+  standard error go to separate files (stderr is scanned for errors, failed checks and psql messages) and the number of
+  `ok_*` result sets of each script must equal the count in `expected_sets.txt`; a script without a recorded count fails
+  too. When a script gains or loses an `ok_*` result set, re-record on a verified-good tree:
+  `CEM_RECORD_SETS=1 tests/schema/run_all.sh <psql command>` (it rewrites the file only when every script passed; review the
+  diff). The counts are the same for the draft and for a migrated database. Remaining limit: the count proves that
+  no set vanished, not that a set which should not exist is absent from a script that lost one and gained another.
+- **A timing assertion (W3), loosened.** `ok_v4_a_10000_row_date_move_after_twenty_small_updates_takes_under_2500_ms`
+  in `round8_fixes.sql` is a wall-clock limit (measured 325 to 395 ms on an idle server; it was 1,500 ms, about 1.3 times
+  headroom on a busy one, and is now 2,500 ms for shared CI runners). Still a timing check: re-run it alone if it fails under load.
 - **A load-dependent assertion (W4).** `ok_v2_limit2_s1_holds_cem2_exclusive` waits 1 s (the default of `pg_temp.q`) for a
   full refresh and failed in 4 of 16 parallel runs. The fix would be an explicit long wait.
 - **Deadlock cases (W1).** Only the row lock and `CEM2` examples of the rule are tested; the rule and its other examples are

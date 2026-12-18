@@ -1,0 +1,21 @@
+# Expected number of ok_* result sets per script (see run_all.sh, rule 6). Generated, do not edit by hand:
+#   CEM_RECORD_SETS=1 tests/schema/run_all.sh <psql command> on a verified-good tree
+smoke3 21
+smoke4 8
+feed_test 4
+round3_regression 56
+round4_regression 108
+round5_cutover 21
+round5_deals 5
+round5_guards 53
+round5_misc 24
+round5_paths 37
+round5_queue 46
+round6_cutover 31
+round6_feeds 9
+round6_guards 34
+round6_queue 90
+round7_cutover 55
+round7_guards 32
+round7_queue 50
+round8_fixes 280
