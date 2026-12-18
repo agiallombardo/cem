@@ -209,9 +209,14 @@ def _main(
 
 
 ingest_app = typer.Typer(no_args_is_help=True, help="Source-system loaders and the job queue.")
-db_app = typer.Typer(no_args_is_help=True, help="Database migrations.")
+db_app = typer.Typer(no_args_is_help=True, help="Database migrations and optional extensions.")
+extensions_app = typer.Typer(
+    no_args_is_help=True,
+    help="Optional extensions (TimescaleDB, pgvector, Apache AGE): the hub runs without them.",
+)
 app.add_typer(ingest_app, name="ingest")
 app.add_typer(db_app, name="db")
+db_app.add_typer(extensions_app, name="extensions")
 
 
 # Choice lists for typer; tests/unit/test_cli.py keeps them equal to cem.schemas.types.
@@ -1073,3 +1078,38 @@ def db_upgrade(revision: str = typer.Argument("head", help="Target revision.")) 
     except Exception as exc:
         # Anything else (for example a URL parse error raised inside alembic's env): class only.
         raise _unexpected(exc, None, "db_upgrade_failed") from exc
+
+
+@extensions_app.command("enable")
+def db_extensions_enable(
+    names: Annotated[
+        list[str] | None,
+        typer.Argument(
+            help="timescaledb, vector and/or age (default: all three). Already enabled ones are skipped."
+        ),
+    ] = None,
+) -> None:
+    """Create the optional extensions on a server that has them (CREATE EXTENSION IF NOT EXISTS).
+
+    Not a migration: the schema version does not change and nothing in the schema uses them. All requested
+    extensions are created in one transaction; if the server lacks one, the error names what is missing and
+    nothing is created."""
+    from cem.db import extensions
+
+    try:
+        wanted = extensions.choose(names or [])
+    except ValueError as exc:
+        _echo_err(f"error: invalid_input: {exc}")
+        raise typer.Exit(EXIT_BAD_INPUT) from exc
+    settings = _setup()
+
+    async def _go(engine: AsyncEngine) -> None:
+        try:
+            done = await extensions.enable(engine, wanted)
+        except extensions.ExtensionsUnavailableError as exc:
+            _echo_err(f"error: extension_unavailable: {exc}")
+            raise typer.Exit(EXIT_BAD_INPUT) from exc
+        for name, created in done:
+            typer.echo(f"{name}: {'enabled' if created else 'already enabled'}")
+
+    _with_engine(settings, _go)
