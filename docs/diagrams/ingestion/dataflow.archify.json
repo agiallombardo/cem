@@ -2,14 +2,14 @@
  "schema_version": 1,
  "diagram_type": "dataflow",
  "meta": {
-  "title": "dlt feeds: source to landing only (no Cube data yet)",
+  "title": "dlt feeds: source to landing only (not in business cubes yet)",
   "output": "dataflow.html",
   "quality_profile": "showcase",
   "locale": "en",
   "repository": {
    "url": "https://github.com/agiallombardo/cem.git",
    "provider": "github",
-   "revision": "6e8abf9bfec217bd360f3dfe02051b33043e0b22"
+   "revision": "98931c6c857d00640cb552a4072f97526e023b9c"
   },
   "feedback_links": false
  },
@@ -27,7 +27,7 @@
    "label": "Load"
   },
   {
-   "label": "Landing, no Cube"
+   "label": "Landing, not in Cube"
   }
  ],
  "nodes": [
@@ -72,7 +72,7 @@
     {
      "path": "src/cem/ingestion/extract/staging.py",
      "line": 172,
-     "end_line": 215
+     "end_line": 227
     },
     {
      "path": "src/cem/ingestion/extract/transform.py",
@@ -116,7 +116,7 @@
     },
     {
      "path": "src/cem/ingestion/runner.py",
-     "line": 956,
+     "line": 954,
      "end_line": 1017
     }
    ]
@@ -125,14 +125,14 @@
    "id": "current",
    "type": "database",
    "label": "current",
-   "sublabel": "record_current",
+   "sublabel": "source_record_current",
    "stage": 4,
    "row": 0,
    "sources": [
     {
      "path": "src/cem/ingestion/store.py",
      "line": 645,
-     "end_line": 701
+     "end_line": 694
     }
    ]
   },
@@ -146,8 +146,8 @@
    "sources": [
     {
      "path": "src/cem/ingestion/store.py",
-     "line": 702,
-     "end_line": 723
+     "line": 691,
+     "end_line": 713
     }
    ]
   },
@@ -161,8 +161,13 @@
    "sources": [
     {
      "path": "src/cem/ingestion/runner.py",
-     "line": 1,
-     "end_line": 22
+     "line": 16,
+     "end_line": 23
+    },
+    {
+     "path": "src/cem/ingestion/runner.py",
+     "line": 486,
+     "end_line": 514
     }
    ]
   }
@@ -199,25 +204,33 @@
    "from": "load",
    "to": "current",
    "label": "upsert",
-   "variant": "emphasis"
+   "variant": "emphasis",
+   "channelX": 822,
+   "route": "vertical-channel"
   },
   {
    "id": "f-hist",
    "from": "load",
    "to": "history",
-   "label": "changes"
+   "label": "changed keys",
+   "labelAt": [
+    865,
+    262
+   ]
   },
   {
    "id": "f-rej",
    "from": "load",
    "to": "rejects",
-   "label": "rejects"
+   "label": "rejects",
+   "channelX": 822,
+   "route": "vertical-channel"
   }
  ],
  "cards": [
   {
    "dot": "amber",
-   "title": "Cube shows no data for these feeds",
+   "title": "Business cubes get none of these records",
    "items": [
     "Both feeds are registered with lands_in = landing",
     "Nothing promotes them into core or summary",

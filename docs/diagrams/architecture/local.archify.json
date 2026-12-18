@@ -9,7 +9,7 @@
   "repository": {
    "url": "https://github.com/agiallombardo/cem.git",
    "provider": "github",
-   "revision": "6e8abf9bfec217bd360f3dfe02051b33043e0b22"
+   "revision": "0bbd7a14ba0baa79f212f911b724b71036107f07"
   },
   "feedback_links": false
  },
@@ -27,7 +27,7 @@
    "id": "api",
    "type": "backend",
    "label": "api",
-   "sublabel": "scripts/run/api.sh",
+   "sublabel": "cem:local",
    "sources": [
     {
      "path": "docker-compose.yml",
@@ -44,8 +44,8 @@
    "sources": [
     {
      "path": "docker-compose.yml",
-     "line": 86,
-     "end_line": 89
+     "line": 90,
+     "end_line": 93
     }
    ]
   },
@@ -58,7 +58,7 @@
     {
      "path": "docker-compose.yml",
      "line": 80,
-     "end_line": 84
+     "end_line": 88
     }
    ]
   },
@@ -92,6 +92,42 @@
      "end_line": 8
     }
    ]
+  },
+  {
+   "id": "sources",
+   "type": "external",
+   "label": "Source APIs",
+   "sublabel": "SF and SNOW",
+   "sources": [
+    {
+     "path": "docker-compose.yml",
+     "line": 83,
+     "end_line": 86
+    },
+    {
+     "path": ".env.ingest.example",
+     "line": 1,
+     "end_line": 25
+    }
+   ]
+  },
+  {
+   "id": "raw",
+   "type": "database",
+   "label": "dlt destination",
+   "sublabel": "dataset dlt_raw",
+   "sources": [
+    {
+     "path": "docker-compose.yml",
+     "line": 83,
+     "end_line": 86
+    },
+    {
+     "path": ".env.ingest.example",
+     "line": 1,
+     "end_line": 25
+    }
+   ]
   }
  ],
  "connections": [
@@ -112,7 +148,7 @@
    "id": "sched-pg",
    "from": "sched",
    "to": "pg",
-   "label": "enqueue"
+   "label": "enqueue, purge"
   },
   {
    "id": "worker-pg",
@@ -125,7 +161,20 @@
    "id": "migrate-pg",
    "from": "migrate",
    "to": "pg",
-   "label": "upgrade",
+   "label": "upgrade"
+  },
+  {
+   "id": "worker-sources",
+   "from": "worker",
+   "to": "sources",
+   "label": "optional",
+   "variant": "dashed"
+  },
+  {
+   "id": "worker-raw",
+   "from": "worker",
+   "to": "raw",
+   "label": "optional",
    "variant": "dashed"
   }
  ],
@@ -151,6 +200,14 @@
    "title": "Not the deployment",
    "items": [
     "Azure runs the source on built-in Python, not these images"
+   ]
+  },
+  {
+   "dot": "rose",
+   "title": "dlt feeds: optional",
+   "items": [
+    "The worker reads .env.ingest; without it the dlt feeds fail",
+    "The example stages into dlt_raw on postgres; feeds need registering"
    ]
   }
  ]

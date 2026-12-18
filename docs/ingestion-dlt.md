@@ -25,6 +25,11 @@ DESTINATION__<TYPE>__CREDENTIALS=<credentials>
 
 `.dlt/` is listed in `.gitignore`, so `secrets.toml` is not committed. Keep it that way.
 
+**Local Docker stack.** `.dlt/` and `.env` are not in the image. Copy `.env.ingest.example` to
+`.env.ingest` (gitignored): the `worker` service reads it when it exists, with the compose PostgreSQL
+as the destination; fill in the source settings, then recreate the worker. Put a value containing `$`
+in single quotes. The feeds must still be [registered](#register-the-source-systems-and-feeds).
+
 **The destination must be durable and shared by all workers.** A job can resume in another
 process or on another host. A local file destination serves workers on one host only (a resume on
 another host fails with "the staged load is gone"); an in-memory one does not survive the process. Loads older than 7 days are purged after a successful extract, so a job
