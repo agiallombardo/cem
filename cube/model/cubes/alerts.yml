@@ -1,0 +1,62 @@
+# Alert activity per UTC day.
+# One row per rollup row and allocated customer: counts are fractional. No primary key and no
+# joins; the customer comes from the view, so identity-link corrections apply to past days.
+cubes:
+  - name: alerts
+    # Complete days only: a day still building, or never built, is not shown.
+    sql: >-
+      SELECT * FROM summary.v_alert_daily_allocated v
+      WHERE EXISTS (SELECT 1 FROM summary.day_state ds
+      WHERE ds.summary_table = 'alert_daily' AND ds.status = 'complete' AND ds.day = v.activity_date)
+    refresh_key:
+      sql: >-
+        SELECT max(day), max(completed_at), (SELECT max(rebuild_id) FROM summary.rebuild_queue)
+        FROM summary.day_state
+        WHERE summary_table = 'alert_daily' AND status = 'complete'
+
+    dimensions:
+      - name: activity_date
+        sql: "CAST({CUBE}.activity_date AS timestamp)"
+        type: time
+      - name: customer_id
+        sql: "{CUBE}.customer_id"
+        type: number
+      - name: source_system_id
+        sql: "{CUBE}.source_system_id"
+        type: number
+      - name: source_identity_id
+        sql: "{CUBE}.source_identity_id"
+        type: number
+      - name: offering_id
+        sql: "{CUBE}.offering_id"
+        type: number
+      - name: norm_severity
+        sql: "{CUBE}.norm_severity"
+        type: string
+
+    measures:
+      - name: received_count
+        type: sum
+        sql: "{CUBE}.received_count"
+      - name: routed_to_customer_count
+        type: sum
+        sql: "{CUBE}.routed_to_customer_count"
+      - name: excluded_by_rule_count
+        type: sum
+        sql: "{CUBE}.excluded_by_rule_count"
+      - name: closed_by_automation_count
+        type: sum
+        sql: "{CUBE}.closed_by_automation_count"
+      - name: handed_to_person_count
+        type: sum
+        sql: "{CUBE}.handed_to_person_count"
+      - name: pending_count
+        type: sum
+        sql: "{CUBE}.pending_count"
+      - name: sum_to_disposition_ms
+        type: sum
+        sql: "{CUBE}.sum_to_disposition_ms"
+      - name: automation_closed_ratio
+        description: Alerts closed by automation over alerts received.
+        type: number
+        sql: "1.0 * {closed_by_automation_count} / NULLIF({received_count}, 0)"

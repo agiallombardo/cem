@@ -1,0 +1,103 @@
+# Ticket activity per UTC day.
+# One row per rollup row and allocated customer: counts are fractional. No primary key and no
+# joins; the customer comes from the view, so identity-link corrections apply to past days.
+cubes:
+  - name: tickets
+    # Complete days only: a day still building, or never built, is not shown.
+    sql: >-
+      SELECT * FROM summary.v_ticket_daily_allocated v
+      WHERE EXISTS (SELECT 1 FROM summary.day_state ds
+      WHERE ds.summary_table = 'ticket_daily' AND ds.status = 'complete' AND ds.day = v.activity_date)
+    refresh_key:
+      sql: >-
+        SELECT max(day), max(completed_at), (SELECT max(rebuild_id) FROM summary.rebuild_queue)
+        FROM summary.day_state
+        WHERE summary_table = 'ticket_daily' AND status = 'complete'
+
+    dimensions:
+      - name: activity_date
+        sql: "CAST({CUBE}.activity_date AS timestamp)"
+        type: time
+      - name: customer_id
+        sql: "{CUBE}.customer_id"
+        type: number
+      - name: source_system_id
+        sql: "{CUBE}.source_system_id"
+        type: number
+      - name: source_identity_id
+        sql: "{CUBE}.source_identity_id"
+        type: number
+      - name: offering_id
+        sql: "{CUBE}.offering_id"
+        type: number
+      - name: norm_class
+        sql: "{CUBE}.norm_class"
+        type: string
+      - name: norm_severity
+        sql: "{CUBE}.norm_severity"
+        type: string
+
+    measures:
+      - name: opened_count
+        type: sum
+        sql: "{CUBE}.opened_count"
+      - name: top_level_opened_count
+        type: sum
+        sql: "{CUBE}.top_level_opened_count"
+      - name: resolved_count
+        type: sum
+        sql: "{CUBE}.resolved_count"
+      - name: closed_count
+        type: sum
+        sql: "{CUBE}.closed_count"
+      - name: reopened_count
+        type: sum
+        sql: "{CUBE}.reopened_count"
+      - name: sla_met_count
+        type: sum
+        sql: "{CUBE}.sla_met_count"
+      - name: sla_missed_count
+        type: sum
+        sql: "{CUBE}.sla_missed_count"
+      - name: audit_mode_opened_count
+        type: sum
+        sql: "{CUBE}.audit_mode_opened_count"
+      - name: sum_ack_seconds
+        type: sum
+        sql: "{CUBE}.sum_ack_seconds"
+      - name: sum_first_response_seconds
+        type: sum
+        sql: "{CUBE}.sum_first_response_seconds"
+      - name: sum_resolve_seconds
+        type: sum
+        sql: "{CUBE}.sum_resolve_seconds"
+      - name: sum_time_worked_seconds
+        type: sum
+        sql: "{CUBE}.sum_time_worked_seconds"
+      - name: sla_met_ratio
+        description: Met targets over met plus missed.
+        type: number
+        sql: "1.0 * {sla_met_count} / NULLIF({sla_met_count} + {sla_missed_count}, 0)"
+      # open_backlog_count is an end-of-day snapshot: never summed across days.
+      - name: current_open_backlog
+        description: Open at the end of the latest complete day. Empty if the selection excludes that day.
+        type: sum
+        sql: "{CUBE}.open_backlog_count"
+        filters:
+          - sql: "{CUBE}.activity_date = (SELECT max(day) FROM summary.day_state WHERE summary_table = 'ticket_daily' AND status = 'complete')"
+      - name: backlog_snapshot_total
+        description: Helper for the average below; not meaningful on its own.
+        type: sum
+        sql: "{CUBE}.open_backlog_count"
+        public: false
+      - name: backlog_day_count
+        description: Days with rows in the selection.
+        type: count_distinct
+        sql: "{CUBE}.activity_date"
+        public: false
+      - name: average_open_backlog_over_days_with_rows
+        description: >-
+          Mean end-of-day backlog over the days that have rows in the selection. A day with zero backlog and
+          no row is not counted, so this can be higher than a true daily mean.
+        type: number
+        sql: "1.0 * {backlog_snapshot_total} / NULLIF({backlog_day_count}, 0)"

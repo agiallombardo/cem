@@ -1,0 +1,246 @@
+{
+ "schema_version": 1,
+ "diagram_type": "dataflow",
+ "meta": {
+  "title": "dlt feeds: source to landing only (no Cube data yet)",
+  "output": "dataflow.html",
+  "quality_profile": "showcase",
+  "locale": "en",
+  "repository": {
+   "url": "https://github.com/agiallombardo/cem.git",
+   "provider": "github",
+   "revision": "4a387c4e84b9e7e8eec2382cdb83fa1304fe624a"
+  },
+  "feedback_links": false
+ },
+ "stages": [
+  {
+   "label": "Source"
+  },
+  {
+   "label": "Extract"
+  },
+  {
+   "label": "Stage"
+  },
+  {
+   "label": "Load"
+  },
+  {
+   "label": "Landing, no Cube"
+  }
+ ],
+ "nodes": [
+  {
+   "id": "sf",
+   "type": "external",
+   "label": "Salesforce",
+   "sublabel": "all accounts",
+   "stage": 0,
+   "row": 0,
+   "sources": [
+    {
+     "path": "src/cem/ingestion/extract/salesforce.py",
+     "line": 67,
+     "end_line": 105
+    }
+   ]
+  },
+  {
+   "id": "sn",
+   "type": "external",
+   "label": "ServiceNow",
+   "sublabel": "changed tickets",
+   "stage": 0,
+   "row": 2,
+   "sources": [
+    {
+     "path": "src/cem/ingestion/extract/servicenow.py",
+     "line": 99,
+     "end_line": 112
+    }
+   ]
+  },
+  {
+   "id": "extract",
+   "type": "backend",
+   "label": "dlt extract",
+   "sublabel": "allow-list strip",
+   "stage": 1,
+   "row": 1,
+   "sources": [
+    {
+     "path": "src/cem/ingestion/extract/staging.py",
+     "line": 138,
+     "end_line": 180
+    },
+    {
+     "path": "src/cem/ingestion/extract/transform.py",
+     "line": 91,
+     "end_line": 129
+    }
+   ]
+  },
+  {
+   "id": "raw",
+   "type": "database",
+   "label": "dlt_raw",
+   "sublabel": "staged loads",
+   "stage": 2,
+   "row": 1,
+   "sources": [
+    {
+     "path": "src/cem/ingestion/extract/staging.py",
+     "line": 33,
+     "end_line": 35
+    },
+    {
+     "path": "src/cem/ingestion/extract/staging.py",
+     "line": 206,
+     "end_line": 228
+    }
+   ]
+  },
+  {
+   "id": "load",
+   "type": "backend",
+   "label": "Loader+runner",
+   "sublabel": "one load, paged",
+   "stage": 3,
+   "row": 1,
+   "sources": [
+    {
+     "path": "src/cem/ingestion/staged.py",
+     "line": 74,
+     "end_line": 124
+    },
+    {
+     "path": "src/cem/ingestion/runner.py",
+     "line": 956,
+     "end_line": 1017
+    }
+   ]
+  },
+  {
+   "id": "current",
+   "type": "database",
+   "label": "current",
+   "sublabel": "record_current",
+   "stage": 4,
+   "row": 0,
+   "sources": [
+    {
+     "path": "src/cem/ingestion/store.py",
+     "line": 645,
+     "end_line": 701
+    }
+   ]
+  },
+  {
+   "id": "history",
+   "type": "database",
+   "label": "history",
+   "sublabel": "source_record",
+   "stage": 4,
+   "row": 1,
+   "sources": [
+    {
+     "path": "src/cem/ingestion/store.py",
+     "line": 702,
+     "end_line": 723
+    }
+   ]
+  },
+  {
+   "id": "rejects",
+   "type": "database",
+   "label": "rejected_row",
+   "sublabel": "bad rows",
+   "stage": 4,
+   "row": 2,
+   "sources": [
+    {
+     "path": "src/cem/ingestion/runner.py",
+     "line": 1,
+     "end_line": 22
+    }
+   ]
+  }
+ ],
+ "flows": [
+  {
+   "id": "f-sf",
+   "from": "sf",
+   "to": "extract",
+   "label": "accounts"
+  },
+  {
+   "id": "f-sn",
+   "from": "sn",
+   "to": "extract",
+   "label": "tickets"
+  },
+  {
+   "id": "f-stage",
+   "from": "extract",
+   "to": "raw",
+   "label": "rows",
+   "variant": "emphasis"
+  },
+  {
+   "id": "f-read",
+   "from": "raw",
+   "to": "load",
+   "label": "one load",
+   "variant": "emphasis"
+  },
+  {
+   "id": "f-cur",
+   "from": "load",
+   "to": "current",
+   "label": "upsert",
+   "variant": "emphasis"
+  },
+  {
+   "id": "f-hist",
+   "from": "load",
+   "to": "history",
+   "label": "changes"
+  },
+  {
+   "id": "f-rej",
+   "from": "load",
+   "to": "rejects",
+   "label": "rejects"
+  }
+ ],
+ "cards": [
+  {
+   "dot": "amber",
+   "title": "Cube shows no data for these feeds",
+   "items": [
+    "Both feeds are registered with lands_in = landing",
+    "Nothing promotes them into core or summary",
+    "Only feed_health and late_feed report on their runs"
+   ]
+  },
+  {
+   "dot": "cyan",
+   "title": "What is read",
+   "items": [
+    "salesforce/account: full_compare, every run lists all accounts",
+    "servicenow/ticket: delta, since the watermark minus 5 minutes",
+    "Only allow-listed fields are staged; a bad row is staged as a reject"
+   ]
+  },
+  {
+   "dot": "emerald",
+   "title": "Full compare",
+   "items": [
+    "Each page also records the keys it saw",
+    "After the last page the sweep marks missing keys deleted, within a safety ratio",
+    "An empty, missing or incomplete load fails the run before any sweep"
+   ]
+  }
+ ]
+}
