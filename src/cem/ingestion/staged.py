@@ -93,15 +93,17 @@ class StagedLoader(Loader):
         rows = await asyncio.to_thread(staging.read, self.feed, load_id, after, self.page_size + 1)
         if not rows:  # a token is only given when a further row exists
             raise StagedLoadError("the staged load is gone; start a new job")
+        # rows are numbered 1..total: a gap, a repeat or an early end means the load is not the
+        # snapshot, and a full_compare sweep would mark the missing records deleted
+        seqs = [int(row[SEQ_COLUMN]) for row in rows]
+        first = (after or 0) + 1
+        ends_early = len(rows) <= self.page_size and seqs[-1] != total
+        if seqs != list(range(first, first + len(seqs))) or ends_early:
+            raise StagedLoadError("the staged load is incomplete; start a new job")
         next_token = None
         if len(rows) > self.page_size:
             rows = rows[: self.page_size]
             next_token = f"{load_id}|{started.isoformat()}|{int(rows[-1][SEQ_COLUMN])}|{total}"
-
-        # rows are numbered 1..total: a last page that ends elsewhere lost part of the load, and a
-        # full_compare sweep would mark the missing records deleted
-        elif int(rows[-1][SEQ_COLUMN]) != total:
-            raise StagedLoadError("the staged load is incomplete; start a new job")
 
         records: list[SourceRecord] = []
         rejects: list[SourceReject] = []

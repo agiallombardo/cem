@@ -338,6 +338,30 @@ async def test_load_missing_its_tail_fails_the_run(cls: type[Any], page_size: in
     assert world.swept == [] and world.phases == [] and world.cursor is None
 
 
+@pytest.mark.parametrize(
+    "seqs",
+    [[1, 2, 4, 5, 6], [1, 3, 4, 5, 6], [1, 2, 3, 3, 4, 5, 6], [2, 3, 4, 5, 6]],
+    ids=["hole-at-page-boundary", "hole-inside-first-page", "duplicate", "missing-head"],
+)
+@pytest.mark.parametrize("page_size", [500, 2], ids=["one-page", "paged"])
+async def test_load_with_a_hole_or_duplicate_fails_the_run(seqs: list[int], page_size: int) -> None:
+    class Damaged(FakeStaging):
+        def extract(self, cfg: FeedConfig, since: datetime | None) -> Extracted:
+            extracted = super().extract(cfg, since)
+            rows = self.loads[str(extracted.load_id)]
+            by_seq = {r[SEQ_COLUMN]: r for r in rows}
+            rows[:] = [by_seq[n] for n in seqs]
+            return extracted
+
+    world = World()
+    staging = Damaged([ticket(f"k{i}") for i in range(6)])
+    ld = loader(staging, SalesforceAccountLoader, page_size=page_size)
+    result = await run_job(ld, make_job(), world.uow(), SESSION)
+    assert result.status == "failed" and not result.retryable
+    assert "staged load is incomplete" in str(result.error)
+    assert world.swept == [] and world.phases == [] and world.cursor is None
+
+
 # ---- records and rejects -------------------------------------------------------------------------
 
 

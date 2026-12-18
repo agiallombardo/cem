@@ -46,8 +46,9 @@ class Extracted: load_id: str | None; rows: int   # load_id None iff rows == 0
 
 class Staging(Protocol):
     def extract(self, cfg: FeedConfig, since: datetime | None) -> Extracted: ...
-    def read(self, cfg: FeedConfig, load_id: str, after_row_id: str | None, limit: int) -> list[dict[str, Any]]: ...
-    # dicts: every cfg.allow field, REJECT_COLUMN, "_dlt_id"; ordered by "_dlt_id"
+    def read(self, cfg: FeedConfig, load_id: str, after_seq: int | None, limit: int) -> list[dict[str, Any]]: ...
+    # dicts: every cfg.allow field, REJECT_COLUMN, "row_seq"; ordered by "row_seq" (1..rows, the
+    # order the source yielded them), rows after after_seq
 
 class DltStaging(Staging): ...
 ```
@@ -73,7 +74,7 @@ class DltStaging(Staging): ...
 **Behaviour:**
 - First page (`page_token is None`): `since` = `ctx.watermark` minus `overlap` (None when no watermark or `full_compare`); run `extract` with `asyncio.to_thread`. `rows == 0`: delta returns an empty last page; `full_compare` raises.
 - `ctx.job_kind` backfill (window set): raise a non-retryable error.
-- Page: read `page_size + 1` rows; a next token exists only if the extra row came back. Token `"<load_id>|<extract start ISO>|<last _dlt_id>"`. Zero rows read (first or later page) after a non-empty extract: raise "staged load is gone", non-retryable.
+- Page: read `page_size + 1` rows; a next token exists only if the extra row came back. Token `"<load_id>|<extract start ISO>|<last row_seq>|<rows extracted>"`. Zero rows read (first or later page) after a non-empty extract: raise "staged load is gone", non-retryable. Each page's `row_seq` values must be exactly after+1, after+2, ... (after = 0 on the first page) and the last page must end at the extracted count; otherwise raise "staged load is incomplete", non-retryable.
 - Record: `source_key` = key field; `payload` = the allow fields, datetimes as UTC ISO-8601 (a naive value from a destination is UTC); `source_updated_at` = the updated-at field.
 - Row with `reject_reason`, or without a key: `SourceReject`.
 - Watermark: ISO UTC max of `ctx.watermark`, `ctx.progress_watermark` and the page's `source_updated_at` values that are not after the extract start.
