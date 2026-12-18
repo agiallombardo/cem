@@ -1,0 +1,102 @@
+# dlt-staged loaders
+
+Two feeds are read with [dlt](https://dlthub.com/docs) (`dlt==1.33.0`):
+
+| Feed | Load kind | Lands in |
+|---|---|---|
+| `salesforce` / `account` | `full_compare` (every live account, then deletion detection) | `landing` |
+| `servicenow` / `ticket` | `delta` (changes since the cursor, 5 minutes overlap) | `landing` |
+
+The first page of a job extracts into the staging destination (dataset `dlt_raw`, one table per
+feed). Every page then reads that one load back. Only allow-listed fields are staged
+(`cem/ingestion/extract/feeds.py`). The loaders never connect to the CEM database, and backfill
+jobs are not supported.
+
+## Staging destination
+
+dlt resolves the destination from its own configuration; CEM names none. Install the driver for
+the one you choose (none is a CEM dependency), then set it by environment variable or in
+`.dlt/config.toml` / `.dlt/secrets.toml` in the working directory:
+
+```
+DESTINATION_TYPE=<type>
+DESTINATION__<TYPE>__CREDENTIALS=<credentials>
+```
+
+**The destination must be durable and shared by all workers.** A job can resume in another
+process or on another host; a local file or in-memory destination fails that resume with "the
+staged load is gone". Loads older than 7 days are purged after a successful extract, so a job
+paused for longer than that must be cancelled and started again.
+
+## Required dlt settings
+
+```
+RUNTIME__DLTHUB_TELEMETRY=false
+```
+
+Set it on every worker: dlt sends telemetry to dltHub by default.
+
+## Sources
+
+Secrets come only from dlt configuration (never `CEM_` settings, never the repository).
+
+| Setting | Meaning |
+|---|---|
+| `SOURCES__SALESFORCE__BASE_URL` | my-domain https URL |
+| `SOURCES__SALESFORCE__ACCESS_TOKEN`, or `..__CLIENT_ID` and `..__CLIENT_SECRET` | credentials |
+| `SOURCES__SALESFORCE__API_VERSION` | default `v62.0` |
+| `SOURCES__SERVICENOW__BASE_URL` | instance https URL |
+| `SOURCES__SERVICENOW__ACCESS_TOKEN`, or `..__USERNAME` and `..__PASSWORD` | credentials |
+| `SOURCES__SERVICENOW__TABLE` | default `incident` |
+| `SOURCES__SERVICENOW__PAGE_SIZE` | 1 to 10000, default 1000 |
+| `SOURCES__<SOURCE>__MAX_PAGES` | page cap, default 100000 |
+
+The ServiceNow integration user's time zone must be UTC.
+
+**dlt's requests are not under the service's per-source rate limits or concurrency cap.** Limit
+them at the source (API user quota) and through the schedule.
+
+## Register the source systems and feeds
+
+No migration seeds these rows. Run once, as a role that may write `core` and `landing`. Adjust
+names, intervals and `record_url_template` to your installation.
+
+```sql
+BEGIN;
+SET LOCAL TimeZone = 'UTC';
+SET LOCAL DateStyle = 'ISO, MDY';
+SET LOCAL cem.actor = 'operator:register-dlt-feeds';
+
+INSERT INTO core.source_system (code, name, domain) VALUES
+  ('salesforce', 'Salesforce', 'crm'),
+  ('servicenow', 'ServiceNow', 'ticketing')
+ON CONFLICT (code) DO NOTHING;
+
+INSERT INTO landing.feed
+  (source_system_id, entity, description, lands_in, expected_interval, late_after)
+SELECT s.source_system_id, f.entity, f.description, 'landing', f.expected_interval, f.late_after
+FROM (VALUES
+  ('salesforce', 'account', 'Salesforce accounts (full compare)',
+   interval '1 day', interval '2 days'),
+  ('servicenow', 'ticket', 'ServiceNow tickets (changes)',
+   interval '15 minutes', interval '1 hour')
+) AS f (code, entity, description, expected_interval, late_after)
+JOIN core.source_system s USING (code)
+ON CONFLICT (source_system_id, entity) DO NOTHING;
+
+COMMIT;
+```
+
+## Running
+
+Both feeds run as jobs, scheduled or started by hand:
+
+```
+cem ingest start salesforce account
+cem ingest start servicenow ticket
+```
+
+`cem ingest run` (no job) works only for the ticket feed: `full_compare` needs a job.
+
+A run fails without marking anything deleted when the Salesforce extract returns no records, or
+when a staged load is missing on resume.
