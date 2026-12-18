@@ -519,5 +519,7 @@ def configure_logging(
     logging.getLogger("uvicorn.error").setLevel(logging.INFO)
     logging.getLogger("uvicorn.access").disabled = True
     # httpx logs full request URLs at INFO; SQLAlchemy echo would print statements and parameters.
-    for name in ("httpx", "httpcore", "sqlalchemy.engine", "psycopg", "asyncio"):
+    # urllib3 (under requests, used by dlt) logs query strings at DEBUG.
+    quieted = ("httpx", "httpcore", "urllib3", "dlt", "sqlalchemy.engine", "psycopg", "asyncio")
+    for name in quieted:
         logging.getLogger(name).setLevel(logging.WARNING)

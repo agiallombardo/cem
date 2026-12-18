@@ -254,3 +254,25 @@ def test_accepted_names_are_the_table_names_dlt_writes(name):
     make_cfg(source=name, entity=name)
     table = f"{name}_{name}"
     assert NamingConvention().normalize_table_identifier(table) == table
+
+
+@pytest.mark.parametrize("bad", ["a\x00b", "a\ud800b"], ids=["nul", "lone_surrogate"])
+@pytest.mark.parametrize("field", SALESFORCE_ACCOUNT.allow)
+def test_to_row_rejects_a_string_no_destination_can_store(field, bad):
+    good = {
+        "source_key": "001000000000001",
+        "source_name": "n",
+        "source_parent_key": None,
+        "source_updated_at": "2026-12-01T10:00:00Z",
+    }
+    cfg = SALESFORCE_ACCOUNT
+    row = to_row({**good, field: bad}, cfg)
+    assert row[REJECT_COLUMN] == REJECT_REASON
+    assert set(row) == {cfg.key_field, REJECT_COLUMN}
+    assert row[cfg.key_field] == (None if field == cfg.key_field else "001000000000001AAA")
+
+
+@pytest.mark.parametrize("bad", ["k\x00", "k\udfff"], ids=["nul", "lone_surrogate"])
+def test_to_row_drops_an_unstorable_key_without_id_conversion(bad):
+    cfg = make_cfg()
+    assert to_row({"Id": bad}, cfg) == {"Id": None, REJECT_COLUMN: REJECT_REASON}

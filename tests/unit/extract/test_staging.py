@@ -3,7 +3,9 @@
 
 import gzip
 import json
+import logging
 import os
+import sqlite3
 import subprocess
 import sys
 import uuid
@@ -14,6 +16,7 @@ from types import SimpleNamespace
 
 import dlt
 import pytest
+import requests
 from dlt.common.configuration.exceptions import ConfigurationException
 from structlog.testing import capture_logs
 
@@ -26,6 +29,7 @@ from cem.ingestion.extract import (
     http,
 )
 from cem.ingestion.extract.staging import _SOURCES, StagingConfigError, StagingError
+from cem.ingestion.runner import _is_retryable
 
 needs_destination = pytest.mark.skipif(
     not os.environ.get("DESTINATION_TYPE"), reason="no dlt destination configured"
@@ -302,3 +306,130 @@ def test_round_trip_reads_in_source_order_with_a_repeated_key(feed):
 def test_round_trip_empty_extract(feed):
     assert DltStaging(records=records_of()).extract(feed, None) == Extracted(None, 0)
     assert DltStaging().read(feed, "1.0", None, 10) == []
+
+
+class _SourceHTTPError(Exception):
+    def __init__(self, status):
+        super().__init__("secret-value")
+        self.response = SimpleNamespace(status_code=status)
+
+
+@pytest.mark.parametrize(
+    "status, retryable",
+    [
+        (301, False),
+        (400, False),
+        (401, False),
+        (403, False),
+        (404, False),
+        (408, True),
+        (425, True),
+        (429, True),
+        (500, True),
+        (503, True),
+    ],
+)
+def test_http_status_decides_whether_a_staging_error_is_retried(status, retryable):
+    def raising(cfg, since):
+        raise _SourceHTTPError(status)
+
+    with pytest.raises(StagingError, match=f"HTTP {status}") as e:
+        DltStaging(records=raising).extract(SALESFORCE_ACCOUNT, None)
+    assert _is_retryable(e.value) is retryable and "secret" not in str(e.value)
+
+
+def test_a_401_inside_a_dlt_run_is_not_retried(monkeypatch):
+    monkeypatch.setenv("DESTINATION_TYPE", "dummy")
+
+    def failing(cfg, since):
+        yield account(1)
+        response = requests.Response()
+        response.status_code, response.url = 401, "https://acme.example.invalid/x"
+        response.raise_for_status()
+
+    with pytest.raises(StagingError, match="HTTP 401") as e:
+        DltStaging(records=failing).extract(SALESFORCE_ACCOUNT, None)
+    assert _is_retryable(e.value) is False
+
+
+def test_dlt_logs_go_through_the_application_handlers(monkeypatch, tmp_path):
+    monkeypatch.setenv("DESTINATION_TYPE", "filesystem")
+    monkeypatch.setenv("DESTINATION__FILESYSTEM__BUCKET_URL", str(tmp_path))
+    DltStaging(records=records_of(account(1))).extract(SALESFORCE_ACCOUNT, None)
+    logger = logging.getLogger("dlt")
+    assert logger.handlers == [] and logger.propagate and logger.level == logging.WARNING
+
+
+def test_telemetry_does_not_start_without_any_telemetry_setting(tmp_path):
+    code = (
+        "from cem.ingestion.extract import SALESFORCE_ACCOUNT as cfg, DltStaging\n"
+        "from cem.ingestion.extract.staging import StagingError\n"
+        "from dlt.common.runtime import anon_tracker, telemetry\n"
+        "started = []\n"
+        "anon_tracker.init_anon_tracker = telemetry.init_anon_tracker = "
+        "lambda c: started.append(c)\n"
+        # the real source looks its settings up (a dlt access) before any pipeline exists
+        "try:\n"
+        "    DltStaging().extract(cfg, None)\n"
+        "except Exception:\n"
+        "    pass\n"
+        "row = {'source_key': '001000000000001', 'source_name': 'n'}\n"
+        "DltStaging(records=lambda c, s: iter([row])).extract(cfg, None)\n"
+        "assert not started, 'telemetry started'\n"
+    )
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("RUNTIME__", "SOURCES__"))}
+    env |= {
+        "HOME": str(tmp_path),
+        "DLT_DATA_DIR": str(tmp_path / "data"),
+        "HTTPS_PROXY": "http://127.0.0.1:9",  # nothing may leave, whatever the outcome
+        "DESTINATION_TYPE": "filesystem",
+        "DESTINATION__FILESYSTEM__BUCKET_URL": str(tmp_path / "out"),
+    }
+    subprocess.run([sys.executable, "-c", code], check=True, cwd=tmp_path, env=env)  # noqa: S603
+
+
+def test_a_field_added_to_the_allow_list_is_a_configuration_error(monkeypatch, tmp_path):
+    monkeypatch.setenv("DESTINATION_TYPE", "filesystem")
+    monkeypatch.setenv("DESTINATION__FILESYSTEM__BUCKET_URL", str(tmp_path))
+    DltStaging(records=records_of(account(1))).extract(SALESFORCE_ACCOUNT, None)
+    wider = replace(
+        SALESFORCE_ACCOUNT,
+        allow=(*SALESFORCE_ACCOUNT.allow, "source_tier"),
+        column_types={**SALESFORCE_ACCOUNT.column_types, "source_tier": "text"},
+    )
+    staging = DltStaging(records=records_of(account(2, source_tier="secret-value")))
+    with pytest.raises(StagingConfigError, match="staging schema must be migrated") as e:
+        staging.extract(wider, None)
+    assert _is_retryable(e.value) is False and "secret" not in str(e.value)
+
+
+def test_index_is_created_if_missing_on_the_load_and_sequence_columns():
+    pipeline = _Pipeline()
+    DltStaging()._index(pipeline, SALESFORCE_ACCOUNT)
+    assert pipeline.client.sql == [
+        'CREATE INDEX IF NOT EXISTS "salesforce_account_load_seq" ON '
+        '"dlt_raw"."salesforce_account" ("_dlt_load_id", "row_seq")'
+    ]
+
+
+def test_index_failure_is_logged_not_raised():
+    with capture_logs() as logs:
+        DltStaging()._index(_Pipeline(fail=True), SALESFORCE_ACCOUNT)
+    assert [(e["event"], e["error"]) for e in logs] == [("staging_index_failed", "ConnectionError")]
+    assert "secret" not in str(logs)
+
+
+def test_extract_leaves_one_index_on_a_sql_destination(monkeypatch, tmp_path):
+    monkeypatch.setenv("DESTINATION_TYPE", "sqlalchemy")
+    monkeypatch.setenv(
+        "DESTINATION__SQLALCHEMY__CREDENTIALS", f"sqlite:///{tmp_path / 'staging.db'}"
+    )
+    for i in (1, 2):
+        DltStaging(records=records_of(account(i))).extract(SALESFORCE_ACCOUNT, None)
+    found = []
+    for path in tmp_path.iterdir():
+        with sqlite3.connect(path) as db:
+            found += db.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE '%load_seq'"
+            ).fetchall()
+    assert found == [("salesforce_account_load_seq",)]

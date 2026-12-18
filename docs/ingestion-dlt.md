@@ -23,6 +23,8 @@ DESTINATION_TYPE=<type>
 DESTINATION__<TYPE>__CREDENTIALS=<credentials>
 ```
 
+`.dlt/` is listed in `.gitignore`, so `secrets.toml` is not committed. Keep it that way.
+
 **The destination must be durable and shared by all workers.** A job can resume in another
 process or on another host. A local file destination serves workers on one host only (a resume on
 another host fails with "the staged load is gone"); an in-memory one does not survive the process. Loads older than 7 days are purged after a successful extract, so a job
@@ -30,8 +32,10 @@ paused for longer than that must be cancelled and started again.
 
 ### Index for SQL destinations
 
-Every page filters one load and reads it in source order. On a SQL destination, create this index
-once per table, after the first load has created the table (CEM runs no DDL for it):
+Every page filters one load and reads it in source order. After each successful extract CEM
+creates the index `<source>_<entity>_load_seq` if it is missing. This is best-effort: a failure is
+logged as `staging_index_failed` and the load goes on. On a SQL destination where that happens (no
+`CREATE INDEX IF NOT EXISTS`, or no right to create indexes), create it once per table by hand:
 
 ```sql
 CREATE INDEX salesforce_account_load_seq ON dlt_raw.salesforce_account (_dlt_load_id, row_seq);
@@ -40,13 +44,30 @@ CREATE INDEX servicenow_ticket_load_seq ON dlt_raw.servicenow_ticket (_dlt_load_
 
 Adjust to your dialect; skip it where the destination has no indexes.
 
+### Adding a field to a feed
+
+The stored staging schema is frozen. After a field is added to a feed's allow-list, every extract
+fails, without retries, with "the staging schema must be migrated". To migrate, for that feed only:
+
+1. Deploy the new version to all workers and let no job of the feed run.
+2. In the destination, drop its table and its stored schema (adjust to your dialect):
+
+   ```sql
+   DROP TABLE dlt_raw.servicenow_ticket;
+   DELETE FROM dlt_raw._dlt_version WHERE schema_name = 'servicenow_ticket';
+   ```
+
+3. Start a new job. It recreates the table with every column; create the index again if you made it
+   by hand. A job that was paused inside an old load must be cancelled and started again.
+
 ## Required dlt settings
 
 ```
 RUNTIME__DLTHUB_TELEMETRY=false
 ```
 
-Set it on every worker: dlt sends telemetry to dltHub by default.
+dlt sends telemetry to dltHub by default. CEM sets this itself before it first uses dlt, unless the
+variable is already set; set it too for any other dlt process on the same host.
 
 ## Sources
 

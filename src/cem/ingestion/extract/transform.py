@@ -11,6 +11,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from cem.ingestion.extract.feeds import REJECT_COLUMN, FeedConfig
+from cem.ingestion.store import is_utf8_encodable
 
 REJECT_REASON = "row could not be normalised (invalid id, timestamp or nested value)"
 MISSING_KEY_REASON = "row has no source key"
@@ -107,6 +108,11 @@ def strip(record: Mapping[str, Any], cfg: FeedConfig) -> dict[str, Any]:
     return out
 
 
+def _storable(value: object) -> bool:
+    """False for a string a destination cannot hold: NUL, or not UTF-8 encodable."""
+    return not isinstance(value, str) or ("\x00" not in value and is_utf8_encodable(value))
+
+
 def _valid_key(record: Mapping[str, Any], cfg: FeedConfig) -> str | None:
     """The normalised key of a rejected row, or None when the key itself is unusable."""
     try:
@@ -114,7 +120,7 @@ def _valid_key(record: Mapping[str, Any], cfg: FeedConfig) -> str | None:
         key = strip(only_key, cfg)[cfg.key_field]
     except Exception:
         return None
-    return key if isinstance(key, str) and key.strip() else None
+    return key if isinstance(key, str) and key.strip() and _storable(key) else None
 
 
 def to_row(record: Mapping[str, Any], cfg: FeedConfig) -> dict[str, Any]:
@@ -122,6 +128,8 @@ def to_row(record: Mapping[str, Any], cfg: FeedConfig) -> dict[str, Any]:
     besides a valid key. Never raises for a bad value, so one row cannot fail an extract."""
     try:
         row = strip(record, cfg)
+        if not all(map(_storable, row.values())):  # one such value would fail the whole load
+            raise ValueError("unstorable string")
     except Exception:  # any failure rejects the row; its message is never stored
         return {cfg.key_field: _valid_key(record, cfg), REJECT_COLUMN: REJECT_REASON}
     if row.get(cfg.key_field) is None:

@@ -42,12 +42,17 @@ class UnexpectedNextUrl(RuntimeError):
     """A paging link left the API host or scheme: following it would send credentials there."""
 
     safe_to_store = True  # our own message, no source values
+    retryable = False  # the source would send the same link again
 
 
 class PagingLoop(RuntimeError):
     """Paging did not advance (a repeated next link or keyset) or exceeded the page cap."""
 
     safe_to_store = True  # our own message, no source values
+
+    def __init__(self, message: str, *, retryable: bool = True) -> None:
+        super().__init__(message)
+        self.retryable = retryable  # False for the page cap: a retry stops at the same place
 
 
 def _lookup(kind: str, key: str) -> Any:
@@ -159,8 +164,10 @@ def same_host_paginator(
             ref = self._next_reference
             check_host(ref, host)
             if ref:
-                if ref in self._seen or len(self._seen) + 1 >= max_pages:
-                    raise PagingLoop("paging loop or page cap reached")
+                if ref in self._seen:
+                    raise PagingLoop("paging did not advance")
+                if len(self._seen) + 1 >= max_pages:
+                    raise PagingLoop("page cap reached", retryable=False)
                 self._seen.add(ref)
 
     return SameHostJSONLinkPaginator()

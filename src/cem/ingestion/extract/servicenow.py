@@ -9,14 +9,23 @@ excluded), so the company reference is a sys_id. Blank values become None. Times
 Paging is by keyset, not offset, using AND-only encoded queries (no `^OR`) and sysparm_offset=0
 always. Rows are totally ordered by (sys_updated_on, sys_id). A normal page asks
 `sys_updated_on>=<since>` (first page) or `sys_updated_on><T>` (after a finished group), ordered by
-both fields. A full page may end inside a timestamp group, so the client then pages THROUGH that
-group with `sys_updated_on=<T>^sys_id><S>^ORDERBYsys_id` (S = last sys_id read) until a short page,
-and only then moves on with `sys_updated_on><T>`. The size of a tie group therefore does not matter.
-No row is read twice except one updated mid-run (it moves later in the order: read again, never
-skipped; the payload hash absorbs the repeat). Paging stops on a short page; a row that does not
-advance the keyset, or more than max_pages requests in all (across groups), raises PagingLoop. A
-short page whose X-Total-Count says more rows match than it returned (page_size above the instance's
-row limit) raises SourceDataError, as does a row without a usable keyset; both are retryable.
+both fields. Any page may end inside a timestamp group, so after every page the client pages THROUGH
+that group with `sys_updated_on=<T>^sys_id><S>^ORDERBYsys_id` (S = last sys_id read) until it is
+empty, and only then moves on with `sys_updated_on><T>`. A short page is never taken as the end (the
+instance's row limit may be below page_size): paging ends only on an empty normal query. The size of
+a tie group therefore does not matter. No row is read twice except one updated mid-run (it moves
+later in the order: read again, never skipped; the payload hash absorbs the repeat).
+
+Only the first request of an extract is counted; its X-Total-Count is the number of rows that must
+be read: fewer distinct sys_ids at the end (rows hidden by ACL, or deleted mid-run) raises
+SourceDataError. Later pages are requested with sysparm_no_count=true. Each later empty response is
+also checked by repeating that query once with counting: rows returned continue the paging; no rows
+although X-Total-Count says some match raises SourceDataError. That catches what the first total
+cannot: rows hidden at the end of a query while rows added mid-run make up the number. Hidden rows in the middle of a result can
+still be made up for in that way; the integration user must be able to read every matching row. A
+row without a usable keyset raises SourceDataError too; all of these are retryable. A row that does
+not advance the keyset raises a retryable PagingLoop; more than max_pages queries (across groups) a
+non-retryable one.
 
 Settings (dlt config / secrets, section `sources.servicenow`): base_url (instance https URL), table
 (default `incident`, [a-z0-9_]+), page_size (1..10000, default 1000), max_pages (default 100000),
@@ -125,7 +134,8 @@ def servicenow_tickets(
         paginator=SinglePagePaginator(),
     )
 
-    def fetch(query: str) -> list[Any]:
+    def fetch(query: str, *, count: bool = False) -> tuple[list[Any], int]:
+        """The rows of one request; with `count`, also the number of rows matching the query."""
         params = {
             "sysparm_query": query,
             "sysparm_fields": ",".join(wanted),
@@ -134,29 +144,45 @@ def servicenow_tickets(
             "sysparm_display_value": "false",
             "sysparm_exclude_reference_link": "true",
         }
+        if not count:
+            params["sysparm_no_count"] = "true"  # counting every page is quadratic at the source
         rows: list[Any] = []
         total = 0
         for page in client.paginate(f"/api/now/table/{table}", params=params):
             rows.extend(page)
-            total = _total(page.response)
-        if len(rows) < page_size and total > len(rows):  # a capped page is not the end
-            raise http.SourceDataError(
-                "ServiceNow returned a short page although more rows match (X-Total-Count): lower "
-                "sources.servicenow.page_size to the instance row limit or below, and check the "
-                "integration user can read every matching row"
-            )
-        return rows
+            if count:
+                total = _total(page.response)
+        return rows, total
 
     def records() -> Iterator[dict[str, Any]]:
         last: tuple[str, str] | None = None
         lower, inclusive = lower0, True
         group_ts: str | None = None  # set while paging through one timestamp group
-        for _ in range(page_cap):
+        seen: set[str] = set()
+        expected = 0  # rows matching when the extract started
+        for request in range(page_cap):
             if group_ts is None or last is None:
                 query = build_query(lower, inclusive)
             else:
                 query = build_group_query(group_ts, last[1])
-            rows = fetch(query)
+            first = request == 0
+            rows, total = fetch(query, count=first)
+            if first:
+                expected = total  # 0 when the header is absent or unreadable
+            if not rows:
+                if not first:
+                    rows, total = fetch(query, count=True)
+                if not rows:
+                    if total > 0:
+                        raise http.SourceDataError(
+                            "ServiceNow returned no rows although rows match (X-Total-Count): "
+                            "check the integration user can read every matching row, or lower "
+                            "sources.servicenow.page_size"
+                        )
+                    if group_ts is None or last is None:
+                        break  # nothing left
+                    group_ts, lower, inclusive = None, last[0], False  # group done: later seconds
+                    continue
             for rec in rows:
                 ts, sid = _value(rec.get("sys_updated_on")), _value(rec.get("sys_id"))
                 if not (
@@ -173,13 +199,16 @@ def servicenow_tickets(
                 ):
                     raise http.PagingLoop("ServiceNow paging did not advance")
                 last = (ts, sid)
+                seen.add(sid)
                 yield {cem: _value(rec.get(sn)) for sn, cem in wanted.items()}
-            if len(rows) >= page_size and last is not None:  # it may end inside a timestamp group
+            if last is not None:  # any page may end inside a timestamp group
                 group_ts = last[0]
-            elif group_ts is None or last is None:
-                return  # a short normal page is the end
-            else:
-                group_ts, lower, inclusive = None, last[0], False  # group done: later seconds
-        raise http.PagingLoop("page cap reached")
+        else:
+            raise http.PagingLoop("page cap reached", retryable=False)
+        if len(seen) < expected:
+            raise http.SourceDataError(
+                "ServiceNow returned fewer rows than matched when the extract started "
+                "(X-Total-Count): check the integration user can read every matching row"
+            )
 
     return records()

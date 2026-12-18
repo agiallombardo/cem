@@ -10,6 +10,8 @@ cursor is the only cursor. Every call uses its own temporary dlt working directo
 
 from __future__ import annotations
 
+import logging
+import os
 import tempfile
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -33,6 +35,8 @@ log = structlog.get_logger(__name__)
 DATASET = "dlt_raw"
 SCHEMA_CONTRACT: Any = {"tables": "evolve", "columns": "freeze", "data_type": "freeze"}
 RETENTION = timedelta(days=7)
+#: HTTP statuses that may pass on their own; every other 3xx/4xx from a source is permanent.
+_RETRYABLE_STATUSES = frozenset({408, 425, 429})
 
 RecordSource = Callable[[FeedConfig, datetime | None], Iterable[dict[str, Any]]]
 
@@ -50,6 +54,22 @@ class StagingError(RuntimeError):
     """A dlt step failed. The message names the step and error class, never a value."""
 
     safe_to_store = True
+    retryable = True
+
+
+def _quiet_dlt_telemetry() -> None:
+    """Call before any dlt configuration access: the first one starts dlt's runtime, telemetry
+    included, so ``dlt.config`` is too late. An explicit environment setting wins."""
+    os.environ.setdefault("RUNTIME__DLTHUB_TELEMETRY", "false")
+
+
+def _route_dlt_logs() -> None:
+    """dlt installs its own plain-text stderr handler and stops propagation; send its records to
+    the application's handlers, which format and scrub them."""
+    logger = logging.getLogger("dlt")
+    logger.handlers.clear()
+    logger.propagate = True
+    logger.setLevel(logging.WARNING)
 
 
 @dataclass(frozen=True)
@@ -82,6 +102,7 @@ def _failure(exc: Exception) -> Exception:
     """The error to raise for a failed dlt call: our own source errors as they are (dlt wraps
     them), a configuration error as non-retryable, anything else with a value-free message."""
     from dlt.common.configuration.exceptions import ConfigurationException
+    from dlt.common.schema.exceptions import DataValidationError
     from dlt.pipeline.exceptions import PipelineConfigMissing, PipelineStepFailed
 
     chain: list[BaseException] = []
@@ -99,10 +120,20 @@ def _failure(exc: Exception) -> Exception:
                 "dlt configuration is missing or invalid (destination, source settings or "
                 f"credentials): {type(item).__name__}"
             )
+    for item in chain:
+        # the stored schema's columns are frozen: a field added to the feed cannot be loaded
+        if isinstance(item, DataValidationError) and item.schema_entity == "columns":
+            return StagingConfigError(
+                "the feed has columns the stored staging schema lacks: the staging schema must be "
+                "migrated (see docs/ingestion-dlt.md)"
+            )
     step = f" in step {exc.step}" if isinstance(exc, PipelineStepFailed) else ""
     status = getattr(getattr(chain[-1], "response", None), "status_code", None)
     http_status = f" (HTTP {status})" if isinstance(status, int) else ""
-    return StagingError(f"dlt staging failed{step}: {type(chain[-1]).__name__}{http_status}")
+    error = StagingError(f"dlt staging failed{step}: {type(chain[-1]).__name__}{http_status}")
+    if isinstance(status, int) and 300 <= status < 500 and status not in _RETRYABLE_STATUSES:
+        error.retryable = False
+    return error
 
 
 class DltStaging(Staging):
@@ -113,18 +144,21 @@ class DltStaging(Staging):
         self._destination = destination
 
     def _pipeline(self, cfg: FeedConfig, pipelines_dir: str) -> dlt.Pipeline:
+        _quiet_dlt_telemetry()
         import dlt
 
         # Completed load files hold allow-listed data; do not keep them on disk.
         dlt.config["load.delete_completed_jobs"] = True
         # A load that lost a job is not a snapshot: never report it as loaded.
         dlt.config["load.raise_on_failed_jobs"] = True
-        return dlt.pipeline(
+        pipeline = dlt.pipeline(
             pipeline_name=f"cem_{table_name(cfg)}",
             destination=self._destination,
             dataset_name=DATASET,
             pipelines_dir=pipelines_dir,
         )
+        _route_dlt_logs()
+        return pipeline
 
     def _check_feed(self, cfg: FeedConfig) -> None:
         if (cfg.source, cfg.entity) not in _SOURCES:
@@ -136,6 +170,7 @@ class DltStaging(Staging):
             )
 
     def extract(self, cfg: FeedConfig, since: datetime | None) -> Extracted:
+        _quiet_dlt_telemetry()  # the source's settings lookups are the first dlt access
         import dlt
 
         self._check_feed(cfg)
@@ -187,6 +222,8 @@ class DltStaging(Staging):
                 raise StagingError(f"expected one dlt load, got {len(info.loads_ids)}")
             result = Extracted(info.loads_ids[0] if rows else None, rows)
             self._purge(pipeline, cfg)
+            if rows:  # no rows, possibly no table
+                self._index(pipeline, cfg)
         return result
 
     def _purge(self, pipeline: dlt.Pipeline, cfg: FeedConfig) -> None:
@@ -203,11 +240,35 @@ class DltStaging(Staging):
         except Exception as exc:
             log.warning("staging_purge_failed", table=table_name(cfg), error=type(exc).__name__)
 
+    def _index(self, pipeline: dlt.Pipeline, cfg: FeedConfig) -> None:
+        """Best-effort, idempotent index for the page reads; a destination without indexes (or
+        without this syntax) is logged and left as it is."""
+        try:
+            with pipeline.sql_client() as client:
+                table = client.make_qualified_table_name(table_name(cfg))
+                index = client.escape_column_name(f"{table_name(cfg)}_load_seq")
+                columns = ", ".join(map(client.escape_column_name, ("_dlt_load_id", SEQ_COLUMN)))
+                # identifiers come from dlt and the feed definition
+                try:
+                    client.execute_sql(f"CREATE INDEX IF NOT EXISTS {index} ON {table} ({columns})")
+                except Exception as exc:
+                    # SQLite qualifies the index name with the schema, not the table name
+                    schema, _, bare = table.rpartition(".")
+                    try:
+                        client.execute_sql(
+                            f"CREATE INDEX IF NOT EXISTS {schema}.{index} ON {bare} ({columns})"
+                        )
+                    except Exception:
+                        raise exc from None
+        except Exception as exc:
+            log.warning("staging_index_failed", table=table_name(cfg), error=type(exc).__name__)
+
     def read(
         self, cfg: FeedConfig, load_id: str, after_seq: int | None, limit: int
     ) -> list[dict[str, Any]]:
         from dlt.common.destination.exceptions import DestinationUndefinedEntity
 
+        _quiet_dlt_telemetry()
         columns = [*cfg.allow, REJECT_COLUMN, SEQ_COLUMN]
         table = table_name(cfg)
         with tempfile.TemporaryDirectory(prefix="cem-dlt-") as work:

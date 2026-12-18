@@ -181,8 +181,9 @@ def test_salesforce_repeated_next_link_raises(sf_env):
         },
     )
     s, _ = session_with(page, page, page)
-    with pytest.raises(http.PagingLoop):
+    with pytest.raises(http.PagingLoop) as e:
         list(salesforce_accounts(cfg, None, session=s))
+    assert e.value.retryable is True  # the source may advance next time
 
 
 def test_salesforce_page_cap(sf_env, monkeypatch):
@@ -201,8 +202,9 @@ def test_salesforce_page_cap(sf_env, monkeypatch):
         for i in range(5)
     ]
     s, _ = session_with(*pages)
-    with pytest.raises(http.PagingLoop):
+    with pytest.raises(http.PagingLoop) as e:
         list(salesforce_accounts(cfg, None, session=s))
+    assert e.value.retryable is False
 
 
 @pytest.mark.parametrize(
@@ -297,11 +299,19 @@ def sn_page(*recs):
     return (200, {}, {"result": list(recs)})
 
 
+# after a data page: the rest of its second, then the later seconds, each empty and then counted
+SN_END = [sn_page(), sn_page(), sn_page(), sn_page()]
+
+
+def counted(request):
+    return "sysparm_no_count" not in qs(request)
+
+
 def test_servicenow_fields_and_cleaning(sn_env):
     cfg = SERVICENOW_TICKET
-    s, t = session_with(sn_page(sn_record("a1", closed_at="2026-12-02 10:00:00")))
+    s, t = session_with(sn_page(sn_record("a1", closed_at="2026-12-02 10:00:00")), *SN_END)
     raw = list(servicenow_tickets(cfg, None, session=s))
-    assert len(t.requests) == 1
+    assert len(t.requests) == 5
     first = qs(t.requests[0])
     assert set(first["sysparm_fields"][0].split(",")) == {
         "sys_id",
@@ -334,14 +344,16 @@ class FakeServiceNow(BaseAdapter):
     """A tiny Table API: evaluates the request's own sysparm_query over a fixed row list.
 
     Supports exactly what the client emits: terms joined by ^ of `field>=v`, `field>v`, `field=v`, and
-    ORDERBY<field>; plus sysparm_limit / sysparm_offset / sysparm_fields. Anything else (^OR, ^NQ, ...)
-    fails the test, so the client cannot lean on behaviour the real API would not provide.
+    ORDERBY<field>; plus sysparm_limit / sysparm_offset / sysparm_fields / sysparm_no_count. Anything
+    else (^OR, ^NQ, ...) fails the test, so the client cannot lean on behaviour the real API would not
+    provide. ``hidden`` sys_ids model ACLs: they fill the row window and are counted, not returned.
     """
 
     TERM = re.compile(r"(\w+)(>=|>|=)(.*)")
 
-    def __init__(self, rows, after_request=None, row_cap=None):
+    def __init__(self, rows, after_request=None, row_cap=None, hidden=()):
         super().__init__()
+        self.hidden = set(hidden)
         self.rows, self.requests, self.after_request = rows, [], after_request
         self.row_cap = row_cap  # the instance's own per-request row limit
 
@@ -363,6 +375,11 @@ class FakeServiceNow(BaseAdapter):
         fields = q["sysparm_fields"][0].split(",")
         lim = lim if self.row_cap is None else min(lim, self.row_cap)
         body = {"result": [{f: r.get(f, "") for f in fields} for r in hit[off : off + lim]]}
+        body["result"] = [
+            out
+            for out, r in zip(body["result"], hit[off : off + lim], strict=True)
+            if r["sys_id"] not in self.hidden
+        ]
         if self.after_request:
             self.after_request(len(self.requests))
         resp = requests.Response()
@@ -372,16 +389,17 @@ class FakeServiceNow(BaseAdapter):
             request.url,
             request,
         )
-        resp.headers["X-Total-Count"] = str(len(hit))
+        if q.get("sysparm_no_count") != ["true"]:
+            resp.headers["X-Total-Count"] = str(len(hit))
         return resp
 
     def close(self):
         pass
 
 
-def fake_sn(rows, after_request=None, row_cap=None):
+def fake_sn(rows, after_request=None, row_cap=None, hidden=()):
     s = requests.Session()
-    t = FakeServiceNow(rows, after_request, row_cap)
+    t = FakeServiceNow(rows, after_request, row_cap, hidden)
     s.mount("https://", t)
     return s, t
 
@@ -434,33 +452,128 @@ def test_servicenow_every_row_exactly_once(sn_env, monkeypatch, name):
     assert all("OR" not in qs(r)["sysparm_query"][0].replace("ORDERBY", "") for r in t.requests)
 
 
-@pytest.mark.parametrize("cap", [3, 0])
-def test_servicenow_instance_row_cap_below_page_size_fails_loudly(sn_env, monkeypatch, cap):
+@pytest.mark.parametrize("name", sorted(GROUP_CASES))
+@pytest.mark.parametrize("cap", [1, 3, 4])
+def test_servicenow_instance_row_cap_below_page_size_reads_every_row(
+    sn_env, monkeypatch, cap, name
+):
+    """A capped page is not the end, also when the cap cuts a tie group."""
     monkeypatch.setenv("SOURCES__SERVICENOW__PAGE_SIZE", "10")
-    s, t = fake_sn(sn_rows(GROUP_CASES["unique_timestamps"]), row_cap=cap)
+    spec = GROUP_CASES[name]
+    s, _ = fake_sn(sn_rows(spec), row_cap=cap)
+    assert pulled(SERVICENOW_TICKET, s) == expected(spec)
+
+
+def test_servicenow_instance_that_returns_nothing_although_rows_match_fails(sn_env):
+    s, t = fake_sn(sn_rows(GROUP_CASES["unique_timestamps"]), row_cap=0)
     with pytest.raises(http.SourceDataError, match="page_size") as e:
         pulled(SERVICENOW_TICKET, s)
     assert "u0" not in str(e.value) and len(t.requests) == 1
 
 
-def test_servicenow_row_cap_inside_a_tie_group_fails_loudly(sn_env, monkeypatch):
+def test_servicenow_mid_run_update_under_a_row_cap_inside_a_tie_group(sn_env, monkeypatch):
     monkeypatch.setenv("SOURCES__SERVICENOW__PAGE_SIZE", "10")
-    rows = sn_rows(GROUP_CASES["group_larger_than_page_size"])
-    s, t = fake_sn(rows, row_cap=10)
+    spec = GROUP_CASES["group_straddles_boundary"]
+    rows = sn_rows(spec)
 
-    def lower_cap(n):  # the group page comes back short although more rows match
-        t.row_cap = 4
+    def bump(n):  # an already-read row and an unread row of the cut group move later
+        if n == 2:
+            rows[0]["sys_updated_on"] = stamp(4)
+            rows[-2]["sys_updated_on"] = stamp(5)
 
-    t.after_request = lower_cap
-    with pytest.raises(http.SourceDataError, match="page_size"):
+    s, _ = fake_sn(rows, bump, row_cap=4)
+    got = pulled(SERVICENOW_TICKET, s)
+    assert {k for _, k in got} == {k for _, k in spec}
+    assert got == sorted(got) and len(set(got)) == len(got)
+
+
+@pytest.mark.parametrize(
+    "spec, hidden",
+    [
+        ([(stamp(i), f"u{i}") for i in range(5)], {"u3", "u4"}),  # hidden tail
+        ([(stamp(1), f"g{i:02d}") for i in range(12)], {"g10", "g11"}),  # tail of a tie group
+        ([(stamp(i), f"u{i}") for i in range(5)], {f"u{i}" for i in range(5)}),  # everything
+    ],
+)
+def test_servicenow_rows_hidden_by_acl_raise(sn_env, monkeypatch, spec, hidden):
+    monkeypatch.setenv("SOURCES__SERVICENOW__PAGE_SIZE", "10")
+    s, _ = fake_sn(sn_rows(spec), hidden=hidden)
+    with pytest.raises(http.SourceDataError, match="integration user") as e:
         pulled(SERVICENOW_TICKET, s)
-    assert len(t.requests) == 2
+    assert not any(k in str(e.value) for k in hidden)
+
+
+def test_servicenow_rows_seen_by_the_counting_request_are_read(sn_env):
+    s, t = session_with(
+        sn_page(sn_record("a1")),
+        sn_page(),
+        (200, {"X-Total-Count": "1"}, {"result": [sn_record("a2")]}),
+        *SN_END,
+    )
+    assert [k for _, k in pulled(SERVICENOW_TICKET, s)] == ["a1", "a2"]
+    assert [counted(r) for r in t.requests] == [True, False, True, False, True, False, True]
+
+
+def test_servicenow_only_the_first_request_and_empty_repeats_are_counted(sn_env, monkeypatch):
+    monkeypatch.setenv("SOURCES__SERVICENOW__PAGE_SIZE", "10")
+    s, t = fake_sn(sn_rows(GROUP_CASES["unique_timestamps"]))
+    pulled(SERVICENOW_TICKET, s)
+    assert counted(t.requests[0])
+    for i, r in enumerate(t.requests[1:], 1):
+        if counted(r):  # only the repeat of a query that came back empty
+            assert qs(t.requests[i - 1])["sysparm_query"] == qs(r)["sysparm_query"]
+        else:
+            assert qs(r)["sysparm_no_count"] == ["true"]
+
+
+@pytest.mark.parametrize(
+    "spec, hidden",
+    [
+        ([(stamp(i), f"u{i}") for i in range(5)], {"u2"}),
+        ([(stamp(1), f"g{i:02d}") for i in range(12)] + [(stamp(2), "z1")], {"g03", "g10"}),
+    ],
+)
+def test_servicenow_rows_hidden_in_the_middle_of_a_result_raise(sn_env, monkeypatch, spec, hidden):
+    monkeypatch.setenv("SOURCES__SERVICENOW__PAGE_SIZE", "10")
+    s, _ = fake_sn(sn_rows(spec), hidden=hidden)
+    with pytest.raises(http.SourceDataError, match="integration user") as e:
+        pulled(SERVICENOW_TICKET, s)
+    assert e.value.retryable is True and not any(k in str(e.value) for k in hidden)
+
+
+def test_servicenow_rows_added_or_updated_mid_run_do_not_raise(sn_env, monkeypatch):
+    monkeypatch.setenv("SOURCES__SERVICENOW__PAGE_SIZE", "2")
+    rows = sn_rows([(stamp(i), f"u{i}") for i in range(5)])
+
+    def change(n):
+        if n == 1:
+            rows[0]["sys_updated_on"] = stamp(8)  # already read
+            rows[4]["sys_updated_on"] = stamp(9)  # not yet read
+            rows.extend(sn_rows([(stamp(7), "new")]))
+
+    s, _ = fake_sn(rows, change)
+    assert {k for _, k in pulled(SERVICENOW_TICKET, s)} == {"u0", "u1", "u2", "u3", "u4", "new"}
+
+
+def test_servicenow_rows_added_mid_run_do_not_mask_a_hidden_end_of_group(sn_env, monkeypatch):
+    """As many rows arrive as are hidden, so the total at the start is reached; the count of the
+    empty group query still finds them."""
+    monkeypatch.setenv("SOURCES__SERVICENOW__PAGE_SIZE", "10")
+    rows = sn_rows([(stamp(1), f"g{i:02d}") for i in range(12)])
+
+    def add(n):
+        if n == 1:
+            rows.extend(sn_rows([(stamp(2), "n1"), (stamp(3), "n2")]))
+
+    s, _ = fake_sn(rows, add, hidden={"g10", "g11"})
+    with pytest.raises(http.SourceDataError, match="integration user"):
+        pulled(SERVICENOW_TICKET, s)
 
 
 @pytest.mark.parametrize("header", [{}, {"X-Total-Count": "junk"}, {"X-Total-Count": "1"}])
-def test_servicenow_short_page_without_a_higher_total_is_the_end(sn_env, header):
-    s, t = session_with((200, header, {"result": [sn_record("a1")]}))
-    assert len(pulled(SERVICENOW_TICKET, s)) == 1 and len(t.requests) == 1
+def test_servicenow_first_total_missing_bad_or_met_is_not_an_error(sn_env, header):
+    s, _ = session_with((200, header, {"result": [sn_record("a1")]}), *SN_END)
+    assert len(pulled(SERVICENOW_TICKET, s)) == 1
 
 
 def test_servicenow_empty_result(sn_env):
@@ -483,12 +596,16 @@ def test_servicenow_group_paged_through_with_and_only_queries(sn_env, monkeypatc
     monkeypatch.setenv("SOURCES__SERVICENOW__PAGE_SIZE", "10")
     s, t = fake_sn(sn_rows(GROUP_CASES["group_larger_than_page_size"]))
     pulled(cfg, s)
-    q = [qs(r)["sysparm_query"][0] for r in t.requests]
+    q = [  # without the counted repeats of an empty query
+        qs(r)["sysparm_query"][0] for i, r in enumerate(t.requests) if i == 0 or not counted(r)
+    ]
     assert q[0] == "ORDERBYsys_updated_on^ORDERBYsys_id"
     assert q[1] == f"sys_updated_on={stamp(1)}^sys_id>g09^ORDERBYsys_id"
     assert q[2] == f"sys_updated_on={stamp(1)}^sys_id>g19^ORDERBYsys_id"
-    assert q[3] == f"sys_updated_on>{stamp(1)}^ORDERBYsys_updated_on^ORDERBYsys_id"
-    assert len(q) == 4
+    later = "ORDERBYsys_updated_on^ORDERBYsys_id"
+    assert q[3] == f"sys_updated_on={stamp(1)}^sys_id>g24^ORDERBYsys_id"
+    assert q[4] == f"sys_updated_on>{stamp(1)}^{later}"
+    assert q[-1] == f"sys_updated_on>{stamp(2)}^{later}"
 
 
 def test_old_inclusive_only_loop_fails_the_oversized_group(sn_env, monkeypatch):
@@ -561,8 +678,9 @@ def test_servicenow_page_cap_counts_group_pages(sn_env, monkeypatch):
     monkeypatch.setenv("SOURCES__SERVICENOW__PAGE_SIZE", "10")
     monkeypatch.setenv("SOURCES__SERVICENOW__MAX_PAGES", "2")
     s, _ = fake_sn(sn_rows(GROUP_CASES["group_larger_than_page_size"]))
-    with pytest.raises(http.PagingLoop):
+    with pytest.raises(http.PagingLoop) as e:
         list(servicenow_tickets(cfg, None, session=s))
+    assert e.value.retryable is False
 
 
 def test_servicenow_row_without_keyset_raises(sn_env):
@@ -574,14 +692,14 @@ def test_servicenow_row_without_keyset_raises(sn_env):
 def test_servicenow_sysparm_fields_follow_allow_list(sn_env):
     cfg = SERVICENOW_TICKET
     narrow = replace(cfg, allow=("source_key", "source_updated_at"))
-    s, t = session_with(sn_page())
+    s, t = session_with(sn_page(), sn_page())
     list(servicenow_tickets(narrow, None, session=s))
     assert qs(t.requests[0])["sysparm_fields"] == ["sys_id,sys_updated_on"]
 
 
 def test_servicenow_since_query(sn_env):
     cfg = SERVICENOW_TICKET
-    s, t = session_with(sn_page())
+    s, t = session_with(sn_page(), sn_page())
     list(servicenow_tickets(cfg, datetime(2026, 12, 1, 9, 0), session=s))  # naive is UTC
     assert qs(t.requests[0])["sysparm_query"] == [
         "sys_updated_on>=2026-12-01 09:00:00^ORDERBYsys_updated_on^ORDERBYsys_id"
@@ -604,7 +722,9 @@ def test_servicenow_page_size_range(sn_env, monkeypatch, size):
 
 def test_servicenow_reference_object_value_unwrapped(sn_env):
     cfg = SERVICENOW_TICKET
-    s, _ = session_with(sn_page(sn_record("a1", company={"link": "https://x", "value": "c1"})))
+    s, _ = session_with(
+        sn_page(sn_record("a1", company={"link": "https://x", "value": "c1"})), *SN_END
+    )
     out = [strip(r, cfg) for r in servicenow_tickets(cfg, None, session=s)]
     assert out[0]["source_company_key"] == "c1"
 
@@ -641,3 +761,9 @@ def test_servicenow_data_errors_are_retryable_and_value_free(sn_env, bad):
     assert not isinstance(e.value, http.SourceConfigError)
     assert e.value.retryable is True and e.value.safe_to_store is True
     assert "secret" not in str(e.value)
+
+
+def test_unexpected_next_url_is_not_retried():
+    with pytest.raises(http.UnexpectedNextUrl) as e:
+        http.check_host("https://evil.example.invalid/x", "acme.example.invalid")
+    assert e.value.retryable is False
