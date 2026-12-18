@@ -16,6 +16,8 @@ from cem.db.transaction import SESSION_SETTINGS_SQL
 from tests.conftest import APP_KEY, OTHER_KEY, FakeEngine, LogCapture, auth
 
 LOOKUP = "/api/v1/customers/lookup"
+#: POST routes that only read (the question travels in the body): a read key may call them.
+READ_ONLY_POSTS = {"/api/v1/agent/ask"}
 
 ROW = {
     "customer_id": 7,
@@ -380,7 +382,7 @@ def _ops(app: FastAPI) -> dict[tuple[str, str], dict]:
 def test_openapi_declares_the_actor_header_required_on_writes_only(app: FastAPI) -> None:
     for (path, method), op in _ops(app).items():
         actor = [p for p in op.get("parameters", []) if p["name"] == "X-CEM-Actor"]
-        if method == "post":
+        if method == "post" and path not in READ_ONLY_POSTS:
             assert actor and actor[0]["required"] is True, path
         elif actor:
             assert actor[0]["required"] is False, path
@@ -416,7 +418,9 @@ def test_openapi_errors_only_where_they_can_happen(app: FastAPI) -> None:
         codes = set(op["responses"])
         # 403 (forbidden_scope) where the operate scope is needed: every write, and the controls
         # history, which names the people who acted.
-        operate_only = method == "post" or path.endswith("/jobs/{job_id}/controls")
+        operate_only = (method == "post" and path not in READ_ONLY_POSTS) or path.endswith(
+            "/jobs/{job_id}/controls"
+        )
         assert ("403" in codes) == operate_only, path
         if method == "get" and path.endswith(("/status", "/late", "/feeds/health")):
             assert "404" not in codes and "409" not in codes, path

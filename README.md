@@ -134,6 +134,11 @@ Interactive OpenAPI docs (`/docs`, `/redoc`, schema at `/openapi.json`) are serv
 | GET | `/health/live` | Process is up (no database, no auth) |
 | GET | `/health/ready` | Database answers `SELECT 1` (no auth) |
 | GET | `/customers/lookup` | Find a customer by any ID from any source system |
+| GET | `/customers/{customer_id}/tickets` | A customer's effective tickets, newest first (numbers, states, times, source link; merges followed); page `{items, next_cursor}` |
+| GET | `/customers/{customer_id}/contracts` | Contracts of the customer's account family (`core.v_contract`); a null `term_end` is open-ended |
+| GET | `/customers/{customer_id}/offboarding-gaps` | What is still live for an offboarding customer (`core.v_offboarding_gap`) |
+| GET | `/offboarding/due` | Account families due for offboarding by contract (`core.v_offboarding_due`); page `{items, next_cursor}` |
+| POST | `/agent/ask` | Ask the read-only agent a question; `{"question"}` in, `{"text", "messages"}` out (A2UI messages); see [The read-only agent](#the-read-only-agent) |
 | GET | `/feeds/health` | Health of every registered feed |
 | GET | `/feeds/late` | Feeds that need attention now, worst first |
 | POST | `/feeds/{source_system}/{entity}/pause` | Pause a feed (optional `until`; without it the feed is switched off) |
@@ -163,7 +168,7 @@ one would silently reload the whole source; omit it to start where the feed left
 `GET /ingest/jobs/{job_id}` it is `null` for a `read` key (the people who acted are not shown to read-only
 callers, as with the controls route). A backfill window must lie between 1970-01-01 and 366 days ahead.
 
-**Pagination.** `GET /ingest/jobs`, the parity diffs and a job's controls are keyset-paged: `limit` (at most
+**Pagination.** `GET /ingest/jobs`, the parity diffs, a job's controls, a customer's tickets and the offboarding-due list are keyset-paged: `limit` (at most
 500) and an opaque `cursor`. Pass the response's `next_cursor` back as `cursor` until it is null. Jobs order
 by `(created_at DESC, job_id DESC)`, diffs by `(diff_kind, parity_diff_id)`, controls by `control_id`
 (oldest first). There are no offsets; a cursor that is empty, over 512 characters or has a control character is 422 `validation_error`
@@ -528,13 +533,42 @@ Migration 0002 (the ingest control schema) was approved by the owner on 2026-11-
 
 ## OpenRouter client
 
-`cem.llm.openrouter.OpenRouterClient` calls [OpenRouter](https://openrouter.ai/docs) for chat completions and
-embeddings. **Nothing uses it yet:** no route, worker, job or command, so no CEM data is sent anywhere. Its
+`cem.llm.openrouter.OpenRouterClient` calls [OpenRouter](https://openrouter.ai/docs) for chat completions
+(with function tools, for the agent below) and embeddings. **Only the read-only agent uses it**, and only
+when `POST /agent/ask` or `cem agent ask` is called; nothing else sends CEM data anywhere. Its
 settings are optional (`CEM_OPENROUTER_API_KEY`, `CEM_OPENROUTER_CHAT_MODEL`,
 `CEM_OPENROUTER_EMBEDDING_MODEL`); a call without the key or its model raises `OpenRouterConfigError`. It logs
 nothing, and its errors hold no key, prompt, input or response.
 
 Keyword search, when CEM gets it, is planned on PostgreSQL's built-in text search (no search tables exist yet).
+
+## The read-only agent
+
+`POST /api/v1/agent/ask` (a `read` key; body `{"question"}`) and `cem agent ask "<question>"` answer in
+plain text plus [A2UI](docs/superpowers/specs/2026-12-04-cem-a2ui-catalog-design.md) messages
+(`createSurface`, `updateComponents`, `updateDataModel`) for the results the answer rests on. Design:
+[docs/superpowers/specs/2026-12-18-rollup-cube-examples-agent-design.md](docs/superpowers/specs/2026-12-18-rollup-cube-examples-agent-design.md).
+
+- **Records** (customers, identities, tickets, contracts, offboarding, feeds) come from this API, called with the
+  agent's own `read` key. **Totals and trends** come from Cube, using the queries in
+  [`cube/examples/`](cube/examples/README.md); the model picks an example and fills typed parameters, and never
+  writes SQL or a Cube query.
+- It cannot write: only GET calls exist, and every emitted component is checked against a closed list (no
+  action, no input component, no send-to-sales on `OverageCard`). Ticket and alert content and people's
+  personal data are never fetched, so they cannot be shown.
+- At most 6 tool rounds per question. The OpenRouter model must support function calling.
+- Without its settings the API answers 503 `agent_not_configured` (the message names the variables) and the
+  CLI exits 2. A model failure is 502 `agent_upstream_error`.
+- The Cube queries are read from `cube/examples/` in the source tree (the image copies them).
+- The `DataFreshness` footer says when the numbers were read; it does not yet check `summary.day_state`.
+
+| Variable | Meaning |
+|---|---|
+| `CEM_OPENROUTER_API_KEY`, `CEM_OPENROUTER_CHAT_MODEL` | The model (see above) |
+| `CEM_AGENT_API_URL` | Base URL of the CEM API the agent reads records from, e.g. `http://localhost:8000` |
+| `CEM_AGENT_API_KEY` | A `read` key from `CEM_API_KEYS` for the agent's own use (secret) |
+| `CEM_CUBE_API_URL` | Base URL of Cube, e.g. `http://localhost:4000` |
+| `CEM_CUBE_API_SECRET` | Cube's `CUBEJS_API_SECRET`; signs a 60-second HS256 token per request (secret) |
 
 ## Adding a source system
 
@@ -1218,7 +1252,8 @@ Run the background processes in separate shells: `uv run cem ingest scheduler` a
 
 ```
 src/cem/
-  api/            auth, deps, errors, middleware, router, v1/ (health, customers, feeds, ingest)
+  agent/          read-only agent: cube, records, tools, loop, a2ui, service
+  api/            auth, deps, errors, middleware, router, v1/ (health, customers, offboarding, feeds, ingest, agent)
   db/             engine (pooler-safe engine), transaction (UTC/ISO/actor per transaction)
   ingestion/      base, registry, runner, store, jobs, scheduler, scheduling, worker, session,
                   service, parity, parity_store, hashing, errors, sources/
