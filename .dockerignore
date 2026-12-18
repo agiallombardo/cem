@@ -5,6 +5,7 @@
 !README.md
 !alembic.ini
 !migrations
+!seeds
 !src
 !scripts
 **/__pycache__

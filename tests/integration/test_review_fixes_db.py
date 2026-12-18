@@ -11,7 +11,7 @@ import psycopg
 import pytest
 from alembic import command
 
-from tests.integration.conftest import alembic_config, throwaway_database
+from tests.integration.conftest import alembic_config, load_example_seeds, throwaway_database
 from tests.integration.rev10_catalog import libpq_url
 
 pytestmark = pytest.mark.integration
@@ -227,6 +227,7 @@ def test_assignee_insert_with_a_team_is_audited_without_pii(url: str) -> None:
 
 def test_another_audited_table_keeps_its_whole_row(url: str) -> None:
     with connect(url) as conn:
+        load_example_seeds(conn)  # the baseline has no unit conversion; the example pack has two
         uid = one(conn, "SELECT min(unit_conversion_id) FROM core.unit_conversion")
         conn.execute(
             "UPDATE core.unit_conversion SET factor = factor WHERE unit_conversion_id = %s", (uid,)

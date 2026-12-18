@@ -22,6 +22,14 @@ connecting role needs `CREATE DATABASE` and `CREATE EXTENSION`. It runs under ba
 non-zero when any script fails and prints `ALL PASSED` only when every script passed. The scripts are fed with
 `psql -f -`, so psql's own messages carry a `psql:<stdin>:<line>:` prefix.
 
+## Example seed data
+
+The baseline and the draft seed only the lookup rows that fit any installation (CEM is a framework). A script that uses
+rows of the example seed pack, `seeds/example/*.sql` (units and their conversions, cost categories, team functions), says
+so in its first line, `-- needs: example-seeds`; `run_all.sh` then applies the whole pack to that script's test database
+(from the draft or from the migrated template), as `cem db seed example` does, before the script runs. The others run on
+the bare baseline. A script that relies on a default (`core.offering.default_unit_code` is `each`) says so.
+
 ## Run against a migrated database
 
 The same scripts also run against a database built by the Alembic migrations (0001 to head), to show that the
@@ -42,8 +50,7 @@ are the same: a migrated database has to pass every script unchanged. `make test
 
 A migrated database differs from the draft in a few deliberate places, all listed in section 5.1 of the design: the
 ingest tables and their functions, the `load_batch` indexes of 0003, the `COALESCE` form of `v_feed_health`,
-`v_partition_horizon`'s RANGE filter, the last position of `summary.rebuild_queue.queued_xid` and the 2 `core.audit_log`
-rows that the draft's seeds leave (a migrated database has none). The scripts allow for the ones that matter:
+`v_partition_horizon`'s RANGE filter, the last position of `summary.rebuild_queue.queued_xid`. The scripts allow for the ones that matter:
 `round4_regression.sql` expects `core.analyze_partitioned_parents()` to return 5 plus `landing.shadow_record` when that
 table exists, and `round5_paths.sql` lists `landing.empty_payload_hash` (inlined on purpose by 0004) among the
 unpinned SQL functions. `smoke4.sql` needs no allowance: `v_partition_horizon` lists the five RANGE tables in both.

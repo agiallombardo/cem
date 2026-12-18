@@ -220,10 +220,15 @@ api_role_app = typer.Typer(
     no_args_is_help=True,
     help="The least-privilege database role of the API (CEM_API_DATABASE_URL).",
 )
+seed_app = typer.Typer(
+    no_args_is_help=True,
+    help="Optional seed data. The baseline seeds only what fits any installation; a pack is an example to copy.",
+)
 app.add_typer(ingest_app, name="ingest")
 app.add_typer(db_app, name="db")
 db_app.add_typer(extensions_app, name="extensions")
 db_app.add_typer(api_role_app, name="api-role")
+db_app.add_typer(seed_app, name="seed")
 
 
 # Choice lists for typer; tests/unit/test_cli.py keeps them equal to cem.schemas.types.
@@ -1159,5 +1164,38 @@ def db_api_role_grant(
             _echo_err(f"error: invalid_input: {exc}")
             raise typer.Exit(EXIT_BAD_INPUT) from exc
         typer.echo(f"api role {role}: {count} grants applied")
+
+    _with_engine(settings, _go)
+
+
+@seed_app.command("example")
+def db_seed_example(
+    print_sql: Annotated[
+        bool,
+        typer.Option("--print", help="Print the SQL of the pack and exit; touches no database."),
+    ] = False,
+    actor: ActorOpt = None,
+) -> None:
+    """Apply the example seed pack (seeds/example/*.sql): sample team functions, units, cost categories.
+
+    An example to copy and edit, not something the schema needs; the baseline seeds only what fits any
+    installation. Idempotent (INSERT ... ON CONFLICT DO NOTHING), so it can be run again. All files are
+    applied in ONE transaction (all or none)."""
+    from cem.db import seeds
+
+    try:
+        if print_sql:
+            typer.echo(seeds.pack_sql(), nl=False)
+            return
+        seeds.pack_files()  # a missing pack is refused before anything connects
+    except seeds.SeedPackNotFoundError as exc:
+        _echo_err(f"error: seed_pack_not_found: {exc}")
+        raise typer.Exit(EXIT_BAD_INPUT) from exc
+    who = _actor(actor)
+    settings = _setup()
+
+    async def _go(engine: AsyncEngine) -> None:
+        applied = await seeds.apply(engine, who)
+        typer.echo(f"example: {applied} files applied")
 
     _with_engine(settings, _go)

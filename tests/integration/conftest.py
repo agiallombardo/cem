@@ -55,6 +55,16 @@ def throwaway_database() -> Iterator[str]:
         admin.dispose()
 
 
+def load_example_seeds(conn: Any) -> None:
+    """Apply the example seed pack (seeds/example/*.sql) on a psycopg connection, inside its transaction.
+
+    The baseline seeds only what fits any installation; a test that needs a unit such as ``endpoint``, a cost
+    category or a team function loads the pack explicitly (the connection's session must be UTC / ISO)."""
+    from cem.db import seeds
+
+    conn.execute(seeds.pack_sql())
+
+
 @pytest.fixture(scope="session")
 def migrated_url() -> Iterator[str]:
     with throwaway_database() as url:

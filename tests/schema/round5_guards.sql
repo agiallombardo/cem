@@ -1,3 +1,4 @@
+-- needs: example-seeds
 -- Round 5 guards, merges and identity matching (cold-review items S2-S6, E1, E7, E13 and the chain follow-up):
 -- run against a fresh database loaded with the schema, session in UTC. It builds its own data.
 --   podman exec -i dbarch-pgtest psql -U postgres -d <db> -X -q < round5_guards.sql

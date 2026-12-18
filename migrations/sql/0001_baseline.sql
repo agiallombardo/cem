@@ -3519,7 +3519,7 @@ CREATE TABLE core.offering (
     product_family_id integer NOT NULL,
     code text NOT NULL,
     name text NOT NULL,
-    default_unit_code text DEFAULT 'endpoint'::text NOT NULL,
+    default_unit_code text DEFAULT 'each'::text NOT NULL,
     is_active boolean DEFAULT true NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL
 );
@@ -3793,11 +3793,18 @@ ALTER TABLE core.source_identity ALTER COLUMN source_identity_id ADD GENERATED A
 -- ===========================================================================
 -- CORE: source systems and normalization
 -- ===========================================================================
+-- What kind of system a source system is (crm, ticketing, ...). A lookup table, not a CHECK: an adopter adds
+-- the kinds of system it has (billing, hr, ...). The rows below are the families of data CEM itself models.
+CREATE TABLE core.source_domain (
+    code text NOT NULL,
+    name text NOT NULL
+);
+
 CREATE TABLE core.source_system (
     source_system_id smallint NOT NULL,
     code text NOT NULL,  -- 'salesforce', 'servicenow', 'tix_legacy', 'tix_new', ...
     name text NOT NULL,
-    domain text NOT NULL,
+    domain text NOT NULL,  -- core.source_domain.code
     lifecycle text DEFAULT 'active'::text NOT NULL,
     successor_source_system_id smallint,
     record_url_template text,  -- e.g. https://x.service-now.com/incident.do?sys_id={key}
@@ -3805,7 +3812,6 @@ CREATE TABLE core.source_system (
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     key_format text DEFAULT 'plain'::text NOT NULL,
     CONSTRAINT source_system_check CHECK (((successor_source_system_id IS NULL) OR (successor_source_system_id <> source_system_id))),
-    CONSTRAINT source_system_domain_check CHECK ((domain = ANY (ARRAY['crm'::text, 'ticketing'::text, 'alerting'::text, 'health'::text, 'telemetry'::text, 'marketing'::text, 'finance'::text, 'cem'::text]))),
     CONSTRAINT source_system_key_format_check CHECK ((key_format = ANY (ARRAY['plain'::text, 'sf_id'::text]))),
     CONSTRAINT source_system_lifecycle_check CHECK ((lifecycle = ANY (ARRAY['planned'::text, 'active'::text, 'migrating_out'::text, 'retired'::text]))),
     CONSTRAINT source_system_record_url_template_check CHECK (((record_url_template IS NULL) OR (record_url_template ~* '^https?://'::text)))
@@ -3823,15 +3829,21 @@ ALTER TABLE core.source_system ALTER COLUMN source_system_id ADD GENERATED ALWAY
 -- ===========================================================================
 -- CORE: people and teams (our own staff only; also the basis for labor cost)
 -- ===========================================================================
+-- The kind of work a team does (support, soc, ...). A lookup table, not a CHECK: the functions of a team are the
+-- adopter's. The baseline seeds only 'other' (the default); seeds/example/ holds a sample list.
+CREATE TABLE core.team_function (
+    code text NOT NULL,
+    name text NOT NULL
+);
+
 CREATE TABLE core.team (
     team_id integer NOT NULL,
     code text NOT NULL,
     name text NOT NULL,
     tier smallint,  -- support tier, where it applies
-    function text DEFAULT 'support'::text NOT NULL,
+    function text DEFAULT 'other'::text NOT NULL,  -- core.team_function.code
     is_active boolean DEFAULT true NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT team_function_check CHECK ((function = ANY (ARRAY['support'::text, 'soc'::text, 'customer_success'::text, 'operations'::text, 'engineering'::text, 'other'::text]))),
     CONSTRAINT team_tier_check CHECK (((tier >= 0) AND (tier <= 5)))
 );
 
@@ -7007,6 +7019,9 @@ ALTER TABLE ONLY core.source_identity
 ALTER TABLE ONLY core.source_identity
     ADD CONSTRAINT source_identity_source_system_id_entity_kind_source_key_key UNIQUE (source_system_id, entity_kind, source_key);
 
+ALTER TABLE ONLY core.source_domain
+    ADD CONSTRAINT source_domain_pkey PRIMARY KEY (code);
+
 ALTER TABLE ONLY core.source_system
     ADD CONSTRAINT source_system_code_key UNIQUE (code);
 
@@ -7015,6 +7030,9 @@ ALTER TABLE ONLY core.source_system
 
 ALTER TABLE ONLY core.team
     ADD CONSTRAINT team_code_key UNIQUE (code);
+
+ALTER TABLE ONLY core.team_function
+    ADD CONSTRAINT team_function_pkey PRIMARY KEY (code);
 
 ALTER TABLE ONLY core.team
     ADD CONSTRAINT team_pkey PRIMARY KEY (team_id);
@@ -7793,7 +7811,9 @@ ALTER INDEX landing.source_record_received_brin ATTACH PARTITION landing.source_
 ALTER INDEX landing.source_record_key_idx ATTACH PARTITION landing.source_record_2028_source_system_id_entity_source_key_recei_idx;
 
 -- ---------------------------------------------------------------------------
--- Seed rows: the lookup tables (before the triggers, so no audit or guard fires on them)
+-- Seed rows: the lookup tables (before the triggers, so no audit or guard fires on them). Only rows that fit any
+-- installation: CEM is a framework. The rows that describe one organisation (its units, cost categories,
+-- team functions) are the example seed pack, seeds/example/, applied by `cem db seed example`.
 -- ---------------------------------------------------------------------------
 
 INSERT INTO core.journey_event_type (code, stage, name, is_future, sort_order) VALUES
@@ -7860,26 +7880,21 @@ INSERT INTO core.norm_status (code, is_open, sort_order) VALUES
 	('cancelled', false, 60),
 	('unknown', true, 99);
 
+INSERT INTO core.source_domain (code, name) VALUES
+	('alerting', 'Alert platforms'),
+	('cem', 'CEM itself (rows CEM writes)'),
+	('crm', 'Customer relationship management: accounts, deals, sold lines'),
+	('finance', 'Finance and billing systems'),
+	('health', 'Customer health findings'),
+	('marketing', 'Marketing and lead systems'),
+	('telemetry', 'Product telemetry and usage measures'),
+	('ticketing', 'Ticketing and service-management systems');
+
+INSERT INTO core.team_function (code, name) VALUES
+	('other', 'Other or not yet classified');
+
 INSERT INTO core.unit (unit_code, description) VALUES
-	('endpoint', 'Endpoint: a workstation or a server. The current unit of sale and of measurement'),
-	('workstation', 'Workstation endpoint'),
-	('server', 'Server endpoint'),
-	('identity', 'Identity pulled from the customer IT environment (possible future unit)'),
 	('each', 'Counted item with no finer unit');
-
-INSERT INTO core.unit_conversion (unit_conversion_id, offering_id, from_unit_code, to_unit_code, factor, valid_from, valid_to) OVERRIDING SYSTEM VALUE VALUES
-	(1, NULL, 'workstation', 'endpoint', 1.000000, '1900-01-01', NULL),
-	(2, NULL, 'server', 'endpoint', 1.000000, '1900-01-01', NULL);
-
-INSERT INTO fin.cost_category (code, name, cost_class) VALUES
-	('analyst_labor', 'Analyst and support labor', 'operational'),
-	('csm_labor', 'Customer success labor', 'operational'),
-	('operations_labor', 'Operations labor', 'operational'),
-	('license', 'Third-party licenses', 'goods'),
-	('infrastructure', 'Infrastructure and hosting', 'goods'),
-	('other_goods', 'Other cost of goods', 'goods');
-
-SELECT pg_catalog.setval('core.unit_conversion_unit_conversion_id_seq', 2, true);
 
 
 -- ===========================================================================
@@ -8053,6 +8068,8 @@ CREATE TRIGGER product_map_updated BEFORE UPDATE ON core.product_map FOR EACH RO
 
 CREATE TRIGGER shared_key_rule_audit AFTER INSERT OR DELETE OR UPDATE ON core.shared_key_rule FOR EACH ROW EXECUTE FUNCTION core.audit_row('source_system_a', 'source_system_b');
 
+CREATE TRIGGER source_domain_audit AFTER INSERT OR DELETE OR UPDATE ON core.source_domain FOR EACH ROW EXECUTE FUNCTION core.audit_row('code');
+
 CREATE TRIGGER sku_audit_del AFTER DELETE ON core.sku FOR EACH ROW EXECUTE FUNCTION core.audit_row('sku_id');
 
 -- Audited where a steward decides (is_ignored, replaced_by_sku_id: on insert when either is set, and when either
@@ -8139,6 +8156,8 @@ CREATE TRIGGER source_identity_updated BEFORE UPDATE ON core.source_identity
 CREATE TRIGGER source_system_cycle_upd BEFORE UPDATE ON core.source_system FOR EACH ROW WHEN ((new.successor_source_system_id IS DISTINCT FROM old.successor_source_system_id)) EXECUTE FUNCTION core.reject_cycle('source_system_id', 'successor_source_system_id');
 
 CREATE TRIGGER source_system_updated BEFORE UPDATE ON core.source_system FOR EACH ROW EXECUTE FUNCTION core.set_updated_at();
+
+CREATE TRIGGER team_function_audit AFTER INSERT OR DELETE OR UPDATE ON core.team_function FOR EACH ROW EXECUTE FUNCTION core.audit_row('code');
 
 CREATE TRIGGER team_updated BEFORE UPDATE ON core.team FOR EACH ROW EXECUTE FUNCTION core.set_updated_at();
 
@@ -8281,9 +8300,13 @@ CREATE TRIGGER utc_guard BEFORE INSERT OR DELETE OR UPDATE ON core.source_cutove
 
 CREATE TRIGGER utc_guard BEFORE INSERT OR DELETE OR UPDATE ON core.source_identity FOR EACH STATEMENT EXECUTE FUNCTION core.require_utc_session();
 
+CREATE TRIGGER utc_guard BEFORE INSERT OR DELETE OR UPDATE ON core.source_domain FOR EACH STATEMENT EXECUTE FUNCTION core.require_utc_session();
+
 CREATE TRIGGER utc_guard BEFORE INSERT OR DELETE OR UPDATE ON core.source_system FOR EACH STATEMENT EXECUTE FUNCTION core.require_utc_session();
 
 CREATE TRIGGER utc_guard BEFORE INSERT OR DELETE OR UPDATE ON core.team FOR EACH STATEMENT EXECUTE FUNCTION core.require_utc_session();
+
+CREATE TRIGGER utc_guard BEFORE INSERT OR DELETE OR UPDATE ON core.team_function FOR EACH STATEMENT EXECUTE FUNCTION core.require_utc_session();
 
 CREATE TRIGGER utc_guard BEFORE INSERT OR DELETE OR UPDATE ON core.ticket FOR EACH STATEMENT EXECUTE FUNCTION core.require_utc_session();
 
@@ -8757,6 +8780,10 @@ ALTER TABLE ONLY core.source_identity
 ALTER TABLE ONLY core.source_identity
     ADD CONSTRAINT source_identity_source_system_id_fkey FOREIGN KEY (source_system_id) REFERENCES core.source_system(source_system_id);
 
+-- ddl-lint: ignore a lookup table with a handful of rows that no code deletes (restrictive foreign key), so no delete scans the child
+ALTER TABLE ONLY core.source_system
+    ADD CONSTRAINT source_system_domain_fkey FOREIGN KEY (domain) REFERENCES core.source_domain(code);
+
 ALTER TABLE ONLY core.source_system
     ADD CONSTRAINT source_system_successor_source_system_id_fkey FOREIGN KEY (successor_source_system_id) REFERENCES core.source_system(source_system_id);
 
@@ -8798,6 +8825,10 @@ ALTER TABLE ONLY core.ticket
 
 ALTER TABLE ONLY core.ticket
     ADD CONSTRAINT ticket_source_system_id_fkey FOREIGN KEY (source_system_id) REFERENCES core.source_system(source_system_id);
+
+-- ddl-lint: ignore a lookup table with a handful of rows that no code deletes (restrictive foreign key), so no delete scans the child
+ALTER TABLE ONLY core.team
+    ADD CONSTRAINT team_function_fkey FOREIGN KEY (function) REFERENCES core.team_function(code);
 
 ALTER TABLE ONLY core.ticket
     ADD CONSTRAINT ticket_team_id_fkey FOREIGN KEY (team_id) REFERENCES core.team(team_id);

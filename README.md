@@ -816,6 +816,23 @@ do owner work.
 run `podman compose --profile app run --rm migrate cem db api-role grant cem_api`, and set `CEM_API_DATABASE_URL` for the `api` service
 (`postgresql+psycopg://cem_api:cem_api@postgres:5432/cem`).
 
+### Example seed data
+
+CEM is a framework, so a fresh hub holds only the lookup rows that fit any installation. Lists that an installation
+extends are lookup tables, not `CHECK` lists: `core.source_domain` (the kinds of source system), `core.team_function`
+(what a team does), `core.unit`, `fin.cost_category`; add a row to extend one. The baseline seeds the eight source
+domains, one team function (`other`) and one unit (`each`); every row that describes one organisation (units such as
+`endpoint` and their conversions, cost categories, team functions such as `soc`) is an **example** in `seeds/example/`.
+Copy the files, edit them to match the organisation and apply them with
+
+```
+uv run cem db seed example           # one transaction; safe to run again (INSERT ... ON CONFLICT DO NOTHING)
+uv run cem db seed example --print   # write the SQL to stdout, connect nowhere
+```
+
+It prints `example: 3 files applied`, records the rows in the audit log under `cli/<person>` (`--actor` as for the other
+commands) and, like `cem db extensions enable`, is not a migration. Nothing in the schema or the code needs these rows.
+
 ### What the schema does that a caller must know
 
 - Feed health: a failed backfill does not count in `consecutive_failures` and does not make a feed `failing` (API
@@ -974,7 +991,7 @@ Run the background processes in separate shells: `uv run cem ingest scheduler` a
 ```
 src/cem/
   api/            auth, deps, errors, middleware, router, v1/ (health, customers, feeds, ingest)
-  db/             engine (pooler-safe engine), transaction (UTC/ISO/actor per transaction), extensions (optional)
+  db/             engine (pooler-safe engine), transaction (UTC/ISO/actor per transaction), extensions (optional), seeds (example pack)
   ingestion/      base, registry, runner, store, jobs, scheduler, scheduling, worker, session,
                   service, parity, parity_store, hashing, errors, sources/
   repositories/   SQL for customers, feeds, ingest
@@ -984,6 +1001,7 @@ migrations/
   sql/            numbered SQL migrations (0001 baseline: the whole schema, 0002 review fixes)
   versions/       Alembic revisions that apply them
   env.py
+seeds/example/  the example seed pack (cem db seed example)
 tests/
   unit/           no database
   integration/    needs CEM_TEST_DATABASE_URL

@@ -818,7 +818,7 @@ cut-over, who curates and load order. Those answers are in 5.1. Five are still o
 | Timestamps | `timestamptz`, stored UTC | Sources are in mixed zones |
 | Calendar values | `date` for product terms, cost periods, snapshot days, validity. "Today" is the UTC day | These are days, not instants |
 | Future local events | N/A | CEM records what happened; it schedules nothing |
-| Enumerations | `text` + `CHECK` for fixed sets; lookup tables for normalized vocabularies, units, journey types, cost categories | Lookups carry attributes (open, live, won, rank) and are extended by rows. "Open" is read from the lookup, never hard-coded |
+| Enumerations | `text` + `CHECK` for sets that CEM's own code branches on (job status, `load_kind`, `allocation_method`, `amount_basis`, `key_format`, rebuild scopes, ...); lookup tables (code, name, attributes, foreign key) for every list an installation extends: normalized vocabularies, units, journey types, cost categories, source-system domains, team functions | Lookups carry attributes (open, live, won, rank) and are extended by rows. "Open" is read from the lookup, never hard-coded. The baseline seeds only rows that fit any installation; sample rows are the example seed pack (section 13.5) |
 | Multi-tenancy | N/A | Single internal organization |
 | Tenant enforcement | N/A | Access control is infrastructure's, outside this scope |
 | Uniqueness | (source system, source key) on every sourced table; case-insensitive lookup index on identity keys, and an index on the lower-cased 18-character form for Salesforce IDs | Makes every load idempotent and any-ID lookup fast |
@@ -841,6 +841,7 @@ cut-over, who curates and load order. Those answers are in 5.1. Five are still o
 
 ```mermaid
 erDiagram
+  source_domain ||--o{ source_system : classifies
   source_system ||--o{ source_identity : registers
   source_system ||--o{ code_map : "translated by"
   source_system ||--o{ source_cutover : "legacy side of"
@@ -881,6 +882,7 @@ erDiagram
   ticket ||--o| ticket : "migrated from"
   ticket ||--o{ ticket_sla_result : "judged by"
   sla_policy ||--o{ ticket_sla_result : applies
+  team_function ||--o{ team : classifies
   team ||--o{ assignee : has
   assignee ||--o{ ticket : "assigned to"
 
@@ -925,9 +927,9 @@ in `pg_proc` of those schemas.
 | Layer | Tables |
 |---|---|
 | `landing` | `feed`, `load_batch`, `source_cursor`, `source_record_current`, `source_record`, `rejected_row` |
-| `core` — sources, normalization | `source_system`, `source_cutover`, `cutover_identity_window`, `cutover_refresh_request`, `cutover_refresh_xact`, `shared_key_rule`, `norm_status`, `norm_identity_status`, `norm_deal_stage`, `norm_severity`, `norm_priority`, `norm_class`, `code_map`, `audit_log` |
+| `core` — sources, normalization | `source_domain`, `source_system`, `source_cutover`, `cutover_identity_window`, `cutover_refresh_request`, `cutover_refresh_xact`, `shared_key_rule`, `norm_status`, `norm_identity_status`, `norm_deal_stage`, `norm_severity`, `norm_priority`, `norm_class`, `code_map`, `audit_log` |
 | `core` — identity | `customer`, `source_identity`, `identity_xref`, `identity_link`, `identity_allocation` |
-| `core` — people | `team`, `assignee` |
+| `core` — people | `team_function`, `team`, `assignee` |
 | `core` — catalog | `unit`, `unit_conversion`, `product_family`, `offering`, `sku`, `sku_offering_map`, `product_map` |
 | `core` — deals | `deal`, `sold_line`, `deal_offering_override` |
 | `core` — tickets | `ticket`, `sla_policy`, `ticket_sla_result` |
@@ -1737,6 +1739,32 @@ Five fixes from the architecture review, in one migration (`migrations/sql/0002_
 | 3 | `landing.ingest_job_refuse_attempt_edit` refuses a change to `attempts` or `last_error` when the old row is `succeeded`, `failed` or `cancelled` | A finished job is history. No code writes either column on a finished row (checked in `jobs.py`, `store.py` and the baseline's own writers); the shadow purge stamps other columns, which stay open |
 | 4 | `landing.v_feed_run_daily.stopped`, the last column | `runs` counted stopped batches that were in neither `succeeded` nor `failed`. The view is not modelled in `cube/` |
 | 5 | `core.source_system.key_format` (`'plain'` or `'sf_id'`, default `'plain'`); `core.lookup_by_any_id` tests it instead of `code = 'salesforce'`. The row coded `salesforce` is set to `sf_id` by the migration | CEM is a framework: matching must not name one vendor. `key_format` is a property of the system, whatever its code: a system registered later (Salesforce is only the example) states `key_format = 'sf_id'` itself, or its ids match as `plain`. The registration snippet in `docs/ingestion-dlt.md` and the README do so |
+
+### 13.5 Lookup tables and the example seed pack (2026-12-18)
+
+The owner decided that CEM is a framework: no installation-specific mappings in the core. Installation-flavoured lists
+that were `CHECK (col IN (...))` or seed rows moved out of the baseline. The baseline was edited in place (no hub was
+deployed), so this is not a migration. Every CHECK list and every seed row was classified: a value that code branches
+on (SQL or Python), or that defines CEM's own semantics, stays a `CHECK`; a list an adopter would extend becomes a lookup
+table; a seed row that describes one organisation leaves the baseline.
+
+| # | Decision | Why |
+|---|---|---|
+| 1 | `core.source_system.domain` is a foreign key to the new lookup `core.source_domain (code, name)`; the CHECK list is gone. The baseline seeds the eight kinds (crm, ticketing, alerting, health, telemetry, marketing, finance, cem): the families of data CEM models | An adopter has other kinds of system (billing, hr, ...) and adds a row instead of altering a constraint. No SQL or Python branches on a domain value |
+| 2 | `core.team.function` is a foreign key to the new lookup `core.team_function (code, name)`; the CHECK list and the default `'support'` are gone. The default is `'other'`, the one seeded row | The functions of a team (soc, customer success, ...) are the organisation's. Only a neutral row is universal |
+| 3 | Seeded units shrink to `each`; `core.offering.default_unit_code` defaults to `'each'` (was `'endpoint'`) and the two conversions to `endpoint` are gone from the baseline | Endpoint, workstation, server and identity are the units of one business, and the conversions are its own, not physics |
+| 4 | `fin.cost_category` is empty in the baseline | Analyst, CSM and operations labor, licenses and hosting are one organisation's categories |
+| 5 | The new lookup tables follow the other curated tables: `utc_guard`, an audit trigger (`core.audit_row('code')`, so an adopter's edits are recorded), foreign keys without cascade (a code in use cannot be deleted or renamed). The referencing columns are not indexed (tiny tables whose rows no code deletes), stated in the lint suppressions | Database-architect rule: every foreign key is indexed or has a stated reason |
+| 6 | The example seed pack is `seeds/example/*.sql` (team functions, units and conversions, cost categories), idempotent (`ON CONFLICT DO NOTHING`), applied by `cem db seed example` in one transaction under the audit actor `cli/<person>`; `--print` writes the SQL and connects nowhere. The schema tests (`tests/schema/run_all.sh`) load it into every test database | An example to copy and edit, not something the schema needs. The image carries it (`.dockerignore`) |
+
+Kept as `CHECK` on purpose: everything the code or a view branches on (`alert.disposition`, `step_kind` and `outcome`,
+`deal.deal_type` expansion and amendment, `customer.lifecycle_status`, `source_identity.entity_kind` where `lead` is
+excluded from name matching, the cut-over `entity`, `code_map` kinds, the job, batch and parity vocabularies, rebuild
+scopes), and the sets that define CEM's own model: `assignee.kind`, `automation_rule` kinds and scope, `rollup`,
+`sla_policy.metric`, `amount_basis`, `allocation_method`, `key_format`, `source_system.lifecycle`, `journey_event_type.stage`. Left as
+`CHECK` for the owner to decide (no code branches on them, but they may be the framework's own): `ticket.origin`,
+`measure_definition.measure_kind`, `fin.cost_category.cost_class`, `customer_risk_daily.band`, and the seeded `norm_class`
+value `security_alert`.
 
 ## 14. Later plans (not this build)
 

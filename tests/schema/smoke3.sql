@@ -1,3 +1,4 @@
+-- needs: example-seeds
 -- Smoke 3: run against a fresh database loaded with the current schema, session in UTC. It builds its own
 -- data (nothing from other scripts). Expected failures are asserted through pg_temp.err() as ok_* columns,
 -- which must all be t; no ERROR line is expected in the output.

@@ -1,3 +1,4 @@
+-- needs: example-seeds
 -- Round 5 function search paths, the queue's transaction key and the alert triggers on partitions
 -- (cold-review item S1, the queue de-duplication key, and alert rebuild triggers on every partition):
 -- run against a fresh database loaded with the schema, session in UTC. It builds its own data.

@@ -310,12 +310,29 @@ END $$;
 -- ===========================================================================
 -- CORE: source systems and normalization
 -- ===========================================================================
+-- What kind of system a source system is (crm, ticketing, ...). A lookup table, not a CHECK: an adopter adds the
+-- kinds of system it has (billing, hr, ...). The rows are the families of data CEM itself models.
+CREATE TABLE core.source_domain (
+  code text PRIMARY KEY,
+  name text NOT NULL
+);
+INSERT INTO core.source_domain (code, name) VALUES
+  ('alerting', 'Alert platforms'),
+  ('cem', 'CEM itself (rows CEM writes)'),
+  ('crm', 'Customer relationship management: accounts, deals, sold lines'),
+  ('finance', 'Finance and billing systems'),
+  ('health', 'Customer health findings'),
+  ('marketing', 'Marketing and lead systems'),
+  ('telemetry', 'Product telemetry and usage measures'),
+  ('ticketing', 'Ticketing and service-management systems');
+CREATE TRIGGER source_domain_audit AFTER INSERT OR UPDATE OR DELETE ON core.source_domain
+  FOR EACH ROW EXECUTE FUNCTION core.audit_row('code');
+
 CREATE TABLE core.source_system (
   source_system_id           smallint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   code                       text NOT NULL UNIQUE,          -- 'salesforce', 'servicenow', 'tix_legacy', 'tix_new', ...
   name                       text NOT NULL,
-  domain                     text NOT NULL CHECK (domain IN
-                               ('crm','ticketing','alerting','health','telemetry','marketing','finance','cem')),
+  domain                     text NOT NULL REFERENCES core.source_domain,
   lifecycle                  text NOT NULL DEFAULT 'active' CHECK (lifecycle IN
                                ('planned','active','migrating_out','retired')),
   successor_source_system_id smallint REFERENCES core.source_system,
@@ -1013,13 +1030,22 @@ CREATE TRIGGER source_cutover_no_truncate BEFORE TRUNCATE ON core.source_cutover
 -- ===========================================================================
 -- CORE: people and teams (our own staff only; also the basis for labor cost)
 -- ===========================================================================
+-- The kind of work a team does (support, soc, ...). A lookup table, not a CHECK: the functions of a team are the
+-- adopter's. Only 'other' (the default) is seeded here; seeds/example/ holds a sample list.
+CREATE TABLE core.team_function (
+  code text PRIMARY KEY,
+  name text NOT NULL
+);
+INSERT INTO core.team_function (code, name) VALUES ('other', 'Other or not yet classified');
+CREATE TRIGGER team_function_audit AFTER INSERT OR UPDATE OR DELETE ON core.team_function
+  FOR EACH ROW EXECUTE FUNCTION core.audit_row('code');
+
 CREATE TABLE core.team (
   team_id    integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   code       text NOT NULL UNIQUE,
   name       text NOT NULL,
   tier       smallint CHECK (tier BETWEEN 0 AND 5),      -- support tier, where it applies
-  function   text NOT NULL DEFAULT 'support' CHECK (function IN
-               ('support','soc','customer_success','operations','engineering','other')),
+  function   text NOT NULL DEFAULT 'other' REFERENCES core.team_function,
   is_active  boolean NOT NULL DEFAULT true,
   updated_at timestamptz NOT NULL DEFAULT now()
 );
@@ -1063,11 +1089,8 @@ CREATE TABLE core.unit (
   unit_code   text PRIMARY KEY,
   description text NOT NULL
 );
-INSERT INTO core.unit VALUES
-  ('endpoint', 'Endpoint: a workstation or a server. The current unit of sale and of measurement'),
-  ('workstation', 'Workstation endpoint'), ('server', 'Server endpoint'),
-  ('identity', 'Identity pulled from the customer IT environment (possible future unit)'),
-  ('each', 'Counted item with no finer unit');
+-- Only the unit that fits any installation is seeded; seeds/example/ holds the endpoint family of units.
+INSERT INTO core.unit VALUES ('each', 'Counted item with no finer unit');
 
 CREATE TABLE core.product_family (
   product_family_id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -1084,7 +1107,7 @@ CREATE TABLE core.offering (
   product_family_id integer NOT NULL REFERENCES core.product_family,
   code              text NOT NULL UNIQUE,
   name              text NOT NULL,
-  default_unit_code text NOT NULL DEFAULT 'endpoint' REFERENCES core.unit,
+  default_unit_code text NOT NULL DEFAULT 'each' REFERENCES core.unit,
   is_active         boolean NOT NULL DEFAULT true,
   updated_at        timestamptz NOT NULL DEFAULT now()
 );
@@ -1108,8 +1131,6 @@ CREATE TABLE core.unit_conversion (
 );
 CREATE TRIGGER unit_conversion_audit AFTER INSERT OR UPDATE OR DELETE ON core.unit_conversion
   FOR EACH ROW EXECUTE FUNCTION core.audit_row('unit_conversion_id');
-INSERT INTO core.unit_conversion (from_unit_code, to_unit_code, factor) VALUES
-  ('workstation', 'endpoint', 1), ('server', 'endpoint', 1);
 
 -- Every SKU ever seen in a source, active or not. Never deleted. A SKU with no mapping rows is
 -- "unmapped" unless a steward marks it ignored (is_ignored and replaced_by_sku_id are steward-owned;
@@ -1797,13 +1818,7 @@ CREATE TABLE fin.cost_category (
   name       text NOT NULL,
   cost_class text NOT NULL CHECK (cost_class IN ('operational','goods'))   -- people vs license/infra
 );
-INSERT INTO fin.cost_category VALUES
-  ('analyst_labor', 'Analyst and support labor', 'operational'),
-  ('csm_labor', 'Customer success labor', 'operational'),
-  ('operations_labor', 'Operations labor', 'operational'),
-  ('license', 'Third-party licenses', 'goods'),
-  ('infrastructure', 'Infrastructure and hosting', 'goods'),
-  ('other_goods', 'Other cost of goods', 'goods');
+-- No rows are seeded: the cost categories are the adopter's (seeds/example/ holds a sample list).
 
 -- Hourly cost of a team's time. Used only as a KEY for spreading entered labor cost across
 -- customers by effort; the entered cost in fin.cost_entry is the authoritative total.

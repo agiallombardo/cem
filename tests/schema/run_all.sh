@@ -32,6 +32,9 @@
 #                       database is created TEMPLATE "<name>" instead of empty and the schema file is NOT applied.
 #                       The template must have no open connection. The same scripts and the same rules apply:
 #                       a migrated database has to pass what the draft passes.
+# The baseline seeds only what fits any installation. A script whose first line is `-- needs: example-seeds` also gets
+# the example seed pack (seeds/example/*.sql: units, cost categories, team functions) after the schema; the others run
+# on the bare baseline.
 # The connecting role must be able to CREATE DATABASE and CREATE EXTENSION (round5_misc, round5_paths, round5_queue,
 # round6_cutover, round6_guards, round6_queue, round7_cutover, round7_guards and round8_fixes also need the dblink extension from
 # postgresql-contrib to be installable; find them with: grep -l dblink *.sql). round6_cutover also creates and drops
@@ -148,6 +151,18 @@ for s in "${scripts[@]}"; do
   fi
   if [ -z "$template" ] && ! run -d "$db" -v ON_ERROR_STOP=1 -f - < "$schema" > "$tmp/schema.out" 2>&1; then
     echo "FAIL $s: schema did not apply"; tail -5 "$tmp/schema.out"; status=1; continue
+  fi
+  # The baseline seeds only what fits any installation. A script that uses example rows (units, cost categories, team
+  # functions) says so in its first line, `-- needs: example-seeds`; only those get the pack, as `cem db seed example`
+  # loads it. The others run on the bare baseline, which keeps them honest about what the baseline guarantees.
+  if head -n 1 "$here/$s.sql" | grep -q '^-- needs: example-seeds'; then
+    seed_failed=0
+    for seed in "$here"/../../seeds/example/*.sql; do
+      if ! run -d "$db" -v ON_ERROR_STOP=1 -f - < "$seed" > "$tmp/seed.out" 2>&1; then
+        echo "FAIL $s: example seed $(basename "$seed") did not apply"; tail -5 "$tmp/seed.out"; seed_failed=1; break
+      fi
+    done
+    if [ "$seed_failed" -eq 1 ]; then status=1; continue; fi
   fi
   run -d "$db" -A -F "$fs" -P null=NULL -P footer=on -f - < "$here/$s.sql" > "$tmp/$s.out" 2> "$tmp/$s.err"
   rc=$?

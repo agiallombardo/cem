@@ -26,19 +26,22 @@ DRAFT = REPO / "docs" / "superpowers" / "specs" / "2026-11-27-cem-schema-draft.s
 
 _SCHEMAS = "('core', 'fin', 'landing', 'summary')"
 
-# Seeded reference tables: their rows are part of the design.
-REFERENCE_TABLES = (
+# Reference (lookup) tables whose rows are compared: a table here is either seeded (its rows are part of the design) or
+# empty on purpose (its sample rows are the example seed pack, seeds/example/, which is not part of the schema).
+SEEDED_TABLES = (
     "core.norm_status",
     "core.norm_identity_status",
     "core.norm_deal_stage",
     "core.norm_severity",
     "core.norm_priority",
     "core.norm_class",
+    "core.source_domain",
+    "core.team_function",
     "core.unit",
-    "core.unit_conversion",
     "core.journey_event_type",
-    "fin.cost_category",
 )
+EMPTY_REFERENCE_TABLES = ("core.unit_conversion", "fin.cost_category")
+REFERENCE_TABLES = SEEDED_TABLES + EMPTY_REFERENCE_TABLES
 
 # kind -> query returning (key, definition text)
 _QUERIES: dict[str, str] = {
