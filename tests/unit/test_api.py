@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from cem.api.auth import Caller, ReadCaller, WriteCaller
-from cem.db.transaction import SESSION_SETTINGS_SQL
+from cem.db.transaction import SESSION_SETTINGS_TIMEOUT_SQL
 from tests.conftest import APP_KEY, OTHER_KEY, FakeEngine, LogCapture, auth
 
 LOOKUP = "/api/v1/customers/lookup"
@@ -105,8 +105,8 @@ def test_good_key_reads_and_defaults_actor_to_app_name(
     assert r.json() == [ROW]
     # first statement of the transaction is the UTC / ISO / actor line, actor = app name
     sql, params = fake_engine.conn.calls[0]
-    assert sql == str(SESSION_SETTINGS_SQL)
-    assert params == {"actor": "dashboards"}  # no X-CEM-Actor: the app name
+    assert sql == str(SESSION_SETTINGS_TIMEOUT_SQL)  # reads carry the API read timeout
+    assert params == {"actor": "dashboards", "timeout_ms": "15000"}  # no header: the app name
     assert "core.lookup_by_any_id" in fake_engine.conn.calls[1][0]
     assert fake_engine.conn.calls[1][1] == {"key": "0015000000ABCDEFAA"}
 
@@ -114,12 +114,15 @@ def test_good_key_reads_and_defaults_actor_to_app_name(
 def test_second_key_resolves_to_its_own_app(client: TestClient, fake_engine: FakeEngine) -> None:
     r = client.get(LOOKUP, params={"key": "x"}, headers=auth(OTHER_KEY))
     assert r.status_code == 200
-    assert fake_engine.conn.calls[0][1] == {"actor": "cost-form"}
+    assert fake_engine.conn.calls[0][1] == {"actor": "cost-form", "timeout_ms": "15000"}
 
 
 def test_read_actor_header_overrides_default(client: TestClient, fake_engine: FakeEngine) -> None:
     client.get(LOOKUP, params={"key": "x"}, headers=auth(actor="jane@msp.example"))
-    assert fake_engine.conn.calls[0][1] == {"actor": "dashboards/jane@msp.example"}
+    assert fake_engine.conn.calls[0][1] == {
+        "actor": "dashboards/jane@msp.example",
+        "timeout_ms": "15000",
+    }
 
 
 def test_lookup_no_match_is_empty_list(client: TestClient, fake_engine: FakeEngine) -> None:
@@ -292,7 +295,7 @@ def test_actor_is_app_slash_person_in_the_audit_session(
     client: TestClient, fake_engine: FakeEngine
 ) -> None:
     client.get(LOOKUP, params={"key": "x"}, headers=auth(OTHER_KEY, actor="alice"))
-    assert fake_engine.conn.calls[0][1] == {"actor": "cost-form/alice"}
+    assert fake_engine.conn.calls[0][1] == {"actor": "cost-form/alice", "timeout_ms": "15000"}
 
 
 def test_actor_header_is_decoded_as_utf8(app: FastAPI, client: TestClient) -> None:

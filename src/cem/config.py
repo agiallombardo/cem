@@ -191,6 +191,8 @@ class Settings(BaseSettings):
     # Comma-separated "app-name:scope:secret" (scope read | operate; the old "app-name:secret" is
     # read-only and deprecated). Empty means every authenticated call is refused.
     api_keys: SecretStr = SecretStr("")
+    # Transaction-local statement_timeout for API read routes (ms; 0 = none, max one hour).
+    api_read_statement_timeout_ms: int = Field(15_000, ge=0, le=3_600_000)
 
     ingest_batch_size: int = Field(500, ge=1, le=10_000)
 

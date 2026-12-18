@@ -545,3 +545,13 @@ def test_a_long_http_timeout_alone_still_starts(timeout: float) -> None:
     must still load: the total follows it (twice, at least 300 s)."""
     s = Settings(_env_file=None, ingest_http_timeout_s=timeout)  # type: ignore[call-arg]
     assert s.http_total_timeout_s == max(300, 2 * timeout) > timeout
+
+
+def test_api_read_statement_timeout_setting(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert Settings(_env_file=None).api_read_statement_timeout_ms == 15000  # type: ignore[call-arg]
+    monkeypatch.setenv("CEM_API_READ_STATEMENT_TIMEOUT_MS", "0")
+    assert Settings(_env_file=None).api_read_statement_timeout_ms == 0  # type: ignore[call-arg]
+    for bad in ("-1", "3600001"):
+        monkeypatch.setenv("CEM_API_READ_STATEMENT_TIMEOUT_MS", bad)
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None)  # type: ignore[call-arg]

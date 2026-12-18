@@ -109,7 +109,9 @@ first part of 16 or more characters is accepted as part of the secret). A refusa
 - `X-CEM-Actor: <person>` names the signed-in person (UTF-8, no control or format characters). The audit
   actor `<app>/<person>` must fit 200 characters, so the person may use `200 - len(app) - 1`: a longer
   value is refused (400 `invalid_actor`), never clipped. It is **required on writes** (400
-  `actor_required` without it, 400 `invalid_actor` if malformed). On reads it is optional.
+  `actor_required` without it, 400 `invalid_actor` if malformed). On reads it is optional. Only the app half
+  of the actor is authenticated (by its API key); CEM does not verify the person, it trusts the calling app
+  to authenticate its users.
 - The **audit actor** (`cem.actor`, `requested_by`) is `<app>/<person>`, for example `steward-ui/alice`.
   A read without the header is recorded as just the app name. The CLI records `cli/<person>` and applies
   the same rules to `--actor` (exit 2 when it is blank, has control characters or is over 196 characters).
@@ -200,7 +202,7 @@ An answer that needs no write (a running or paused equivalent job: 200 `coalesce
 | 413 `payload_too_large` | The request body is over **1 MiB**; nothing was done (a declared `Content-Length` is refused before any byte is read; a chunked body is counted as a route reads it: a route that takes no body, such as a pause, ignores it) | Send less |
 | 422 `validation_error`, `invalid_cursor`, `invalid_job_request` | The request is not valid | Fix the request; do not retry as is |
 | 500 `internal_error`, `database_error` | A fault on our side | Report the `request_id`; retry only an idempotent call |
-| 503 `database_unavailable`, `not_ready` | The database is unreachable or timed out (`/health/ready` answers `not_ready` after 5 s; the check is cut off and finishes draining in the background, and a probe that arrives meanwhile is answered `not_ready` without a second connection) | Retry after `Retry-After` (5 s) with the same request, except `POST /ingest/jobs`: see the recipe below |
+| 503 `database_unavailable`, `not_ready` | The database is unreachable or timed out (a read is cancelled after `CEM_API_READ_STATEMENT_TIMEOUT_MS`, default 15000 ms, 0 = no limit; `/health/ready` answers `not_ready` after 5 s; the check is cut off and finishes draining in the background, and a probe that arrives meanwhile is answered `not_ready` without a second connection) | Retry after `Retry-After` (5 s) with the same request, except `POST /ingest/jobs`: see the recipe below. A read cancelled by `CEM_API_READ_STATEMENT_TIMEOUT_MS` (SQLSTATE 57014; the log has `root_error_type=QueryCanceled` and `dependency_error_code=57014`) fails the same way if resent: retry once at most, then raise the limit or narrow the request. The limit applies to each statement of a read, not to the whole request (some reads run 2-3 statements) |
 
 A write that got no answer (a timeout, a dropped connection, a 5xx) may or may not have been applied.
 Each write route's answer is read in the same transaction as the change, so a 503 or 500 means the change

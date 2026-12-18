@@ -6,6 +6,10 @@ Calling apps (dashboards, steward screens, the cost form) authenticate with a Be
 (``cem.actor``, ``requested_by``) is ``<app>/<person>``, e.g. ``steward-ui/alice``. Writes require
 the header; on reads it is optional and the actor defaults to the app name.
 
+Trust boundary: only the app half is authenticated (by its API key). The person half is the calling
+app's assertion from ``X-CEM-Actor``; CEM does not verify it and trusts the app to authenticate its
+own users.
+
 TODO(entra): replace ``authenticate_app`` with validation of an Entra ID access token or a managed
 identity (verify issuer/audience/signature against the tenant JWKS, map the app registration or
 managed-identity object id to the ``app`` name and scope). Keep the ``Caller`` shape so nothing
