@@ -2,7 +2,7 @@
 
 The first page of a job extracts the whole read into the staging destination; every page then
 reads that one load back, so a resume (possibly in another process) continues the same snapshot.
-The page token is ``"<load_id>|<extract start>|<last row_seq>"``. See ``docs/ingestion-dlt.md``.
+The page token is ``"<load_id>|<extract start>|<last row_seq>|<rows extracted>"``. See ``docs/ingestion-dlt.md``.
 """
 
 from __future__ import annotations
@@ -48,10 +48,10 @@ def _watermark(value: str) -> datetime:
         raise StagedLoadError("the watermark is not a usable ISO-8601 timestamp") from None
 
 
-def _split_token(token: str) -> tuple[str, datetime, int]:
+def _split_token(token: str) -> tuple[str, datetime, int, int]:
     error = StagedLoadError("the page token is not valid")
     parts = token.split("|")
-    if len(parts) != 3 or not all(parts) or not re.fullmatch(r"[0-9]+", parts[2]):
+    if len(parts) != 4 or not all(parts) or not all(re.fullmatch(r"[0-9]+", p) for p in parts[2:]):
         raise error
     try:
         started = datetime.fromisoformat(parts[1])
@@ -59,7 +59,7 @@ def _split_token(token: str) -> tuple[str, datetime, int]:
         raise error from None
     if started.tzinfo is None:
         raise error
-    return parts[0], started, int(parts[2])
+    return parts[0], started, int(parts[2]), int(parts[3])
 
 
 class StagedLoader(Loader):
@@ -86,9 +86,9 @@ class StagedLoader(Loader):
                         "the extract returned no records for a full_compare feed; nothing was marked"
                     )
                 return Page([])
-            load_id = extracted.load_id
+            load_id, total = extracted.load_id, extracted.rows
         else:
-            load_id, started, after = _split_token(ctx.page_token)
+            load_id, started, after, total = _split_token(ctx.page_token)
 
         rows = await asyncio.to_thread(staging.read, self.feed, load_id, after, self.page_size + 1)
         if not rows:  # a token is only given when a further row exists
@@ -96,7 +96,12 @@ class StagedLoader(Loader):
         next_token = None
         if len(rows) > self.page_size:
             rows = rows[: self.page_size]
-            next_token = f"{load_id}|{started.isoformat()}|{int(rows[-1][SEQ_COLUMN])}"
+            next_token = f"{load_id}|{started.isoformat()}|{int(rows[-1][SEQ_COLUMN])}|{total}"
+
+        # rows are numbered 1..total: a last page that ends elsewhere lost part of the load, and a
+        # full_compare sweep would mark the missing records deleted
+        elif int(rows[-1][SEQ_COLUMN]) != total:
+            raise StagedLoadError("the staged load is incomplete; start a new job")
 
         records: list[SourceRecord] = []
         rejects: list[SourceReject] = []

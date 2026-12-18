@@ -24,9 +24,21 @@ DESTINATION__<TYPE>__CREDENTIALS=<credentials>
 ```
 
 **The destination must be durable and shared by all workers.** A job can resume in another
-process or on another host; a local file or in-memory destination fails that resume with "the
-staged load is gone". Loads older than 7 days are purged after a successful extract, so a job
+process or on another host. A local file destination serves workers on one host only (a resume on
+another host fails with "the staged load is gone"); an in-memory one does not survive the process. Loads older than 7 days are purged after a successful extract, so a job
 paused for longer than that must be cancelled and started again.
+
+### Index for SQL destinations
+
+Every page filters one load and reads it in source order. On a SQL destination, create this index
+once per table, after the first load has created the table (CEM runs no DDL for it):
+
+```sql
+CREATE INDEX salesforce_account_load_seq ON dlt_raw.salesforce_account (_dlt_load_id, row_seq);
+CREATE INDEX servicenow_ticket_load_seq ON dlt_raw.servicenow_ticket (_dlt_load_id, row_seq);
+```
+
+Adjust to your dialect; skip it where the destination has no indexes.
 
 ## Required dlt settings
 
@@ -73,14 +85,15 @@ INSERT INTO core.source_system (code, name, domain) VALUES
 ON CONFLICT (code) DO NOTHING;
 
 INSERT INTO landing.feed
-  (source_system_id, entity, description, lands_in, expected_interval, late_after)
-SELECT s.source_system_id, f.entity, f.description, 'landing', f.expected_interval, f.late_after
+  (source_system_id, entity, description, lands_in, expected_interval, late_after, max_run_time)
+SELECT s.source_system_id, f.entity, f.description, 'landing', f.expected_interval, f.late_after,
+  f.max_run_time
 FROM (VALUES
   ('salesforce', 'account', 'Salesforce accounts (full compare)',
-   interval '1 day', interval '2 days'),
+   interval '1 day', interval '2 days', interval '4 hours'),
   ('servicenow', 'ticket', 'ServiceNow tickets (changes)',
-   interval '15 minutes', interval '1 hour')
-) AS f (code, entity, description, expected_interval, late_after)
+   interval '15 minutes', interval '1 hour', interval '1 hour')
+) AS f (code, entity, description, expected_interval, late_after, max_run_time)
 JOIN core.source_system s USING (code)
 ON CONFLICT (source_system_id, entity) DO NOTHING;
 
@@ -99,4 +112,10 @@ cem ingest start servicenow ticket
 `cem ingest run` (no job) works only for the ticket feed: `full_compare` needs a job.
 
 A run fails without marking anything deleted when the Salesforce extract returns no records, or
-when a staged load is missing on resume.
+when a staged load is missing or incomplete.
+
+- The `salesforce` / `account` cursor may move backwards (the newest account was deleted). Nothing
+  reads it: every run lists all accounts.
+- Cancelling a job or shutting a worker down does not stop an extract thread that is already
+  running. It finishes in the background, and a second worker may meanwhile start another listing
+  of the same source.

@@ -196,12 +196,12 @@ async def test_next_token_only_when_the_extra_row_came_back(n: int, sizes: list[
     assert [r[2] for r in staging.reads] == [3] * len(sizes)
 
 
-async def test_token_holds_load_id_extract_start_and_last_row_seq() -> None:
+async def test_token_holds_load_id_extract_start_last_row_seq_and_total() -> None:
     staging = FakeStaging([ticket(f"k{i}") for i in range(3)])
     before = datetime.now(UTC)
     page = await loader(staging, page_size=2).fetch_page(ctx())
-    load_id, started, seq = str(page.next_page_token).split("|")
-    assert load_id == "1001.5" and seq == "2"
+    load_id, started, seq, total = str(page.next_page_token).split("|")
+    assert load_id == "1001.5" and (seq, total) == ("2", "3")
     assert before <= datetime.fromisoformat(started) <= datetime.now(UTC)
 
 
@@ -220,15 +220,18 @@ async def test_source_changes_while_paging_the_job_keeps_its_load_id() -> None:
     [
         "",
         "secret",
-        "1|2026-01-01T00:00:00+00:00",
-        "1|secret|1",
-        "1|2026-01-01T00:00:00|1",
-        "|2026-01-01T00:00:00+00:00|1",
-        "1|2026-01-01T00:00:00+00:00|",
-        "1|2026-01-01T00:00:00+00:00|x|y",
-        "1|2026-01-01T00:00:00+00:00|secret",
-        "1|2026-01-01T00:00:00+00:00|-1",
-        "1|2026-01-01T00:00:00+00:00|\u00b2",
+        "1|2026-01-01T00:00:00+00:00|1",
+        "1|secret|1|2",
+        "1|2026-01-01T00:00:00|1|2",
+        "|2026-01-01T00:00:00+00:00|1|2",
+        "1|2026-01-01T00:00:00+00:00||2",
+        "1|2026-01-01T00:00:00+00:00|1|",
+        "1|2026-01-01T00:00:00+00:00|1|2|y",
+        "1|2026-01-01T00:00:00+00:00|secret|2",
+        "1|2026-01-01T00:00:00+00:00|-1|2",
+        "1|2026-01-01T00:00:00+00:00|\u00b2|2",
+        "1|2026-01-01T00:00:00+00:00|1|secret",
+        "1|2026-01-01T00:00:00+00:00|1|-2",
     ],
 )
 async def test_malformed_token_fails_non_retryably(token: str) -> None:
@@ -312,6 +315,27 @@ async def test_load_emptied_before_resume_fails_the_run(cls: type[Any]) -> None:
     assert result.status == "failed" and not result.retryable
     assert "staged load is gone" in str(result.error)
     assert world.swept == [] and world.cursor is None and len(staging.sinces) == 1
+
+
+@pytest.mark.parametrize("cls", [ServiceNowTicketLoader, SalesforceAccountLoader])
+@pytest.mark.parametrize("page_size", [500, 2], ids=["first-page", "later-page"])
+async def test_load_missing_its_tail_fails_the_run(cls: type[Any], page_size: int) -> None:
+    class Truncated(FakeStaging):
+        def extract(self, cfg: FeedConfig, since: datetime | None) -> Extracted:
+            extracted = super().extract(cfg, since)
+            rows = self.loads[str(extracted.load_id)]
+            rows[:] = [r for r in rows if r[SEQ_COLUMN] <= 3]
+            return extracted
+
+    staging = Truncated([ticket(f"k{i}") for i in range(5)])
+    world = World()
+    world.current["k4"] = (b"h", False)
+    result = await run_job(
+        loader(staging, cls, page_size=page_size), make_job(), world.uow(), SESSION
+    )
+    assert result.status == "failed" and not result.retryable
+    assert "staged load is incomplete" in str(result.error)
+    assert world.swept == [] and world.phases == [] and world.cursor is None
 
 
 # ---- records and rejects -------------------------------------------------------------------------
@@ -406,8 +430,8 @@ async def test_later_page_caps_the_watermark_at_the_extract_start_in_the_token()
     staging = FakeStaging([ticket("a"), ticket("b", datetime(2026, 1, 3, tzinfo=UTC))])
     ld = loader(staging, page_size=1)
     first = await ld.fetch_page(ctx())
-    load_id, _, row_id = str(first.next_page_token).split("|")
-    token = f"{load_id}|2026-01-02T00:00:00+00:00|{row_id}"
+    load_id, _, seq, total = str(first.next_page_token).split("|")
+    token = f"{load_id}|2026-01-02T00:00:00+00:00|{seq}|{total}"
     page = await ld.fetch_page(ctx(token=token, progress=first.watermark))
     assert [r.source_key for r in page.records] == ["b"]
     assert page.watermark == "2026-01-01T00:00:00+00:00"

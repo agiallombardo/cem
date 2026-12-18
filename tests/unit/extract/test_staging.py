@@ -12,6 +12,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
+import dlt
 import pytest
 from dlt.common.configuration.exceptions import ConfigurationException
 from structlog.testing import capture_logs
@@ -189,6 +190,29 @@ def test_staged_rows_are_numbered_in_the_order_the_source_yields_them(monkeypatc
     ]
 
 
+def test_a_load_with_failed_jobs_is_an_error(monkeypatch, tmp_path):
+    monkeypatch.setenv("DESTINATION_TYPE", "filesystem")
+    monkeypatch.setenv("DESTINATION__FILESYSTEM__BUCKET_URL", str(tmp_path))
+    staging = DltStaging(records=records_of(account(1)))
+    real = staging._pipeline
+
+    def with_failed_job(cfg, work):
+        pipeline = real(cfg, work)
+
+        def run(source):
+            info = type(pipeline).run(pipeline, source)
+            return SimpleNamespace(loads_ids=info.loads_ids, has_failed_jobs=True)
+
+        monkeypatch.setattr(pipeline, "run", run)
+        return pipeline
+
+    monkeypatch.setattr(staging, "_pipeline", with_failed_job)
+    dlt.config["load.raise_on_failed_jobs"] = False
+    with pytest.raises(StagingError, match="failed jobs"):
+        staging.extract(SALESFORCE_ACCOUNT, None)
+    assert dlt.config["load.raise_on_failed_jobs"] is True
+
+
 class _Query:
     def __init__(self):
         self.calls = []
@@ -257,6 +281,21 @@ def test_round_trip_all_rejected_first_load_then_good_rows(feed):
     )
     [row] = DltStaging().read(feed, later.load_id, None, 10)
     assert row["source_parent_key"] == "001000000000001AAA" and row[REJECT_COLUMN] is None
+
+
+@needs_destination
+def test_round_trip_reads_in_source_order_with_a_repeated_key(feed):
+    """Keys out of order, one yielded twice: pages of 2 come back exactly as the source gave them."""
+    order = [7, 2, 9, 1, 2, 5, 8, 3, 4, 6, 12, 11]
+    rows = [account(k, source_name=f"v{i}") for i, k in enumerate(order)]
+    loaded = DltStaging(records=records_of(*rows)).extract(feed, None)
+
+    got, after = [], None
+    while page := DltStaging().read(feed, loaded.load_id, after, 2):
+        got += page
+        after = page[-1][SEQ_COLUMN]
+    assert [r["source_name"] for r in got] == [f"v{i}" for i in range(len(order))]
+    assert [r[SEQ_COLUMN] for r in got] == list(range(1, len(order) + 1))
 
 
 @needs_destination

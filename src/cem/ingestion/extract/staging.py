@@ -117,6 +117,8 @@ class DltStaging(Staging):
 
         # Completed load files hold allow-listed data; do not keep them on disk.
         dlt.config["load.delete_completed_jobs"] = True
+        # A load that lost a job is not a snapshot: never report it as loaded.
+        dlt.config["load.raise_on_failed_jobs"] = True
         return dlt.pipeline(
             pipeline_name=f"cem_{table_name(cfg)}",
             destination=self._destination,
@@ -179,6 +181,8 @@ class DltStaging(Staging):
                 raise _failure(exc) from None
             if not consumed:
                 raise StagingError("dlt did not consume the new records; nothing was staged")
+            if info.has_failed_jobs:
+                raise StagingError("the dlt load has failed jobs; the staged load is incomplete")
             if rows and len(info.loads_ids) != 1:
                 raise StagingError(f"expected one dlt load, got {len(info.loads_ids)}")
             result = Extracted(info.loads_ids[0] if rows else None, rows)
