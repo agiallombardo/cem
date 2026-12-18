@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 import requests
+from dlt.common.configuration.providers.toml import StringTomlProvider
 from requests.adapters import BaseAdapter
 
 from cem.ingestion.extract import SALESFORCE_ACCOUNT, SERVICENOW_TICKET, http
@@ -63,6 +64,7 @@ def env_only_dlt_lookup(monkeypatch):
     monkeypatch.setattr(
         http, "_lookup", lambda kind, key: os.environ.get(key.replace(".", "__").upper())
     )
+    monkeypatch.setattr(http, "_providers", lambda: [], raising=False)
 
 
 @pytest.fixture
@@ -798,9 +800,59 @@ def test_field_map_allows_two_fields_to_swap(monkeypatch):
     assert out["priority"] == "source_severity" and out["severity"] == "source_priority"
 
 
-@pytest.mark.parametrize("name", ["SOURCE_KEY", "SOURCE_UPDATED_AT"])
-def test_field_map_never_configures_the_key_or_update_time(monkeypatch, name):
-    monkeypatch.setenv(f"SOURCES__SERVICENOW__TICKET_FIELD_{name}", "u_other")
+@pytest.mark.parametrize(
+    "name",
+    [
+        "SOURCE_KEY",  # fixed
+        "SOURCE_UPDATED_AT",  # fixed
+        "SOURCE_SEVRITY",  # typo
+        "ACKNOWLEDGED_AT",  # a CEM name with no default source field
+    ],
+)
+def test_field_map_refuses_a_name_it_cannot_configure(monkeypatch, name):
+    monkeypatch.setenv(f"SOURCES__SERVICENOW__TICKET_FIELD_{name}", "u_canary")
+    with pytest.raises(http.SourceConfigError, match=f"ticket_field_{name.lower()}") as e:
+        ticket_map()
+    assert "canary" not in str(e.value)
+
+
+def test_field_map_refuses_an_env_name_dlt_would_not_read(monkeypatch):
+    monkeypatch.setenv("SOURCES__SERVICENOW__ticket_field_source_severity", "u_canary")
+    with pytest.raises(http.SourceConfigError, match="ticket_field_source_severity") as e:
+        ticket_map()
+    assert "canary" not in str(e.value)
+
+
+@pytest.mark.parametrize(
+    "key", ["ticket_field_SOURCE_SEVERITY", "Ticket_Field_source_severity", "ticket_field_sevrity"]
+)
+def test_field_map_refuses_an_unknown_toml_key(monkeypatch, key):
+    toml = StringTomlProvider(f'[sources.servicenow]\n{key} = "u_canary"\n')
+    monkeypatch.setattr(http, "_providers", lambda: [toml])
+    with pytest.raises(http.SourceConfigError, match=key) as e:
+        ticket_map()
+    assert "canary" not in str(e.value)
+
+
+def test_field_map_accepts_known_toml_keys_and_other_settings(monkeypatch):
+    toml = StringTomlProvider(
+        '[sources.servicenow]\nticket_field_source_severity = "u_sev"\npage_size = 5\n'
+        '[sources.salesforce]\naccount_field_nope = "x"\n'
+    )
+    monkeypatch.setattr(http, "_providers", lambda: [toml])
+    assert list(ticket_map().values()) == list(TICKET_FIELDS.values())
+
+
+def test_field_map_does_not_echo_an_unsafe_setting_name(monkeypatch):
+    toml = StringTomlProvider('[sources.servicenow]\n"ticket_field_zz canary" = "u_sev"\n')
+    monkeypatch.setattr(http, "_providers", lambda: [toml])
+    with pytest.raises(http.SourceConfigError, match="ticket_field_") as e:
+        ticket_map()
+    assert "canary" not in str(e.value)
+
+
+def test_field_map_ignores_an_empty_unknown_setting(monkeypatch):
+    monkeypatch.setenv("SOURCES__SERVICENOW__TICKET_FIELD_SOURCE_KEY", "")
     assert ticket_map() == TICKET_FIELDS
 
 

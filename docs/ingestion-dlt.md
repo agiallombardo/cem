@@ -116,6 +116,10 @@ contact, caller, assignee, e-mail, phone or address). CEM checks only the form o
 the field holds.
 
 - `source_key` and `source_updated_at` cannot be configured.
+- Any other `account_field_*` / `ticket_field_*` setting (a misspelled or wrongly cased name, a
+  fixed field, a CEM name not in the table) stops the run. An empty one is ignored. Names in
+  `.dlt/*.toml` are lower case. Not checked: Docker secret files under `/run/secrets`, and single
+  keys held in a dlt vault provider that have not been loaded.
 - A field may fill only one CEM name. A badly formed or repeated name stops the run.
 - `source_parent_key` must still hold a Salesforce ID, and `opened_at`, `resolved_at` and
   `closed_at` a timestamp; otherwise the row is rejected.

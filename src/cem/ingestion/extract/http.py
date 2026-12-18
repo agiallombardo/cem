@@ -7,6 +7,7 @@ messages name the missing setting, never a value.
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -64,6 +65,47 @@ def _lookup(kind: str, key: str) -> Any:
 
     store = dlt.secrets if kind == "secret" else dlt.config
     return store.get(key)
+
+
+def _providers() -> list[Any]:
+    """dlt's config providers, secret ones included; a seam like `_lookup`."""
+    import dlt
+
+    return list(dlt.config.config_providers)
+
+
+def _refuse_unknown_fields(section: str, entity: str, names: set[str]) -> None:
+    """Refuse a non-empty ``<entity>_field_*`` setting that `_lookup` would never read, so a
+    misspelled one does not silently leave the default in place. Names only, never values."""
+    from dlt.common.typing import AnyType, TSecretValue
+
+    prefix = f"{entity}_field_"
+    known = {prefix + name for name in names}
+    unknown: set[str] = set()
+    env_prefix = env_hint(section, prefix)
+    readable = {env_hint(section, key) for key in known}
+    for env, value in os.environ.items():
+        if value and env.upper().startswith(env_prefix) and env not in readable:
+            # the setting part as typed, lowercased when it is the usual all-caps form
+            typed = env[len(env_hint(section, "")) :]
+            unknown.add(typed.lower() if typed.isupper() else typed)
+    for provider in _providers():
+        if provider.is_empty:
+            continue
+        hint = TSecretValue if provider.supports_secrets else AnyType
+        table, _ = provider.get_value(section, hint, None, "sources")
+        if not isinstance(table, Mapping):  # the environment has no tables: scanned above
+            continue
+        for key, value in table.items():
+            if value not in (None, "") and key.casefold().startswith(prefix) and key not in known:
+                unknown.add(key)
+    if unknown:
+        key = min(unknown)
+        shown = key if re.fullmatch(r"[A-Za-z0-9_]+", key) else f"{prefix}<unprintable name>"
+        raise SourceConfigError(
+            f"sources.{section}.{shown} is not a configurable field setting; "
+            f"use one of: {', '.join(sorted(known))}"
+        )
 
 
 def _key(section: str, name: str) -> str:
@@ -138,7 +180,9 @@ def field_map(
 ) -> dict[str, str]:
     """`defaults` (source field -> payload name) with each source field replaced by the one set in
     ``sources.<section>.<entity>_field_<payload name>``. A configured name must match `pattern` (it
-    goes into the source's query) and may not repeat another field, ignoring case."""
+    goes into the source's query) and may not repeat another field, ignoring case. Any other
+    ``<entity>_field_*`` setting is refused."""
+    _refuse_unknown_fields(section, entity, set(defaults.values()) - set(FIXED_FIELDS))
     fields: dict[str, str] = {}  # payload name -> source field
     configured: list[str] = []
     for source, name in defaults.items():
