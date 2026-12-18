@@ -804,6 +804,20 @@ def writers(i: dict[str, int]) -> list[Writer]:
             ["audit_core"],
         ),
         Writer(
+            "source_domain",
+            ("core.source_domain",),
+            [ins("core.source_domain", "code, name", "'g_domain', 'G domain'")],
+            [CORE, "INSERT ON core.source_domain"],
+            ["audit_core"],
+        ),
+        Writer(
+            "team_function",
+            ("core.team_function",),
+            [ins("core.team_function", "code, name", "'g_function', 'G function'")],
+            [CORE, "INSERT ON core.team_function"],
+            ["audit_core"],
+        ),
+        Writer(
             "product_map",
             ("core.product_map",),
             [

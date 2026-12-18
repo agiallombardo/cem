@@ -152,7 +152,7 @@ def test_money_amounts_round_to_two_decimals(conn: psycopg.Connection[Any]) -> N
     )
     conn.execute(  # type: ignore[arg-type]
         "INSERT INTO core.sold_line (deal_id, source_system_id, source_key, sku_id, quantity, unit_code) "
-        "SELECT d.deal_id, d.source_system_id, 'L-money', k.sku_id, 1, 'endpoint' FROM core.deal d, core.sku k "
+        "SELECT d.deal_id, d.source_system_id, 'L-money', k.sku_id, 1, 'each' FROM core.deal d, core.sku k "
         "WHERE d.source_key = 'D-money' AND k.sku_code = 'SKU-M'"
     )
     conn.execute(  # type: ignore[arg-type]

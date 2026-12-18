@@ -892,7 +892,7 @@ calls) and run these very statements as roles that hold exactly these groups (`t
 | `core.identity_link` (confirmed links, status changes, ending a link) | `queue`, `audit_core`, `cutover_read`, `cutover_new`, and `GRANT UPDATE (created_at) ON core.customer` |
 | `core.customer` (parent change, merge; a rename needs nothing; `merge_cols` too for a role with column-level `UPDATE` that calls `core.merge_customer()`; a merge also writes `core.identity_link`: table rights on it) | `queue`, `audit_core`, `cutover_read`, `cutover_new` |
 | `core.source_cutover` | `audit_core`, `cutover_read`, `cutover_new`, and `queue` unless the writer holds table-level `SELECT` and `INSERT` on `summary.rebuild_queue` (see the second note) |
-| `core.assignee`, `shared_key_rule`, `sla_policy`, `identity_xref`, `code_map`, `product_map` | `audit_core` |
+| `core.assignee`, `shared_key_rule`, `sla_policy`, `identity_xref`, `code_map`, `product_map`, `source_domain`, `team_function` | `audit_core` |
 | `core.sku`, `measure_definition`, `unit_conversion` | `audit_core`, and `queue` for a writer that does not hold table-level `SELECT` on `summary.rebuild_queue` (see the first note) |
 | `fin.fx_rate`, `fin.sold_line_price`, `fin.labor_rate` | `audit_fin` |
 | `fin.cost_entry` (a superseding insert needs `UPDATE (is_superseded)` on the table), with `SELECT` on the table | `audit_fin` |
