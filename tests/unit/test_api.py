@@ -217,12 +217,15 @@ def test_empty_api_keys_log_a_startup_warning(log_capture: Callable[..., LogCapt
     from cem.config import Settings
     from cem.main import create_app
 
+    api_url = "postgresql+psycopg://api:pw@127.0.0.1:1/db"  # set: no api_db_url_fallback warning
     cap = log_capture("INFO")
-    create_app(Settings(_env_file=None, api_keys=""), configure_logs=False)  # type: ignore[call-arg]
+    create_app(  # type: ignore[call-arg]
+        Settings(_env_file=None, api_keys="", api_database_url=api_url), configure_logs=False
+    )
     assert [e["message"] for e in cap.events] == ["no_api_keys_configured"]
     cap = log_capture("INFO")
     create_app(  # a configured key: no warning
-        Settings(_env_file=None, api_keys=f"a:read:{'z' * 20}"),
+        Settings(_env_file=None, api_keys=f"a:read:{'z' * 20}", api_database_url=api_url),
         configure_logs=False,  # type: ignore[call-arg]
     )
     assert cap.events == []
@@ -539,7 +542,11 @@ def test_legacy_key_entries_are_logged_as_a_deprecation(
     from cem.main import create_app
 
     cap = log_capture("INFO")
-    s = Settings(_env_file=None, api_keys=f"old:{'q' * 20}")  # type: ignore[call-arg]
+    s = Settings(  # type: ignore[call-arg]
+        _env_file=None,
+        api_keys=f"old:{'q' * 20}",
+        api_database_url="postgresql+psycopg://api:pw@127.0.0.1:1/db",
+    )
     create_app(s, configure_logs=False)
     events = cap.events
     assert events[0]["message"] == "api_key_without_scope_is_read_only"
@@ -611,7 +618,7 @@ def test_a_startup_failure_is_logged_without_the_exception_message(
     def boom(_settings: object) -> None:
         raise ValueError(f"invalid literal for int() with base 10: '{canary}@host:5432'")
 
-    monkeypatch.setattr("cem.main.create_engine", boom)
+    monkeypatch.setattr("cem.main.create_api_engine", boom)
     client = TestClient(app)
     with structlog.testing.capture_logs() as events, pytest.raises(RuntimeError) as info:
         client.__enter__()

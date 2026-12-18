@@ -16,7 +16,7 @@ from cem.api.errors import register_exception_handlers
 from cem.api.middleware import RequestContextMiddleware
 from cem.api.router import api_router
 from cem.config import Settings, get_settings_or_exit
-from cem.db.engine import create_engine
+from cem.db.engine import api_url_is_set, create_api_engine
 from cem.ingestion.registry import load_sources
 from cem.logging import configure_logging, error_fields
 
@@ -67,6 +67,13 @@ def create_app(settings: Settings | None = None, *, configure_logs: bool = True)
             hint="CEM_API_KEYS is empty: every authenticated call is refused (401); set "
             "name:scope:secret entries",
         )
+    if not api_url_is_set(settings):
+        # Value-free. The API then runs with the owner's rights (everything the worker may do).
+        log.warning(
+            "api_db_url_fallback",
+            hint="CEM_API_DATABASE_URL is unset: the API connects with CEM_DATABASE_URL (the "
+            "owner). Production must set it to a role granted by `cem db api-role grant`",
+        )
     for key in settings.api_key_entries.values():
         if key.legacy:
             log.warning(
@@ -79,12 +86,12 @@ def create_app(settings: Settings | None = None, *, configure_logs: bool = True)
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         load_sources()  # registers loaders so job requests can be validated
         try:
-            engine = create_engine(settings)  # lazy: connects on first use
+            engine = create_api_engine(settings)  # lazy: connects on first use
         except Exception as exc:
             # Value-free: the driver's message can quote part of the database URL (a password).
             log.critical(
                 "startup_failed",
-                setting="CEM_DATABASE_URL",
+                setting="CEM_API_DATABASE_URL" if api_url_is_set(settings) else "CEM_DATABASE_URL",
                 **error_fields(exc, error_code="engine_unavailable"),
             )
             raise RuntimeError("could not create the database engine") from None

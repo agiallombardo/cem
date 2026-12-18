@@ -749,6 +749,61 @@ While `age` is preloaded, a database that does not have the extension refuses `T
 `schema "ag_catalog" does not exist` (seen locally with AGE 1.8.0): on such a server run the command in every database
 on it, or do not preload `age`.
 
+### Database roles
+
+The app connects as two database identities:
+
+| Process | Setting | Role needs |
+| --- | --- | --- |
+| Migrations (`cem db upgrade`), the CLI, the ingest worker and scheduler | `CEM_DATABASE_URL` | The **owner**: DDL, partition create and drop for the shadow and record tables, the shadow and parity work. |
+| The API (`cem serve`) | `CEM_API_DATABASE_URL` | A **least-privilege role** that holds only what the routes use (below). |
+
+If `CEM_API_DATABASE_URL` is unset the API falls back to `CEM_DATABASE_URL` (the owner) and logs one warning at startup,
+`api_db_url_fallback` (no value in it). That keeps a development setup working; **production must set it**. The API URL
+follows the same rules as the other (driver, percent-encoding, and outside `dev` `sslmode=verify-full` plus `sslrootcert`).
+
+Create the role and its password yourself (the command does neither), run the migrations, then grant it with the owner's
+`CEM_DATABASE_URL`:
+
+```
+CREATE ROLE cem_api LOGIN PASSWORD '<password>';        -- once, as an administrator
+uv run cem db upgrade
+uv run cem db api-role grant cem_api                    # one transaction; safe to repeat
+uv run cem db api-role grant cem_api --print            # the SQL instead, with the reason for each line (no connection)
+```
+
+Run it again after an upgrade that changes the API's tables. It exits 2 for a bad or unknown role name and for the owner
+itself, 3 when the database is unreachable and 1 for any other database error (for example when the connected role may not
+grant). Then set `CEM_API_DATABASE_URL=postgresql+psycopg://cem_api:<password>@<host>/<db>` for the API.
+
+What the role holds (nothing else; no `ALL`, `CREATE`, `TRUNCATE`, `DELETE`, `TRIGGER` or `REFERENCES` anywhere):
+
+| Object | Privilege | Needed by |
+| --- | --- | --- |
+| schemas `core`, `landing` | `USAGE` | every route |
+| `core.source_system`, `source_identity`, `identity_link`, `norm_identity_status`, `customer` | `SELECT` on the columns `core.lookup_by_any_id` reads | `GET /customers/lookup` |
+| `core.v_customer_resolved`, `core.v_identity_last_customer` | `SELECT` | `GET /customers/lookup` (a view is read as its owner, so its tables are not granted) |
+| `landing.v_feed_health`, `v_late_feed`, `v_ingest_status` | `SELECT` | `GET /feeds/health`, `/feeds/late`, `/ingest/status`, the feed state of the feed routes |
+| `landing.feed`, `ingest_job`, `ingest_checkpoint`, `ingest_job_control`, `parity_run`, `parity_diff`, `full_compare_state` | `SELECT` | the `GET /ingest/*` routes, and the read-back and row locks of every write route |
+| `landing.feed` | `UPDATE (is_enabled, paused_until)` | `POST /feeds/{source_system}/{entity}/pause`, `/resume` |
+| `landing.ingest_job` | `INSERT` (the request columns only) | `POST /ingest/jobs` |
+| `landing.ingest_job` | `UPDATE (kind, status, priority, start_watermark, not_before, control_request, control_requested_by, finished_at)` | a start that merges into a queued job; `POST /ingest/jobs/{id}/pause`, `/resume`, `/cancel` |
+| `landing.ingest_job_control` | `INSERT` (the six request columns, never `at`) | the same two |
+| `landing.parity_run` | `INSERT` (the request columns) | `POST /ingest/jobs` with `kind=parity` |
+| `landing.parity_run` | `UPDATE (status, finished_at, error)` | cancelling a parity job: trigger `parity_close_with_job` closes its run as the caller |
+| `core.audit_log` | `INSERT` (group `audit_core`) | pausing or resuming a feed: trigger `feed_audit` writes its row as the caller |
+
+It has no sequence rights (the ids are identity columns), no `EXECUTE` beyond what `PUBLIC` has, nothing on `fin`, `summary`,
+`landing.source_record*` or `landing.shadow_record*`, and no default privileges are set. The API reads no record table, so a
+partition the worker creates later needs no grant for the API, and an `ALTER DEFAULT PRIVILEGES` would only hand every
+future table to the role. `tests/integration/test_api_role_db.py` runs every route as this role and checks that it cannot
+do owner work.
+
+**Docker Compose.** The API container uses the fallback (owner) and logs the warning. To give it the role, create it with
+`podman compose exec postgres psql -U cem -d cem -c "CREATE ROLE cem_api LOGIN PASSWORD 'cem_api'"` (development password),
+run `podman compose --profile app run --rm migrate cem db api-role grant cem_api`, and set `CEM_API_DATABASE_URL` for the `api` service
+(`postgresql+psycopg://cem_api:cem_api@postgres:5432/cem`).
+
 ### What the schema does that a caller must know
 
 - Feed health: a failed backfill does not count in `consecutive_failures` and does not make a feed `failing` (API

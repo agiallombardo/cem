@@ -209,14 +209,21 @@ def _main(
 
 
 ingest_app = typer.Typer(no_args_is_help=True, help="Source-system loaders and the job queue.")
-db_app = typer.Typer(no_args_is_help=True, help="Database migrations and optional extensions.")
+db_app = typer.Typer(
+    no_args_is_help=True, help="Database migrations, optional extensions and the API role."
+)
 extensions_app = typer.Typer(
     no_args_is_help=True,
     help="Optional extensions (TimescaleDB, pgvector, Apache AGE): the hub runs without them.",
 )
+api_role_app = typer.Typer(
+    no_args_is_help=True,
+    help="The least-privilege database role of the API (CEM_API_DATABASE_URL).",
+)
 app.add_typer(ingest_app, name="ingest")
 app.add_typer(db_app, name="db")
 db_app.add_typer(extensions_app, name="extensions")
+db_app.add_typer(api_role_app, name="api-role")
 
 
 # Choice lists for typer; tests/unit/test_cli.py keeps them equal to cem.schemas.types.
@@ -1111,5 +1118,46 @@ def db_extensions_enable(
             raise typer.Exit(EXIT_BAD_INPUT) from exc
         for name, created in done:
             typer.echo(f"{name}: {'enabled' if created else 'already enabled'}")
+
+    _with_engine(settings, _go)
+
+
+@api_role_app.command("grant")
+def db_api_role_grant(
+    role: Annotated[str, typer.Argument(help="An existing database role (the API's login).")],
+    print_sql: Annotated[
+        bool,
+        typer.Option(
+            "--print", help="Print the SQL instead of running it (no database connection)."
+        ),
+    ] = False,
+) -> None:
+    """Grant the API role the rights its routes need (and nothing else), in one transaction.
+
+    Run it with the OWNER's CEM_DATABASE_URL, after `cem db upgrade`. It creates no role and no password
+    (the operator does), is safe to repeat, and never grants DDL, TRUNCATE or anything on fin, summary or
+    the record tables. Then set CEM_API_DATABASE_URL for the API to that role."""
+    from cem.db import roles
+
+    try:
+        roles.validate_role(role)
+    except roles.InvalidRoleError as exc:
+        _echo_err(f"error: invalid_input: {exc}")
+        raise typer.Exit(EXIT_BAD_INPUT) from exc
+    if print_sql:
+        typer.echo(roles.render_sql(role), nl=False)
+        return
+    settings = _setup()
+
+    async def _go(engine: AsyncEngine) -> None:
+        try:
+            count = await roles.grant(engine, role)
+        except roles.RoleNotFoundError as exc:
+            _echo_err(f"error: role_not_found: {exc}")
+            raise typer.Exit(EXIT_BAD_INPUT) from exc
+        except roles.InvalidRoleError as exc:
+            _echo_err(f"error: invalid_input: {exc}")
+            raise typer.Exit(EXIT_BAD_INPUT) from exc
+        typer.echo(f"api role {role}: {count} grants applied")
 
     _with_engine(settings, _go)

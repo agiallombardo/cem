@@ -36,6 +36,7 @@ and the local image does not have it.
 | `SCM_DO_BUILD_DURING_DEPLOYMENT` | `true`: App Service installs the dependencies. |
 | `CEM_ENVIRONMENT` | `prod` (or `staging`). Anything but `dev` demands database TLS and real API keys. |
 | `CEM_DATABASE_URL` | `postgresql+psycopg://<user>:<password>@<server>.postgres.database.azure.com:6432/<db>?sslmode=verify-full&sslrootcert=<CA file>` |
+| `CEM_API_DATABASE_URL` | The API app only: the same form as `CEM_DATABASE_URL`, with the least-privilege API role (step 5, "The API role"). Without it the API runs as the owner and logs `api_db_url_fallback`. The worker and scheduler WebJobs and the migrations keep the owner's `CEM_DATABASE_URL`. |
 | `CEM_API_KEYS` | `name:scope:secret` entries, see README "Authentication". |
 | `CEM_OPENROUTER_API_KEY`, `CEM_OPENROUTER_CHAT_MODEL`, `CEM_OPENROUTER_EMBEDDING_MODEL` | Optional. Nothing in CEM calls OpenRouter yet; leave them unset until something does. |
 
@@ -103,6 +104,24 @@ parameter)`; nothing is created. Fix the setting and run it again.
 **If you preload `age`, enable it in the same window as the restart.** While `age` is preloaded, a database without
 the extension refuses `TRUNCATE` with `schema "ag_catalog" does not exist` (seen locally with AGE 1.8.0, not tried on
 Azure). That covers this database until the command ran, and any other database on the same server that lacks it.
+
+**The API role.** The API does not run as the schema owner. Once, as the server administrator, create a login role for
+it (this is not part of CEM: choose the password, and keep it in app settings or Key Vault):
+
+```
+CREATE ROLE cem_api LOGIN PASSWORD '<password>';
+```
+
+After the migrations, with the owner's `CEM_DATABASE_URL`, grant it what the routes use and nothing else (safe to repeat;
+`--print` shows the SQL instead of running it, for an administrator to review or run):
+
+```
+PYTHONPATH=src python -m cem db api-role grant cem_api
+```
+
+Then set `CEM_API_DATABASE_URL` on the **API app** to that role (README "Database roles" lists every privilege). Run the
+grant again after an upgrade that changes the API's tables. The role needs to be able to connect to the database (Azure
+grants `CONNECT` to `PUBLIC` unless you revoked it).
 
 ## 6. Worker and scheduler: two continuous WebJobs
 

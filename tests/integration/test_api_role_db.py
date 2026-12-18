@@ -1,0 +1,451 @@
+"""The API runs as a least-privilege role (``CEM_API_DATABASE_URL``), not as the schema owner.
+
+A throwaway database is migrated, a LOGIN role is created and granted with the real command
+(``cem db api-role grant``, run twice: it must be repeatable). Every route of the API then runs
+connected as that role, and the role is shown unable to do what only the owner may."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import uuid
+from collections.abc import AsyncIterator, Iterator
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import httpx
+import pytest
+from alembic import command
+from sqlalchemy import create_engine, make_url, text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+
+from cem.config import Settings
+from cem.db.transaction import transaction
+from cem.ingestion import registry
+from cem.main import create_app
+from tests.conftest import APP_KEY, auth
+from tests.integration.conftest import (
+    REPO_ROOT,
+    Feed,
+    ScriptedLoader,
+    alembic_config,
+    register_feed,
+    throwaway_database,
+)
+
+pytestmark = pytest.mark.integration
+
+API = "/api/v1"
+JOBS = f"{API}/ingest/jobs"
+H = auth(actor="jane")
+INSUFFICIENT_PRIVILEGE = "42501"
+
+
+@dataclass(frozen=True, slots=True)
+class RoleEnv:
+    owner_url: str
+    api_url: str
+    role: str
+
+
+def _cli(owner_url: str, *args: str) -> subprocess.CompletedProcess[str]:
+    env = {**os.environ, "CEM_ENVIRONMENT": "dev", "CEM_DATABASE_URL": owner_url}
+    env.pop("CEM_API_DATABASE_URL", None)
+    return subprocess.run(  # noqa: S603
+        [sys.executable, "-m", "cem", *args],
+        env=env,
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+
+@pytest.fixture(scope="module")
+def role_env() -> Iterator[RoleEnv]:
+    admin_url = os.environ["CEM_TEST_DATABASE_URL"]
+    role = f"cem_it_api_{uuid.uuid4().hex[:10]}"
+    password = uuid.uuid4().hex  # test value, made here; hex only, so it can sit in the statement
+    admin = create_engine(
+        admin_url, isolation_level="AUTOCOMMIT", connect_args={"prepare_threshold": None}
+    )
+    try:
+        with throwaway_database() as owner_url:
+            command.upgrade(alembic_config(owner_url), "head")
+            try:
+                with admin.connect() as conn:
+                    conn.execute(text(f"CREATE ROLE \"{role}\" LOGIN PASSWORD '{password}'"))
+            except DBAPIError as exc:
+                pytest.skip(f"the test server user cannot create roles: {type(exc).__name__}")
+            for _ in range(2):  # the second run changes nothing and must not fail
+                done = _cli(owner_url, "db", "api-role", "grant", role)
+                assert done.returncode == 0, done.stderr
+            api_url = (
+                make_url(owner_url)
+                .set(username=role, password=password)
+                .render_as_string(hide_password=False)
+            )
+            yield RoleEnv(owner_url, api_url, role)
+    finally:
+        with admin.connect() as conn:
+            conn.execute(text(f'DROP ROLE IF EXISTS "{role}"'))
+        admin.dispose()
+
+
+@pytest.fixture
+async def owner(role_env: RoleEnv) -> AsyncIterator[AsyncEngine]:
+    eng = create_async_engine(role_env.owner_url, connect_args={"prepare_threshold": None})
+    yield eng
+    await eng.dispose()
+
+
+@pytest.fixture
+async def as_role(role_env: RoleEnv) -> AsyncIterator[AsyncEngine]:
+    eng = create_async_engine(role_env.api_url, connect_args={"prepare_threshold": None})
+    yield eng
+    await eng.dispose()
+
+
+@pytest.fixture(autouse=True)
+def _clean_registry() -> Iterator[None]:
+    before = dict(registry._REGISTRY)
+    yield
+    registry._REGISTRY.clear()
+    registry._REGISTRY.update(before)
+
+
+@pytest.fixture
+async def client(role_env: RoleEnv) -> AsyncIterator[httpx.AsyncClient]:
+    """The real app, its real lifespan: the engine it builds connects as the API role."""
+    app = create_app(
+        Settings(  # type: ignore[call-arg]
+            _env_file=None,
+            database_url=role_env.owner_url,
+            api_database_url=role_env.api_url,
+            api_keys=f"dashboards:operate:{APP_KEY}",
+        ),
+        configure_logs=False,
+    )
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=transport, base_url="http://test") as c,
+    ):
+        yield c
+
+
+def _body(feed: Feed, **extra: object) -> dict[str, object]:
+    cls = type("L", (ScriptedLoader,), {"source_system": feed.code, "entity": feed.entity})
+    registry._REGISTRY[(feed.code, feed.entity)] = cls
+    return {"kind": "manual", "source_system": feed.code, "entity": feed.entity, **extra}
+
+
+async def _seed_customer(owner: AsyncEngine, feed: Feed, key: str) -> None:
+    async with transaction(owner, "test") as conn:
+        cid = (
+            await conn.execute(
+                text(
+                    "INSERT INTO core.customer (display_name) VALUES ('Role Test Co') RETURNING customer_id"
+                )
+            )
+        ).scalar_one()
+        sid = (
+            await conn.execute(
+                text(
+                    "INSERT INTO core.source_identity (source_system_id, entity_kind, source_key, "
+                    "source_name, source_status, norm_status) "
+                    "VALUES (:s, 'account', :k, 'Role Test Co', 'Active', 'active') "
+                    "RETURNING source_identity_id"
+                ),
+                {"s": feed.source_system_id, "k": key},
+            )
+        ).scalar_one()
+        await conn.execute(
+            text(
+                "INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, "
+                "confidence, link_status, decided_by) VALUES (:i, :c, 'manual', 1, 'confirmed', 't')"
+            ),
+            {"i": sid, "c": cid},
+        )
+
+
+async def test_the_api_engine_connects_as_the_role(
+    client: httpx.AsyncClient, role_env: RoleEnv
+) -> None:
+    # /ready runs SELECT 1 on the app's engine; the role in the audit trail proves which engine.
+    assert (await client.get(f"{API}/health/ready")).status_code == 200
+    app: Any = client._transport.app  # type: ignore[attr-defined]
+    async with app.state.engine.connect() as conn:
+        who = (await conn.execute(text("SELECT current_user, session_user"))).one()
+    assert tuple(who) == (role_env.role, role_env.role)
+
+
+async def test_every_route_works_as_the_api_role(
+    client: httpx.AsyncClient, owner: AsyncEngine, role_env: RoleEnv
+) -> None:
+    feed = await register_feed(owner)
+    other = await register_feed(owner)
+    await _seed_customer(owner, feed, f"K-{uuid.uuid4().hex[:8]}")
+
+    # health
+    assert (await client.get(f"{API}/health/live")).status_code == 200
+    assert (await client.get(f"{API}/health/ready")).status_code == 200
+
+    # customers: a hit (the lookup joins every table it is granted) and a miss
+    async with transaction(owner, "test") as conn:
+        key = (
+            await conn.execute(
+                text("SELECT source_key FROM core.source_identity WHERE source_system_id = :s"),
+                {"s": feed.source_system_id},
+            )
+        ).scalar_one()
+    r = await client.get(f"{API}/customers/lookup", params={"key": key}, headers=auth())
+    assert r.status_code == 200 and r.json()[0]["customer_name"] == "Role Test Co", r.text
+    r = await client.get(f"{API}/customers/lookup", params={"key": "nope"}, headers=auth())
+    assert r.status_code == 200 and r.json() == []
+
+    # feeds: reads, then the switch (writes landing.feed, fires the audit trigger into core.audit_log)
+    assert (await client.get(f"{API}/feeds/health", headers=auth())).status_code == 200
+    assert (await client.get(f"{API}/feeds/late", headers=auth())).status_code == 200
+    base = f"{API}/feeds/{feed.code}/{feed.entity}"
+    r = await client.post(f"{base}/pause", headers=H)
+    assert r.status_code == 200 and r.json()["is_enabled"] is False, r.text
+    r = await client.post(f"{base}/resume", headers=H)
+    assert r.status_code == 200 and r.json()["is_enabled"] is True, r.text
+    until = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+    r = await client.post(f"{base}/pause", headers=H, json={"until": until})
+    assert r.status_code == 200 and r.json()["paused_until"] is not None, r.text
+    assert (await client.post(f"{base}/resume", headers=H)).status_code == 200
+    async with transaction(owner, "test") as conn:
+        audited = (
+            await conn.execute(
+                text(
+                    "SELECT count(*) FROM core.audit_log "
+                    "WHERE table_name = 'landing.feed' AND db_user = :r"
+                ),
+                {"r": role_env.role},
+            )
+        ).scalar_one()
+    assert audited >= 1  # the trigger ran as the role and its insert was allowed
+
+    # ingest: start (201), coalesce (200), merge into the queued job (needs UPDATE + control INSERT)
+    r = await client.post(JOBS, json=_body(feed), headers=H)
+    assert r.status_code == 201, r.text
+    job_id = r.json()["job"]["job_id"]
+    r = await client.post(JOBS, json=_body(feed), headers=H)
+    assert r.status_code == 200 and r.json()["coalesced"] is True, r.text
+    r = await client.post(JOBS, json=_body(feed, start_watermark="w1"), headers=H)
+    assert r.status_code == 200 and r.json()["merged_fields"], r.text
+
+    # reads
+    assert (await client.get(JOBS, headers=auth())).status_code == 200
+    r = await client.get(
+        JOBS, params={"source_system": feed.code, "kind": "manual"}, headers=auth()
+    )
+    assert r.status_code == 200 and r.json()["items"][0]["job_id"] == job_id
+    r = await client.get(f"{JOBS}/{job_id}", headers=auth())
+    assert r.status_code == 200 and r.json()["status"] == "queued"
+    r = await client.get(f"{JOBS}/{job_id}/controls", headers=H)
+    assert r.status_code == 200 and [c["action"] for c in r.json()["items"]] == ["merge"]
+    assert (await client.get(f"{API}/ingest/status", headers=auth())).status_code == 200
+
+    # control on a queued job
+    r = await client.post(f"{JOBS}/{job_id}/pause", headers=H)
+    assert r.status_code == 200 and r.json()["status"] == "paused", r.text
+    r = await client.post(f"{JOBS}/{job_id}/resume", headers=H)
+    assert r.status_code == 200 and r.json()["status"] == "queued", r.text
+
+    # control on a RUNNING job (the owner plays the worker): a request, then a cancel replacing it
+    async with transaction(owner, "test") as conn:
+        await conn.execute(
+            text(
+                "UPDATE landing.ingest_job SET status = 'running', lease_owner = 'w', "
+                "lease_until = now() + interval '1 hour' WHERE job_id = :j"
+            ),
+            {"j": job_id},
+        )
+    r = await client.post(f"{JOBS}/{job_id}/pause", headers=H)
+    assert r.status_code == 200, r.text
+    r = await client.post(f"{JOBS}/{job_id}/cancel", headers=H)
+    assert r.status_code == 200, r.text
+    async with transaction(owner, "test") as conn:
+        await conn.execute(
+            text(
+                "UPDATE landing.ingest_job SET status = 'cancelled', finished_at = now(), "
+                "lease_owner = NULL, lease_until = NULL, control_request = NULL, "
+                "control_requested_by = NULL WHERE job_id = :j"
+            ),
+            {"j": job_id},
+        )
+
+    # a backfill and a shadow job
+    win = {
+        "window_from": "2026-01-01T00:00:00Z",
+        "window_to": "2026-01-08T00:00:00Z",
+    }
+    r = await client.post(JOBS, json=_body(feed, kind="backfill", **win), headers=H)
+    assert r.status_code == 201, r.text
+    r = await client.post(JOBS, json=_body(feed, kind="shadow"), headers=H)
+    assert r.status_code == 201, r.text
+
+    # parity between two feeds: inserts landing.parity_run; GET the run and its diffs
+    _body(other)  # registers its loader
+    parity = {
+        "kind": "parity",
+        "source_system": feed.code,
+        "entity": feed.entity,
+        "parity": {
+            "left": {"source_system": feed.code, "entity": feed.entity},
+            "right": {"source_system": other.code, "entity": other.entity},
+        },
+    }
+    r = await client.post(JOBS, json=parity, headers=H)
+    assert r.status_code == 201, r.text
+    pjob = r.json()["job"]["job_id"]
+    r = await client.get(f"{JOBS}/{pjob}/parity", headers=auth())
+    assert r.status_code == 200, r.text
+    parity_id = r.json()["parity_id"]
+    assert (await client.get(f"{API}/ingest/parity/{parity_id}", headers=auth())).status_code == 200
+    r = await client.get(f"{API}/ingest/parity/{parity_id}/diffs", headers=auth())
+    assert r.status_code == 200, r.text
+    # cancelling the parity job fires parity_close_with_job, which updates the run as the role
+    r = await client.post(f"{JOBS}/{pjob}/cancel", headers=H)
+    assert r.status_code == 200 and r.json()["status"] == "cancelled", r.text
+    r = await client.get(f"{API}/ingest/parity/{parity_id}", headers=auth())
+    assert r.json()["status"] == "failed"
+
+
+# ---- what the role cannot do ----------------------------------------------------------------------
+
+
+DENIED = [
+    pytest.param("CREATE TABLE landing.api_role_probe (x int)", id="ddl-in-landing"),
+    pytest.param("CREATE TABLE public.api_role_probe (x int)", id="ddl-in-public"),
+    pytest.param("CREATE SCHEMA api_role_probe", id="create-schema"),
+    pytest.param("ALTER TABLE landing.feed ADD COLUMN api_role_probe int", id="alter-table"),
+    pytest.param("DROP TABLE landing.ingest_job_control", id="drop-table"),
+    pytest.param("TRUNCATE landing.ingest_job", id="truncate"),
+    pytest.param("CREATE INDEX api_role_probe ON landing.feed (entity)", id="create-index"),
+    pytest.param("SELECT * FROM fin.cost_entry", id="read-fin"),
+    pytest.param("SELECT * FROM fin.fx_rate", id="read-fin-fx"),
+    pytest.param("SELECT * FROM summary.rebuild_queue", id="read-rebuild-queue"),
+    pytest.param("SELECT * FROM landing.source_record", id="read-records"),
+    pytest.param("SELECT * FROM landing.source_record_current", id="read-current-records"),
+    pytest.param("SELECT * FROM landing.shadow_record", id="read-shadow"),
+    pytest.param("SELECT * FROM landing.rejected_row", id="read-rejects"),
+    pytest.param("SELECT * FROM core.audit_log", id="read-audit"),
+    pytest.param("UPDATE core.audit_log SET actor = 'x'", id="rewrite-audit"),
+    pytest.param("DELETE FROM core.audit_log", id="delete-audit"),
+    pytest.param("SELECT public_id FROM core.customer", id="read-ungranted-column"),
+    pytest.param("SELECT name FROM core.source_system", id="read-ungranted-column-2"),
+    pytest.param("SELECT * FROM core.ticket", id="read-tickets"),
+    pytest.param("INSERT INTO core.customer (display_name) VALUES ('x')", id="write-core"),
+    pytest.param("UPDATE core.customer SET display_name = 'x'", id="update-core"),
+    pytest.param(
+        "INSERT INTO core.source_system (code, name, domain) VALUES ('x','x','crm')",
+        id="write-source-system",
+    ),
+    pytest.param("SELECT core.merge_customer(1, 2, 'x')", id="merge-customers"),
+    pytest.param("UPDATE landing.feed SET lands_in = 'core'", id="feed-columns"),
+    pytest.param("UPDATE landing.feed SET retired_at = now()", id="retire-feed"),
+    pytest.param(
+        "INSERT INTO landing.feed (source_system_id, entity, description, lands_in, expected_interval, late_after) VALUES (1,'x','x','landing',interval '1 h',interval '2 h')",
+        id="register-feed",
+    ),
+    pytest.param("UPDATE landing.ingest_job SET attempts = 0", id="job-attempts"),
+    pytest.param("UPDATE landing.ingest_job SET lease_owner = 'x'", id="job-lease"),
+    pytest.param("UPDATE landing.ingest_job SET max_attempts = 99", id="job-max-attempts"),
+    pytest.param("DELETE FROM landing.ingest_job", id="delete-jobs"),
+    pytest.param("UPDATE landing.ingest_job_control SET actor = 'x'", id="rewrite-control-log"),
+    pytest.param("DELETE FROM landing.ingest_job_control", id="delete-control-log"),
+    pytest.param(
+        "INSERT INTO landing.ingest_job_control (job_id, action, outcome, actor, at) VALUES (1,'cancel','applied','x', now())",
+        id="forge-control-time",
+    ),
+    pytest.param(
+        "INSERT INTO landing.ingest_job (kind, source_system_id, entity, requested_by, lease_owner) VALUES ('manual',1,'x','x','x')",
+        id="insert-job-lease",
+    ),
+    pytest.param("UPDATE landing.parity_run SET matched = 1", id="parity-counters"),
+    pytest.param(
+        "INSERT INTO landing.parity_diff (parity_id, diff_kind, left_key) VALUES (1,'missing_right','k')",
+        id="write-diffs",
+    ),
+    pytest.param(
+        "INSERT INTO landing.load_batch (source_system_id, entity, load_kind, status) VALUES (1,'x','delta','running')",
+        id="write-batches",
+    ),
+    pytest.param(
+        "INSERT INTO landing.source_cursor (source_system_id, entity, watermark) VALUES (1,'x','x')",
+        id="write-cursor",
+    ),
+    pytest.param(
+        "CREATE FUNCTION landing.api_role_probe() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        id="create-function",
+    ),
+    pytest.param("CREATE ROLE api_role_probe", id="create-role"),
+]
+
+
+@pytest.mark.parametrize("statement", DENIED)
+async def test_the_role_cannot_do_owner_things(as_role: AsyncEngine, statement: str) -> None:
+    with pytest.raises(DBAPIError) as caught:
+        async with transaction(as_role, "test") as conn:
+            await conn.execute(text(statement))
+    sqlstate = getattr(caught.value.orig, "sqlstate", None)
+    # 42501 insufficient_privilege; CREATE ROLE says the same. A statement naming an object the
+    # role cannot even see (undefined table) would be a different state and must not pass here.
+    assert sqlstate == INSUFFICIENT_PRIVILEGE, (statement, sqlstate)
+
+
+async def test_the_role_holds_no_privilege_on_a_record_partition(
+    as_role: AsyncEngine, owner: AsyncEngine, role_env: RoleEnv
+) -> None:
+    """The API reads no record table, so a partition the worker adds later needs no grant (and none
+    is given: no default privileges)."""
+    async with transaction(owner, "test") as conn:
+        rows = (
+            await conn.execute(
+                text(
+                    "SELECT c.relname, has_table_privilege(:r, c.oid, 'SELECT') "
+                    "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE n.nspname = 'landing' AND c.relkind IN ('r', 'p') "
+                    "AND c.relname ~ '^(source|shadow)_record'"
+                ),
+                {"r": role_env.role},
+            )
+        ).all()
+        defaults = (await conn.execute(text("SELECT count(*) FROM pg_default_acl"))).scalar_one()
+    assert rows and not any(r[1] for r in rows), rows
+    assert defaults == 0  # the command sets no default privilege
+
+
+async def test_granting_twice_changes_no_privilege(role_env: RoleEnv, owner: AsyncEngine) -> None:
+    snapshot = text(
+        "SELECT n.nspname, c.relname, a.privilege_type, a.is_grantable FROM pg_class c "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace, "
+        "LATERAL aclexplode(c.relacl) a WHERE a.grantee = (SELECT oid FROM pg_roles WHERE rolname = :r) "
+        "ORDER BY 1, 2, 3"
+    )
+    async with transaction(owner, "test") as conn:
+        before = (await conn.execute(snapshot, {"r": role_env.role})).all()
+    again = _cli(role_env.owner_url, "db", "api-role", "grant", role_env.role)
+    assert again.returncode == 0, again.stderr
+    async with transaction(owner, "test") as conn:
+        after = (await conn.execute(snapshot, {"r": role_env.role})).all()
+    assert before and before == after
+
+
+def test_the_command_refuses_a_missing_role_and_the_owner(role_env: RoleEnv) -> None:
+    missing = _cli(role_env.owner_url, "db", "api-role", "grant", "cem_it_no_such_role")
+    assert missing.returncode == 2
+    assert "error: role_not_found" in missing.stderr
+    owner_name = make_url(role_env.owner_url).username
+    assert owner_name
+    refused = _cli(role_env.owner_url, "db", "api-role", "grant", owner_name)
+    assert refused.returncode == 2
+    assert "the owner" in refused.stderr

@@ -72,6 +72,44 @@ def _raw_query(url: str) -> str:
     return parts[1] if parts else ""
 
 
+def _check_url_tls(name: str, raw: str) -> None:
+    """One URL must verify the server certificate: sslmode and a CA file (``name`` is the setting)."""
+    query = make_url(raw).query
+    mode = query.get("sslmode")
+    if mode not in _VERIFYING_SSLMODES:
+        raise ValueError(
+            f"{name} must set sslmode=verify-full (or verify-ca) outside "
+            "CEM_ENVIRONMENT=dev, with sslrootcert=<CA file path>; libpq does not use the "
+            "system store by default (sslrootcert=system is for verify-full only and may "
+            "need SSL_CERT_FILE)"
+        )
+    # What the engine gets (make_url) decides; the raw query only tells a blank value (which
+    # make_url drops) from an absent one. A blank value is an error, never a fall-back:
+    # PGSSLROOTCERT is read only when the parameter is absent.
+    given = query.get("sslrootcert")
+    if isinstance(given, str) and given.strip():
+        root = given
+    elif "sslrootcert" in dict(parse_qsl(_raw_query(raw), keep_blank_values=True)):
+        raise ValueError(
+            f"{name}: sslrootcert must not be empty; give sslrootcert=<CA file "
+            "path> (PGSSLROOTCERT is read only when the parameter is absent)"
+        )
+    else:
+        root = os.environ.get("PGSSLROOTCERT", "")
+    if not root.strip():
+        raise ValueError(
+            f"{name} must set sslrootcert=<CA file path> outside CEM_ENVIRONMENT=dev, "
+            "next to sslmode=verify-full (or verify-ca); libpq does not use the system store "
+            "by default (PGSSLROOTCERT is also read when the parameter is absent; "
+            "sslrootcert=system is for verify-full only and may need SSL_CERT_FILE)"
+        )
+    if mode == "verify-ca" and root.strip() == "system":
+        raise ValueError(
+            f"{name}: sslrootcert=system needs sslmode=verify-full; use "
+            "sslrootcert=<CA file path> with verify-ca"
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class ApiKey:
     """One calling app: its bearer secret and what it may do (``operate`` implies ``read``)."""
@@ -183,6 +221,11 @@ class Settings(BaseSettings):
     # CEM_ENVIRONMENT=dev it must carry sslmode=verify-full (or verify-ca) and sslrootcert=<CA file
     # path> (see ``_check_database_tls``).
     database_url: SecretStr = SecretStr(DEFAULT_DATABASE_URL)
+    # The API's own connection, as a role with only the rights its routes need (``cem db api-role
+    # grant``). Unset: the API falls back to ``database_url`` (the owner) and logs a warning at
+    # startup. Migrations, the worker, the scheduler and the CLI always use ``database_url``. The
+    # same URL rules and TLS rules apply to it.
+    api_database_url: SecretStr | None = None
     # A worker needs db_pool_size + db_max_overflow >= concurrency * (ingest_bundle_max + 1) + 1.
     db_pool_size: int = Field(10, ge=1)
     db_max_overflow: int = Field(10, ge=0)
@@ -279,9 +322,21 @@ class Settings(BaseSettings):
     def _upper_level(cls, value: object) -> object:
         return value.strip().upper() if isinstance(value, str) else value
 
-    @field_validator("database_url", mode="after")
+    @field_validator("api_database_url", mode="before")
     @classmethod
-    def _valid_database_url(cls, value: SecretStr) -> SecretStr:
+    def _blank_api_url_is_unset(cls, value: object) -> object:
+        # ``CEM_API_DATABASE_URL=`` (an empty line in .env or a compose variable) means unset.
+        if isinstance(value, str) and not value.strip():
+            return None
+        if isinstance(value, SecretStr) and not value.get_secret_value().strip():
+            return None
+        return value
+
+    @field_validator("database_url", "api_database_url", mode="after")
+    @classmethod
+    def _valid_database_url(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is None:
+            return None
         # A secret file ends in a newline: that one is not part of the URL. Any other whitespace or
         # control character is refused before parsing (make_url stops reading at a newline, so what
         # follows it would be checked by nobody and still reach the driver).
@@ -320,7 +375,7 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _check_database_tls(self) -> Settings:
-        """Outside ``dev``: the database connection must verify the server certificate."""
+        """Outside ``dev``: the database connections must verify the server certificate."""
         if self.environment == "dev":
             return self
         raw = self.database_url.get_secret_value()
@@ -329,40 +384,9 @@ class Settings(BaseSettings):
                 "CEM_DATABASE_URL is the built-in development default; set a real URL outside "
                 "CEM_ENVIRONMENT=dev"
             )
-        query = make_url(raw).query
-        mode = query.get("sslmode")
-        if mode not in _VERIFYING_SSLMODES:
-            raise ValueError(
-                "CEM_DATABASE_URL must set sslmode=verify-full (or verify-ca) outside "
-                "CEM_ENVIRONMENT=dev, with sslrootcert=<CA file path>; libpq does not use the "
-                "system store by default (sslrootcert=system is for verify-full only and may "
-                "need SSL_CERT_FILE)"
-            )
-        # What the engine gets (make_url) decides; the raw query only tells a blank value (which
-        # make_url drops) from an absent one. A blank value is an error, never a fall-back:
-        # PGSSLROOTCERT is read only when the parameter is absent.
-        given = query.get("sslrootcert")
-        if isinstance(given, str) and given.strip():
-            root = given
-        elif "sslrootcert" in dict(parse_qsl(_raw_query(raw), keep_blank_values=True)):
-            raise ValueError(
-                "CEM_DATABASE_URL: sslrootcert must not be empty; give sslrootcert=<CA file "
-                "path> (PGSSLROOTCERT is read only when the parameter is absent)"
-            )
-        else:
-            root = os.environ.get("PGSSLROOTCERT", "")
-        if not root.strip():
-            raise ValueError(
-                "CEM_DATABASE_URL must set sslrootcert=<CA file path> outside CEM_ENVIRONMENT=dev, "
-                "next to sslmode=verify-full (or verify-ca); libpq does not use the system store "
-                "by default (PGSSLROOTCERT is also read when the parameter is absent; "
-                "sslrootcert=system is for verify-full only and may need SSL_CERT_FILE)"
-            )
-        if mode == "verify-ca" and root.strip() == "system":
-            raise ValueError(
-                "CEM_DATABASE_URL: sslrootcert=system needs sslmode=verify-full; use "
-                "sslrootcert=<CA file path> with verify-ca"
-            )
+        _check_url_tls("CEM_DATABASE_URL", raw)
+        if self.api_database_url is not None:
+            _check_url_tls("CEM_API_DATABASE_URL", self.api_database_url.get_secret_value())
         return self
 
     @model_validator(mode="after")
