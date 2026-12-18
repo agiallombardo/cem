@@ -500,6 +500,37 @@ the `changed_fields` of a `merge` row.
 | 4 | transient, try again (`job_busy`: a worker holds the job's row; `pause`, `resume` and `cancel` are retried for about 6 seconds first; `start` and `parity` give up after about 2 seconds when the queued job they must merge into stays locked by another transaction) |
 | 141 | a closed stdout (`cem ... \| head`) ends an interactive command quietly, including `ingest list` and the job line of `start` and `parity` (not `--help`, which click prints before any command runs); the worker and scheduler log their crash event instead. A stderr that is closed (`2>&-`), whose reader went away or that fails on write (EPIPE, EIO, EBADF, a full disk) does not change the exit code of any command, an exception that escapes a command included: its messages are lost and nothing goes to stdout instead. Under `2>&-` fd 2 is pointed at /dev/null for the process, so prompts can be answered and `serve` starts |
 
+## Daily rollups
+
+`cem summary rollup [--table ticket_daily|alert_daily|alert_step_daily] [--loop]` fills `summary.ticket_daily`,
+`summary.alert_daily` and `summary.alert_step_daily` and marks each built day `complete` in `summary.day_state`
+(`scripts/run/rollup.sh` runs the loop; compose service `rollup`). A day is built in one transaction (delete the day,
+`INSERT ... SELECT` from `core.v_ticket_effective`, `core.v_ticket_audit_mode`, `core.v_alert_effective` and
+`core.alert_step`, mark complete) under an advisory lock per table and day, so a reader sees the old day or the new day.
+Per table, oldest first, it builds the days from the start to yesterday (UTC, never today) that are not complete, the
+days from the earliest `from_day` of the table's unprocessed `summary.rebuild_queue` rows (scopes `ticket_*` for
+`ticket_daily`, `alert_*` for `alert_daily`; `alert_step_daily` has none), and the last `CEM_ROLLUP_LOOKBACK_DAYS`. It
+marks exactly the queue rows it read as processed afterwards. When the cap stops a pass early it queues one
+`<entity>_all_day` row from the first day it left out. One `rollup_table` log line per table per pass (`days_built`,
+`rows_written`, `queue_claimed`, `capped`, `duration_ms`).
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `CEM_ROLLUP_MAX_DAYS` | 100 | most days built per table per pass |
+| `CEM_ROLLUP_LOOKBACK_DAYS` | 3 | last days rebuilt every pass (late records the triggers do not queue) |
+| `CEM_ROLLUP_INTERVAL_S` | 3600 | seconds between passes of `--loop` |
+| `CEM_ROLLUP_START_DATE` | unset | first day to build (default: first ticket open / alert receipt day) |
+
+Grants of the rollup role (group `rollup`; it must not get `DELETE` on the queue or `UPDATE` beyond `processed_at`):
+
+```sql
+GRANT USAGE ON SCHEMA core, summary TO <role>;
+GRANT SELECT ON core.v_ticket_effective, core.v_ticket_audit_mode, core.v_alert_effective, core.ticket, core.alert, core.alert_step TO <role>;
+GRANT SELECT, INSERT, DELETE ON summary.ticket_daily, summary.alert_daily, summary.alert_step_daily TO <role>;
+GRANT SELECT, INSERT, UPDATE ON summary.day_state TO <role>;
+GRANT SELECT, INSERT, UPDATE (processed_at) ON summary.rebuild_queue TO <role>;
+```
+
 ## Retention
 
 - **Shadow hashes** are purged `CEM_SHADOW_RETENTION_DAYS` (default 30) after their shadow job finishes.
@@ -645,8 +676,8 @@ one-line JSON events (`CEM_LOG_JSON=false` for a console renderer) with `timesta
 ## Running it
 
 **Docker.** `docker compose --profile app up --build` (or `podman compose`) starts PostgreSQL, applies the
-migrations, then runs the API on `http://127.0.0.1:8000` (`CEM_API_PORT` moves it), the worker and the
-scheduler, all with `CEM_ENVIRONMENT=dev`. This needs Docker Compose 2.24+ (with podman-compose only 1.6.0 is
+migrations, then runs the API on `http://127.0.0.1:8000` (`CEM_API_PORT` moves it), the worker, the
+scheduler and the daily rollup, all with `CEM_ENVIRONMENT=dev`. This needs Docker Compose 2.24+ (with podman-compose only 1.6.0 is
 verified); an older Docker Compose cannot parse the file at all, so `make db-up` fails too. Set `CEM_API_KEYS`
 in `.env` or the shell first; of the other settings in `.env` only `CEM_OPENROUTER_*` reach the containers. For
 the dlt feeds, copy `.env.ingest.example` to `.env.ingest` (optional; read by the worker only) and
@@ -654,7 +685,7 @@ the dlt feeds, copy `.env.ingest.example` to `.env.ingest` (optional; read by th
 
 **Azure App Service.** Azure runs the source on its built-in Python runtime, not the image: see
 [docs/deploy-azure-app-service.md](docs/deploy-azure-app-service.md) (its steps are untested). Both ways start
-the processes with `scripts/run/{api,worker,scheduler}.sh`.
+the processes with `scripts/run/{api,worker,scheduler,rollup}.sh`.
 
 ## Local development
 
@@ -1213,6 +1244,7 @@ If `timescaledb` is not preloaded, the server ends the connection, so the CLI pr
 preloaded`. Retrying does not help: fix the setting.
 
 Run the background processes in separate shells: `uv run cem ingest scheduler` and `uv run cem ingest worker`.
+Build the daily summaries once with `uv run cem summary rollup` (see "Daily rollups").
 
 ## Layout
 
@@ -1223,6 +1255,7 @@ src/cem/
   ingestion/      base, registry, runner, store, jobs, scheduler, scheduling, worker, session,
                   service, parity, parity_store, hashing, errors, sources/
   repositories/   SQL for customers, feeds, ingest
+  summary/        rollup (daily summary tables)
   schemas/        Pydantic request and response models
   cli.py config.py logging.py main.py
 migrations/

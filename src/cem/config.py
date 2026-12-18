@@ -8,6 +8,7 @@ import os
 import re
 import sys
 from dataclasses import dataclass, field
+from datetime import date
 from functools import lru_cache
 from typing import Annotated, Literal
 from urllib.parse import parse_qsl
@@ -193,6 +194,13 @@ class Settings(BaseSettings):
     api_keys: SecretStr = SecretStr("")
 
     ingest_batch_size: int = Field(500, ge=1, le=10_000)
+
+    # Daily rollups (cem summary rollup): most days built per table per pass, days re-built behind
+    # yesterday for late records, seconds between passes of --loop, and the first day to build.
+    rollup_max_days: int = Field(100, ge=1)
+    rollup_lookback_days: int = Field(3, ge=0)
+    rollup_interval_s: float = Field(3600.0, gt=0)
+    rollup_start_date: date | None = None  # default: the first ticket open / alert receipt day
 
     # Job queue / workers (cem.ingestion.worker, cem.ingestion.scheduler).
     ingest_lease_s: int = Field(120, ge=5)  # a running job's lease; heartbeat renews it

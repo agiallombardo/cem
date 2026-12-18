@@ -92,5 +92,10 @@ services:
     command: ["/app/scripts/run/scheduler.sh"]
     stop_grace_period: 60s
 
+  rollup:
+    <<: *app
+    command: ["/app/scripts/run/rollup.sh"]
+    stop_grace_period: 60s
+
 volumes:
   cem_pg18data:

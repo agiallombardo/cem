@@ -59,6 +59,7 @@ log = structlog.get_logger(__name__)
 
 #: ``service`` of the log lines: the daemon subcommands are services of their own.
 SERVICE_CLI, SERVICE_WORKER, SERVICE_SCHEDULER = "cem-cli", "cem-worker", "cem-scheduler"
+SERVICE_ROLLUP = "cem-rollup"
 
 
 def _null_fd(stream: Any) -> None:
@@ -209,8 +210,10 @@ def _main(
 
 ingest_app = typer.Typer(no_args_is_help=True, help="Source-system loaders and the job queue.")
 db_app = typer.Typer(no_args_is_help=True, help="Database migrations.")
+summary_app = typer.Typer(no_args_is_help=True, help="Summary tables.")
 app.add_typer(ingest_app, name="ingest")
 app.add_typer(db_app, name="db")
+app.add_typer(summary_app, name="summary")
 
 
 # Choice lists for typer; tests/unit/test_cli.py keeps them equal to cem.schemas.types.
@@ -602,6 +605,38 @@ def ingest_scheduler(once: bool = typer.Option(False, help="One tick, then exit.
         await run_scheduler(engine, settings, once=once, stop=_stop_event())
 
     _with_engine(settings, _go, daemon="scheduler")
+
+
+class RollupTable(enum.StrEnum):
+    ticket_daily = "ticket_daily"
+    alert_daily = "alert_daily"
+    alert_step_daily = "alert_step_daily"
+
+
+@summary_app.command("rollup")
+def summary_rollup(
+    table: Annotated[
+        RollupTable | None, typer.Option(help="One table only (default: all).")
+    ] = None,
+    loop: Annotated[
+        bool,
+        typer.Option("--loop", help="Repeat every CEM_ROLLUP_INTERVAL_S until SIGINT/SIGTERM."),
+    ] = False,
+) -> None:
+    """Build the daily summary tables (ticket, alert, alert step) and mark each built day complete."""
+    from cem.summary.rollup import rollup_loop, rollup_pass
+
+    settings = get_settings_or_exit()
+    _configure(settings, SERVICE_ROLLUP if loop else SERVICE_CLI)
+    only = table.value if table else None
+
+    async def _go(engine: AsyncEngine) -> None:
+        if loop:
+            await rollup_loop(engine, settings, _stop_event(), only=only)
+        else:
+            await rollup_pass(engine, settings, only=only)
+
+    _with_engine(settings, _go, daemon="rollup" if loop else None)
 
 
 @ingest_app.command("worker")

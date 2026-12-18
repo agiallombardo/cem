@@ -1,0 +1,248 @@
+"""The daily rollup against PostgreSQL: exact rows, the queue, the cap, idempotence."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from datetime import date
+
+import pytest
+from alembic import command
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+
+from cem.config import Settings
+from cem.db.transaction import transaction
+from cem.summary.rollup import rollup_pass
+from tests.integration.conftest import alembic_config, throwaway_database
+
+pytestmark = pytest.mark.integration
+
+TODAY = date(2026, 12, 10)  # yesterday: the 9th. The data starts on the 4th.
+
+_SEED = """
+INSERT INTO core.source_system (code, name, domain) VALUES
+  ('tk', 'Ticketing', 'ticketing'), ('al', 'Alerting', 'alerting');
+INSERT INTO core.source_identity (source_system_id, source_key)
+SELECT source_system_id, 'ACC-' || code FROM core.source_system;
+
+-- a migration chain: C1 (legacy hop) -> C2 (the one that counts, keeps C1's open time and effort)
+INSERT INTO core.ticket (source_system_id, source_key, source_identity_id, opened_at, norm_class, norm_severity,
+                         norm_status, time_worked_seconds)
+SELECT s.source_system_id, 'C1', i.source_identity_id, '2026-12-04 08:00+00', 'problem', 'low', 'closed', 100
+FROM core.source_system s JOIN core.source_identity i USING (source_system_id) WHERE s.code = 'tk';
+INSERT INTO core.ticket (source_system_id, source_key, source_identity_id, opened_at, norm_class, norm_severity,
+                         norm_status, time_worked_seconds, resolved_at, migrated_from_ticket_id, chain_depth)
+SELECT s.source_system_id, 'C2', i.source_identity_id, '2026-12-06 08:00+00', 'problem', 'low', 'resolved', 200,
+       '2026-12-06 12:00+00', (SELECT ticket_id FROM core.ticket WHERE source_key = 'C1'), 1
+FROM core.source_system s JOIN core.source_identity i USING (source_system_id) WHERE s.code = 'tk';
+
+INSERT INTO core.ticket (source_system_id, source_key, source_identity_id, opened_at, norm_class, norm_severity,
+                         norm_status, acknowledged_at, first_response_at, resolved_at, closed_at, time_worked_seconds,
+                         is_audit_mode)
+SELECT s.source_system_id, k.key, i.source_identity_id, k.opened::timestamptz, 'incident', 'high', k.status,
+       k.ack::timestamptz, k.first::timestamptz, k.resolved::timestamptz, k.closed::timestamptz, k.worked, k.audit
+FROM core.source_system s JOIN core.source_identity i USING (source_system_id),
+(VALUES
+  ('T1', '2026-12-05 10:00+00', 'closed', '2026-12-05 10:10+00', '2026-12-05 11:00+00',
+         '2026-12-06 10:00+00', '2026-12-07 10:00+00', 1800, false),
+  ('T2', '2026-12-06 09:00+00', 'new', NULL, NULL, NULL, NULL, NULL, false),
+  ('T3', '2026-12-05 12:00+00', 'cancelled', NULL, NULL, NULL, NULL, NULL, false),
+  ('A1', '2026-12-05 15:00+00', 'new', NULL, NULL, NULL, NULL, NULL, true)
+) k(key, opened, status, ack, first, resolved, closed, worked, audit)
+WHERE s.code = 'tk';
+
+INSERT INTO core.alert (received_at, source_system_id, source_key, source_identity_id, norm_severity,
+                        disposition, disposition_at)
+SELECT k.received::timestamptz, s.source_system_id, k.key, i.source_identity_id, k.sev, k.disp, k.disp_at::timestamptz
+FROM core.source_system s JOIN core.source_identity i USING (source_system_id),
+(VALUES
+  ('a1', '2026-12-05 10:00:00+00', 'high', 'routed_to_customer', '2026-12-05 10:00:02+00'),
+  ('a2', '2026-12-05 11:00:00+00', 'high', 'excluded_by_rule', '2026-12-05 11:00:01+00'),
+  ('a3', '2026-12-05 12:00:00+00', 'low', 'pending', NULL),
+  ('a4', '2026-12-05 11:30:00+00', 'high', 'handed_to_person', '2026-12-05 11:30:10+00'),
+  ('a5', '2026-12-07 23:59:59+00', 'high', 'closed_by_automation', '2026-12-08 00:00:09+00')
+) k(key, received, sev, disp, disp_at)
+WHERE s.code = 'al';
+
+INSERT INTO core.alert_step (alert_id, alert_received_at, step_seq, step_kind, outcome, started_at, ended_at)
+SELECT a.alert_id, a.received_at, k.seq, k.kind, k.outcome, k.started::timestamptz, k.ended::timestamptz
+FROM core.alert a JOIN (VALUES
+  ('a1', 1, 'enrichment', 'succeeded', '2026-12-05 10:00:00+00', '2026-12-05 10:00:01+00'),
+  ('a1', 2, 'routing', 'succeeded', '2026-12-05 10:00:01+00', '2026-12-05 10:00:02.5+00'),
+  ('a2', 1, 'enrichment', 'succeeded', '2026-12-05 11:00:00+00', '2026-12-05 11:00:03+00'),
+  ('a3', 1, 'enrichment', 'failed', '2026-12-05 12:00:00+00', NULL),
+  ('a5', 1, 'enrichment', 'succeeded', '2026-12-07 23:59:59+00', '2026-12-08 00:00:01+00')
+) k(key, seq, kind, outcome, started, ended) ON k.key = a.source_key;
+
+UPDATE summary.rebuild_queue SET processed_at = now() WHERE processed_at IS NULL;  -- the triggers' own rows
+"""
+
+_TICKETS = (
+    "SELECT activity_date::text, norm_class, norm_severity, opened_count, top_level_opened_count, "
+    "resolved_count, closed_count, open_backlog_count, sum_ack_seconds, sum_first_response_seconds, "
+    "sum_resolve_seconds, sum_time_worked_seconds, audit_mode_opened_count "
+    "FROM summary.ticket_daily ORDER BY activity_date, norm_class"
+)
+_ALERTS = (
+    "SELECT activity_date::text, norm_severity, received_count, routed_to_customer_count, "
+    "excluded_by_rule_count, closed_by_automation_count, handed_to_person_count, pending_count, "
+    "sum_to_disposition_ms FROM summary.alert_daily ORDER BY activity_date, norm_severity"
+)
+_STEPS = (
+    "SELECT activity_date::text, step_kind, outcome, step_count, sum_duration_ms, max_duration_ms "
+    "FROM summary.alert_step_daily ORDER BY activity_date, step_kind, outcome"
+)
+
+EXPECTED_TICKETS = [
+    ("2026-12-04", "problem", "low", 1, 1, 0, 0, 1, 0, 0, 0, 0, 0),
+    ("2026-12-05", "incident", "high", 2, 2, 0, 0, 1, 600, 3600, 0, 0, 1),
+    ("2026-12-05", "problem", "low", 0, 0, 0, 0, 1, 0, 0, 0, 0, 0),
+    ("2026-12-06", "incident", "high", 1, 1, 1, 0, 1, 0, 0, 86400, 1800, 0),
+    ("2026-12-06", "problem", "low", 0, 0, 1, 0, 0, 0, 0, 187200, 300, 0),
+    ("2026-12-07", "incident", "high", 0, 0, 0, 1, 1, 0, 0, 0, 0, 0),
+    ("2026-12-08", "incident", "high", 0, 0, 0, 0, 1, 0, 0, 0, 0, 0),
+    ("2026-12-09", "incident", "high", 0, 0, 0, 0, 1, 0, 0, 0, 0, 0),
+]
+EXPECTED_ALERTS = [
+    ("2026-12-05", "high", 3, 1, 1, 0, 1, 0, 13000),
+    ("2026-12-05", "low", 1, 0, 0, 0, 0, 1, 0),
+    ("2026-12-07", "high", 1, 0, 0, 1, 0, 0, 10000),
+]
+EXPECTED_STEPS = [
+    ("2026-12-05", "enrichment", "failed", 1, 0, 0),
+    ("2026-12-05", "enrichment", "succeeded", 2, 4000, 3000),
+    ("2026-12-05", "routing", "succeeded", 1, 1500, 1500),
+    ("2026-12-07", "enrichment", "succeeded", 1, 2000, 2000),
+]
+
+
+@pytest.fixture
+async def eng() -> AsyncIterator[AsyncEngine]:
+    """A database of its own per test, migrated and seeded."""
+    with throwaway_database() as url:
+        command.upgrade(alembic_config(url), "head")
+        engine = create_async_engine(url, connect_args={"prepare_threshold": None})
+        async with transaction(engine, "test") as conn:
+            for stmt in _SEED.split(";\n"):
+                if stmt.strip():
+                    await conn.execute(text(stmt))
+        yield engine
+        await engine.dispose()
+
+
+def _settings(**kw: object) -> Settings:
+    return Settings(_env_file=None, **kw)  # type: ignore[call-arg]
+
+
+async def _rows(engine: AsyncEngine, sql: str) -> list[tuple[object, ...]]:
+    async with transaction(engine, "test") as conn:
+        return [tuple(r) for r in (await conn.execute(text(sql))).all()]
+
+
+async def _days(engine: AsyncEngine, table: str) -> list[str]:
+    rows = await _rows(
+        engine,
+        f"SELECT day::text FROM summary.day_state WHERE summary_table = '{table}' "  # noqa: S608
+        "AND status = 'complete' AND completed_at IS NOT NULL ORDER BY day",
+    )
+    return [r[0] for r in rows]  # type: ignore[misc]
+
+
+async def _sql(engine: AsyncEngine, sql: str) -> None:
+    async with transaction(engine, "test") as conn:
+        await conn.execute(text(sql))
+
+
+async def _drain_queue(engine: AsyncEngine) -> None:
+    await _sql(
+        engine, "UPDATE summary.rebuild_queue SET processed_at = now() WHERE processed_at IS NULL"
+    )
+
+
+async def test_pass_writes_exact_rows_and_marks_days_complete(eng: AsyncEngine) -> None:
+    results = await rollup_pass(eng, _settings(), today=TODAY)
+
+    assert await _rows(eng, _TICKETS) == EXPECTED_TICKETS
+    assert await _rows(eng, _ALERTS) == EXPECTED_ALERTS
+    assert await _rows(eng, _STEPS) == EXPECTED_STEPS
+    assert await _days(eng, "ticket_daily") == [f"2026-12-0{n}" for n in range(4, 10)]
+    assert await _days(eng, "alert_daily") == [f"2026-12-0{n}" for n in range(5, 10)]
+    assert await _days(eng, "alert_step_daily") == [f"2026-12-0{n}" for n in range(5, 10)]
+    assert [(r.table, r.days_built, r.rows_written) for r in results] == [
+        ("ticket_daily", 6, 8),
+        ("alert_daily", 5, 3),
+        ("alert_step_daily", 5, 4),
+    ]
+
+
+async def test_rerun_is_idempotent_and_today_is_not_built(eng: AsyncEngine) -> None:
+    await rollup_pass(eng, _settings(), today=TODAY)
+    again = await rollup_pass(eng, _settings(), today=TODAY)
+
+    assert await _rows(eng, _TICKETS) == EXPECTED_TICKETS
+    assert await _rows(eng, _ALERTS) == EXPECTED_ALERTS
+    assert await _rows(eng, _STEPS) == EXPECTED_STEPS
+    # only the 3 lookback days are redone, never the 10th
+    assert [(r.table, r.days_built) for r in again] == [
+        ("ticket_daily", 3),
+        ("alert_daily", 3),
+        ("alert_step_daily", 3),
+    ]
+    assert "2026-12-10" not in await _days(eng, "ticket_daily")
+
+
+async def test_single_table_option(eng: AsyncEngine) -> None:
+    results = await rollup_pass(eng, _settings(), only="alert_daily", today=TODAY)
+    assert [r.table for r in results] == ["alert_daily"]
+    assert await _rows(eng, _TICKETS) == []
+    assert await _rows(eng, _ALERTS) == EXPECTED_ALERTS
+
+
+async def test_all_day_queue_row_rebuilds_a_complete_day_and_is_marked(eng: AsyncEngine) -> None:
+    await rollup_pass(eng, _settings(), today=TODAY)
+    # the triggers queue their own rows for this change; drain them so only our row drives the rebuild
+    await _sql(eng, "UPDATE core.ticket SET norm_status = 'cancelled' WHERE source_key = 'T2'")
+    await _drain_queue(eng)
+
+    await rollup_pass(eng, _settings(), only="ticket_daily", today=TODAY)
+    sixth = "SELECT open_backlog_count FROM summary.ticket_daily WHERE activity_date = '2026-12-06' AND norm_class = 'incident'"
+    assert await _rows(eng, sixth) == [(1,)]  # the 6th is outside the lookback: not rebuilt
+
+    await _sql(
+        eng,
+        "INSERT INTO summary.rebuild_queue (scope, from_day, reason) "
+        "VALUES ('ticket_all_day', '2026-12-06', 'test'), ('all_sold', NULL, 'test')",
+    )
+    results = await rollup_pass(eng, _settings(), only="ticket_daily", today=TODAY)
+
+    assert results[0].queue_claimed == 1
+    assert results[0].days_built == 4  # the 6th .. the 9th
+    assert await _rows(eng, sixth) == [(0,)]  # T2 is cancelled now: no longer backlog
+    left = await _rows(
+        eng,
+        "SELECT scope, processed_at IS NOT NULL FROM summary.rebuild_queue "
+        "WHERE reason = 'test' ORDER BY scope",
+    )
+    assert left == [("all_sold", False), ("ticket_all_day", True)]  # not our scope: untouched
+
+
+async def test_cap_queues_a_continuation_row_and_progress_continues(eng: AsyncEngine) -> None:
+    settings = _settings(rollup_max_days=2, rollup_lookback_days=0)
+
+    first = await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
+    assert first[0].days_built == 2
+    assert await _days(eng, "ticket_daily") == ["2026-12-04", "2026-12-05"]
+    queued = await _rows(
+        eng,
+        "SELECT scope, from_day::text, processed_at IS NULL FROM summary.rebuild_queue "
+        "WHERE reason = 'rollup_cap_continuation'",
+    )
+    assert queued == [("ticket_all_day", "2026-12-06", True)]
+
+    second = await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
+    assert second[0].queue_claimed == 1
+    assert await _days(eng, "ticket_daily") == [f"2026-12-0{n}" for n in range(4, 8)]
+
+    await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
+    assert await _days(eng, "ticket_daily") == [f"2026-12-0{n}" for n in range(4, 10)]
+    assert await _rows(eng, _TICKETS) == EXPECTED_TICKETS
