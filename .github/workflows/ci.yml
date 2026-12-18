@@ -55,9 +55,18 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
       - run: uv sync --frozen
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - name: Build the Postgres image (PostgreSQL 18 + TimescaleDB + pgvector + Apache AGE)
-        # Rebuilt on every run (no layer cache): AGE is compiled from source, so this step is slow.
-        run: docker build -t "$PG_IMAGE" docker/postgres
+        # AGE is compiled from source; the layers are cached in the GitHub Actions cache so
+        # unchanged docker/postgres contents skip the compile.
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: docker/postgres
+          load: true
+          push: false
+          tags: ${{ env.PG_IMAGE }}
+          cache-from: type=gha,scope=pg-image
+          cache-to: type=gha,mode=max,scope=pg-image
       - name: Start Postgres
         # Same server flags as docker-compose.yml: no TimescaleDB background workers (they block
         # CREATE DATABASE ... TEMPLATE), AGE preloaded, ICU collation like the compose service.
@@ -88,3 +97,40 @@ jobs:
       - name: Postgres log on failure
         if: failure()
         run: docker logs cem-pg 2>&1 | tail -200
+
+  # Stock PostgreSQL 18 with no TimescaleDB, pgvector or AGE: those extensions are optional, so
+  # the schema and the integration tests must work without them (extension tests skip when absent).
+  # EXPECTED TO FAIL until the branch that makes the schema and tests extension-optional is merged.
+  stock-postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CEM_TEST_DATABASE_URL: postgresql+psycopg://cem:cem@127.0.0.1:5432/cem_test
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - run: uv sync --frozen
+      - name: Start Postgres (stock postgres:18)
+        run: |
+          docker run -d --name cem-pg-stock \
+            -e POSTGRES_USER=cem -e POSTGRES_PASSWORD=cem -e POSTGRES_DB=cem \
+            -e POSTGRES_INITDB_ARGS="--locale-provider=icu --icu-locale=en-US" \
+            -p 127.0.0.1:5432:5432 \
+            postgres:18@sha256:768da55bc59463b98ff61568830df30af8bd092a37cd58b96de65ce3ceb8b2a1
+          for _ in $(seq 1 60); do
+            docker exec cem-pg-stock pg_isready -h 127.0.0.1 -U cem -d cem && exit 0
+            sleep 2
+          done
+          docker logs cem-pg-stock
+          exit 1
+      - name: Create the test database
+        run: docker exec cem-pg-stock psql -U cem -d postgres -c "CREATE DATABASE cem_test"
+      - name: Integration tests
+        run: uv run pytest -m integration -q
+      - name: Schema regression scripts against a migrated database
+        run: make test-schema-migrated PSQL="docker exec -i cem-pg-stock psql -U cem"
+      - name: Postgres log on failure
+        if: failure()
+        run: docker logs cem-pg-stock 2>&1 | tail -200
