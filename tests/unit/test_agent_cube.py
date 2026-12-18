@@ -136,3 +136,29 @@ async def test_a_missing_setting_makes_no_request(over: dict[str, Any]) -> None:
     client = CubeClient(_settings(**over), transport=httpx.MockTransport(handler))
     with pytest.raises(CubeConfigError):
         await client.load(QUERY)
+
+
+async def test_continue_wait_is_bounded_by_elapsed_time_too() -> None:
+    now = 0.0
+    count = 0
+
+    class Sleep:
+        async def __call__(self, seconds: float) -> None:
+            nonlocal now
+            now += 10.0  # each wait costs far more than WAIT_S
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal count
+        count += 1
+        return httpx.Response(200, json={"error": "Continue wait"})
+
+    client = CubeClient(
+        _settings(),
+        transport=httpx.MockTransport(handler),
+        sleep=Sleep(),
+        clock=lambda: now,
+        max_wait_s=25.0,
+    )
+    with pytest.raises(CubeUnavailableError):
+        await client.load(QUERY)
+    assert count == 4  # t=0, 10, 20, 30; at t=30 no time is left to wait (far under MAX_ATTEMPTS)

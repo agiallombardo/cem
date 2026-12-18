@@ -227,11 +227,13 @@ async def test_all_day_queue_row_rebuilds_a_complete_day_and_is_marked(eng: Asyn
 
 
 async def test_cap_queues_a_continuation_row_and_progress_continues(eng: AsyncEngine) -> None:
-    settings = _settings(rollup_max_days=2, rollup_lookback_days=0)
+    settings = _settings(rollup_max_days=3, rollup_lookback_days=0)
 
     first = await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
-    assert first[0].days_built == 2
-    assert await _days(eng, "ticket_daily") == ["2026-12-04", "2026-12-05"]
+    assert first[0].days_built == 3
+    assert first[0].capped
+    # yesterday first, then the oldest never-built days
+    assert await _days(eng, "ticket_daily") == ["2026-12-04", "2026-12-05", "2026-12-09"]
     queued = await _rows(
         eng,
         "SELECT scope, from_day::text, processed_at IS NULL FROM summary.rebuild_queue "
@@ -241,7 +243,7 @@ async def test_cap_queues_a_continuation_row_and_progress_continues(eng: AsyncEn
 
     second = await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
     assert second[0].queue_claimed == 1
-    assert await _days(eng, "ticket_daily") == [f"2026-12-0{n}" for n in range(4, 8)]
+    assert await _days(eng, "ticket_daily") == [f"2026-12-0{n}" for n in (4, 5, 6, 7, 9)]
 
     await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
     assert await _days(eng, "ticket_daily") == [f"2026-12-0{n}" for n in range(4, 10)]

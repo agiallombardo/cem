@@ -18,6 +18,7 @@ from cem.llm.openrouter import ChatTurn
 
 MAX_TOOL_ROUNDS = 6
 MAX_CALLS_PER_ROUND = 8
+MAX_TOOL_CALLS = 12  # per ask, over all rounds
 MAX_ANSWER_CHARS = 2000
 
 SYSTEM_PROMPT = """\
@@ -48,11 +49,17 @@ class ChatModel(Protocol):
         self,
         messages: Sequence[Mapping[str, Any]],
         tools: Sequence[Mapping[str, Any]] | None = None,
+        *,
+        max_tokens: int | None = None,
     ) -> ChatTurn: ...
 
 
 class AgentLoopError(Exception):
     """The model never produced an answer."""
+
+
+class AgentTimeoutError(AgentLoopError):
+    """The ask did not finish within its overall deadline."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,7 +102,13 @@ def _tool_message(outcome: Outcome) -> dict[str, str]:
 
 
 async def run(
-    model: ChatModel, toolbox: Toolbox, question: str, *, now: datetime | None = None
+    model: ChatModel,
+    toolbox: Toolbox,
+    question: str,
+    *,
+    now: datetime | None = None,
+    max_tokens: int | None = None,
+    max_tool_calls: int = MAX_TOOL_CALLS,
 ) -> Answer:
     today = (now or datetime.now(UTC)).date().isoformat()
     messages: list[dict[str, Any]] = [
@@ -104,20 +117,25 @@ async def run(
     ]
     outcomes: list[Outcome] = []
     specs = toolbox.specs()
+    executed = 0  # tool calls actually run; the budget is spent on these
     for round_no in range(MAX_TOOL_ROUNDS + 1):
-        # the last pass offers no tools, so the model has to answer
-        turn = await model.chat_with_tools(messages, specs if round_no < MAX_TOOL_ROUNDS else None)
+        # the last pass, or one after the tool budget is spent, offers no tools: the model has to answer
+        offer = specs if round_no < MAX_TOOL_ROUNDS and executed < max_tool_calls else None
+        turn = await model.chat_with_tools(messages, offer, max_tokens=max_tokens)
         if not turn.tool_calls:
             text, shown = parse_answer(turn.content or "", outcomes)
             return Answer(text, shown, len(outcomes))
-        if round_no == MAX_TOOL_ROUNDS:
+        if offer is None:
             break
         messages.append(turn.as_message())
         for i, call in enumerate(turn.tool_calls):
             if i >= MAX_CALLS_PER_ROUND:
                 outcome = Outcome(call.id, call.name, {}, error="too many calls in one round")
+            elif executed >= max_tool_calls:
+                outcome = Outcome(call.id, call.name, {}, error="tool budget exhausted")
             else:
+                executed += 1
                 outcome = await toolbox.call(call.id, call.name, call.arguments)
             outcomes.append(outcome)
             messages.append(_tool_message(outcome))
-    raise AgentLoopError("the model kept calling tools after the last round")
+    raise AgentLoopError("the model kept calling tools after the last round or the tool budget")

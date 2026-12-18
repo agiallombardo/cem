@@ -35,12 +35,16 @@ class FakeModel:
     def __init__(self, turns: list[ChatTurn]) -> None:
         self.turns = list(turns)
         self.requests: list[tuple[list[dict[str, Any]], bool]] = []
+        self.max_tokens: list[int | None] = []
 
     async def chat_with_tools(
         self,
         messages: Sequence[Mapping[str, Any]],
         tools: Sequence[Mapping[str, Any]] | None = None,
+        *,
+        max_tokens: int | None = None,
     ) -> ChatTurn:
+        self.max_tokens.append(max_tokens)
         self.requests.append(([dict(m) for m in messages], bool(tools)))
         return self.turns.pop(0)
 
@@ -137,3 +141,24 @@ async def test_too_many_calls_in_one_round_are_refused_beyond_the_cap() -> None:
     assert answer.tool_calls == 10
     last = json.loads(model.requests[1][0][-1]["content"])
     assert last == {"error": "too many calls in one round"}
+
+
+async def test_max_tokens_is_sent_on_every_model_call() -> None:
+    model = FakeModel([_calls("feed_health"), _final("x", [])])
+    await run(model, _box(), "q", max_tokens=321)
+    assert model.max_tokens == [321, 321]
+
+
+async def test_tool_budget_refuses_further_calls_and_forces_the_final_answer() -> None:
+    model = FakeModel([_calls("feed_health", "feed_health", "feed_health"), _final("x", [])])
+    answer = await run(model, _box(), "q", max_tool_calls=2)
+    assert answer.tool_calls == 3
+    third = json.loads(model.requests[1][0][-1]["content"])
+    assert third == {"error": "tool budget exhausted"}
+    assert [tools for _, tools in model.requests] == [True, False]  # the next turn offers no tools
+
+
+async def test_a_model_that_ignores_the_spent_budget_is_stopped() -> None:
+    model = FakeModel([_calls("feed_health"), _calls("feed_health", prefix="z")])
+    with pytest.raises(AgentLoopError):
+        await run(model, _box(), "q", max_tool_calls=1)

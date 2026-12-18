@@ -110,6 +110,8 @@ class OpenRouterClient:
         self,
         messages: Sequence[Mapping[str, Any]],
         tools: Sequence[Mapping[str, Any]] | None = None,
+        *,
+        max_tokens: int | None = None,
     ) -> ChatTurn:
         """One OpenAI-compatible chat turn with function ``tools`` (``{"type": "function", "function":
         {name, description, parameters}}``). ``messages`` may hold assistant ``tool_calls`` and
@@ -119,6 +121,8 @@ class OpenRouterClient:
         payload: dict[str, Any] = {"model": model, "messages": [dict(m) for m in messages]}
         if tools:
             payload["tools"] = [dict(t) for t in tools]
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
         body = await self._post("/chat/completions", payload)
         turn = _turn(body)
         if turn is None:

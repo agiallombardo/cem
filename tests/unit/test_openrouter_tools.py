@@ -94,3 +94,12 @@ async def test_a_refusal_is_a_status_error() -> None:
     with pytest.raises(OpenRouterStatusError) as caught:
         await client.chat_with_tools(MESSAGES, TOOLS)
     assert KEY not in str(caught.value)
+
+
+async def test_max_tokens_is_sent_when_given_and_left_out_otherwise() -> None:
+    seen: list[httpx.Request] = []
+    client = _client(_message(content="hi"), seen)
+    await client.chat_with_tools(MESSAGES, None, max_tokens=500)
+    await client.chat_with_tools(MESSAGES, None)
+    assert json.loads(seen[0].content)["max_tokens"] == 500
+    assert "max_tokens" not in json.loads(seen[1].content)

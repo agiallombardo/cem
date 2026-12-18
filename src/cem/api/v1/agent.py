@@ -47,6 +47,8 @@ class AskResponse(BaseModel):
         *AUTHED,
         422,
         502,
+        s502="The language model did not answer, or the ask passed its overall deadline "
+        "(CEM_AGENT_TIMEOUT_S): agent_upstream_error",
         s503="The database is unavailable (database_unavailable), or the agent's settings are "
         "missing (agent_not_configured; the message names the variables, never values)",
     ),

@@ -24,6 +24,7 @@ TOKEN_TTL_S = 60
 DEFAULT_TIMEOUT_S = 30.0
 MAX_ATTEMPTS = 10  # one request plus nine "Continue wait" retries
 WAIT_S = 1.0
+MAX_WAIT_TOTAL_S = 30.0  # all "Continue wait" retries of one load together
 
 
 class CubeError(Exception):
@@ -59,11 +60,15 @@ class CubeClient:
         timeout_s: float = DEFAULT_TIMEOUT_S,
         transport: httpx.AsyncBaseTransport | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        clock: Callable[[], float] = time.monotonic,
+        max_wait_s: float = MAX_WAIT_TOTAL_S,
     ) -> None:
         self._settings = settings
         self._timeout_s = timeout_s
         self._transport = transport
         self._sleep = sleep
+        self._clock = clock
+        self._max_wait_s = max_wait_s
 
     async def load(self, query: dict[str, Any]) -> list[dict[str, Any]]:
         """The rows Cube returns for a REST ``query`` (``/cubejs-api/v1/load``)."""
@@ -72,6 +77,7 @@ class CubeClient:
         if not url or secret is None or not secret.get_secret_value():
             raise CubeConfigError("CEM_CUBE_API_URL and CEM_CUBE_API_SECRET must be set")
         failure: str | None = None
+        started = self._clock()
         for attempt in range(MAX_ATTEMPTS):
             token = sign_token(secret.get_secret_value())
             body: Any = None
@@ -101,6 +107,8 @@ class CubeClient:
                 raise CubeUnavailableError(failure)
             assert isinstance(body, dict)  # noqa: S101 - narrowed above
             if body.get("error") == "Continue wait":
+                if self._clock() - started + WAIT_S > self._max_wait_s:
+                    break  # no time left for another wait
                 if attempt + 1 < MAX_ATTEMPTS:
                     await self._sleep(WAIT_S)
                 continue

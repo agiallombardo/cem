@@ -17,13 +17,19 @@ delete that day's rows, `INSERT … SELECT … GROUP BY` from the views that alr
 `day_state` to `complete`. Readers see the old day or the new day, never half of one. A transaction-level
 advisory lock per (table, day) makes two runners serialize instead of colliding.
 
-**Which days, per table, oldest first, at most `CEM_ROLLUP_MAX_DAYS` (100) a pass, never today (UTC):**
+**Which days, per table, at most `CEM_ROLLUP_MAX_DAYS` (100) a pass, never today (UTC):**
 
 1. every day from the table's start to yesterday that is not `complete` (gaps and never-built days);
 2. every day from the earliest `from_day` of the table's unprocessed queue rows (NULL = from the start);
 3. the last `CEM_ROLLUP_LOOKBACK_DAYS` (3) days, for late-arriving records the triggers do not queue.
 
-The start is `CEM_ROLLUP_START_DATE` when set, else the first ticket open / alert receipt day.
+When more are wanted than the cap, the priority is: the last-days window (and yesterday), then the never-built
+gap days, then the queue-driven rebuilds oldest first, so old queue rows cannot starve the newest days. The
+continuation row starts at the oldest day left out.
+
+The start is `CEM_ROLLUP_START_DATE` when set (recommended in production), else the earliest day already in
+`summary.day_state` for the table (and any older queued `from_day`), else the first ticket open / alert receipt
+day (a scan of the table, once per pass, shared by the two alert tables).
 
 **Queue.** The pass reads the unprocessed `summary.rebuild_queue` rows of its own scopes
 (`ticket_day`, `ticket_noid_day`, `ticket_all_day` → `ticket_daily`; `alert_day`, `alert_noid_day`,
@@ -57,7 +63,9 @@ A group with nothing in any column is not written. A missing day is still not a 
 
 **Running it.** `cem summary rollup` runs one pass; `--loop` repeats every `CEM_ROLLUP_INTERVAL_S` (3600).
 `scripts/run/rollup.sh` starts the loop. Each pass logs one line per table (days built, rows written,
-queue rows claimed, duration).
+queue rows claimed, duration). A table that fails is logged (`rollup_table_failed`, class name only) and the
+other tables still run; the loop carries on to the next pass and a one-shot run exits non-zero. After a capped
+pass the loop waits at most 60 s instead of the full interval.
 
 **Known limits.** A disposition that lands more than the lookback after receipt is not reflected until that
 day is rebuilt. Ticket days read the whole effective view (about 2 s at 2 million tickets), so a 100-day
@@ -90,7 +98,9 @@ New read endpoints the record tools need, over views that exist (no schema chang
 | `GET /api/v1/customers/{customer_id}/offboarding-gaps` | `core.v_offboarding_gap` |
 | `GET /api/v1/offboarding/due` | `core.v_offboarding_due` |
 
-**Loop.** OpenRouter chat with function tools (the provider this repo already uses), at most 6 tool rounds.
+**Loop.** OpenRouter chat with function tools (the provider this repo already uses), at most 6 tool rounds, at most `CEM_AGENT_MAX_TOOL_CALLS` (12) tool calls, `max_tokens`
+`CEM_AGENT_MAX_TOKENS` (1500) per model call, and an overall deadline `CEM_AGENT_TIMEOUT_S` (90) after which the
+route answers `502 agent_upstream_error`. Cube "Continue wait" retries are also bounded to 30 s in total.
 The model's final answer is a short text plus which tool results to show.
 
 **Output.** Server code, not the model, turns each chosen tool result into A2UI messages

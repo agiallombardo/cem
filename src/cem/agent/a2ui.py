@@ -231,6 +231,15 @@ def _stats(surface: Surface, tiles: list[tuple[str, Any]], as_of: str) -> None:
         )
 
 
+def _no_complete_days(surface: Surface) -> None:
+    """A missing day is not a zero day: say there is nothing to show rather than draw zeros."""
+    surface.components.append(
+        _component(
+            "nodata", "Text", text="No complete days in the range, so there is nothing to total."
+        )
+    )
+
+
 def _fresh(surface: Surface, as_of: str) -> None:
     surface.data["freshness"] = {"asOf": as_of}
     surface.components.append(
@@ -460,6 +469,8 @@ def _backlog(o: Outcome, now: str) -> Surface:
         ],
         now,
     )
+    if not s.data["stats"]:
+        _no_complete_days(s)
     return _with_freshness(s, now)
 
 
@@ -474,7 +485,12 @@ def _funnel(o: Outcome, now: str) -> Surface:
         "pending": "alerts.pending_count",
     }
     s = Surface()
-    s.data["funnel"] = {k: _num(row.get(v)) or 0 for k, v in mapping.items()} | {"asOf": now}
+    values = {k: _num(row.get(v)) for k, v in mapping.items()}
+    if all(v is None for v in values.values()):
+        _no_complete_days(s)
+        return _with_freshness(s, now)
+    # a measure Cube left null is left out, not drawn as 0
+    s.data["funnel"] = {k: v for k, v in values.items() if v is not None} | {"asOf": now}
     s.components.append(
         _component(
             "funnel", "AutomationFunnel", **{k: _bind(f"/funnel/{k}") for k in s.data["funnel"]}
@@ -496,6 +512,8 @@ def _contract_status(o: Outcome, now: str) -> Surface:
         ],
         now,
     )
+    if not s.data["stats"]:
+        _no_complete_days(s)
     return _with_freshness(s, now)
 
 
@@ -532,6 +550,8 @@ def _feed_totals(o: Outcome, now: str) -> Surface:
     row = (_cube_rows(o) or [{}])[0]
     s = Surface()
     _stats(s, [(_feed_label(key), _num(v)) for key, v in row.items()], now)
+    if not s.data["stats"]:
+        _no_complete_days(s)
     return _with_freshness(s, now)
 
 

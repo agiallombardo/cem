@@ -224,3 +224,31 @@ def test_summary_surfaces_end_with_a_freshness_footer_and_record_surfaces_do_not
 def test_null_measures_are_left_out_not_drawn_as_zero() -> None:
     tiles = _surface("feed_health_totals")[2]["updateDataModel"]["value"]["stats"]
     assert [t["label"] for t in tiles] == ["Feeds", "Healthy feeds"]
+
+
+@pytest.mark.parametrize(
+    "tool, data",
+    [
+        ("alert_automation_funnel", {"rows": []}),
+        ("alert_automation_funnel", {"rows": [{"alerts.received_count": None}]}),
+        ("open_backlog_by_severity", {"rows": []}),
+        ("contract_status_counts", {"rows": []}),
+        ("feed_health_totals", {"rows": []}),
+    ],
+)
+def test_no_complete_days_is_said_not_drawn_as_zeros(tool: str, data: dict[str, Any]) -> None:
+    messages = build_messages([Outcome("c", tool, {}, data=data)], now=NOW)
+    components = _components(messages)
+    check_components(components)
+    assert "AutomationFunnel" not in {c["component"] for c in components}
+    assert any(c["component"] == "Text" and "No complete days" in c["text"] for c in components)
+    assert "funnel" not in messages[2]["updateDataModel"]["value"]
+
+
+def test_a_funnel_measure_that_is_null_stays_out_not_zero() -> None:
+    row = {"alerts.received_count": "7", "alerts.pending_count": None}
+    messages = build_messages(
+        [Outcome("c", "alert_automation_funnel", {}, data={"rows": [row]})], now=NOW
+    )
+    assert messages[2]["updateDataModel"]["value"]["funnel"]["received"] == 7
+    assert "pending" not in messages[2]["updateDataModel"]["value"]["funnel"]

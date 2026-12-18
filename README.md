@@ -512,19 +512,21 @@ the `changed_fields` of a `merge` row.
 (`scripts/run/rollup.sh` runs the loop; compose service `rollup`). A day is built in one transaction (delete the day,
 `INSERT ... SELECT` from `core.v_ticket_effective`, `core.v_ticket_audit_mode`, `core.v_alert_effective` and
 `core.alert_step`, mark complete) under an advisory lock per table and day, so a reader sees the old day or the new day.
-Per table, oldest first, it builds the days from the start to yesterday (UTC, never today) that are not complete, the
+Per table it builds the days from the start to yesterday (UTC, never today) that are not complete, the
 days from the earliest `from_day` of the table's unprocessed `summary.rebuild_queue` rows (scopes `ticket_*` for
-`ticket_daily`, `alert_*` for `alert_daily`; `alert_step_daily` has none), and the last `CEM_ROLLUP_LOOKBACK_DAYS`. It
-marks exactly the queue rows it read as processed afterwards. When the cap stops a pass early it queues one
+`ticket_daily`, `alert_*` for `alert_daily`; `alert_step_daily` has none), and the last `CEM_ROLLUP_LOOKBACK_DAYS`. Over the cap, the last days and yesterday go
+first, then never-built days, then queue-driven rebuilds oldest first. It marks exactly the queue rows it read as processed afterwards. When the cap stops a pass early it queues one
 `<entity>_all_day` row from the first day it left out. One `rollup_table` log line per table per pass (`days_built`,
-`rows_written`, `queue_claimed`, `capped`, `duration_ms`).
+`rows_written`, `queue_claimed`, `capped`, `duration_ms`). A failing table is logged (`rollup_table_failed`) and the others
+still run; the loop keeps going (compose restarts it if it dies) and a one-shot run exits non-zero. After a capped pass the
+loop waits at most 60 s, not the full interval.
 
 | Setting | Default | Meaning |
 |---|---|---|
 | `CEM_ROLLUP_MAX_DAYS` | 100 | most days built per table per pass |
 | `CEM_ROLLUP_LOOKBACK_DAYS` | 3 | last days rebuilt every pass (late records the triggers do not queue) |
 | `CEM_ROLLUP_INTERVAL_S` | 3600 | seconds between passes of `--loop` |
-| `CEM_ROLLUP_START_DATE` | unset | first day to build (default: first ticket open / alert receipt day) |
+| `CEM_ROLLUP_START_DATE` | unset | first day to build (default: the earliest day already built, else first ticket open / alert receipt day, which scans the whole table). Setting it is recommended in production |
 
 Grants of the rollup role (group `rollup`; it must not get `DELETE` on the queue or `UPDATE` beyond `processed_at`):
 
@@ -600,6 +602,9 @@ plain text plus [A2UI](docs/superpowers/specs/2026-12-04-cem-a2ui-catalog-design
 | `CEM_AGENT_API_KEY` | A `read` key from `CEM_API_KEYS` for the agent's own use (secret) |
 | `CEM_CUBE_API_URL` | Base URL of Cube, e.g. `http://localhost:4000` |
 | `CEM_CUBE_API_SECRET` | Cube's `CUBEJS_API_SECRET`; signs a 60-second HS256 token per request (secret) |
+| `CEM_AGENT_TIMEOUT_S` | Overall deadline of one ask, default 90; past it the route answers `502 agent_upstream_error` |
+| `CEM_AGENT_MAX_TOKENS` | `max_tokens` sent on each model call, default 1500 |
+| `CEM_AGENT_MAX_TOOL_CALLS` | Tool calls per ask, default 12; after that the model must answer |
 
 ## Adding a source system
 

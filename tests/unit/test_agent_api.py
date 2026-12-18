@@ -117,3 +117,27 @@ def test_the_cli_refuses_a_blank_question_and_reports_a_model_failure_by_class(
     monkeypatch.setattr(service, "ask", fail)
     result = CliRunner().invoke(cli.app, ["agent", "ask", "hi"])
     assert result.exit_code == cli.EXIT_FAILED and "OpenRouterStatusError" in result.output
+
+
+async def test_the_whole_ask_has_a_deadline_that_ends_as_an_agent_error() -> None:
+    import asyncio
+
+    from cem.agent.loop import AgentTimeoutError
+
+    class Slow:
+        async def chat_with_tools(self, *a: Any, **k: Any) -> Any:
+            await asyncio.sleep(5)
+
+    settings = Settings(  # type: ignore[call-arg]
+        _env_file=None,
+        environment="dev",
+        agent_api_url="http://cem.test",
+        agent_api_key="read-key-0000000000",
+        cube_api_url="http://cube.test",
+        cube_api_secret="cube-secret-0000000000",
+        openrouter_api_key="sk-or-test-0000000000",
+        openrouter_chat_model="v/chat",
+        agent_timeout_s=0.05,
+    )
+    with pytest.raises(AgentTimeoutError):
+        await service.ask(settings, "hi", model=Slow())

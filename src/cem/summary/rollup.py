@@ -49,21 +49,33 @@ def select_days(
     """The days to build, oldest first, at most ``cap``, never ``today`` (UTC).
 
     Wanted: every day from ``start`` to yesterday that is not complete; every day from the earliest
-    queued ``from_day`` (``None`` = ``start``) to yesterday; the last ``lookback`` days.
+    queued ``from_day`` (``None`` = ``start``) to yesterday; the last ``lookback`` days. When more are
+    wanted than ``cap``, the lookback window (and yesterday, when wanted) goes first, then the days
+    never completed, then the queue-driven rebuilds oldest first, so old queue rows cannot starve the
+    newest days. ``first_cut`` is the oldest day left out; a queue row from it covers every cut day.
     """
     yesterday = today - timedelta(days=1)
     if start is None or start > yesterday:
         return DayPlan([], None)
-    wanted: set[date] = set()
     n = (yesterday - start).days + 1
     done = set(complete)
-    wanted.update(d for d in (start + timedelta(days=i) for i in range(n)) if d not in done)
+    gaps = {d for d in (start + timedelta(days=i) for i in range(n)) if d not in done}
+    queued: set[date] = set()
     if queue_from:
         earliest = min(start if d is None else max(d, start) for d in queue_from)
-        wanted.update(earliest + timedelta(days=i) for i in range((yesterday - earliest).days + 1))
-    wanted.update(yesterday - timedelta(days=i) for i in range(min(lookback, n)))
-    ordered = sorted(wanted)
-    return DayPlan(ordered[:cap], ordered[cap] if len(ordered) > cap else None)
+        queued.update(earliest + timedelta(days=i) for i in range((yesterday - earliest).days + 1))
+    recent = {yesterday - timedelta(days=i) for i in range(min(lookback, n))}
+    if yesterday in gaps or yesterday in queued:
+        recent.add(yesterday)
+    chosen: list[date] = []
+    seen: set[date] = set()
+    for tier in (recent, gaps, queued):
+        for day in sorted(tier - seen):
+            seen.add(day)
+            chosen.append(day)
+    kept = chosen[:cap]
+    cut = chosen[cap:]
+    return DayPlan(sorted(kept), min(cut) if cut else None)
 
 
 # ---- the SQL, one set per table ------------------------------------------------------------------
@@ -204,6 +216,15 @@ class TableResult:
     rows_written: int
     queue_claimed: int
     duration_ms: int
+    capped: bool = False  # the cap left wanted days for the next pass
+
+
+class RollupFailedError(Exception):
+    """One or more tables failed in a pass; the others were still built. ``tables`` names the failed ones."""
+
+    def __init__(self, tables: list[str]) -> None:
+        super().__init__("rollup failed for: " + ", ".join(tables))
+        self.tables = tables
 
 
 async def _read_queue(
@@ -247,12 +268,35 @@ async def _build_day(conn: AsyncConnection, spec: RollupTable, day: date) -> int
 
 
 async def rollup_table(
-    engine: AsyncEngine, settings: Settings, spec: RollupTable, today: date
+    engine: AsyncEngine,
+    settings: Settings,
+    spec: RollupTable,
+    today: date,
+    starts: dict[str, date | None] | None = None,
 ) -> TableResult:
+    """``starts`` caches the table-scan start query's answer for the rest of the pass (shared by the
+    two alert tables)."""
     started = time.monotonic()
     ids, queue_from = await _read_queue(engine, spec)
     async with transaction(engine, ACTOR) as conn:
-        start = settings.rollup_start_date or (await conn.execute(text(spec.start_sql))).scalar()
+        start = settings.rollup_start_date
+        if start is None:
+            # days already recorded bound the start (the queue covers back-dated records), so the
+            # scan of every partition is only for a table never built
+            first_done = (
+                await conn.execute(
+                    text("SELECT min(day) FROM summary.day_state WHERE summary_table = :t"),
+                    {"t": spec.name},
+                )
+            ).scalar()
+            if first_done is not None:
+                start = min([first_done, *(d for d in queue_from if d is not None)])
+            elif starts is not None and spec.start_sql in starts:
+                start = starts[spec.start_sql]
+            else:
+                start = (await conn.execute(text(spec.start_sql))).scalar()
+                if starts is not None:
+                    starts[spec.start_sql] = start
         complete = {
             r[0]
             for r in (
@@ -301,6 +345,7 @@ async def rollup_table(
         rows,
         len(ids),
         round((time.monotonic() - started) * 1000),
+        plan.first_cut is not None,
     )
     log.info(
         "rollup_table",
@@ -314,6 +359,29 @@ async def rollup_table(
     return result
 
 
+async def _run_pass(
+    engine: AsyncEngine, settings: Settings, only: str | None, today: date | None
+) -> tuple[list[TableResult], list[str]]:
+    """Every table of the pass, each on its own: ``(results, names of the tables that failed)``."""
+    day = today or datetime.now(UTC).date()
+    starts: dict[str, date | None] = {}
+    results: list[TableResult] = []
+    failed: list[str] = []
+    for spec in TABLES.values():
+        if only is not None and spec.name != only:
+            continue
+        try:
+            results.append(await rollup_table(engine, settings, spec, day, starts))
+        except Exception as exc:  # one table failing must not stop the others; retried next pass
+            log.error(
+                "rollup_table_failed",
+                table=spec.name,
+                error_type=type(exc).__name__,
+            )
+            failed.append(spec.name)
+    return results, failed
+
+
 async def rollup_pass(
     engine: AsyncEngine,
     settings: Settings,
@@ -321,22 +389,32 @@ async def rollup_pass(
     only: str | None = None,
     today: date | None = None,
 ) -> list[TableResult]:
-    """One pass over the tables (or just ``only``), in a fixed order."""
-    day = today or datetime.now(UTC).date()
-    return [
-        await rollup_table(engine, settings, spec, day)
-        for spec in TABLES.values()
-        if only is None or spec.name == only
-    ]
+    """One pass over the tables (or just ``only``), in a fixed order. A failing table is logged and
+    the rest still run; ``RollupFailedError`` is raised at the end so a one-shot run exits non-zero."""
+    results, failed = await _run_pass(engine, settings, only, today)
+    if failed:
+        raise RollupFailedError(failed)
+    return results
+
+
+CAPPED_PAUSE_S = 60.0
 
 
 async def rollup_loop(
     engine: AsyncEngine, settings: Settings, stop: asyncio.Event, *, only: str | None = None
 ) -> None:
-    """Repeat the pass every ``rollup_interval_s`` until ``stop`` is set."""
+    """Repeat the pass every ``rollup_interval_s`` (after a short pause when the cap left work) until
+    ``stop`` is set. A failing pass is logged and the loop goes on."""
     log.info("rollup_started", interval_s=settings.rollup_interval_s)
     while not stop.is_set():
-        await rollup_pass(engine, settings, only=only)
+        pause = settings.rollup_interval_s
+        try:
+            results, failed = await _run_pass(engine, settings, only, None)
+        except Exception as exc:  # e.g. the clock or the pass itself; never end the daemon
+            log.error("rollup_pass_failed", error_type=type(exc).__name__)
+        else:
+            if any(r.capped for r in results) and not failed:
+                pause = min(pause, CAPPED_PAUSE_S)
         with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(stop.wait(), settings.rollup_interval_s)
+            await asyncio.wait_for(stop.wait(), pause)
     log.info("rollup_stopped")

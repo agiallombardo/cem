@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 from typing import Any
 
@@ -50,7 +51,8 @@ async def ask(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Raises ``AgentNotConfiguredError`` before any call is made, and the OpenRouter errors when the
-    model cannot be reached (a failing tool is reported to the model, not raised). ``transport``
+    model cannot be reached (a failing tool is reported to the model, not raised); ``AgentTimeoutError``
+    when the whole ask passes ``CEM_AGENT_TIMEOUT_S`` (the work is cancelled). ``transport``
     replaces the network for the CEM API and Cube clients (tests)."""
     missing = missing_settings(settings)
     if missing:
@@ -58,7 +60,18 @@ async def ask(
     toolbox = Toolbox(
         RecordsClient(settings, transport=transport), CubeClient(settings, transport=transport)
     )
-    answer = await loop.run(model or OpenRouterClient(settings), toolbox, question, now=now)
+    try:
+        async with asyncio.timeout(settings.agent_timeout_s):
+            answer = await loop.run(
+                model or OpenRouterClient(settings),
+                toolbox,
+                question,
+                now=now,
+                max_tokens=settings.agent_max_tokens,
+                max_tool_calls=settings.agent_max_tool_calls,
+            )
+    except TimeoutError:
+        raise loop.AgentTimeoutError("the ask passed its overall deadline") from None
     return {
         "text": answer.text,
         "messages": a2ui.build_messages(answer.shown, now=now or datetime.now(UTC)),

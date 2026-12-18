@@ -79,10 +79,30 @@ def test_union_has_no_duplicates() -> None:
     assert plan.days == [d(7), d(8), d(9)]
 
 
-def test_cap_keeps_the_oldest_and_reports_the_first_day_left_out() -> None:
+def test_cap_keeps_yesterday_then_the_oldest_gaps_and_reports_the_first_day_left_out() -> None:
     plan = pick(complete=set(), cap=4)
-    assert plan.days == [d(1), d(2), d(3), d(4)]
-    assert plan.first_cut == d(5)
+    assert plan.days == [d(1), d(2), d(3), d(9)]
+    assert plan.first_cut == d(4)
+
+
+def test_yesterday_is_built_when_old_queue_days_exceed_the_cap() -> None:
+    plan = pick(queue_from=[d(1)], cap=3)
+    assert d(9) in plan.days
+    assert plan.days == [d(1), d(2), d(9)]
+    assert plan.first_cut == d(3)
+
+
+def test_lookback_and_gaps_come_before_queue_days() -> None:
+    # the 8th is a never-built gap; the queue wants the 1st .. 9th; lookback 1 = the 9th
+    plan = pick(complete=ALL - {d(8)}, queue_from=[d(1)], lookback=1, cap=3)
+    assert plan.days == [d(1), d(8), d(9)]
+    assert plan.first_cut == d(2)
+
+
+def test_first_cut_covers_every_cut_day() -> None:
+    plan = pick(complete=set(), queue_from=[d(1)], lookback=2, cap=4)
+    cut = set(pick(complete=set(), queue_from=[d(1)], lookback=2, cap=100).days) - set(plan.days)
+    assert plan.first_cut == min(cut)
 
 
 def test_cap_exactly_met_has_no_continuation() -> None:

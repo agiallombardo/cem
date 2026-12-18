@@ -276,6 +276,9 @@ class Settings(BaseSettings):
     agent_api_key: SecretStr | None = None
     cube_api_url: str | None = None  # base URL of Cube, e.g. http://localhost:4000
     cube_api_secret: SecretStr | None = None  # CUBEJS_API_SECRET
+    agent_timeout_s: float = Field(90.0, gt=0)  # the whole ask, model and tool calls together
+    agent_max_tokens: int = Field(1500, ge=1)  # sent as max_tokens on every model call
+    agent_max_tool_calls: int = Field(12, ge=1)  # tool calls per ask; then the model must answer
 
     _api_keys: dict[str, ApiKey] = PrivateAttr(default_factory=dict)
 
