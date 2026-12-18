@@ -37,14 +37,12 @@ def test_the_example_sets_only_the_local_destination() -> None:
 def test_the_example_names_every_documented_source_setting() -> None:
     docs = (REPO / "docs" / "ingestion-dlt.md").read_text()
     table = docs.split("## Sources")[1].split("## Register")[0]
-    documented = set(re.findall(r"`(?:SOURCES__(\w+?))?(?:\.\.)?__(\w+)`", table))
+    documented = set(re.findall(r"`(?:SOURCES__(\w+?|<SOURCE>))?(?:\.\.)?__(\w+)`", table))
     assert documented
     example = EXAMPLE.read_text()
     for source, setting in documented:
-        assert re.search(rf"SOURCES__{source}\w*__{setting}=", example), (
-            source,
-            setting,
-        )
+        for name in ("SALESFORCE", "SERVICENOW") if source == "<SOURCE>" else (source,):
+            assert re.search(rf"SOURCES__{name}\w*__{setting}=", example), (name, setting)
 
 
 def test_the_ingest_env_file_is_ignored_by_git_and_the_example_is_not() -> None:
