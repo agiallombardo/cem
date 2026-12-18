@@ -1,7 +1,7 @@
 # Architecture diagrams
 
 How CEM is put together and the two ways to run it. Drawn with
-[Archify](https://github.com/tt-a1i/archify) from the code at commit `98931c6`. They were drawn from
+[Archify](https://github.com/tt-a1i/archify) from the code at commit `98931c6` (the local stack: `0bbd7a1`). They were drawn from
 reading the code and configuration; the Azure one has **not** been checked against a live deployment.
 
 Arrows in these architecture diagrams point from the initiator of a call or connection; the

@@ -9,7 +9,7 @@
   "repository": {
    "url": "https://github.com/agiallombardo/cem.git",
    "provider": "github",
-   "revision": "98931c6c857d00640cb552a4072f97526e023b9c"
+   "revision": "0bbd7a14ba0baa79f212f911b724b71036107f07"
   },
   "feedback_links": false
  },
@@ -44,8 +44,8 @@
    "sources": [
     {
      "path": "docker-compose.yml",
-     "line": 86,
-     "end_line": 89
+     "line": 90,
+     "end_line": 93
     }
    ]
   },
@@ -58,7 +58,7 @@
     {
      "path": "docker-compose.yml",
      "line": 80,
-     "end_line": 84
+     "end_line": 88
     }
    ]
   },
@@ -101,13 +101,13 @@
    "sources": [
     {
      "path": "docker-compose.yml",
-     "line": 7,
-     "end_line": 14
+     "line": 83,
+     "end_line": 86
     },
     {
-     "path": ".dockerignore",
+     "path": ".env.ingest.example",
      "line": 1,
-     "end_line": 13
+     "end_line": 25
     }
    ]
   },
@@ -119,13 +119,13 @@
    "sources": [
     {
      "path": "docker-compose.yml",
-     "line": 7,
-     "end_line": 14
+     "line": 83,
+     "end_line": 86
     },
     {
-     "path": ".dockerignore",
+     "path": ".env.ingest.example",
      "line": 1,
-     "end_line": 13
+     "end_line": 25
     }
    ]
   }
