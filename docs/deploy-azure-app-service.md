@@ -80,8 +80,6 @@ tried on Azure):
 ```
 cd "$APP_PATH"
 . antenv/bin/activate
-```
-
 PYTHONPATH=src python -m cem db upgrade 0006   # new, empty database: 0001 to 0006
 PYTHONPATH=src python -m cem db upgrade 0007   # its runbook: code first
 PYTHONPATH=src python -m cem db upgrade 0008   # its runbook
@@ -92,20 +90,20 @@ Then `0009`, which creates `timescaledb`, `vector` and `age`. Right before it:
 1. Server parameter `shared_preload_libraries`: add `timescaledb` and `age`. Keep what is already listed.
 2. **Restart the server.**
 
+**Do the restart and the upgrade to `0009` together.** While `age` is preloaded, a database without the
+extension refuses `TRUNCATE` with `schema "ag_catalog" does not exist` (seen locally with AGE 1.8.0, not tried
+on Azure). That covers this database until `0009`, and any other database on the same server that lacks it.
+
 ```
-PYTHONPATH=src python -m cem db upgrade 0009   # the extensions of step 1
+PYTHONPATH=src python -m cem db upgrade 0009   # the extensions of section 1
 ```
 
-If `azure.extensions` (step 1) or the preload is missing, `cem db upgrade` fails at `0009` and creates none of
+If `azure.extensions` (section 1) or the preload is missing, `cem db upgrade` fails at `0009` and creates none of
 the three extensions; the migrations before it stay applied. Fix the setting and run it again.
 
 If `timescaledb` is not preloaded, a local server ends the connection, so the CLI prints
 `error: database_unavailable: OperationalError` (exit 3); the server log says `extension "timescaledb" must be
 preloaded`. Retrying does not help: fix the setting.
-
-**Do the restart and the upgrade to `0009` together.** While `age` is preloaded, a database without the
-extension refuses `TRUNCATE` with `schema "ag_catalog" does not exist` (seen locally with AGE 1.8.0, not tried
-on Azure). That covers this database until `0009`, and any other database on the same server that lacks it.
 
 ## 6. Worker and scheduler: two continuous WebJobs
 
@@ -126,8 +124,8 @@ holds a `run.sh` and a `settings.job`:
 `$APP_PATH/.venv`) first on `PATH` if present, and runs `scripts/run/worker.sh` or `scheduler.sh`.
 
 To stop a WebJob, App Service creates the file named by `WEBJOBS_SHUTDOWN_FILE`, waits `stopping_wait_time` and
-then kills the job. CEM stops on `SIGTERM`, so `run.sh` watches for that file and sends the signal. This was
-run locally with a stand-in file, not on Azure.
+then kills the job. CEM stops on `SIGTERM`, so `run.sh` watches for that file and sends the signal. If CEM is
+still running 55 seconds later, `run.sh` kills it. This was run locally with a stand-in file, not on Azure.
 
 **The riskiest untested point.** With a build during deployment the app is served from a temporary
 directory, so it is not established that a WebJob sees that directory, the installed packages or the app

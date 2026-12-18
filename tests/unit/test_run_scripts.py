@@ -163,13 +163,17 @@ SHELLS = [s for s in ("/bin/sh", "/bin/dash", "/bin/bash") if Path(s).exists()]
 
 @contextmanager
 def _webjob(
-    tmp_path: Path, shell: str, name: str, extra_env: dict[str, str]
+    tmp_path: Path,
+    shell: str,
+    name: str,
+    extra_env: dict[str, str],
+    python: str = _STOPPABLE_PYTHON,
 ) -> Iterator[subprocess.Popen[bytes]]:
     """``run.sh`` of a WebJob, started and waiting, with a python that records the SIGTERM it gets."""
     app = tmp_path / "app"
     shutil.copytree(RUN, app / "scripts" / "run")
     fake = _fake_python(app / "antenv" / "bin")
-    fake.write_text(_STOPPABLE_PYTHON)
+    fake.write_text(python)
     record = tmp_path / "record"
     env = {"PATH": "/usr/bin:/bin", "RECORD": str(record), "APP_PATH": str(app), **extra_env}
     process = subprocess.Popen(  # noqa: S603
@@ -226,6 +230,56 @@ def test_webjob_forwards_a_stop_signal(
 def test_webjob_propagates_the_exit_status_of_a_job_that_ends(tmp_path: Path, shell: str) -> None:
     with _webjob(tmp_path, shell, "scheduler", {"EXIT_NOW": "3"}) as process:
         assert process.wait(timeout=10) == 3
+
+
+_DEAF_PYTHON = """#!/bin/sh
+trap 'echo TERM >> "$RECORD"' TERM
+echo "$$" > "$RECORD"
+while :; do sleep 0.1; done
+"""
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_webjob_kills_a_job_that_ignores_sigterm(tmp_path: Path, shell: str) -> None:
+    stop_file = tmp_path / "shutdown"
+    env = {"WEBJOBS_SHUTDOWN_FILE": str(stop_file), "CEM_WEBJOB_KILL_AFTER_S": "1"}
+    with _webjob(tmp_path, shell, "worker", env, _DEAF_PYTHON) as process:
+        stop_file.touch()
+        assert process.wait(timeout=8) == 128 + signal.SIGKILL
+        pid, *got = (tmp_path / "record").read_text().splitlines()
+        assert got == ["TERM"]  # asked first
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(pid), 0)  # not left behind
+
+
+def test_webjob_scripts_are_alike_and_kill_before_app_service_does() -> None:
+    worker, scheduler = (
+        (WEBJOBS / f"cem-{name}" / "run.sh").read_text() for name in ("worker", "scheduler")
+    )
+    assert scheduler.replace("scheduler", "worker") == worker
+    default = int(worker.split("CEM_WEBJOB_KILL_AFTER_S:-")[1].split("}")[0])
+    for name in ("worker", "scheduler"):
+        settings = json.loads((WEBJOBS / f"cem-{name}" / "settings.job").read_text())
+        assert 30 < default < settings["stopping_wait_time"]
+
+
+def test_the_deploy_guide_code_fences_pair_up() -> None:
+    guide = (REPO / "docs" / "deploy-azure-app-service.md").read_text(encoding="utf-8")
+    fenced = False
+    headings, commands, prose = [], [], []
+    for line in guide.splitlines():
+        if line.startswith("```"):
+            fenced = not fenced
+        elif line.startswith("## "):
+            assert not fenced, f"heading inside a code block: {line}"
+            headings.append(line)
+        else:
+            (commands if fenced else prose).append(line)
+    assert not fenced, "a code block is never closed"
+    assert len(headings) == 8
+    for revision in ("0006", "0007", "0008", "0009"):
+        assert any(f"cem db upgrade {revision}" in line for line in commands)
+    assert not any(line.startswith("PYTHONPATH=") for line in prose)
 
 
 def test_webjob_without_app_path_fails_with_a_message(tmp_path: Path) -> None:

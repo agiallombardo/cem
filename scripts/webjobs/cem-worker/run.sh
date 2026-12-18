@@ -16,19 +16,31 @@ for venv in "$APP_PATH/antenv" "$APP_PATH/.venv"; do
 done
 # Not exec: to stop a WebJob, App Service creates the file $WEBJOBS_SHUTDOWN_FILE, waits stopping_wait_time
 # (settings.job) and then kills it. CEM stops on SIGTERM, so this shell watches for the file and sends it.
-sh "$APP_PATH/scripts/run/worker.sh" &
-child=$!
+# That kill may reach only this shell and leave CEM running, so it kills a CEM that is still there itself,
+# CEM_WEBJOB_KILL_AFTER_S seconds after the stop: keep that under stopping_wait_time.
+child=
 stopping=
+waited=0
+term() { kill -TERM "$child" 2>/dev/null || true; }
 stop() {
   if [ -z "$stopping" ]; then
     stopping=1
-    kill -TERM "$child" 2>/dev/null || true
+    if [ -n "$child" ]; then term; fi
   fi
 }
 trap stop TERM INT
+sh "$APP_PATH/scripts/run/worker.sh" &
+child=$!
+if [ -n "$stopping" ]; then term; fi # the stop came while the child was being started
 while kill -0 "$child" 2>/dev/null; do
   if [ -n "${WEBJOBS_SHUTDOWN_FILE:-}" ] && [ -e "$WEBJOBS_SHUTDOWN_FILE" ]; then
     stop
+  fi
+  if [ -n "$stopping" ]; then
+    if [ "$waited" -ge "${CEM_WEBJOB_KILL_AFTER_S:-55}" ]; then
+      kill -KILL "$child" 2>/dev/null || true
+    fi
+    waited=$((waited + 1))
   fi
   sleep 1 || true # a signal to the whole process group ends the sleep too
 done

@@ -1460,7 +1460,7 @@ async def test_the_blank_rule_is_python_strip_for_every_code_point(engine: Async
 @pytest.mark.parametrize(
     "locale",
     [
-        "LC_COLLATE 'C' LC_CTYPE 'C'",
+        "LOCALE_PROVIDER libc LC_COLLATE 'C' LC_CTYPE 'C'",
         "LOCALE_PROVIDER icu ICU_LOCALE 'en-US'",
         "LOCALE_PROVIDER builtin BUILTIN_LOCALE 'C.UTF-8'",
     ],
