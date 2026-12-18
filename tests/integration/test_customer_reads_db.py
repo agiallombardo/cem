@@ -1,0 +1,360 @@
+"""The customer read endpoints (tickets, contracts, offboarding gaps, offboarding due) against a real
+database: merges are followed, audit-mode tickets stay out, paging is stable, nothing is written."""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+from cem.api.deps import get_engine
+from cem.config import Settings
+from cem.db.transaction import transaction
+from cem.main import create_app
+from cem.schemas.pagination import encode_job_cursor
+from tests.conftest import API_KEYS, READ_KEY, auth
+
+pytestmark = pytest.mark.integration
+
+
+@dataclass(frozen=True)
+class World:
+    parent: int  # offboarding family root
+    child: int  # active child of parent; holds the tickets
+    duplicate: int  # merged into child
+    due_family: int  # a family whose contract ended with the renewal lost
+    ticket_numbers: list[str]  # newest first, as the endpoint must list them
+
+
+async def _one(conn: Any, sql: str, **params: Any) -> Any:
+    return (await conn.execute(text(sql), params)).scalar_one()
+
+
+@pytest.fixture
+async def world(engine: AsyncEngine) -> World:
+    tag = uuid.uuid4().hex[:8]
+    async with transaction(engine, "test") as conn:
+        tix = await _one(
+            conn,
+            "INSERT INTO core.source_system (code, name, domain) VALUES (:c, :c, 'ticketing') "
+            "RETURNING source_system_id",
+            c=f"it_tix_{tag}",
+        )
+        crm = await _one(
+            conn,
+            "INSERT INTO core.source_system (code, name, domain) VALUES (:c, :c, 'crm') "
+            "RETURNING source_system_id",
+            c=f"it_crm_{tag}",
+        )
+
+        async def customer(name: str) -> int:
+            return int(
+                await _one(
+                    conn,
+                    "INSERT INTO core.customer (display_name) VALUES (:n) RETURNING customer_id",
+                    n=f"{name} {tag}",
+                )
+            )
+
+        async def identity(system: int, key: str, norm_status: str = "active") -> int:
+            return int(
+                await _one(
+                    conn,
+                    "INSERT INTO core.source_identity (source_system_id, source_key, source_name, "
+                    "norm_status, source_url) VALUES (:s, :k, :k, :n, :u) RETURNING source_identity_id",
+                    s=system,
+                    k=f"{key}-{tag}",
+                    n=norm_status,
+                    u=f"https://source.example/{key}-{tag}",
+                )
+            )
+
+        async def link(identity_id: int, customer_id: int) -> None:
+            await conn.execute(
+                text(
+                    "INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, "
+                    "confidence, link_status, decided_by) VALUES (:i, :c, 'manual', 1, 'confirmed', 't')"
+                ),
+                {"i": identity_id, "c": customer_id},
+            )
+
+        parent = await customer("Parent")
+        child = await customer("Child")
+        duplicate = await customer("Duplicate")
+        other = await customer("Other")
+        due_family = await customer("Due family")
+        await conn.execute(
+            text("UPDATE core.customer SET source_parent_customer_id = :p WHERE customer_id = :c"),
+            {"p": parent, "c": child},
+        )
+
+        # tickets: one identity on the child, one on the duplicate (merged into the child below)
+        i_child, i_dup, i_other = (
+            await identity(tix, "child"),
+            await identity(tix, "dup"),
+            await identity(tix, "other"),
+        )
+        await link(i_child, child)
+        await link(i_dup, duplicate)
+        await link(i_other, other)
+        # (key, identity, opened_at, audit mode); T3 and T4 share an opened_at: the id breaks the tie
+        rows = [
+            ("T1", i_child, "2026-01-01 10:00+00", False),
+            ("T2", i_dup, "2026-02-01 10:00+00", False),
+            ("T3", i_child, "2026-03-01 10:00+00", False),
+            ("T4", i_dup, "2026-03-01 10:00+00", False),
+            ("T5", i_child, "2026-04-01 10:00+00", False),
+            ("T-AUDIT", i_child, "2026-05-01 10:00+00", True),
+            ("T-OTHER", i_other, "2026-06-01 10:00+00", False),
+        ]
+        ids: dict[str, int] = {}
+        for key, ident, opened, audit in rows:
+            ids[key] = int(
+                await _one(
+                    conn,
+                    "INSERT INTO core.ticket (source_system_id, source_key, source_number, "
+                    "source_identity_id, opened_at, norm_status, is_audit_mode, source_url) "
+                    "VALUES (:s, :k, :k, :i, :o, 'in_progress', :a, 'https://source.example/t') "
+                    "RETURNING ticket_id",
+                    s=tix,
+                    k=f"{key}-{tag}",
+                    i=ident,
+                    o=opened,
+                    a=audit,
+                )
+            )
+        await conn.execute(
+            text("SELECT core.merge_customer(:d, :s, 'tester')"), {"d": duplicate, "s": child}
+        )
+        # newest first; the tie on 2026-03-01 is broken by ticket_id descending
+        tied = sorted(("T3", "T4"), key=lambda k: ids[k], reverse=True)
+        numbers = [f"{k}-{tag}" for k in ["T5", *tied, "T2", "T1"]]
+
+        # contracts and offboarding gaps: the parent holds a live CRM identity and an open-ended deal
+        i_crm = await identity(crm, "crm")
+        await link(i_crm, parent)
+        family = int(
+            await _one(
+                conn,
+                "INSERT INTO core.product_family (code, name) VALUES (:c, :c) RETURNING product_family_id",
+                c=f"it_fam_{tag}",
+            )
+        )
+        offering = await _one(
+            conn,
+            "INSERT INTO core.offering (product_family_id, code, name) VALUES (:f, :c, :c) "
+            "RETURNING offering_id",
+            f=family,
+            c=f"it_off_{tag}",
+        )
+        sku = await _one(
+            conn,
+            "INSERT INTO core.sku (source_system_id, sku_code, is_bundle) VALUES (:s, :c, false) "
+            "RETURNING sku_id",
+            s=crm,
+            c=f"SKU-{tag}",
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO core.sku_offering_map (sku_id, offering_id, quantity_rule, decided_by) "
+                "VALUES (:s, :o, 'inherit', 't')"
+            ),
+            {"s": sku, "o": offering},
+        )
+
+        async def deal(
+            ident: int,
+            key: str,
+            deal_type: str,
+            stage: str,
+            end_in_days: int | None,
+            *,
+            with_line: bool = True,
+        ) -> int:
+            deal_id = int(
+                await _one(
+                    conn,
+                    "INSERT INTO core.deal (source_system_id, source_key, source_identity_id, "
+                    "deal_type, norm_stage, source_url) VALUES (:s, :k, :i, :t, :n, 'https://source.example/d') "
+                    "RETURNING deal_id",
+                    s=crm,
+                    k=f"{key}-{tag}",
+                    i=ident,
+                    t=deal_type,
+                    n=stage,
+                )
+            )
+            if with_line:
+                await conn.execute(
+                    text(
+                        "INSERT INTO core.sold_line (deal_id, source_system_id, source_key, sku_id, "
+                        "quantity, start_date, end_date) VALUES (:d, :s, :k, :sku, 10, '2026-01-01', "
+                        "core.utc_today() + CAST(:end_in_days AS integer))"
+                    ),
+                    {
+                        "d": deal_id,
+                        "s": crm,
+                        "k": f"L-{key}-{tag}",
+                        "sku": sku,
+                        "end_in_days": end_in_days,
+                    },
+                )
+            return deal_id
+
+        await deal(i_crm, "OPEN-ENDED", "new", "won", None)
+
+        # a family whose contract ended 30 days ago and whose renewal was lost: offboard_due
+        i_due = await identity(crm, "due")
+        await link(i_due, due_family)
+        await deal(i_due, "ENDED", "new", "won", -30)
+        await deal(i_due, "RENEWAL", "renewal", "lost", None, with_line=False)
+
+        await conn.execute(
+            text(
+                "UPDATE core.customer SET lifecycle_status = 'offboarding' WHERE customer_id = :c"
+            ),
+            {"c": parent},
+        )
+    return World(parent, child, duplicate, due_family, numbers)
+
+
+@pytest.fixture
+async def client(engine: AsyncEngine) -> AsyncIterator[httpx.AsyncClient]:
+    app: FastAPI = create_app(
+        Settings(_env_file=None, api_keys=API_KEYS),  # type: ignore[call-arg]
+        configure_logs=False,
+    )
+    app.dependency_overrides[get_engine] = lambda: engine
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://test/api/v1", headers=auth(READ_KEY)
+    ) as c:
+        yield c
+
+
+async def _ticket_pages(
+    client: httpx.AsyncClient, customer: int, limit: int
+) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    cursor: str | None = None
+    for _ in range(20):
+        r = await client.get(
+            f"/customers/{customer}/tickets",
+            params={"limit": limit, **({"cursor": cursor} if cursor else {})},
+        )
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert len(body["items"]) <= limit
+        items += body["items"]
+        cursor = body["next_cursor"]
+        if cursor is None:
+            return items
+    raise AssertionError("paging did not end")
+
+
+async def test_tickets_are_paged_newest_first_through_a_merge(
+    client: httpx.AsyncClient, world: World
+) -> None:
+    for customer in (world.child, world.duplicate):  # the merged customer resolves to the survivor
+        items = await _ticket_pages(client, customer, limit=2)
+        assert [i["number"] for i in items] == world.ticket_numbers
+        assert len({i["ticket_id"] for i in items}) == len(items)  # no row twice across pages
+    first = items[0]
+    assert first["is_audit_mode"] is False and first["is_open"] is True
+    assert first["source_url"] == "https://source.example/t"
+    assert set(first) == {
+        "ticket_id", "source_system", "number", "source_key", "norm_class", "norm_status",
+        "source_status", "norm_severity", "source_severity", "origin", "opened_at", "is_open",
+        "is_audit_mode", "time_worked_seconds", "source_url",
+    }  # fmt: skip
+
+
+async def test_tickets_refuse_a_bad_or_foreign_cursor_and_an_unknown_customer(
+    client: httpx.AsyncClient, world: World
+) -> None:
+    url = f"/customers/{world.child}/tickets"
+    assert (await client.get(url, params={"cursor": "not-a-cursor!"})).status_code == 422
+    r = await client.get(url, params={"cursor": "e30"})  # {}
+    assert r.status_code == 422 and r.json()["error"]["code"] == "invalid_cursor"
+    from datetime import UTC, datetime
+
+    job_cursor = encode_job_cursor(datetime(2026, 1, 1, tzinfo=UTC), 1)  # another list's cursor
+    assert (await client.get(url, params={"cursor": job_cursor})).status_code == 422
+    r = await client.get("/customers/999999999/tickets")
+    assert r.status_code == 404 and r.json()["error"]["code"] == "customer_not_found"
+    assert (
+        await client.get(f"/customers/{world.child}/tickets", params={"limit": 0})
+    ).status_code == 422
+
+
+async def test_contracts_belong_to_the_family_and_open_ended_has_no_end(
+    client: httpx.AsyncClient, world: World
+) -> None:
+    r = await client.get(
+        f"/customers/{world.child}/contracts"
+    )  # a child sees its family's contracts
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["root_customer_id"] == world.parent
+    [contract] = body["items"]
+    assert contract["deal_ref"].startswith("OPEN-ENDED-")
+    assert contract["term_end"] is None and contract["contract_status"] == "in_term"
+    assert contract["source_url"] == "https://source.example/d"
+    r = await client.get(f"/customers/{world.due_family}/contracts")
+    assert [c["contract_status"] for c in r.json()["items"]] == ["offboard_due"]
+
+
+async def test_offboarding_gaps_name_what_is_still_live(
+    client: httpx.AsyncClient, world: World
+) -> None:
+    r = await client.get(f"/customers/{world.parent}/offboarding-gaps")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["lifecycle_status"] == "offboarding" and body["truncated"] is False
+    kinds = {g["gap_kind"] for g in body["gaps"]}
+    assert {"identity_live", "sold_line_in_term", "child_customer_active"} <= kinds
+    live = next(g for g in body["gaps"] if g["gap_kind"] == "identity_live")
+    assert live["source_url"].startswith("https://source.example/crm-")
+    # an active customer has no gaps: an empty list, not an error
+    r = await client.get(f"/customers/{world.child}/offboarding-gaps")
+    assert r.status_code == 200 and r.json()["gaps"] == []
+    assert (await client.get("/customers/999999999/offboarding-gaps")).status_code == 404
+
+
+async def test_offboarding_due_lists_the_family_and_pages(
+    client: httpx.AsyncClient, world: World
+) -> None:
+    seen: list[dict[str, Any]] = []
+    cursor: str | None = None
+    for _ in range(50):
+        r = await client.get(
+            "/offboarding/due", params={"limit": 1, **({"cursor": cursor} if cursor else {})}
+        )
+        assert r.status_code == 200, r.text
+        seen += r.json()["items"]
+        cursor = r.json()["next_cursor"]
+        if cursor is None:
+            break
+    ids = [row["customer_id"] for row in seen]
+    assert world.due_family in ids and ids == sorted(set(ids))
+    row = seen[ids.index(world.due_family)]
+    assert row["lifecycle_status"] == "active" and row["contract_count"] == 1
+    assert (await client.get("/offboarding/due", params={"cursor": "bad!"})).status_code == 422
+
+
+async def test_the_reads_need_a_key(client: httpx.AsyncClient, world: World) -> None:
+    for path in (
+        f"/customers/{world.child}/tickets",
+        f"/customers/{world.child}/contracts",
+        f"/customers/{world.child}/offboarding-gaps",
+        "/offboarding/due",
+    ):
+        r = await client.get(path, headers={"Authorization": "Bearer wrong-key-000000000000"})
+        assert r.status_code == 401, path

@@ -262,11 +262,20 @@ class Settings(BaseSettings):
     example_http_url: str | None = None
     example_http_token: SecretStr | None = None  # sent as a Bearer header; never put it in the URL
 
-    # OpenRouter (cem.llm.openrouter; nothing calls it yet). All optional: a call without the key or
+    # OpenRouter (cem.llm.openrouter; only the read-only agent calls it). All optional: a call without the key or
     # its model fails, the app starts without them.
     openrouter_api_key: SecretStr | None = None
     openrouter_chat_model: str | None = None
     openrouter_embedding_model: str | None = None
+
+    # The read-only agent (cem.agent; POST /api/v1/agent/ask, ``cem agent ask``). All optional: the
+    # app starts without them and the agent answers 503 / exits 2 naming what is missing. Records come
+    # from the CEM API with a ``read`` key of its own; totals from Cube with a short-lived token signed
+    # with Cube's API secret. Needs the OpenRouter settings above too.
+    agent_api_url: str | None = None  # base URL of the CEM API, e.g. http://localhost:8000
+    agent_api_key: SecretStr | None = None
+    cube_api_url: str | None = None  # base URL of Cube, e.g. http://localhost:4000
+    cube_api_secret: SecretStr | None = None  # CUBEJS_API_SECRET
 
     _api_keys: dict[str, ApiKey] = PrivateAttr(default_factory=dict)
 

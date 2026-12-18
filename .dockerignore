@@ -7,6 +7,10 @@
 !migrations
 !src
 !scripts
+# the agent's Cube queries
+!cube
+cube/*
+!cube/examples
 **/__pycache__
 **/*.py[cod]
 **/.env*

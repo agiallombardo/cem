@@ -214,6 +214,8 @@ summary_app = typer.Typer(no_args_is_help=True, help="Summary tables.")
 app.add_typer(ingest_app, name="ingest")
 app.add_typer(db_app, name="db")
 app.add_typer(summary_app, name="summary")
+agent_app = typer.Typer(no_args_is_help=True, help="The read-only agent.")
+app.add_typer(agent_app, name="agent")
 
 
 # Choice lists for typer; tests/unit/test_cli.py keeps them equal to cem.schemas.types.
@@ -1030,6 +1032,37 @@ def _alembic_ini() -> Path:
     if not path.is_file():
         raise typer.BadParameter("alembic.ini not found next to the cem package (source checkout)")
     return path
+
+
+@agent_app.command("ask")
+def agent_ask(
+    question: Annotated[str, typer.Argument(help="A question in plain words.")],
+) -> None:
+    """Ask the read-only agent; prints {"text", "messages"} (A2UI messages) as JSON."""
+    from cem.agent import service
+    from cem.agent.loop import AgentLoopError
+    from cem.api.v1.agent import AskRequest
+    from cem.llm.openrouter import OpenRouterError
+
+    try:  # the API's rules for the text (1 to 1000 characters, no control characters)
+        asked = AskRequest(question=question).question
+    except ValidationError as exc:
+        _echo_err("error: invalid_input: question")
+        raise typer.Exit(EXIT_BAD_INPUT) from exc
+    settings = get_settings_or_exit()
+    _configure(settings, SERVICE_CLI)
+    try:
+        result = asyncio.run(service.ask(settings, asked))
+    except service.AgentNotConfiguredError as exc:
+        _echo_err("error: agent_not_configured: missing " + ", ".join(exc.missing))
+        raise typer.Exit(EXIT_BAD_INPUT) from exc
+    except (OpenRouterError, AgentLoopError) as exc:
+        # class name only: never the prompt, the key or a response
+        _echo_err(f"error: agent_upstream_error: {type(exc).__name__}")
+        raise typer.Exit(EXIT_FAILED) from exc
+    except Exception as exc:
+        raise _unexpected(exc, None, "cli_failed") from exc
+    _echo_json(result)
 
 
 @db_app.command("upgrade")

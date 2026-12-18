@@ -1,0 +1,49 @@
+{
+  "title": "Alert automation funnel",
+  "question": "What happened to the alerts received in a period?",
+  "params": {
+    "from_date": {
+      "type": "date",
+      "description": "First day, YYYY-MM-DD (UTC).",
+      "required": true
+    },
+    "to_date": {
+      "type": "date",
+      "description": "Last day, YYYY-MM-DD (UTC).",
+      "required": true
+    },
+    "customer_id": {
+      "type": "integer",
+      "description": "Only this customer (hub customer id).",
+      "required": false
+    }
+  },
+  "query": {
+    "measures": [
+      "alerts.received_count",
+      "alerts.routed_to_customer_count",
+      "alerts.excluded_by_rule_count",
+      "alerts.closed_by_automation_count",
+      "alerts.handed_to_person_count",
+      "alerts.pending_count"
+    ],
+    "timeDimensions": [
+      {
+        "dimension": "alerts.activity_date",
+        "dateRange": [
+          "$from_date",
+          "$to_date"
+        ]
+      }
+    ],
+    "filters": [
+      {
+        "member": "alerts.customer_id",
+        "operator": "equals",
+        "values": [
+          "$customer_id"
+        ]
+      }
+    ]
+  }
+}
