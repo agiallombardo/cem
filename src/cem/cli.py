@@ -51,6 +51,7 @@ from cem.ingestion.errors import IngestError, InvalidJobRequestError, JobBusyErr
 from cem.ingestion.jobs import ControlAction
 from cem.logging import configure_logging, error_fields
 from cem.schemas.pagination import InvalidCursorError
+from cem.summary.rollup import RollupFailedError
 
 EXIT_OK, EXIT_FAILED, EXIT_BAD_INPUT, EXIT_DB_UNAVAILABLE, EXIT_TRANSIENT = 0, 1, 2, 3, 4
 EXIT_BROKEN_PIPE = 141  # 128 + SIGPIPE: what a shell reports for a process killed by a closed pipe
@@ -465,6 +466,13 @@ def _db_failure(
     return _db_error(exc, daemon)
 
 
+def _is_db_down(exc: BaseException) -> bool:
+    """``_db_failure`` would answer exit 3 for ``exc``."""
+    if isinstance(exc, OSError):
+        return not isinstance(exc, BrokenPipeError) and _is_connect_error(exc)
+    return is_db_unavailable(exc)
+
+
 def _with_engine[T](
     settings: Settings, fn: Callable[[AsyncEngine], Awaitable[T]], *, daemon: str | None = None
 ) -> T:
@@ -497,6 +505,12 @@ def _with_engine[T](
         raise typer.Exit(EXIT_BAD_INPUT) from exc
     except typer.Exit:
         raise
+    except RollupFailedError as exc:
+        # A rollup pass reports its tables' failures together: all of them the database being
+        # unreachable is exit 3 (retry later) as for any other command, else exit 1.
+        if exc.causes and all(_is_db_down(c) for c in exc.causes):
+            raise _db_failure(exc.causes[0], daemon) from exc
+        raise _unexpected(exc, daemon, "cli_failed") from exc
     except (SQLAlchemyError, OSError) as exc:
         # Class name only: the message can carry the connection URL or SQL parameters.
         raise _db_failure(exc, daemon) from exc

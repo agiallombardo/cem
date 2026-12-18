@@ -279,6 +279,7 @@ class Settings(BaseSettings):
     agent_timeout_s: float = Field(90.0, gt=0)  # the whole ask, model and tool calls together
     agent_max_tokens: int = Field(1500, ge=1)  # sent as max_tokens on every model call
     agent_max_tool_calls: int = Field(12, ge=1)  # tool calls per ask; then the model must answer
+    agent_max_concurrency: int = Field(4, ge=1)  # asks running at once per process; more get 503
 
     _api_keys: dict[str, ApiKey] = PrivateAttr(default_factory=dict)
 
@@ -325,6 +326,17 @@ class Settings(BaseSettings):
         if not (url.host or url.query.get("host")):
             raise ValueError(_DB_URL_HOST)
         return SecretStr(text)
+
+    @model_validator(mode="after")
+    def _check_rollup_cap(self) -> Settings:
+        """The cap must leave room beyond the lookback window and yesterday, or gaps and queued
+        rebuilds never get a day."""
+        if self.rollup_max_days <= self.rollup_lookback_days + 1:
+            raise ValueError(
+                "CEM_ROLLUP_MAX_DAYS must be greater than CEM_ROLLUP_LOOKBACK_DAYS + 1 "
+                f"(got {self.rollup_max_days} and {self.rollup_lookback_days})"
+            )
+        return self
 
     @model_validator(mode="after")
     def _check_database_tls(self) -> Settings:

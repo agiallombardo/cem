@@ -64,8 +64,11 @@ A group with nothing in any column is not written. A missing day is still not a 
 **Running it.** `cem summary rollup` runs one pass; `--loop` repeats every `CEM_ROLLUP_INTERVAL_S` (3600).
 `scripts/run/rollup.sh` starts the loop. Each pass logs one line per table (days built, rows written,
 queue rows claimed, duration). A table that fails is logged (`rollup_table_failed`, class name only) and the
-other tables still run; the loop carries on to the next pass and a one-shot run exits non-zero. After a capped
-pass the loop waits at most 60 s instead of the full interval.
+other tables still run (one `rollup_pass_failed` event per pass); the loop carries on to the next pass and a
+one-shot run exits 3 when every failure is the database being unavailable, else 1. After a capped pass in which
+a capped table made progress (its first left-out day moved later) the loop waits at most 60 s instead of the full
+interval; a capped table that stands still gets the full interval and a `rollup_not_converging` warning from
+the third pass. `CEM_ROLLUP_MAX_DAYS` must exceed `CEM_ROLLUP_LOOKBACK_DAYS` + 1.
 
 **Known limits.** A disposition that lands more than the lookback after receipt is not reflected until that
 day is rebuilt. Ticket days read the whole effective view (about 2 s at 2 million tickets), so a 100-day
@@ -100,7 +103,7 @@ New read endpoints the record tools need, over views that exist (no schema chang
 
 **Loop.** OpenRouter chat with function tools (the provider this repo already uses), at most 6 tool rounds, at most `CEM_AGENT_MAX_TOOL_CALLS` (12) tool calls, `max_tokens`
 `CEM_AGENT_MAX_TOKENS` (1500) per model call, and an overall deadline `CEM_AGENT_TIMEOUT_S` (90) after which the
-route answers `502 agent_upstream_error`. Cube "Continue wait" retries are also bounded to 30 s in total.
+route answers `502 agent_upstream_error`. At most `CEM_AGENT_MAX_CONCURRENCY` (4) asks run at once per process; another is refused at once with `503 agent_busy`. Cube "Continue wait" retries are also bounded to 30 s in total.
 The model's final answer is a short text plus which tool results to show.
 
 **Output.** Server code, not the model, turns each chosen tool result into A2UI messages

@@ -248,3 +248,63 @@ async def test_cap_queues_a_continuation_row_and_progress_continues(eng: AsyncEn
     await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
     assert await _days(eng, "ticket_daily") == [f"2026-12-0{n}" for n in range(4, 10)]
     assert await _rows(eng, _TICKETS) == EXPECTED_TICKETS
+
+
+_OLD_ALERT = """
+INSERT INTO core.alert (received_at, source_system_id, source_key, source_identity_id, norm_severity,
+                        disposition, disposition_at)
+SELECT '2026-12-02 10:00+00', s.source_system_id, 'old', i.source_identity_id, 'high', 'pending', NULL
+FROM core.source_system s JOIN core.source_identity i USING (source_system_id) WHERE s.code = 'al';
+INSERT INTO core.alert_step (alert_id, alert_received_at, step_seq, step_kind, outcome, started_at, ended_at)
+SELECT alert_id, received_at, 1, 'enrichment', 'succeeded', received_at, received_at + interval '1 second'
+FROM core.alert WHERE source_key = 'old'
+"""
+
+
+async def test_an_older_alert_builds_its_day_in_both_alert_tables(eng: AsyncEngine) -> None:
+    await rollup_pass(eng, _settings(), today=TODAY)
+    assert (await _days(eng, "alert_step_daily"))[0] == "2026-12-05"
+    for stmt in _OLD_ALERT.split(";\n"):  # the trigger queues an alert_day row for the 2nd
+        await _sql(eng, stmt)
+
+    await rollup_pass(eng, _settings(), today=TODAY)
+
+    assert (await _days(eng, "alert_daily"))[0] == "2026-12-02"
+    assert (await _days(eng, "alert_step_daily"))[0] == "2026-12-02"
+    steps = await _rows(
+        eng,
+        "SELECT step_count FROM summary.alert_step_daily WHERE activity_date = '2026-12-02'",
+    )
+    assert steps == [(1,)]
+
+
+async def test_a_queue_row_without_a_from_day_rebuilds_from_the_first_record(
+    eng: AsyncEngine,
+) -> None:
+    await rollup_pass(eng, _settings(), today=TODAY)
+    for stmt in _OLD_ALERT.split(";\n"):
+        await _sql(eng, stmt)
+    await _drain_queue(eng)  # only the whole-history row drives this one
+    await _sql(
+        eng,
+        "INSERT INTO summary.rebuild_queue (scope, from_day, reason) "
+        "VALUES ('alert_all_day', NULL, 'test')",
+    )
+
+    await rollup_pass(eng, _settings(), only="alert_daily", today=TODAY)
+
+    assert (await _days(eng, "alert_daily"))[0] == "2026-12-02"
+
+
+async def test_a_bogus_queued_from_day_is_clamped_to_the_first_record(eng: AsyncEngine) -> None:
+    await rollup_pass(eng, _settings(), today=TODAY)
+    await _sql(
+        eng,
+        "INSERT INTO summary.rebuild_queue (scope, from_day, reason) "
+        "VALUES ('alert_all_day', '1970-01-01', 'test')",
+    )
+
+    results = await rollup_pass(eng, _settings(), only="alert_daily", today=TODAY)
+
+    assert results[0].days_built == 5  # the 5th .. the 9th, not fifty years
+    assert (await _days(eng, "alert_daily"))[0] == "2026-12-05"

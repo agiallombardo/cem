@@ -17,8 +17,9 @@ def _settings(**kw: Any) -> Settings:
     return Settings(_env_file=None, **kw)
 
 
-def _result(name: str, capped: bool = False) -> TableResult:
-    return TableResult(name, 1, 1, 0, 1, capped)
+def _result(name: str, cut: int | None = None) -> TableResult:
+    first_cut = date(2026, 12, cut) if cut else None
+    return TableResult(name, 1, 1, 0, 1, cut is not None, first_cut)
 
 
 async def test_one_failing_table_does_not_skip_the_others_and_is_reported(
@@ -52,7 +53,7 @@ async def test_loop_survives_a_failing_pass_and_pauses_briefly_after_a_capped_on
         if calls <= 3:  # the whole first pass fails
             raise OSError("down")
         if calls == 4:
-            return _result(spec.name, capped=True)
+            return _result(spec.name, cut=5)
         stop.set()
         return _result(spec.name)
 
@@ -67,3 +68,104 @@ async def test_loop_survives_a_failing_pass_and_pauses_briefly_after_a_capped_on
     await rollup_loop(None, _settings(rollup_interval_s=3600), stop)  # type: ignore[arg-type]
     assert waits[0] == 3600  # failed pass: the normal interval, and the loop went on
     assert waits[1] == rollup.CAPPED_PAUSE_S  # capped pass: a short pause
+
+
+async def _loop_waits(
+    monkeypatch: pytest.MonkeyPatch, plan: list[dict[str, Any]], **kw: Any
+) -> list[float]:
+    """Run the loop over ``plan`` (one dict per pass: table -> int first_cut day, None, or an
+    exception); return the pause chosen after each pass."""
+    stop = asyncio.Event()
+    waits: list[float] = []
+    state = {"pass": 0, "seen": 0}
+
+    async def fake(engine: Any, settings: Any, spec: Any, today: date, starts: Any = None) -> Any:
+        step = plan[state["pass"]]
+        outcome = step[spec.name]
+        state["seen"] += 1
+        if state["seen"] == len(TABLES_ORDER):
+            state["seen"] = 0
+            state["pass"] += 1
+            if state["pass"] == len(plan):
+                stop.set()
+        if isinstance(outcome, Exception):
+            raise outcome
+        return _result(spec.name, outcome)
+
+    real_wait_for = asyncio.wait_for
+
+    async def spy(aw: Any, secs: float) -> Any:
+        waits.append(secs)
+        return await real_wait_for(aw, 0.001)
+
+    monkeypatch.setattr(rollup, "rollup_table", fake)
+    monkeypatch.setattr(rollup.asyncio, "wait_for", spy)
+    await rollup_loop(None, _settings(rollup_interval_s=3600, **kw), stop)  # type: ignore[arg-type]
+    return waits
+
+
+TABLES_ORDER = ("ticket_daily", "alert_daily", "alert_step_daily")
+
+
+def _pass(**kw: Any) -> dict[str, Any]:
+    return {t: kw.get(t) for t in TABLES_ORDER}
+
+
+async def test_progress_of_a_capped_table_gives_the_short_pause(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    waits = await _loop_waits(
+        monkeypatch,
+        [_pass(ticket_daily=3), _pass(ticket_daily=6), _pass()],
+    )
+    assert waits == [rollup.CAPPED_PAUSE_S, rollup.CAPPED_PAUSE_S, 3600]
+
+
+async def test_a_capped_table_that_stands_still_gets_the_full_interval_and_a_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(rollup.log, "warning", lambda event, **kw: events.append((event, kw)))
+    waits = await _loop_waits(monkeypatch, [_pass(ticket_daily=3)] * 5)
+    assert waits == [rollup.CAPPED_PAUSE_S, 3600, 3600, 3600, 3600]  # the first pass was news
+    assert events == [
+        ("rollup_not_converging", {"table": "ticket_daily", "passes": 3}),
+        ("rollup_not_converging", {"table": "ticket_daily", "passes": 4}),
+    ]
+
+
+async def test_a_failing_table_does_not_block_another_tables_short_pause(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    waits = await _loop_waits(monkeypatch, [_pass(ticket_daily=OSError("down"), alert_daily=3)])
+    assert waits == [rollup.CAPPED_PAUSE_S]
+
+
+async def test_a_failing_table_that_was_stuck_does_not_get_the_short_pause(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    waits = await _loop_waits(
+        monkeypatch,
+        [_pass(alert_daily=3), _pass(ticket_daily=OSError("down"), alert_daily=3)],
+    )
+    assert waits == [rollup.CAPPED_PAUSE_S, 3600]
+
+
+async def test_failures_are_chained_and_carry_every_cause(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first, second = OSError("one"), ValueError("two")
+
+    async def fake(engine: Any, settings: Any, spec: Any, today: date, starts: Any = None) -> Any:
+        if spec.name == "ticket_daily":
+            raise first
+        if spec.name == "alert_daily":
+            raise second
+        return _result(spec.name)
+
+    monkeypatch.setattr(rollup, "rollup_table", fake)
+    with pytest.raises(RollupFailedError) as info:
+        await rollup_pass(None, _settings())  # type: ignore[arg-type]
+    assert info.value.__cause__ is first
+    assert info.value.causes == [first, second]
+    assert info.value.tables == ["ticket_daily", "alert_daily"]

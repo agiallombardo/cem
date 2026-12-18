@@ -545,3 +545,15 @@ def test_a_long_http_timeout_alone_still_starts(timeout: float) -> None:
     must still load: the total follows it (twice, at least 300 s)."""
     s = Settings(_env_file=None, ingest_http_timeout_s=timeout)  # type: ignore[call-arg]
     assert s.http_total_timeout_s == max(300, 2 * timeout) > timeout
+
+
+def test_rollup_cap_must_exceed_the_lookback_window_and_yesterday() -> None:
+    Settings(_env_file=None, environment="dev", rollup_max_days=5, rollup_lookback_days=3)  # type: ignore[call-arg]
+    for cap, lookback in ((4, 3), (3, 3), (1, 0)):
+        with pytest.raises(ValidationError, match="CEM_ROLLUP_MAX_DAYS must be greater"):
+            Settings(  # type: ignore[call-arg]
+                _env_file=None,
+                environment="dev",
+                rollup_max_days=cap,
+                rollup_lookback_days=lookback,
+            )

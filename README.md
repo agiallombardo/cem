@@ -518,12 +518,17 @@ days from the earliest `from_day` of the table's unprocessed `summary.rebuild_qu
 first, then never-built days, then queue-driven rebuilds oldest first. It marks exactly the queue rows it read as processed afterwards. When the cap stops a pass early it queues one
 `<entity>_all_day` row from the first day it left out. One `rollup_table` log line per table per pass (`days_built`,
 `rows_written`, `queue_claimed`, `capped`, `duration_ms`). A failing table is logged (`rollup_table_failed`) and the others
-still run; the loop keeps going (compose restarts it if it dies) and a one-shot run exits non-zero. After a capped pass the
-loop waits at most 60 s, not the full interval.
+still run, and one `rollup_pass_failed` event names them; the loop keeps going (compose restarts it if it dies). A one-shot run
+exits 3 when every failed table failed because the database is unavailable (see the exit codes), else 1. After a capped pass
+in which a capped table moved on (its first left-out day is later than the last pass's, or it was not capped before) the loop
+waits at most 60 s, not the full interval; a capped table that stands still gets the full interval and, from the third such
+pass, a `rollup_not_converging` warning. Without `CEM_ROLLUP_START_DATE` the start is the earliest day already built, lowered
+by queued rebuilds (never below the first real record; a queue row with no `from_day` means the first real record); once
+days exist, unsetting `CEM_ROLLUP_START_DATE` does not move the start earlier than them.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `CEM_ROLLUP_MAX_DAYS` | 100 | most days built per table per pass |
+| `CEM_ROLLUP_MAX_DAYS` | 100 | most days built per table per pass; must be greater than `CEM_ROLLUP_LOOKBACK_DAYS` + 1 |
 | `CEM_ROLLUP_LOOKBACK_DAYS` | 3 | last days rebuilt every pass (late records the triggers do not queue) |
 | `CEM_ROLLUP_INTERVAL_S` | 3600 | seconds between passes of `--loop` |
 | `CEM_ROLLUP_START_DATE` | unset | first day to build (default: the earliest day already built, else first ticket open / alert receipt day, which scans the whole table). Setting it is recommended in production |
@@ -605,6 +610,7 @@ plain text plus [A2UI](docs/superpowers/specs/2026-12-04-cem-a2ui-catalog-design
 | `CEM_AGENT_TIMEOUT_S` | Overall deadline of one ask, default 90; past it the route answers `502 agent_upstream_error` |
 | `CEM_AGENT_MAX_TOKENS` | `max_tokens` sent on each model call, default 1500 |
 | `CEM_AGENT_MAX_TOOL_CALLS` | Tool calls per ask, default 12; after that the model must answer |
+| `CEM_AGENT_MAX_CONCURRENCY` | Asks answered at once per API process, default 4; another ask is refused at once with `503 agent_busy` |
 
 ## Adding a source system
 

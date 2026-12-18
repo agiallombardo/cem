@@ -141,3 +141,60 @@ async def test_the_whole_ask_has_a_deadline_that_ends_as_an_agent_error() -> Non
     )
     with pytest.raises(AgentTimeoutError):
         await service.ask(settings, "hi", model=Slow())
+
+
+# ---- concurrency cap -------------------------------------------------------------------------------
+
+
+def test_a_busy_agent_answers_503_agent_busy_and_a_free_one_is_unaffected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cem.api.v1 import agent as route
+
+    async def fake_ask(settings: Settings, question: str, **kw: Any) -> dict[str, Any]:
+        return ANSWER
+
+    monkeypatch.setattr(service, "ask", fake_ask)
+    client = _client(agent_max_concurrency=1)
+    assert client.post(ASK, json={"question": "hi"}, headers=auth(OTHER_KEY)).status_code == 200
+    held = route._semaphore(1)
+    assert held._value == 1  # the slot came back after the answer
+    held._value = 0  # an ask is running
+    r = client.post(ASK, json={"question": "hi"}, headers=auth(OTHER_KEY))
+    assert r.status_code == 503 and r.json()["error"]["code"] == "agent_busy"
+    held._value = 1
+    assert client.post(ASK, json={"question": "hi"}, headers=auth(OTHER_KEY)).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "exc", [OpenRouterStatusError(500), service.AgentNotConfiguredError(["X"])]
+)
+def test_the_slot_is_released_after_an_error(
+    monkeypatch: pytest.MonkeyPatch, exc: Exception
+) -> None:
+    from cem.api.v1 import agent as route
+
+    async def fail(*a: Any, **k: Any) -> dict[str, Any]:
+        raise exc
+
+    monkeypatch.setattr(service, "ask", fail)
+    client = _client(agent_max_concurrency=2)
+    for _ in range(4):  # more failures than slots: a leak would turn the later ones into agent_busy
+        r = client.post(ASK, json={"question": "hi"}, headers=auth(OTHER_KEY))
+        assert r.status_code in (502, 503) and r.json()["error"]["code"] != "agent_busy"
+    assert route._semaphore(2)._value == 2
+
+
+def test_the_slot_is_released_after_a_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cem.agent.loop import AgentTimeoutError
+    from cem.api.v1 import agent as route
+
+    async def slow(*a: Any, **k: Any) -> dict[str, Any]:
+        raise AgentTimeoutError("deadline")
+
+    monkeypatch.setattr(service, "ask", slow)
+    client = _client(agent_max_concurrency=1)
+    for _ in range(3):
+        r = client.post(ASK, json={"question": "hi"}, headers=auth(OTHER_KEY))
+        assert r.status_code == 502 and r.json()["error"]["code"] == "agent_upstream_error"
+    assert route._semaphore(1)._value == 1

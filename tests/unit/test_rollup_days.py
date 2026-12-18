@@ -114,3 +114,14 @@ def test_cap_exactly_met_has_no_continuation() -> None:
 def test_no_start_or_start_after_yesterday_builds_nothing() -> None:
     assert pick(start=None, complete=set()).days == []
     assert pick(start=d(10), complete=set()).days == []
+
+
+def test_yesterday_is_built_when_the_cap_is_below_the_lookback() -> None:
+    plan = pick(lookback=5, cap=2)
+    assert plan.days == [d(8), d(9)]  # newest first, so the cap cuts the oldest recent days
+    assert plan.first_cut == d(5)  # the oldest cut recent day
+
+
+def test_recent_days_are_taken_newest_first() -> None:
+    plan = pick(lookback=4, cap=3)
+    assert plan.days == [d(7), d(8), d(9)]

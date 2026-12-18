@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Request
@@ -16,6 +17,18 @@ from cem.schemas.common import AUTHED, errors
 from cem.schemas.types import no_control_chars
 
 router = APIRouter(dependencies=[Depends(read_caller)])
+
+# Asks running at once in this process (CEM_AGENT_MAX_CONCURRENCY): an ask holds a worker and upstream
+# connections for up to CEM_AGENT_TIMEOUT_S, so a surplus is refused at once, never queued.
+_slots: asyncio.Semaphore | None = None
+_slots_size = 0
+
+
+def _semaphore(size: int) -> asyncio.Semaphore:
+    global _slots, _slots_size
+    if _slots is None or _slots_size != size:
+        _slots, _slots_size = asyncio.Semaphore(size), size
+    return _slots
 
 
 class AskRequest(BaseModel):
@@ -49,8 +62,9 @@ class AskResponse(BaseModel):
         502,
         s502="The language model did not answer, or the ask passed its overall deadline "
         "(CEM_AGENT_TIMEOUT_S): agent_upstream_error",
-        s503="The database is unavailable (database_unavailable), or the agent's settings are "
-        "missing (agent_not_configured; the message names the variables, never values)",
+        s503="The database is unavailable (database_unavailable), the agent's settings are "
+        "missing (agent_not_configured; the message names the variables, never values), or "
+        "CEM_AGENT_MAX_CONCURRENCY asks are already running (agent_busy; try again shortly)",
     ),
 )
 async def ask(body: AskRequest, request: Request) -> AskResponse:
@@ -58,8 +72,14 @@ async def ask(body: AskRequest, request: Request) -> AskResponse:
     answers from what they return. It cannot write anything. The answer is plain text plus A2UI
     messages for the results it used."""
     settings = get_settings(request)
+    slots = _semaphore(settings.agent_max_concurrency)
+    if slots.locked():
+        raise ApiError(
+            503, "agent_busy", "the agent is answering other questions; try again shortly"
+        )
     try:
-        result = await service.ask(settings, body.question)
+        async with slots:  # free, so taken without waiting; released on any exit
+            result = await service.ask(settings, body.question)
     except service.AgentNotConfiguredError as exc:
         raise ApiError(
             503,
