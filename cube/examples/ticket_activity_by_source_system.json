@@ -1,0 +1,37 @@
+{
+  "title": "Ticket activity by source system",
+  "question": "How many tickets did each ticketing system open per week (legacy and new as separate series)?",
+  "params": {
+    "from_date": {
+      "type": "date",
+      "description": "First day, YYYY-MM-DD (UTC).",
+      "required": true
+    },
+    "to_date": {
+      "type": "date",
+      "description": "Last day, YYYY-MM-DD (UTC).",
+      "required": true
+    }
+  },
+  "query": {
+    "measures": [
+      "tickets.opened_count"
+    ],
+    "dimensions": [
+      "tickets.source_system_id"
+    ],
+    "timeDimensions": [
+      {
+        "dimension": "tickets.activity_date",
+        "granularity": "week",
+        "dateRange": [
+          "$from_date",
+          "$to_date"
+        ]
+      }
+    ],
+    "order": {
+      "tickets.activity_date": "asc"
+    }
+  }
+}

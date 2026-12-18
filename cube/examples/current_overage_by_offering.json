@@ -1,0 +1,43 @@
+{
+  "title": "Current overage by offering and unit",
+  "question": "Where does observed use exceed what was sold, per offering and unit?",
+  "params": {
+    "customer_id": {
+      "type": "integer",
+      "description": "Only this customer (hub customer id).",
+      "required": false
+    }
+  },
+  "query": {
+    "measures": [
+      "current_overage.sold_quantity",
+      "current_overage.observed_quantity",
+      "current_overage.overage_quantity"
+    ],
+    "dimensions": [
+      "current_overage.offering_id",
+      "current_overage.unit_code"
+    ],
+    "filters": [
+      {
+        "member": "current_overage.overage_quantity",
+        "operator": "gt",
+        "values": [
+          "0"
+        ]
+      },
+      {
+        "member": "current_overage.customer_id",
+        "operator": "equals",
+        "values": [
+          "$customer_id"
+        ]
+      }
+    ],
+    "order": {
+      "current_overage.overage_quantity": "desc"
+    },
+    "limit": 100
+  },
+  "note": "Quantities are only comparable within one unit_code; never add across units."
+}

@@ -1,0 +1,18 @@
+{
+  "title": "Feed health totals",
+  "question": "How many feeds are healthy, degraded, failing, late or stuck?",
+  "params": {},
+  "query": {
+    "measures": [
+      "feed_health.feed_count",
+      "feed_health.healthy_count",
+      "feed_health.degraded_count",
+      "feed_health.failing_count",
+      "feed_health.late_count",
+      "feed_health.stuck_count",
+      "feed_health.never_loaded_count",
+      "feed_health.paused_count",
+      "feed_health.retired_count"
+    ]
+  }
+}

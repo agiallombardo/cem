@@ -1,0 +1,16 @@
+{
+  "title": "Contracts by status",
+  "question": "How many contracts are in each status (in term, out of compliance, offboard due, ...)?",
+  "params": {},
+  "query": {
+    "measures": [
+      "contracts.contract_count"
+    ],
+    "dimensions": [
+      "contracts.contract_status"
+    ],
+    "order": {
+      "contracts.contract_count": "desc"
+    }
+  }
+}
