@@ -1,6 +1,8 @@
 """Staging. The round trips need a real dlt destination and skip unless one is configured
 (``DESTINATION_TYPE`` plus its credentials); they write feeds named ``roundtrip_*`` to ``dlt_raw``."""
 
+import gzip
+import json
 import os
 import subprocess
 import sys
@@ -8,12 +10,20 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 from dlt.common.configuration.exceptions import ConfigurationException
 from structlog.testing import capture_logs
 
-from cem.ingestion.extract import REJECT_COLUMN, SALESFORCE_ACCOUNT, DltStaging, Extracted, http
+from cem.ingestion.extract import (
+    REJECT_COLUMN,
+    SALESFORCE_ACCOUNT,
+    SEQ_COLUMN,
+    DltStaging,
+    Extracted,
+    http,
+)
 from cem.ingestion.extract.staging import _SOURCES, StagingConfigError, StagingError
 
 needs_destination = pytest.mark.skipif(
@@ -163,6 +173,53 @@ def test_purge_failure_is_logged_not_raised():
     assert "secret" not in str(logs)
 
 
+def test_staged_rows_are_numbered_in_the_order_the_source_yields_them(monkeypatch, tmp_path):
+    # the filesystem destination needs no driver to write; its jsonl files are read directly
+    monkeypatch.setenv("DESTINATION_TYPE", "filesystem")
+    monkeypatch.setenv("DESTINATION__FILESYSTEM__BUCKET_URL", str(tmp_path))
+    rows = [account(3), account(1), account(2, source_updated_at="bad"), account(1)]
+    DltStaging(records=records_of(*rows)).extract(SALESFORCE_ACCOUNT, None)
+
+    [path] = (tmp_path / "dlt_raw" / "salesforce_account").iterdir()
+    raw = path.read_bytes()
+    text = gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw
+    staged = [json.loads(line) for line in text.splitlines()]
+    assert sorted((r[SEQ_COLUMN], r["source_key"][:15]) for r in staged) == [
+        (i, row["source_key"]) for i, row in enumerate(rows, 1)
+    ]
+
+
+class _Query:
+    def __init__(self):
+        self.calls = []
+
+    def __getattr__(self, name):
+        def call(*args):
+            self.calls.append((name, *args))
+            return [] if name == "fetchall" else self
+
+        return call
+
+
+def test_read_orders_and_pages_on_the_row_sequence(monkeypatch):
+    query = _Query()
+    schema = SimpleNamespace(tables={"salesforce_account"})
+    dataset = SimpleNamespace(schema=schema, table=lambda name: query)
+    pipeline = SimpleNamespace(dataset=lambda schema: dataset)
+    staging = DltStaging()
+    monkeypatch.setattr(staging, "_pipeline", lambda cfg, work: pipeline)
+
+    assert staging.read(SALESFORCE_ACCOUNT, "1.0", 9, 3) == []
+    assert query.calls == [
+        ("select", *SALESFORCE_ACCOUNT.allow, REJECT_COLUMN, SEQ_COLUMN, "_dlt_load_id"),
+        ("where", "_dlt_load_id", "eq", "1.0"),
+        ("where", SEQ_COLUMN, "gt", 9),
+        ("order_by", SEQ_COLUMN),
+        ("limit", 3),
+        ("fetchall",),
+    ]
+
+
 @pytest.fixture
 def feed(monkeypatch):
     cfg = replace(SALESFORCE_ACCOUNT, source=f"roundtrip_{uuid.uuid4().hex[:8]}")
@@ -183,10 +240,10 @@ def test_round_trip_from_a_second_instance_in_an_empty_directory(feed, monkeypat
     got, after = [], None
     while page := reader.read(feed, first.load_id, after, 4):
         got += page
-        after = page[-1]["_dlt_id"]
-    assert len(got) == 6
-    assert [r["_dlt_id"] for r in got] == sorted(r["_dlt_id"] for r in got)
-    assert all(set(r) == {*feed.allow, REJECT_COLUMN, "_dlt_id"} for r in got)
+        after = page[-1][SEQ_COLUMN]
+    assert [r[SEQ_COLUMN] for r in got] == [1, 2, 3, 4, 5, 6]
+    assert [r["source_name"] for r in got] == ["n1", "n2", "n3", "n4", "n5", None]
+    assert all(set(r) == {*feed.allow, REJECT_COLUMN, SEQ_COLUMN} for r in got)
     assert sum(r[REJECT_COLUMN] is not None for r in got) == 1
     assert reader.read(feed, "1.0", None, 10) == []
 

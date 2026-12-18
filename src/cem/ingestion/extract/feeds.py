@@ -11,6 +11,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 REJECT_COLUMN = "reject_reason"
+#: Position of a row in the order the source yielded it; reads are ordered and paged on it.
+SEQ_COLUMN = "row_seq"
 
 # Names dlt's snake_case convention keeps as they are, also when joined as <source>_<entity>.
 _SNAKE_CASE = re.compile(r"[a-z][a-z0-9]*(_[a-z0-9]+)*")

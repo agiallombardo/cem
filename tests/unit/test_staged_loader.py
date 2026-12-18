@@ -12,11 +12,13 @@ from cem.ingestion.base import FetchContext, Page
 from cem.ingestion.extract import (
     REJECT_COLUMN,
     SALESFORCE_ACCOUNT,
+    SEQ_COLUMN,
     SERVICENOW_TICKET,
     Extracted,
     FeedConfig,
 )
 from cem.ingestion.extract.transform import to_row
+from cem.ingestion.hashing import payload_hash
 from cem.ingestion.registry import get_loader, load_sources
 from cem.ingestion.runner import _is_retryable, describe_error, run_job, run_loader
 from cem.ingestion.sources.salesforce_account import SalesforceAccountLoader
@@ -34,25 +36,34 @@ class FakeStaging:
         self.rows = rows or []
         self.loads: dict[str, list[dict[str, Any]]] = {}
         self.sinces: list[datetime | None] = []
-        self.reads: list[tuple[str, str | None, int]] = []
+        self.reads: list[tuple[str, int | None, int]] = []
 
     def extract(self, cfg: FeedConfig, since: datetime | None) -> Extracted:
         self.sinces.append(since)
         if not self.rows:
             return Extracted(None, 0)
         load_id = f"{1000 + len(self.sinces)}.5"
+        # kept back to front, with ``_dlt_id`` running against the source order, as a destination
+        # may: only ``row_seq`` says in which order the source yielded the rows
+        n = len(self.rows)
         self.loads[load_id] = [
-            {**dict.fromkeys(cfg.allow), REJECT_COLUMN: None, **row, "_dlt_id": f"id{i:04d}"}
-            for i, row in enumerate(self.rows)
-        ]
+            {
+                **dict.fromkeys(cfg.allow),
+                REJECT_COLUMN: None,
+                **row,
+                SEQ_COLUMN: i,
+                "_dlt_id": f"id{n - i:04d}",
+            }
+            for i, row in enumerate(self.rows, 1)
+        ][::-1]
         return Extracted(load_id, len(self.rows))
 
     def read(
-        self, cfg: FeedConfig, load_id: str, after_row_id: str | None, limit: int
+        self, cfg: FeedConfig, load_id: str, after_seq: int | None, limit: int
     ) -> list[dict[str, Any]]:
-        self.reads.append((load_id, after_row_id, limit))
-        rows = self.loads.get(load_id, [])
-        return [r for r in rows if after_row_id is None or r["_dlt_id"] > after_row_id][:limit]
+        self.reads.append((load_id, after_seq, limit))
+        rows = sorted(self.loads.get(load_id, []), key=lambda r: r[SEQ_COLUMN])
+        return [r for r in rows if after_seq is None or r[SEQ_COLUMN] > after_seq][:limit]
 
 
 def loader(
@@ -185,12 +196,12 @@ async def test_next_token_only_when_the_extra_row_came_back(n: int, sizes: list[
     assert [r[2] for r in staging.reads] == [3] * len(sizes)
 
 
-async def test_token_holds_load_id_extract_start_and_last_row_id() -> None:
+async def test_token_holds_load_id_extract_start_and_last_row_seq() -> None:
     staging = FakeStaging([ticket(f"k{i}") for i in range(3)])
     before = datetime.now(UTC)
     page = await loader(staging, page_size=2).fetch_page(ctx())
-    load_id, started, row_id = str(page.next_page_token).split("|")
-    assert load_id == "1001.5" and row_id == "id0001"
+    load_id, started, seq = str(page.next_page_token).split("|")
+    assert load_id == "1001.5" and seq == "2"
     assert before <= datetime.fromisoformat(started) <= datetime.now(UTC)
 
 
@@ -210,11 +221,14 @@ async def test_source_changes_while_paging_the_job_keeps_its_load_id() -> None:
         "",
         "secret",
         "1|2026-01-01T00:00:00+00:00",
-        "1|secret|x",
-        "1|2026-01-01T00:00:00|x",
-        "|2026-01-01T00:00:00+00:00|x",
+        "1|secret|1",
+        "1|2026-01-01T00:00:00|1",
+        "|2026-01-01T00:00:00+00:00|1",
         "1|2026-01-01T00:00:00+00:00|",
         "1|2026-01-01T00:00:00+00:00|x|y",
+        "1|2026-01-01T00:00:00+00:00|secret",
+        "1|2026-01-01T00:00:00+00:00|-1",
+        "1|2026-01-01T00:00:00+00:00|\u00b2",
     ],
 )
 async def test_malformed_token_fails_non_retryably(token: str) -> None:
@@ -224,6 +238,43 @@ async def test_malformed_token_fails_non_retryably(token: str) -> None:
     assert not _is_retryable(err.value)
     assert "page token" in describe_error(err.value) and "secret" not in describe_error(err.value)
     assert staging.sinces == [] and staging.reads == []
+
+
+# ---- source order --------------------------------------------------------------------------------
+
+
+async def test_paging_follows_the_source_order_numerically() -> None:
+    staging = FakeStaging([ticket(f"k{i}") for i in range(12)])
+    ld = loader(staging, page_size=1)
+    token, keys = None, []
+    while True:
+        page = await ld.fetch_page(ctx(token=token))
+        keys += [r.source_key for r in page.records]
+        token = page.next_page_token
+        if token is None:
+            break
+    assert keys == [f"k{i}" for i in range(12)]
+    assert [r[1] for r in staging.reads] == [None, *range(1, 12)]
+
+
+@pytest.mark.parametrize("page_size", [500, 1], ids=["within-a-page", "across-pages"])
+async def test_key_updated_mid_extract_ends_at_its_newer_version(page_size: int) -> None:
+    newer = datetime(2026, 1, 2, tzinfo=UTC)
+    staging = FakeStaging(
+        [
+            ticket("a", source_status="old"),
+            ticket("b"),
+            ticket("a", newer, source_status="new"),
+        ]
+    )
+    world = World()
+    ld = loader(staging, page_size=page_size)
+    result = await run_job(ld, make_job(), world.uow(), SESSION)
+
+    assert result.status == "succeeded"
+    last = [w for w in world.written if w.record.source_key == "a"][-1]
+    assert last.record.payload["source_status"] == "new"
+    assert world.current["a"][0] == payload_hash(last.record.payload)
 
 
 # ---- the staged load is gone ---------------------------------------------------------------------

@@ -20,7 +20,7 @@ import structlog
 
 from cem.ingestion.errors import LoaderConfigError
 from cem.ingestion.extract import http
-from cem.ingestion.extract.feeds import REJECT_COLUMN, FeedConfig
+from cem.ingestion.extract.feeds import REJECT_COLUMN, SEQ_COLUMN, FeedConfig
 from cem.ingestion.extract.salesforce import salesforce_accounts
 from cem.ingestion.extract.servicenow import servicenow_tickets
 from cem.ingestion.extract.transform import to_row
@@ -62,10 +62,10 @@ class Staging(Protocol):
     def extract(self, cfg: FeedConfig, since: datetime | None) -> Extracted: ...
 
     def read(
-        self, cfg: FeedConfig, load_id: str, after_row_id: str | None, limit: int
+        self, cfg: FeedConfig, load_id: str, after_seq: int | None, limit: int
     ) -> list[dict[str, Any]]:
-        """Rows of one load, ordered by ``_dlt_id``: every ``cfg.allow`` field,
-        ``REJECT_COLUMN`` and ``_dlt_id``."""
+        """Rows of one load in the order the source yielded them (``SEQ_COLUMN`` ascending, after
+        ``after_seq``): every ``cfg.allow`` field, ``REJECT_COLUMN`` and ``SEQ_COLUMN``."""
         ...
 
 
@@ -145,10 +145,10 @@ class DltStaging(Staging):
         rows = 0
         consumed = False
 
-        def count(row: dict[str, Any]) -> dict[str, Any]:
+        def number(row: dict[str, Any]) -> dict[str, Any]:
             nonlocal rows
             rows += 1
-            return row
+            return {**row, SEQ_COLUMN: rows}
 
         # Contract and nesting are set on the *source*: on a resource, a contract makes dlt
         # ignore max_table_nesting (child tables appear), verified on 1.33.0.
@@ -163,11 +163,12 @@ class DltStaging(Staging):
             # null in it; the freeze would otherwise reject their first non-null value later.
             types = {**{f: cfg.column_types[f] for f in cfg.allow}, REJECT_COLUMN: "text"}
             columns: Any = {f: {"data_type": t, "nullable": True} for f, t in types.items()}
+            columns[SEQ_COLUMN] = {"data_type": "bigint", "nullable": True}
             resource = dlt.resource(
                 generate, name=table_name(cfg), write_disposition="append", columns=columns
             )
             resource.add_map(lambda record: to_row(record, cfg))
-            resource.add_map(count)
+            resource.add_map(number)
             return resource
 
         with tempfile.TemporaryDirectory(prefix="cem-dlt-") as work:
@@ -199,11 +200,11 @@ class DltStaging(Staging):
             log.warning("staging_purge_failed", table=table_name(cfg), error=type(exc).__name__)
 
     def read(
-        self, cfg: FeedConfig, load_id: str, after_row_id: str | None, limit: int
+        self, cfg: FeedConfig, load_id: str, after_seq: int | None, limit: int
     ) -> list[dict[str, Any]]:
         from dlt.common.destination.exceptions import DestinationUndefinedEntity
 
-        columns = [*cfg.allow, REJECT_COLUMN, "_dlt_id"]
+        columns = [*cfg.allow, REJECT_COLUMN, SEQ_COLUMN]
         table = table_name(cfg)
         with tempfile.TemporaryDirectory(prefix="cem-dlt-") as work:
             try:
@@ -213,9 +214,9 @@ class DltStaging(Staging):
                     return []
                 query = dataset.table(table).select(*columns, "_dlt_load_id")
                 query = query.where("_dlt_load_id", "eq", load_id)
-                if after_row_id is not None:
-                    query = query.where("_dlt_id", "gt", after_row_id)
-                rows = query.order_by("_dlt_id").limit(limit).fetchall()
+                if after_seq is not None:
+                    query = query.where(SEQ_COLUMN, "gt", after_seq)
+                rows = query.order_by(SEQ_COLUMN).limit(limit).fetchall()
             except DestinationUndefinedEntity:
                 return []
             except Exception as exc:
