@@ -8,6 +8,8 @@ __pycache__/
 dist/
 build/
 .env
+# dlt destination and source credentials for the local stack's worker (docker-compose.yml)
+.env.ingest
 # dlt settings in the working directory; secrets.toml holds source and destination credentials
 .dlt/
 .DS_Store

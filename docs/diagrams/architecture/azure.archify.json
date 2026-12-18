@@ -9,7 +9,7 @@
   "repository": {
    "url": "https://github.com/agiallombardo/cem.git",
    "provider": "github",
-   "revision": "6e8abf9bfec217bd360f3dfe02051b33043e0b22"
+   "revision": "98931c6c857d00640cb552a4072f97526e023b9c"
   },
   "feedback_links": false
  },
@@ -21,7 +21,7 @@
    "id": "clients",
    "type": "external",
    "label": "API clients",
-   "sublabel": "HTTPS"
+   "sublabel": "keyed requests"
   },
   {
    "id": "api",
@@ -45,7 +45,7 @@
    "id": "sched",
    "type": "backend",
    "label": "cem-scheduler",
-   "sublabel": "WebJob, single",
+   "sublabel": "1 instance",
    "sources": [
     {
      "path": "scripts/webjobs/cem-scheduler/run.sh",
@@ -63,7 +63,7 @@
    "id": "worker",
    "type": "backend",
    "label": "cem-worker",
-   "sublabel": "WebJob, multi",
+   "sublabel": "every instance",
    "sources": [
     {
      "path": "scripts/webjobs/cem-worker/run.sh",
@@ -81,7 +81,7 @@
    "id": "pg",
    "type": "database",
    "label": "Flexible Server",
-   "sublabel": "PostgreSQL 18",
+   "sublabel": "PG 18, TLS pooler :6432",
    "sources": [
     {
      "path": "docs/deploy-azure-app-service.md",
@@ -105,7 +105,7 @@
    "id": "raw",
    "type": "database",
    "label": "dlt destination",
-   "sublabel": "you configure it",
+   "sublabel": "dataset dlt_raw",
    "sources": [
     {
      "path": "docs/ingestion-dlt.md",
@@ -127,13 +127,13 @@
    "id": "api-pg",
    "from": "api",
    "to": "pg",
-   "label": "TLS 6432"
+   "label": "read, queue, control"
   },
   {
    "id": "sched-pg",
    "from": "sched",
    "to": "pg",
-   "label": "enqueue"
+   "label": "enqueue, purge"
   },
   {
    "id": "worker-pg",
@@ -170,7 +170,8 @@
    "items": [
     "Built-in Python 3.12, no container: zip deploy or az webapp up",
     "Migrations are a manual step, never run at app start",
-    "Allow-list and preload the extensions before migration 0009"
+    "Allow-list the extensions before the first migration (0001 needs pg_trgm, btree_gist)",
+    "Preload timescaledb and age and restart right before 0009"
    ]
   },
   {
@@ -179,6 +180,14 @@
    "items": [
     "run.sh watches the shutdown file and sends SIGTERM",
     "It kills CEM after 55 s; App Service waits 60 s"
+   ]
+  },
+  {
+   "dot": "violet",
+   "title": "dlt destination",
+   "items": [
+    "The build installs only uv.lock: pick a destination whose driver is already installed (e.g. sqlalchemy over psycopg)",
+    "Destination and source settings come from app settings (not verified on Azure)"
    ]
   }
  ],

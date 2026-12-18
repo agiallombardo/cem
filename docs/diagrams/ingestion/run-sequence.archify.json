@@ -9,7 +9,7 @@
   "repository": {
    "url": "https://github.com/agiallombardo/cem.git",
    "provider": "github",
-   "revision": "6e8abf9bfec217bd360f3dfe02051b33043e0b22"
+   "revision": "98931c6c857d00640cb552a4072f97526e023b9c"
   },
   "feedback_links": false,
   "column_fit": "spread",
@@ -48,8 +48,13 @@
     },
     {
      "path": "src/cem/ingestion/runner.py",
-     "line": 956,
+     "line": 954,
      "end_line": 1017
+    },
+    {
+     "path": "src/cem/ingestion/runner.py",
+     "line": 1077,
+     "end_line": 1127
     }
    ]
   },
@@ -68,9 +73,9 @@
   },
   {
    "id": "dlt",
-   "type": "database",
+   "type": "backend",
    "label": "DltStaging",
-   "sublabel": "dlt_raw",
+   "sublabel": "dlt pipeline",
    "sources": [
     {
      "path": "src/cem/ingestion/extract/staging.py",
@@ -112,7 +117,7 @@
   {
    "from": 1010,
    "to": 1150,
-   "label": "Finish: landing only, no Cube data yet"
+   "label": "Finish: records stay in landing"
   }
  ],
  "messages": [
@@ -238,9 +243,9 @@
    "from": "loader",
    "to": "run",
    "y": 950,
-   "label": "gone or partial: fail",
+   "label": "else gone or partial: fail",
    "variant": "security",
-   "note": "Non-retryable; no sweep"
+   "note": "Every page, first too; no sweep, no retry"
   },
   {
    "id": "m15",
@@ -257,7 +262,7 @@
    "y": 1110,
    "label": "finish job",
    "variant": "default",
-   "note": "full_compare sweep, then cursor"
+   "note": "full_compare: sweep first"
   }
  ],
  "cards": [
@@ -265,15 +270,16 @@
    "dot": "emerald",
    "title": "Same snapshot",
    "items": [
-    "Every page of a job reads the load extracted on its first page",
-    "A crash resumes at the last committed page"
+    "Every page of a pass reads the load extracted on its first page",
+    "A crash resumes at the last committed page",
+    "A restarted full_compare pass extracts again"
    ]
   },
   {
    "dot": "rose",
    "title": "Refusals",
    "items": [
-    "Staged load gone, gap or early end: the run fails, never read as the last page",
+    "Staged load gone, gap or early end, on any page including the first: the run fails, never read as the last page",
     "Empty extract: a full_compare run fails, a delta run ends with an empty page",
     "Backfill jobs are refused",
     "A new column the staged schema lacks, or most 3xx/4xx answers: no retry"
@@ -283,7 +289,8 @@
    "dot": "amber",
    "title": "Scope",
    "items": [
-    "Both feeds land in landing only, so Cube shows no data for them yet"
+    "Records reach landing only: no business cube shows them; feed_health covers the runs",
+    "At finish, a full_compare sweep runs first in its own transactions; then batch close, cursor and job end"
    ]
   }
  ]

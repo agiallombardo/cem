@@ -80,6 +80,10 @@ services:
   worker:
     <<: *app
     command: ["/app/scripts/run/worker.sh"]
+    # Optional dlt settings (docs/ingestion-dlt.md): copy .env.ingest.example. `environment` wins over it.
+    env_file:
+      - path: .env.ingest
+        required: false
     # Longer than CEM_INGEST_SHUTDOWN_GRACE_S (30), so running jobs can hand back their work.
     stop_grace_period: 60s
 

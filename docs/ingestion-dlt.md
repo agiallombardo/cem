@@ -9,8 +9,9 @@ Two feeds are read with [dlt](https://dlthub.com/docs) (`dlt==1.33.0`):
 
 The first page of a job extracts into the staging destination (dataset `dlt_raw`, one table per
 feed). Every page then reads that one load back. Only allow-listed fields are staged
-(`cem/ingestion/extract/feeds.py`). The loaders never connect to the CEM database, and backfill
-jobs are not supported.
+(`cem/ingestion/extract/feeds.py`). The loaders never use CEM's own database connection (the dlt
+destination is configured separately; the local example points it at the compose PostgreSQL), and
+backfill jobs are not supported.
 
 ## Staging destination
 
@@ -24,6 +25,19 @@ DESTINATION__<TYPE>__CREDENTIALS=<credentials>
 ```
 
 `.dlt/` is listed in `.gitignore`, so `secrets.toml` is not committed. Keep it that way.
+
+**Local Docker stack.** `.dlt/` and `.env` are not in the image. Copy `.env.ingest.example` to
+`.env.ingest` (gitignored): the `worker` service reads it when it exists, with the compose PostgreSQL
+as the destination; fill in the source settings, then recreate the worker. Put a value containing `$`
+in single quotes. The long `env_file` form in `docker-compose.yml` needs Docker Compose 2.24+; with
+podman-compose only 1.6.0 is verified. An older Docker Compose cannot parse the whole file, so
+`make db-up` fails too.
+
+The feeds must still be [registered](#register-the-source-systems-and-feeds): paste that SQL into
+`docker compose exec postgres psql -U cem -d cem`. Only the worker has `.env.ingest`, so run a loader
+there: `docker compose --profile app exec worker cem ingest run servicenow ticket`. These local
+settings were checked with a fake record source only; no real Salesforce or ServiceNow run has been
+made.
 
 **The destination must be durable and shared by all workers.** A job can resume in another
 process or on another host. A local file destination serves workers on one host only (a resume on
