@@ -1,6 +1,6 @@
 # From landed records to Cube: core records, ticket totals and customers
 
-Status: draft for owner approval (2026-12-18).
+Status: approved by the owner (2026-12-18).
 
 ## Intent
 
