@@ -1087,14 +1087,55 @@ def test_0008_the_column_level_queue_text_is_the_same_in_the_readme_and_the_sql_
         )
 
 
-def test_0008_follows_0007_and_the_chain_has_one_head() -> None:
+def test_0008_follows_0007() -> None:
+    mod = _load_0008()
+    assert (mod.revision, mod.down_revision) == ("0008", "0007")
+
+
+def test_0009_runs_one_file_in_the_alembic_transaction_is_forward_only_and_is_the_only_head(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from alembic.config import Config
     from alembic.script import ScriptDirectory
 
-    mod = _load_0008()
-    assert (mod.revision, mod.down_revision) == ("0008", "0007")
+    spec = importlib.util.spec_from_file_location(
+        "mig0009", REPO / "migrations" / "versions" / "0009_extensions.py"
+    )
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert (mod.revision, mod.down_revision) == ("0009", "0008")
     script = ScriptDirectory.from_config(Config(str(REPO / "alembic.ini")))
-    assert script.get_heads() == ["0008"]
+    assert script.get_heads() == ["0009"]
+
+    statements: list[str] = []
+
+    class Cursor:
+        def execute(self, sql: str) -> None:
+            statements.append(sql)
+
+        def __enter__(self) -> Cursor:
+            return self
+
+        def __exit__(self, *exc: Any) -> None:
+            return None
+
+    class Bind:
+        connection = SimpleNamespace(driver_connection=SimpleNamespace(cursor=Cursor))
+
+    monkeypatch.setattr(mod, "op", SimpleNamespace(get_bind=lambda: Bind()))
+    mod.upgrade()
+    assert len(statements) == 1  # one execute, one transaction: all or none
+    code = re.sub(r"(?m)--.*$", "", statements[0])
+    assert re.findall(r"(?i)CREATE EXTENSION IF NOT EXISTS (\w+);", code) == [
+        "timescaledb",
+        "vector",
+        "age",
+    ]
+    assert _SESSION_STATE.search(code) is None
+    assert not re.search(r"(?im)^\s*(BEGIN|COMMIT|ROLLBACK)\b", code)
+    with pytest.raises(NotImplementedError, match="forward-fix only"):
+        mod.downgrade()
 
 
 def _readme_section(text: str, start: str, end: str) -> str:

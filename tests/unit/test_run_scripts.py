@@ -1,0 +1,160 @@
+"""``scripts/run``: what each script runs, from any directory, with whatever ``python`` is on PATH.
+``scripts/webjobs``: the App Service WebJob archives and how their ``run.sh`` finds the app."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[2]
+RUN = REPO / "scripts" / "run"
+WEBJOBS = REPO / "scripts" / "webjobs"
+
+_FAKE_PYTHON = """#!/bin/sh
+printf '%s\\n' "$0" "$PYTHONPATH" "$$" "$@" > "$RECORD"
+"""
+
+
+def _fake_python(directory: Path) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    fake = directory / "python"
+    fake.write_text(_FAKE_PYTHON)
+    fake.chmod(0o755)
+    return fake
+
+
+def _run(
+    tmp_path: Path, command: list[str], extra_env: dict[str, str]
+) -> tuple[str, str, int, list[str], int]:
+    """(python used, PYTHONPATH, its pid, its argv, pid of the started script)."""
+    _fake_python(tmp_path / "bin")
+    record = tmp_path / "record"
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir(exist_ok=True)
+    env = {
+        "PATH": f"{tmp_path / 'bin'}{os.pathsep}/usr/bin{os.pathsep}/bin",
+        "RECORD": str(record),
+        **extra_env,
+    }
+    with subprocess.Popen(command, cwd=elsewhere, env=env) as process:  # noqa: S603
+        assert process.wait(timeout=30) == 0
+    python, pythonpath, pid, *argv = record.read_text().splitlines()
+    return python, pythonpath, int(pid), argv, process.pid
+
+
+API = ["-m", "cem", "serve", "--host", "0.0.0.0", "--port", "8000"]  # noqa: S104
+
+
+@pytest.mark.parametrize(
+    ("script", "argv"),
+    [
+        ("api.sh", API),
+        ("worker.sh", ["-m", "cem", "ingest", "worker"]),
+        ("scheduler.sh", ["-m", "cem", "ingest", "scheduler"]),
+    ],
+)
+def test_script_execs_python_from_the_source_tree(
+    tmp_path: Path, script: str, argv: list[str]
+) -> None:
+    path = RUN / script
+    assert path.stat().st_mode & stat.S_IXUSR
+    python, pythonpath, pid, got, started = _run(tmp_path, [str(path)], {})
+    assert got == argv
+    assert pythonpath == f"{REPO}/src"
+    assert python == str(tmp_path / "bin" / "python")
+    assert pid == started  # exec: python IS the process that gets SIGTERM
+
+
+def test_port_host_extra_arguments_and_an_existing_pythonpath(tmp_path: Path) -> None:
+    _, pythonpath, _, got, _ = _run(
+        tmp_path,
+        [str(RUN / "api.sh"), "--reload", "two words"],
+        {"PORT": "9123", "CEM_HOST": "127.0.0.1", "PYTHONPATH": "/opt/other"},
+    )
+    assert got == [*API[:4], "127.0.0.1", "--port", "9123", "--reload", "two words"]
+    assert pythonpath == f"{REPO}/src:/opt/other"
+
+
+@pytest.mark.parametrize("script", ["worker.sh", "scheduler.sh"])
+def test_worker_and_scheduler_pass_extra_arguments(tmp_path: Path, script: str) -> None:
+    *_, got, _ = _run(tmp_path, [str(RUN / script), "--once"], {})
+    assert got[-1] == "--once"
+
+
+def test_python_m_cem_is_the_cli() -> None:
+    done = subprocess.run(
+        [sys.executable, "-m", "cem", "ingest", "--help"],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHONPATH": str(REPO / "src")},
+        timeout=60,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    assert "scheduler" in done.stdout
+
+
+# ---- App Service WebJobs -------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def archives(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    out = tmp_path_factory.mktemp("webjobs")
+    subprocess.run(  # noqa: S603
+        [str(WEBJOBS / "build.sh"), str(out)],
+        check=True,
+        cwd=out,
+        env={**os.environ, "PATH": f"{Path(sys.executable).parent}{os.pathsep}/usr/bin:/bin"},
+        timeout=60,
+    )
+    return out
+
+
+@pytest.mark.parametrize(("job", "singleton"), [("cem-worker", False), ("cem-scheduler", True)])
+def test_webjob_archive(archives: Path, job: str, singleton: bool) -> None:
+    with zipfile.ZipFile(archives / f"{job}.zip") as archive:
+        assert sorted(archive.namelist()) == ["run.sh", "settings.job"]
+        assert (archive.getinfo("run.sh").external_attr >> 16) & stat.S_IXUSR
+        assert json.loads(archive.read("settings.job"))["is_singleton"] is singleton
+
+
+@pytest.mark.parametrize("venv", ["antenv", ".venv", None])
+@pytest.mark.parametrize("name", ["worker", "scheduler"])
+def test_webjob_runs_the_deployed_script_with_the_apps_python(
+    tmp_path: Path, name: str, venv: str | None
+) -> None:
+    app = tmp_path / "app"  # the app as App Service serves it: somewhere else than the job
+    shutil.copytree(RUN, app / "scripts" / "run")
+    for script in (app / "scripts" / "run").iterdir():
+        script.chmod(0o644)  # a deployment may drop the executable bit
+    if venv:
+        _fake_python(app / venv / "bin")
+    python, pythonpath, pid, got, started = _run(
+        tmp_path, ["/bin/sh", str(WEBJOBS / f"cem-{name}" / "run.sh")], {"APP_PATH": str(app)}
+    )
+    assert got == ["-m", "cem", "ingest", name]
+    assert pythonpath == f"{app}/src"
+    assert python == str((app / venv / "bin" if venv else tmp_path / "bin") / "python")
+    assert pid == started
+
+
+def test_webjob_without_app_path_fails_with_a_message(tmp_path: Path) -> None:
+    done = subprocess.run(  # noqa: S603
+        ["/bin/sh", str(WEBJOBS / "cem-worker" / "run.sh")],
+        capture_output=True,
+        text=True,
+        env={"PATH": "/usr/bin:/bin"},
+        cwd=tmp_path,
+        timeout=30,
+        check=False,
+    )
+    assert done.returncode != 0
+    assert "APP_PATH" in done.stderr

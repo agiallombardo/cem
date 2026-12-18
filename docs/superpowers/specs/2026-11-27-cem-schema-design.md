@@ -76,7 +76,7 @@ rules in sections 5 and 11. Everything in the non-goals list is a later plan of 
 
 ## 3. Constraints
 
-- **Azure Database for PostgreSQL flexible server, version 17 or later**, reached through a web app.
+- **Azure Database for PostgreSQL flexible server, version 18**, reached through a web app.
   - There is no superuser. Extensions must be allow-listed in the server's `azure.extensions` parameter.
   - The scheduler extension (`pg_cron`) needs `shared_preload_libraries`, which means a restart.
   - The built-in connection pooler (PgBouncer) pools per transaction, so the app must set the audit actor per
@@ -119,6 +119,11 @@ Three were considered.
 | Partition upkeep | `pg_cron` calling the schema's own helper daily, one statement per table | The helper makes every year it can and names a year that fails in a warning. A view shows how many contiguous years exist from the current year, so a hole is visible and is the alarm |
 | Snapshots versus deltas | Both, by data kind | Records are stored as changes and their history is kept permanently. Measured values get a daily snapshot. High-volume streams skip the landing layer |
 | Extensions used | `pg_trgm`, `btree_gist` | Standard contrib modules, offered on Azure |
+
+**Note, 2026-12-17.** The owner asked for TimescaleDB, Apache AGE and pgvector to be enabled; migration `0009` does
+that (`timescaledb`, `age`, `vector`; `timescaledb` and `age` need `shared_preload_libraries`). The reasoning and
+verdicts above are unchanged: **nothing uses them yet** (no hypertable, graph or vector column exists), and CEM
+stores no content for them to work on: the non-goal on ticket, alert and finding content stands.
 
 ## 5. Design decisions
 

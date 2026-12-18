@@ -469,7 +469,7 @@ def test_readers_polling_the_views_during_the_upgrade_get_no_deadlock_and_the_up
 
 _UPGRADE_SCRIPT = (
     "import sys; from alembic import command; from tests.integration.conftest import alembic_config; "
-    "command.upgrade(alembic_config(sys.argv[1]), 'head')"
+    "command.upgrade(alembic_config(sys.argv[1]), '0008')"
 )
 
 

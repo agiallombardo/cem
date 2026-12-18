@@ -1,21 +1,89 @@
+# `make db-up` starts only postgres. The whole application:
+#   docker compose --profile app up --build
+x-app: &app
+  build: .
+  image: cem:local
+  profiles: [app]
+  environment:
+    CEM_ENVIRONMENT: dev
+    CEM_DATABASE_URL: postgresql+psycopg://cem:cem@postgres:5432/cem
+    # From your shell or .env. Empty = every authenticated call is refused.
+    CEM_API_KEYS: ${CEM_API_KEYS:-}
+    CEM_OPENROUTER_API_KEY: ${CEM_OPENROUTER_API_KEY:-}
+    CEM_OPENROUTER_CHAT_MODEL: ${CEM_OPENROUTER_CHAT_MODEL:-}
+    CEM_OPENROUTER_EMBEDDING_MODEL: ${CEM_OPENROUTER_EMBEDDING_MODEL:-}
+  depends_on:
+    postgres:
+      condition: service_healthy
+    migrate:
+      condition: service_completed_successfully
+
 services:
   postgres:
-    image: postgres:17
+    # PostgreSQL 18 with TimescaleDB, pgvector and Apache AGE (built once, on the first start).
+    build: ./docker/postgres
+    image: cem-postgres:pg18-age1.8.0
+    # No TimescaleDB background workers: nothing here has a job for them, and their connection to every
+    # database makes CREATE DATABASE ... TEMPLATE fail (the tests copy databases).
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=timescaledb,age
+      - -c
+      - timescaledb.max_background_workers=0
     environment:
       POSTGRES_USER: cem
       POSTGRES_PASSWORD: cem
       POSTGRES_DB: cem
+      # Keep PostgreSQL's own settings: the image would otherwise tune them to this machine
+      # (timescaledb-tune), and local runs would differ from a default server.
+      NO_TS_TUNE: "true"
     ports:
       # Loopback only: the development database (password "cem") must not listen on the network.
       # CEM_DB_PORT moves the host port (default 5432).
       - "127.0.0.1:${CEM_DB_PORT:-5432}:5432"
     volumes:
-      - cem_pgdata:/var/lib/postgresql/data
+      - cem_pg18data:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U cem -d cem"]
+      # Over TCP: the temporary server of a first start listens on the socket only.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U cem -d cem"]
       interval: 5s
       timeout: 3s
-      retries: 10
+      retries: 20
+
+  migrate:
+    <<: *app
+    command: ["cem", "db", "upgrade"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    <<: *app
+    command: ["/app/scripts/run/api.sh"]
+    ports:
+      # Loopback only: `cem serve` is plain HTTP.
+      - "127.0.0.1:${CEM_API_PORT:-8000}:8000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/api/v1/health/ready', timeout=8)"
+      interval: 10s
+      timeout: 10s
+      retries: 6
+
+  worker:
+    <<: *app
+    command: ["/app/scripts/run/worker.sh"]
+    # Longer than CEM_INGEST_SHUTDOWN_GRACE_S (30), so running jobs can hand back their work.
+    stop_grace_period: 60s
+
+  scheduler:
+    <<: *app
+    command: ["/app/scripts/run/scheduler.sh"]
+    stop_grace_period: 60s
 
 volumes:
-  cem_pgdata:
+  cem_pg18data:

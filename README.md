@@ -34,7 +34,7 @@ SQL migration; do not edit an applied one.
 
 ## Database rules every caller must follow
 
-The target is Azure PostgreSQL 17 behind a **transaction-mode pooler**. A session-level `SET` does not
+The target is Azure PostgreSQL 18, with the TimescaleDB, pgvector and Apache AGE extensions (migration 0009), behind a **transaction-mode pooler**. A session-level `SET` does not
 survive there, and every table carries a trigger that refuses writes from a non-UTC or non-ISO session.
 So:
 
@@ -44,6 +44,11 @@ So:
 - A write from a session that is not UTC is refused by the database. Do not bypass the helper.
 - No advisory locks. The pooler does not keep them. Job ownership uses a lease plus `FOR UPDATE SKIP LOCKED`;
   `landing.shadow_partition_ensure()` serializes concurrent callers on the job row (`FOR NO KEY UPDATE`).
+- Apache AGE is preloaded and enabled, and nothing queries it yet. A future AGE query must not set anything on the
+  session: inside its transaction use schema-qualified names (`ag_catalog.cypher(...)`, result type
+  `ag_catalog.agtype`) and, where AGE needs `ag_catalog` on the path for its operators, `SET LOCAL search_path`.
+  The hub's functions pin `search_path = pg_catalog, pg_temp`, so inside one of them nothing of `ag_catalog` is
+  found unqualified. No `LOAD 'age'`: it is preloaded.
 - Connections use `prepare_threshold=None` (no server-side prepared statements), which the pooler
   needs. `cem.db.engine.create_engine` sets it; use it rather than building an engine yourself.
 - Timestamps are `timestamptz` in UTC. Loaders must return timezone-aware datetimes; naive ones are rejected.
@@ -518,6 +523,16 @@ the `changed_fields` of a `merge` row.
 Design and rationale: [docs/superpowers/specs/2026-11-28-ingest-control-schema.md](docs/superpowers/specs/2026-11-28-ingest-control-schema.md).
 Migration 0002 (the ingest control schema) was approved by the owner on 2026-11-28.
 
+## OpenRouter client
+
+`cem.llm.openrouter.OpenRouterClient` calls [OpenRouter](https://openrouter.ai/docs) for chat completions and
+embeddings. **Nothing uses it yet:** no route, worker, job or command, so no CEM data is sent anywhere. Its
+settings are optional (`CEM_OPENROUTER_API_KEY`, `CEM_OPENROUTER_CHAT_MODEL`,
+`CEM_OPENROUTER_EMBEDDING_MODEL`); a call without the key or its model raises `OpenRouterConfigError`. It logs
+nothing, and its errors hold no key, prompt, input or response.
+
+Keyword search, when CEM gets it, is planned on PostgreSQL's built-in text search (no search tables exist yet).
+
 ## Adding a source system
 
 Data steps (hub design, [section 9](docs/superpowers/specs/2026-11-27-cem-schema-design.md)). Add rows, not tables:
@@ -624,16 +639,28 @@ one-line JSON events (`CEM_LOG_JSON=false` for a console renderer) with `timesta
   another purger had handled the job; `error_type` and `sqlstate`, the latter null when the error carries none).
 - `/api/v1/health/ready` logs only when readiness changes (healthy to unhealthy and back), not on every probe.
 
+## Running it
+
+**Docker.** `docker compose --profile app up --build` (or `podman compose`) starts PostgreSQL, applies the
+migrations, then runs the API on `http://127.0.0.1:8000` (`CEM_API_PORT` moves it), the worker and the
+scheduler, all with `CEM_ENVIRONMENT=dev`. Set `CEM_API_KEYS` in `.env` or the shell first; of the other
+settings only `CEM_OPENROUTER_*` reach the containers. Stop with `docker compose --profile app down` (the data volume stays).
+
+**Azure App Service.** Azure runs the source on its built-in Python runtime, not the image: see
+[docs/deploy-azure-app-service.md](docs/deploy-azure-app-service.md) (its steps are untested). Both ways start
+the processes with `scripts/run/{api,worker,scheduler}.sh`.
+
 ## Local development
 
-Prerequisites: [uv](https://docs.astral.sh/uv/), Python 3.12+, and podman or docker for the local PostgreSQL 17
-(`docker-compose.yml`; Postgres listens on 127.0.0.1 only, port 5432 or `CEM_DB_PORT`). With podman run
+Prerequisites: [uv](https://docs.astral.sh/uv/), Python 3.12+, and podman or docker for the local PostgreSQL 18
+(`docker-compose.yml`: an image with TimescaleDB, pgvector and Apache AGE, built on the first `make db-up`; its
+data volume is new, so data in a former PostgreSQL 17 volume is not carried over; Postgres listens on 127.0.0.1 only, port 5432 or `CEM_DB_PORT`). With podman run
 `make db-up CONTAINER=podman` (needs a compose provider such as podman-compose; or `COMPOSE=podman-compose`).
 
 ```
 cp .env.example .env     # then edit: UNCOMMENT and set CEM_API_KEYS (empty = every call is refused)
 make install             # uv sync
-make db-up               # start PostgreSQL 17 on localhost:5432 (user, password and database: cem)
+make db-up               # start PostgreSQL 18 on localhost:5432 (user, password and database: cem)
 make db-migrate          # uv run cem db upgrade (head; for a fresh dev database, never a deployed hub)
 make serve               # uv run cem serve  (http://127.0.0.1:8000/docs)
 make lint                # ruff check + ruff format --check
@@ -648,7 +675,7 @@ make test-schema-migrated  # the same scripts against a database built by the mi
 #     TEST_DB_URL=postgresql+psycopg://postgres@127.0.0.1:5432/postgres
 ```
 
-**Tests.** Unit tests need no database. Integration tests need PostgreSQL 17 and are skipped unless
+**Tests.** Unit tests need no database. Integration tests need PostgreSQL 18 with `timescaledb`, `vector` and `age` available (and `timescaledb` and `age` preloaded), and are skipped unless
 `CEM_TEST_DATABASE_URL` is set; the URL names a server and a role that may create databases (any existing database on
 it, normally `postgres`). That database is not touched: the tests create a throwaway `cem_it_<random>_test` on that server, apply
 every migration to it and drop it at the end. `make test-integration` sets it to
@@ -663,7 +690,7 @@ On a deployed hub name the target revision: 0007 and 0008 each have their own ru
 
 - **Back up first.** Take a backup or note a point-in-time-restore (PITR) point right before `cem db upgrade`.
 - **Forward-fix only.** Downgrades are not supported (every revision's `downgrade` raises, except 0005's,
-  which only works on a database whose head is 0005: from head, 0008's, 0007's and 0006's `downgrade` raise first). To go back, restore the backup / PITR point, or ship a new migration
+  which only works on a database whose head is 0005: from head, 0009's, 0008's, 0007's and 0006's `downgrade` raise first). To go back, restore the backup / PITR point, or ship a new migration
   that fixes forward.
 - **One transaction per migration.** Each revision commits on its own (`migrations/env.py`), so its locks are
   released when it commits; a failure rolls back that revision only, and the ones before it stay applied.
@@ -1149,6 +1176,31 @@ changes that). The rebuild job claims work with `SELECT * FROM summary.claim_reb
 `core.v_cutover_window_drift` (it must stay empty) and on any row of `core.v_partition_horizon` with `below_minimum` (a year
 partition could not be created: `core.ensure_year_partitions` only warns).
 
+#### Migration 0009: extensions
+
+0009 runs `CREATE EXTENSION IF NOT EXISTS` for `timescaledb`, `vector` (pgvector) and `age` (Apache AGE). They are
+enabled only: no table is a hypertable, no column is a vector and no graph exists.
+
+**Precondition.** The database is at 0008 (`SELECT version_num FROM alembic_version;` returns `0008`): on a deployed
+hub do the 0007 and 0008 runbooks first.
+
+1. Back up, or note a point-in-time-restore point. Going back is a forward fix only (`downgrade` raises).
+2. **Allow them on the server.** Azure: `azure.extensions` lists all three, `shared_preload_libraries` holds
+   `timescaledb` and `age`, and the server is restarted
+   ([deployment guide](docs/deploy-azure-app-service.md)).
+3. **Right after that restart**, `uv run cem db upgrade 0009`. While `age` is preloaded, a database that does not
+   have the extension refuses `TRUNCATE` with `schema "ag_catalog" does not exist` (seen locally with AGE 1.8.0).
+   That is this hub until step 3, and any **other database on the same server**: create the extension there too,
+   or do not share the server.
+
+It is one transaction: if the server refuses one of the three, none is created, the version stays at `0008`, the
+command fails, and after the fix the same command finishes. It sets nothing on the session, and no role needs a new
+grant for what it does today.
+
+If `timescaledb` is not preloaded, the server ends the connection, so the CLI prints
+`error: database_unavailable: OperationalError` (exit 3); the server log says `extension "timescaledb" must be
+preloaded`. Retrying does not help: fix the setting.
+
 Run the background processes in separate shells: `uv run cem ingest scheduler` and `uv run cem ingest worker`.
 
 ## Layout
@@ -1166,12 +1218,14 @@ migrations/
   sql/            numbered SQL migrations (0001 baseline, 0002 ingest control, 0003 stopped runs,
                   0004 full_compare, 0005 purge / parity locks, 0006 job control log,
                   0007 reject dedupe,
-                  0008 hub schema revision 10)
+                  0008 hub schema revision 10, 0009 extensions)
   versions/       Alembic revisions that apply them
   env.py
 tests/
   unit/           no database
   integration/    needs CEM_TEST_DATABASE_URL
   schema/         SQL regression and smoke scripts (run_all.sh: the draft; run_migrated.sh: the migrated database)
+scripts/        run/ (one script per process), webjobs/ (App Service)
+docker/         the local PostgreSQL image
 docs/superpowers/specs/   design documents and the schema draft
 ```
