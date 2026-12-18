@@ -657,6 +657,11 @@ Prerequisites: [uv](https://docs.astral.sh/uv/), Python 3.12+, and podman or doc
 data volume is new, so data in a former PostgreSQL 17 volume is not carried over; Postgres listens on 127.0.0.1 only, port 5432 or `CEM_DB_PORT`). With podman run
 `make db-up CONTAINER=podman` (needs a compose provider such as podman-compose; or `COMPOSE=podman-compose`).
 
+The development database sorts text with the ICU collation `en-US` (`POSTGRES_INITDB_ARGS` in
+`docker-compose.yml`), because its image is Alpine, whose libc would sort by code point. This is close to Azure's
+`en_US.utf8` (glibc) but not identical to it. The collation is fixed when the database cluster is created: recreate
+an existing `cem_pg18data` volume (`docker compose --profile app down -v`, which **deletes the local data**).
+
 ```
 cp .env.example .env     # then edit: UNCOMMENT and set CEM_API_KEYS (empty = every call is refused)
 make install             # uv sync

@@ -85,3 +85,24 @@ def test_a_refused_extension_leaves_none_and_a_rerun_finishes(bare_url: str) -> 
         conn.execute("DROP SCHEMA ag_catalog CASCADE")
     command.upgrade(alembic_config(bare_url), "head")
     assert _state(bare_url) == ("0009", {"timescaledb", "vector", "age"})
+
+
+def test_the_extensions_go_to_public_whatever_the_search_path_says(bare_url: str) -> None:
+    """timescaledb cannot be moved afterwards: not into the first schema of the migration role's path."""
+    command.upgrade(alembic_config(bare_url), "0008")
+    name = make_url(bare_url).database
+    with psycopg.connect(_libpq(bare_url), autocommit=True) as conn:
+        conn.execute(f'ALTER DATABASE "{name}" SET search_path = core, public')  # type: ignore[arg-type]
+    command.upgrade(alembic_config(bare_url), "head")
+    with psycopg.connect(_libpq(bare_url)) as conn:
+        schemas = conn.execute(
+            "SELECT extname, extnamespace::regnamespace::text FROM pg_extension "
+            "WHERE extname IN ('timescaledb', 'vector', 'age')"
+        ).fetchall()
+    assert dict(schemas) == {"timescaledb": "public", "vector": "public", "age": "ag_catalog"}
+
+
+def test_the_server_sorts_text_linguistically(bare_url: str) -> None:
+    """As Azure does, not by code point (which puts 'B' before 'a' and '_B' before 'B_')."""
+    with psycopg.connect(_libpq(bare_url)) as conn:
+        assert conn.execute("SELECT 'a'::text < 'B'::text").fetchone() == (True,)

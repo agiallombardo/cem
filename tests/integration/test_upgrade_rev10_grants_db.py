@@ -320,10 +320,13 @@ def run_as(
         try:
             c.execute(SESSION)  # type: ignore[arg-type]
             c.execute("SELECT set_config('cem.actor', 'g', true)")
-            for sql in revoke:
-                c.execute(sql)  # type: ignore[arg-type]
+            # prep runs before the revokes, and its plans are thrown away: PostgreSQL 18 caches the plans of SQL functions
+            # for the session, and the role would reuse the admin's plan without its own USAGE on the schema being checked
             for sql in stmt.prep:
                 c.execute(sql)  # type: ignore[arg-type]
+            for sql in revoke:
+                c.execute(sql)  # type: ignore[arg-type]
+            c.execute("DISCARD PLANS")
             c.execute(f'SET LOCAL ROLE "{role}"')  # type: ignore[arg-type]
             c.execute(stmt.sql)  # type: ignore[arg-type]
             if commit and not revoke:

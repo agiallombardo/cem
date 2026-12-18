@@ -8,6 +8,8 @@ chained to it.
 
 from __future__ import annotations
 
+import contextlib
+import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -24,7 +26,8 @@ class OpenRouterError(Exception):
 
 
 class OpenRouterConfigError(OpenRouterError):
-    """A setting the call needs is missing or unusable; no request was made."""
+    """A setting the call needs is missing or unusable, or what the caller passed cannot be sent as JSON;
+    no request was made."""
 
 
 class OpenRouterTransportError(OpenRouterError):
@@ -90,13 +93,26 @@ class OpenRouterClient:
         # anything else would fail inside the HTTP library, whose error quotes the header
         if not (key.isascii() and key.isprintable() and " " not in key):
             raise OpenRouterConfigError("CEM_OPENROUTER_API_KEY is not a valid bearer token")
+        # encoded here: the errors of an encoding that fails (a lone surrogate, a set) hold the text
+        content: bytes | None = None
+        with contextlib.suppress(TypeError, ValueError):
+            content = json.dumps(
+                payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+            ).encode("utf-8")
+        if content is None:
+            raise OpenRouterConfigError("the request cannot be encoded as JSON")
         failure: str | None = None
         try:
             async with httpx.AsyncClient(
                 base_url=BASE_URL, timeout=self.timeout_s, transport=self._transport
             ) as client:
                 response = await client.post(
-                    path, json=payload, headers={"Authorization": f"Bearer {key}"}
+                    path,
+                    content=content,
+                    headers={
+                        "Authorization": f"Bearer {key}",
+                        "Content-Type": "application/json",
+                    },
                 )
         except httpx.HTTPError as exc:
             failure = type(exc).__name__

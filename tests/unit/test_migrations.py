@@ -1127,10 +1127,10 @@ def test_0009_runs_one_file_in_the_alembic_transaction_is_forward_only_and_is_th
     mod.upgrade()
     assert len(statements) == 1  # one execute, one transaction: all or none
     code = re.sub(r"(?m)--.*$", "", statements[0])
-    assert re.findall(r"(?i)CREATE EXTENSION IF NOT EXISTS (\w+);", code) == [
-        "timescaledb",
-        "vector",
-        "age",
+    assert re.findall(r"(?i)CREATE EXTENSION IF NOT EXISTS (\w+)(?: SCHEMA (\w+))?;", code) == [
+        ("timescaledb", "public"),
+        ("vector", "public"),
+        ("age", ""),  # its control file fixes ag_catalog
     ]
     assert _SESSION_STATE.search(code) is None
     assert not re.search(r"(?im)^\s*(BEGIN|COMMIT|ROLLBACK)\b", code)

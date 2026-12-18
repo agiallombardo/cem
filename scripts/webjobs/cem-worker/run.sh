@@ -14,4 +14,24 @@ for venv in "$APP_PATH/antenv" "$APP_PATH/.venv"; do
     break
   fi
 done
-exec sh "$APP_PATH/scripts/run/worker.sh"
+# Not exec: to stop a WebJob, App Service creates the file $WEBJOBS_SHUTDOWN_FILE, waits stopping_wait_time
+# (settings.job) and then kills it. CEM stops on SIGTERM, so this shell watches for the file and sends it.
+sh "$APP_PATH/scripts/run/worker.sh" &
+child=$!
+stopping=
+stop() {
+  if [ -z "$stopping" ]; then
+    stopping=1
+    kill -TERM "$child" 2>/dev/null || true
+  fi
+}
+trap stop TERM INT
+while kill -0 "$child" 2>/dev/null; do
+  if [ -n "${WEBJOBS_SHUTDOWN_FILE:-}" ] && [ -e "$WEBJOBS_SHUTDOWN_FILE" ]; then
+    stop
+  fi
+  sleep 1 || true # a signal to the whole process group ends the sleep too
+done
+status=0
+wait "$child" || status=$?
+exit "$status"

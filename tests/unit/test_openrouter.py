@@ -198,3 +198,32 @@ def test_the_settings_are_optional_and_the_key_is_a_secret(
     assert loaded.openrouter_api_key is not None
     assert loaded.openrouter_api_key.get_secret_value() == KEY
     assert "KEYCANARY" not in repr(loaded)
+
+
+@pytest.mark.parametrize(
+    ("call", "value"),
+    [
+        ("chat", [{"role": "user", "content": PROMPT + "\udcff"}]),
+        ("chat", [{"role": "user", "content": {PROMPT}}]),
+        ("chat", [{"role": "user", "content": float("nan"), "name": PROMPT}]),
+        ("embed", [PROMPT + "\udcff"]),
+        ("embed", [PROMPT.encode()]),
+    ],
+)
+async def test_an_unencodable_request_fails_before_any_request_and_holds_no_text(
+    call: str, value: Any
+) -> None:
+    seen: list[httpx.Request] = []
+    client = _client(_recording({}, seen))
+    with pytest.raises(OpenRouterConfigError) as caught:
+        await (client.chat(value) if call == "chat" else client.embed(value))
+    assert seen == []
+    _assert_clean(caught.value)
+
+
+async def test_non_ascii_text_is_sent_as_utf8() -> None:
+    seen: list[httpx.Request] = []
+    client = _client(_recording(_chat_body(), seen))
+    await client.chat([{"role": "user", "content": "héllo \U0001f600"}])
+    assert "héllo \U0001f600".encode() in seen[0].content
+    assert seen[0].headers["content-type"] == "application/json"

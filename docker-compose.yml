@@ -38,6 +38,9 @@ services:
       # Keep PostgreSQL's own settings: the image would otherwise tune them to this machine
       # (timescaledb-tune), and local runs would differ from a default server.
       NO_TS_TUNE: "true"
+      # The image is Alpine, whose libc sorts text by code point. ICU sorts it close to Azure's en_US.utf8.
+      # Read only when the cluster is created: recreate an existing cem_pg18data volume.
+      POSTGRES_INITDB_ARGS: "--locale-provider=icu --icu-locale=en-US"
     ports:
       # Loopback only: the development database (password "cem") must not listen on the network.
       # CEM_DB_PORT moves the host port (default 5432).

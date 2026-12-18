@@ -3,13 +3,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
+import time
 import zipfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -143,7 +148,84 @@ def test_webjob_runs_the_deployed_script_with_the_apps_python(
     assert got == ["-m", "cem", "ingest", name]
     assert pythonpath == f"{app}/src"
     assert python == str((app / venv / "bin" if venv else tmp_path / "bin") / "python")
-    assert pid == started
+    assert pid != started  # a child: run.sh stays to watch for the stop request
+
+
+_STOPPABLE_PYTHON = """#!/bin/sh
+trap 'echo TERM >> "$RECORD"; exit 7' TERM
+echo ready > "$RECORD"
+if [ -n "${EXIT_NOW:-}" ]; then exit "$EXIT_NOW"; fi
+while :; do sleep 0.1; done
+"""
+
+SHELLS = [s for s in ("/bin/sh", "/bin/dash", "/bin/bash") if Path(s).exists()]
+
+
+@contextmanager
+def _webjob(
+    tmp_path: Path, shell: str, name: str, extra_env: dict[str, str]
+) -> Iterator[subprocess.Popen[bytes]]:
+    """``run.sh`` of a WebJob, started and waiting, with a python that records the SIGTERM it gets."""
+    app = tmp_path / "app"
+    shutil.copytree(RUN, app / "scripts" / "run")
+    fake = _fake_python(app / "antenv" / "bin")
+    fake.write_text(_STOPPABLE_PYTHON)
+    record = tmp_path / "record"
+    env = {"PATH": "/usr/bin:/bin", "RECORD": str(record), "APP_PATH": str(app), **extra_env}
+    process = subprocess.Popen(  # noqa: S603
+        [shell, str(WEBJOBS / f"cem-{name}" / "run.sh")],
+        cwd=tmp_path,
+        env=env,
+        start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while not (record.exists() and record.read_text()):
+            assert time.monotonic() < deadline, "the job did not start"
+            time.sleep(0.02)
+        yield process
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait(timeout=10)
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+@pytest.mark.parametrize("name", ["worker", "scheduler"])
+def test_webjob_sends_sigterm_when_the_shutdown_file_appears(
+    tmp_path: Path, shell: str, name: str
+) -> None:
+    stop_file = tmp_path / "shutdown"
+    env = {"WEBJOBS_SHUTDOWN_FILE": str(stop_file)}
+    with _webjob(tmp_path, shell, name, env) as process:
+        time.sleep(1.5)
+        assert process.poll() is None  # no file, no stop
+        stop_file.touch()
+        assert process.wait(timeout=10) == 7  # the job's own exit status
+    assert (tmp_path / "record").read_text().splitlines() == ["ready", "TERM"]
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+@pytest.mark.parametrize("group", [False, True])
+def test_webjob_forwards_a_stop_signal(
+    tmp_path: Path, shell: str, sig: signal.Signals, group: bool
+) -> None:
+    if group and sig == signal.SIGINT:
+        pytest.skip("a background job of a shell ignores SIGINT; CEM installs its own handler")
+    with _webjob(tmp_path, shell, "worker", {}) as process:
+        if group:
+            os.killpg(process.pid, sig)
+        else:
+            process.send_signal(sig)
+        assert process.wait(timeout=10) == 7
+    assert (tmp_path / "record").read_text().splitlines() == ["ready", "TERM"]
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_webjob_propagates_the_exit_status_of_a_job_that_ends(tmp_path: Path, shell: str) -> None:
+    with _webjob(tmp_path, shell, "scheduler", {"EXIT_NOW": "3"}) as process:
+        assert process.wait(timeout=10) == 3
 
 
 def test_webjob_without_app_path_fails_with_a_message(tmp_path: Path) -> None:
