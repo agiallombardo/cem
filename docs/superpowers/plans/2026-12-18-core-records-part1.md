@@ -1,5 +1,7 @@
 # Core records (part 1 of 3) Implementation Plan
 
+> **Superseded (2026-12-18): do not execute.** The design it implements was rewritten for CEM as a framework. A new plan follows its approval.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Landed Salesforce accounts, ServiceNow companies and ServiceNow tickets become `core.source_identity` and `core.ticket` rows, kept current by a timed pass in the worker.

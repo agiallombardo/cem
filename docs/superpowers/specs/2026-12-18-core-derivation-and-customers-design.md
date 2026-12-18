@@ -1,175 +1,159 @@
 # From landed records to Cube: core records, ticket totals and customers
 
-Status: approved by the owner (2026-12-18).
+Status: revised draft for owner approval (2026-12-18). Building is on hold: no mapping and no schema change until
+the owner lifts it. This replaces the version approved earlier the same day, which was tied to Salesforce and
+ServiceNow.
 
 ## Intent
 
-The two dlt feeds (`salesforce/account`, `servicenow/ticket`) land in `landing` and stop there. Cube reads
-`summary.ticket_daily`, which nothing builds, and no code creates a customer. The goal is for Cube to show real
-ticket numbers, by day, type, severity and customer, with customer matches a custodian can correct by hand.
+CEM is a framework. An adopter brings their own source systems, field names and value codes; CEM turns what lands
+in `landing` into core records, daily ticket totals and customers without knowing which products those are.
+Salesforce and ServiceNow are the example connectors shipped with it.
 
 Source IDs match either exactly, followed transitively through the references sources hold to each other, or
-fuzzily by name. A custodian may need to match and merge by hand.
+fuzzily by name. A data custodian may need to match and merge by hand.
 
 ## Goals
 
-1. Landed records become `core.source_identity` and `core.ticket` rows.
+1. Any feed that declares a role has its landed records become `core.source_identity` or `core.ticket` rows.
 2. `summary.ticket_daily` and `summary.day_state` are built and kept current.
-3. Salesforce accounts become customers; other systems' records are matched to them.
+3. Accounts from the adopter's chosen customer master become customers; other records are matched to them.
 4. A custodian lists, confirms, rejects, links, moves, unlinks, creates and merges through the API and CLI.
+5. Adding a source means writing a connector and configuring it. Core code does not change.
 
-## Non-goals
+## Non-goals and anti-goals
 
-- No review screen. It can follow as its own design.
-- No alert, sold-versus-observed or risk totals. No SLA results, reopen counts or product-to-offering mapping: no
-  feed supplies them, so those columns stay 0 or NULL.
-- No Cube model changes. Customers appear as `customer_id`; showing names is a follow-up.
+- No review screen.
+- No alert, sold-versus-observed or risk totals, SLA results, reopen counts or product mapping.
+- No Cube model changes. Customers appear as `customer_id`.
 - Fuzzy matches are never confirmed automatically.
+- No mapping language or expression engine. A connector that needs to compute a value does it in code.
+- Failure even if it works: a source code, a table name or a value code of one installation written into the
+  derivation.
 
 ## Approaches
 
-1. **Passes in the worker, chosen.** Loading is unchanged. SQL steps in the worker derive core, totals and
-   suggestions from the database. Re-runnable after a mapping change without pulling from a source.
-2. **Write core during each load.** Fresher, but ties mapping to extraction, and re-mapping needs a second path.
-3. **An external transform tool (dbt).** A new dependency that fits the rebuild queue and its triggers poorly.
+How an adopter describes a source:
 
-The passes do not use the feed job queue: `landing.ingest_job` requires a registered feed, and fake feeds would
-show up in feed health. They use their own state row per step.
+1. **The connector declares, the adopter configures. Proposed.** Each connector (today's `@register` loader) states
+   the role of its feed and emits the field names that role defines. Settings give what differs per installation.
+   Uses the plugin seam CEM already has; no new format.
+2. **A declaration file** listing every feed, its role and field map. No Python for a simple source, but it becomes a
+   second mapping system beside the connectors, and extraction would still need code.
+3. **Declarations as database rows.** Editable at run time, but needs new tables and an editing surface, and a bad
+   row changes core data with no deploy or review.
+
+How records are derived is unchanged: timed passes in the worker over what has landed, so a mapping change is
+re-applied without pulling from a source. Writing core during each load, or an external transform tool, were
+rejected. The passes do not use the feed job queue, which only accepts registered feeds.
+
+## Roles
+
+A connector may set `role`. A feed with no role is landed and left alone. Each role is a fixed list of field names;
+the source key is the landed record's key, and every field is optional.
+
+| Role | Fields a connector emits | Becomes |
+|---|---|---|
+| `account` | `name`, `parent_key` | identity of kind `account` |
+| `organization` | `name`, `reference_key` | identity of kind `organization`, and a reference to the master |
+| `ticket` | `number`, `class`, `status`, `severity`, `priority`, `organization_key`, `opened_at`, `resolved_at`, `closed_at`, `acknowledged_at`, `first_response_at`, `time_worked_seconds` | ticket |
+
+Every role also takes `updated_at`. `reference_key` is "this record names that account in the customer master".
+`class`, `status`, `severity` and `priority` are the source's own values, verbatim.
+
+## What the adopter configures
+
+| What | Where |
+|---|---|
+| Source systems and feeds | rows in `core.source_system` and `landing.feed`, as now |
+| Connector specifics: URL, table, which source field fills each name above | dlt configuration, `sources.<source>` |
+| Value codes | rows in `core.code_map`; CEM ships none, unmapped values are `unknown` |
+| Customer master | `CEM_CUSTOMER_MASTER`, a source system code; unset means no automatic customers or links |
+| Systems sharing an ID | rows in `core.shared_key_rule`, as now |
+
+The shipped connectors keep their current fields as defaults, so an installation that configures nothing extra
+behaves as today. A configured field name is checked against a strict pattern, and the allow-list rule stays: no
+free text and no personal data.
 
 ## The pass
 
-The worker runs one pass every `CEM_DERIVE_INTERVAL_S` seconds (default 60; 0 turns it off). `cem derive run` runs
-one pass by hand. Steps, in order:
+One pass every `CEM_DERIVE_INTERVAL_S` seconds (default 60; 0 turns it off); `cem derive run` runs one by hand.
+Steps: `account` feeds, then `organization`, then `ticket`, then matching, then totals. Each feed with a role is its
+own step, named `<source>/<entity>`, with its own state row, so a new connector needs no new code here.
 
-1. accounts, 2. companies, 3. tickets, 4. matching, 5. daily totals.
+Each step locks its `core.derive_state` row (`FOR UPDATE SKIP LOCKED`, no advisory locks), works in bounded batches,
+runs as `system/derive`, records a value-free error and lets later steps run. A step whose feed is not registered
+does nothing. `cem derive status` shows each step.
 
-Each step locks its row in `core.derive_state` with `FOR UPDATE SKIP LOCKED` (no advisory locks: the pooler), so
-two workers never run the same step. It works in bounded batches, one transaction per batch, with
-`cem.actor = 'system/derive'`. A failed step records a value-free error and is retried on the next pass; later
-steps still run. A step whose feed is not registered does nothing. `cem derive status` shows each step's last
-success and error.
-
-**What has changed.** `core.derived_record (source_system_id, entity, source_key, payload_hash)` stores the hash
-last derived. A step takes the keys whose hash in `landing.source_record_current` differs or is missing, and reads
-the newest `landing.source_record` of each. This survives out-of-order commits and reruns.
-`cem derive rerun <source> <entity>` clears the hashes (the rows, and the customer each account created, are kept). A newer `core.code_map.updated_at` for a source clears its
-ticket hashes too; a deleted mapping row needs the command.
-
-A record that cannot be applied (constraint refused) goes to `landing.rejected_row` with a value-free reason, inside
-a savepoint, and its hash is stored so it is retried only when it changes.
-
-A record the source deleted gets `source_deleted_at`; its other columns are kept.
+`core.derived_record (source_system_id, entity, source_key, payload_hash)` stores the hash last derived; a step
+takes keys whose hash in `landing.source_record_current` differs or is missing. `cem derive rerun` clears them, and
+so does a newer `core.code_map.updated_at` for a ticket source. A refused record goes to `landing.rejected_row` with
+a value-free reason and is retried only when it changes. A record deleted at the source gets `source_deleted_at`.
 
 ## Core records
 
-**Accounts.** One `core.source_identity` (`entity_kind = 'account'`) per account: name, parent key.
+Identities are upserted on `(source_system_id, entity_kind, source_key)`. A `reference_key` becomes a
+`core.identity_xref` to the master; `ref_identity_id` is filled once that account exists.
 
-**Companies (new feed).** Registered like the other two (`docs/ingestion-dlt.md` gets the SQL). `servicenow/company`, `full_compare`, from table `core_company`: `source_key` (sys_id),
-`source_name`, `source_updated_at`, and optionally `salesforce_account_id`. The ServiceNow field holding it differs
-per instance, so its name is the setting `sources.servicenow.company_salesforce_id_field`; unset means no such
-field. The value is normalised to 18 characters; an invalid one is dropped and the company still loads. Becomes a
-`source_identity` of kind `organization`, plus a `core.identity_xref` to the Salesforce account when the ID is
-present. `ref_identity_id` is filled once that account exists.
-
-**Tickets.** One `core.ticket` per record, upserted on `(source_system_id, source_key)`, written only when it
-differs. Status, severity, priority and class go through `core.code_map`; unmapped values become `unknown` (class:
-`other`), and `unknown` status counts as open. A missing `opened_at` takes the time first seen, with
-`opened_at_is_estimated`. The company key points at the organization identity; an unseen company gets an identity
-with no name, filled when the company loads. A company key that is absent leaves the ticket unmatched.
+Tickets are upserted on `(source_system_id, source_key)`, written only when they differ. A missing `opened_at` takes
+the time first seen, flagged as estimated. An organization not yet loaded gets an identity with no name.
 
 ## Customers and matching
 
-**Salesforce accounts.** An account identity with no link history gets a new `core.customer` and a confirmed link
-(`reference`, decided by `system/derive`). `core.derived_record` remembers which customer the account created. While
-that customer is not merged away, its name and Salesforce parent follow the account. A parent that arrives after its
-child is filled on a later pass. A hierarchy the database refuses (a loop, too deep) is rejected for that account
-only. A deleted account does not offboard its customer: that is a person's call.
+An account identity of the customer master with no link history gets a new `core.customer` and a confirmed link.
+While that customer is not merged away, its name and parent follow the account. A refused hierarchy is rejected for
+that account only. A deleted account does not offboard its customer.
 
-**Automatic links.** An identity with no link history is linked without review when exactly one Salesforce account
-customer is reached in one step: its own Salesforce ID field, or a declared `core.shared_key_rule`.
-
-**Proposals.** These are written as `proposed` links for the custodian:
-
-- chains of two or more references, from `core.v_link_suggestion` (`reference`, confidence 0.9);
-- a reference that now points at a different customer than the identity's current link;
-- fuzzy names: an identity with no reference and no link history against `core.customer.display_name` with
-  `pg_trgm` similarity of at least `CEM_MATCH_MIN_SIMILARITY` (default 0.5), best three (`name_suggested`,
-  confidence = similarity).
-
-`conflict` groups from the view are listed for the custodian and never written.
-
-**The custodian wins.** An identity with any link row (confirmed, ended or rejected) is never linked automatically
-again. A rejected pair is never proposed again.
+An identity with no link history is linked without review when exactly one master customer is reached in one step: a
+reference, or a declared shared key. Chains of two or more references, a reference that now points elsewhere, and
+fuzzy names (`pg_trgm` at least `CEM_MATCH_MIN_SIMILARITY`, default 0.5, best three) are proposals. Conflicts are
+listed, never written. The custodian wins: an identity with any link row is never linked automatically again.
 
 ## Custodian actions
 
-All writes need an `operate` key and `X-CEM-Actor`, recorded as `decided_by`. Each has a `cem match ...` command.
+All writes need an `operate` key and `X-CEM-Actor`. Each has a `cem match ...` command.
 
-| Action | API | What it does |
-|---|---|---|
-| Queue | `GET /api/v1/matching/queue` | Proposals, unmatched identities and conflicts, paged |
-| Confirm, reject | `POST /api/v1/matching/proposals/{id}/confirm`, `/reject` | Confirm ends any current link first |
-| Link or move | `POST /api/v1/matching/identities/{id}/link` | Ends the current link, adds a confirmed `manual` one |
-| Unlink | `POST /api/v1/matching/identities/{id}/unlink` | Ends the current link |
-| Create | `POST /api/v1/customers` | A customer with a name, for records that match none |
-| Merge | `POST /api/v1/customers/{public_id}/merge` | `core.merge_customer` |
+| Action | API |
+|---|---|
+| Queue of proposals, unmatched and conflicts | `GET /api/v1/matching/queue` |
+| Confirm, reject | `POST /api/v1/matching/proposals/{id}/confirm`, `/reject` |
+| Link or move, unlink | `POST /api/v1/matching/identities/{id}/link`, `/unlink` |
+| Create, merge | `POST /api/v1/customers`, `/customers/{public_id}/merge` |
 
-Customers are addressed by `public_id`. Links are never deleted.
-
-**Unlink does not remove past activity.** Existing rule: reports use an identity's current customer, or its last
-one. To correct a wrong match, **move** it (or create the right customer and move it there). Unlink is for a
-relationship that ended.
-
-**Merge** follows the existing procedure. Its parent override gives way when Salesforce next changes the parent.
+Links are never deleted. Unlink does not remove past activity: a wrong match is corrected by moving it.
 
 ## Daily totals
 
-The step claims only the ticket scopes of `summary.rebuild_queue` (`ticket_day`, `ticket_noid_day`,
-`ticket_all_day`). It does not call `summary.claim_rebuild()`, which would also consume alert and sold-line requests
-that no job handles yet. In the claiming transaction it records the earliest affected day in `core.derive_state`, so
-a failure cannot lose a request.
+The step claims only the ticket scopes of `summary.rebuild_queue`, not `summary.claim_rebuild()`, and records the
+earliest affected day. It builds one transaction per day, oldest first, to yesterday (UTC), at most 100 days per
+pass, from `core.v_ticket_effective`, by source system, identity, offering, class and severity.
 
-It then builds, one transaction per day: every day from the earliest affected day, and every day not yet marked
-`complete`, from the first ticket's opened day to yesterday (UTC), oldest first, at most 100 days per pass. Today is
-not built. A day with no tickets is still marked complete.
+Counts of opened, resolved and closed are by day of that time. Open backlog is opened by the end of the day and not
+resolved or closed, cancelled never counted, and is not restated once a day is complete. Acknowledge, first response
+and resolve sums run from effective open, 0 where a source has no such time. Reopen and SLA columns stay 0.
 
-Rows come from `core.v_ticket_effective` (live tickets, migration chains resolved), grouped by source system,
-identity, offering, class and severity:
+## Schema
 
-| Column | Definition for day D |
-|---|---|
-| `opened_count`, `top_level_opened_count` | effective opened time on D; top level excludes children |
-| `resolved_count`, `closed_count` | `resolved_at`, `closed_at` on D |
-| `open_backlog_count` | opened by the end of D and neither resolved nor closed by then; cancelled tickets are never counted |
-| `sum_ack_seconds`, `sum_first_response_seconds`, `sum_resolve_seconds` | from effective open to that time, for tickets reaching it on D; 0 if the source has none |
-| `sum_time_worked_seconds` | chain time worked of tickets resolved on D |
-| `audit_mode_opened_count` | from `core.v_ticket_audit_mode` |
-| `reopened_count`, `sla_met_count`, `sla_missed_count` | 0 (no source yet) |
+`core.derive_state` and `core.derived_record`, nothing existing altered. On hold.
 
-A ticket with a closed or cancelled status but no time for it leaves the backlog from the day it was opened.
+## Known limits
 
-**Backlog is a snapshot and is not restated.** Rebuilding a day already complete keeps its stored
-`open_backlog_count` values. The first build of a past day computes them from ticket times.
-
-## Schema change (migration 0010)
-
-`core.derive_state` (step, last success, last error, dirty-from day) and `core.derived_record` (key, payload hash,
-created customer). Nothing existing is altered. The schema atlas is updated with it.
+The existing schema treats a source system named `salesforce` specially: it compares that system's IDs in their
+18-character form. Another master's IDs are compared as ordinary keys. Removing the special case needs a schema
+change and its own design.
 
 ## Build order
 
-Three plans, each shippable:
-
-1. Migration, the pass, accounts, companies (new feed), tickets.
-2. Daily totals. Cube shows ticket numbers, without customers.
+1. Derive tables, the pass, roles, identities and tickets; the example connectors declare roles.
+2. Daily totals.
 3. Customers, matching and custodian actions.
 
 ## Testing
 
-Field mapping, code mapping, day selection and matching decisions are unit tested. Everything that depends on the
-schema's triggers (upserts, rebuild queue, link guards, merge, totals) needs a Postgres test run. A part is not
-called working until those tests have run; there is no Postgres on the development machine today.
+Role contracts, code mapping, day selection and matching decisions are unit tested, including a made-up connector
+with other names than the shipped ones, to prove no step depends on them. Triggers, upserts, merge and totals need
+a Postgres run; there is none on the development machine today.
 
 ## Left to the builder
 
-Batch sizes, module layout, SQL shape, CLI output, pagination (follow the existing API).
+Batch sizes, module layout, SQL shape, how a connector maps configured source fields, CLI output, pagination.
