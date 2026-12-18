@@ -69,7 +69,9 @@ separate `extract` command with its own schedule and a second cursor.
 
 **Loader behaviour**
 
-- Page token: `<load_id>|<last dlt row id>`. A resumed job reads the same staged load and
+- Page token: `<load_id>|<extract start>|<last row_seq>|<row count>`. `row_seq` numbers
+  staged rows in source order, so a later version of a key applies last, and a missing or
+  duplicated row fails the run. A resumed job reads the same staged load and
   does not extract again.
 - Watermark: the highest `source_updated_at` seen, never lower than the starting cursor.
   Delta extraction re-reads a 5-minute overlap; unchanged rows are dropped by hash.
