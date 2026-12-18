@@ -1,7 +1,7 @@
 """Pins the shipped migration SQL: an edit to an already-applied file must be a deliberate decision.
 
 Alembic records only a revision id, so nothing else notices when `migrations/sql/00NN_*.sql` or `migrations/versions/00NN_*.py` (some carry inline SQL) is edited after a
-hub has applied it: that hub keeps the old schema and a fresh one gets the new. migrations/sql/MANIFEST.sha256
+hub has applied it: that hub keeps the old schema and a fresh one gets the new. migrations/MANIFEST.sha256
 holds the sha256 of every file.
 """
 

@@ -15,6 +15,7 @@ from cem.db.transaction import transaction
 from cem.ingestion import registry
 from cem.ingestion.base import Page, SourceRecord
 from cem.ingestion.errors import ConflictingActiveJobError
+from cem.ingestion.jobs import JobStore
 from cem.ingestion.service import run_manual_job
 from tests.integration.conftest import (
     Feed,
@@ -23,7 +24,6 @@ from tests.integration.conftest import (
     register_feed,
     scripted_loader,
 )
-from tests.integration.test_ingest_e2e_db import _enqueue_and_claim
 
 pytestmark = pytest.mark.integration
 
@@ -96,21 +96,20 @@ async def test_a_run_is_refused_while_a_job_holds_the_lane_and_writes_nothing(
     engine: AsyncEngine, claim: bool
 ) -> None:
     feed = await register_feed(engine)
+    async with transaction(engine, "test") as conn:
+        active_id = (
+            await JobStore(conn).enqueue(
+                kind="scheduled",
+                source_system_id=feed.source_system_id,
+                entity=feed.entity,
+                requested_by="test",
+            )
+        ).job_id
     if claim:
-        active = await _enqueue_and_claim(engine, feed, "scheduled")
-        active_id = active.job_id
-    else:
-        from cem.ingestion.jobs import JobStore
-
-        async with transaction(engine, "test") as conn:
-            active_id = (
-                await JobStore(conn).enqueue(
-                    kind="scheduled",
-                    source_system_id=feed.source_system_id,
-                    entity=feed.entity,
-                    requested_by="test",
-                )
-            ).job_id
+        # Claim this very job by id: the queue-wide claim() takes the oldest due job of ONE source system, which on
+        # the suite's shared database can be a job another test left queued.
+        async with transaction(engine, "worker:t") as conn:
+            assert await JobStore(conn).claim_job(active_id, "t", 300) is not None
     loader = _loader(feed, lambda ctx: Page([SourceRecord("a", {"v": 1})], watermark="wm-1"))
 
     with pytest.raises(ConflictingActiveJobError) as refused:
