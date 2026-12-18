@@ -7,6 +7,7 @@ import pkgutil
 import sys
 from collections.abc import Callable
 
+from cem.derive.roles import ROLE_FIELDS, ROLES
 from cem.ingestion.base import LOAD_KINDS, Loader
 
 _REGISTRY: dict[tuple[str, str], type[Loader]] = {}
@@ -21,6 +22,16 @@ def register[L: type[Loader]](cls: L) -> L:
     key = (cls.source_system, cls.entity)
     if cls.load_kind not in LOAD_KINDS:
         raise ValueError(f"{cls.__name__}.load_kind must be one of {LOAD_KINDS}")
+    if cls.role is not None:
+        if cls.role not in ROLES:
+            raise ValueError(f"{cls.__name__}.role must be one of {ROLES}")
+        # only staged loaders declare a feed allow-list
+        feed = getattr(cls, "feed", None)
+        unknown = sorted(set(feed.allow) - ROLE_FIELDS[cls.role]) if feed else []
+        if unknown:
+            raise ValueError(
+                f"{cls.__name__}.feed has fields outside role {cls.role!r}: {', '.join(unknown)}"
+            )
     if key in _REGISTRY:
         raise ValueError(f"loader already registered for {key}: {_REGISTRY[key].__name__}")
     _REGISTRY[key] = cls

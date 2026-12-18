@@ -89,6 +89,8 @@ class Loader(ABC):
     source_system: ClassVar[str]
     #: Feed entity (``landing.feed.entity``): 'account', 'deal', 'ticket', ...
     entity: ClassVar[str]
+    #: What the landed records become (``cem.derive.roles.ROLES``); None: landed and left alone.
+    role: ClassVar[str | None] = None
     #: 'delta' (changes since the cursor) or 'full_compare' (full listing, then deletion detection).
     load_kind: ClassVar[str] = "delta"
     #: Backfill windows are walked in chunks of this size (pausable/resumable per chunk).
