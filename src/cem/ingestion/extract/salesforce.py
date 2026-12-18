@@ -14,7 +14,8 @@ and the payload hash absorbs the repeat.
 
 Settings (dlt config / secrets, section `sources.salesforce`): base_url (my-domain https URL),
 api_version (default v62.0), and either access_token or client_id + client_secret (OAuth
-client-credentials flow against <base_url>/services/oauth2/token).
+client-credentials flow against <base_url>/services/oauth2/token), and account_field_<CEM name> to
+read a CEM name from another Account field (see ``http.field_map``).
 """
 
 from __future__ import annotations
@@ -40,12 +41,13 @@ ACCOUNT_FIELDS = {
 
 
 def build_soql(fields: list[str], since: datetime | None) -> str:
-    """SOQL for the Account pull: fields are our own constants; `since` is an aware UTC datetime."""
+    """SOQL for the Account pull: fields are our own constants or pattern-checked settings; `since`
+    is an aware UTC datetime."""
     where = ["IsDeleted = false"]
     if since is not None:
         where.append(f"SystemModstamp >= {since.strftime('%Y-%m-%dT%H:%M:%SZ')}")
     return (
-        f"SELECT {', '.join(fields)} FROM Account "  # noqa: S608 - our constants and a datetime
+        f"SELECT {', '.join(fields)} FROM Account "  # noqa: S608 - checked names and a datetime
         f"WHERE {' AND '.join(where)} ORDER BY SystemModstamp ASC"
     )
 
@@ -82,7 +84,8 @@ def salesforce_accounts(
         http.setting(SECTION, "api_version") or DEFAULT_API_VERSION,
         r"v\d+\.\d",
     )
-    wanted = {sf: cem for sf, cem in ACCOUNT_FIELDS.items() if cem in cfg.allow}
+    fields = http.field_map(SECTION, "account", ACCOUNT_FIELDS, r"[A-Za-z][A-Za-z0-9_]*")
+    wanted = {sf: cem for sf, cem in fields.items() if cem in cfg.allow}
     for needed in ("Id", "SystemModstamp"):
         if needed not in wanted:
             raise http.SourceConfigError(f"feed allow-list must include {ACCOUNT_FIELDS[needed]!r}")
@@ -100,6 +103,8 @@ def salesforce_accounts(
     def records() -> Iterator[dict[str, Any]]:
         for page in client.paginate(f"/services/data/{version}/queryAll", params={"q": soql}):
             for rec in page:
-                yield {cem: rec.get(sf) for sf, cem in wanted.items()}
+                # SOQL ignores case, but the response spells each key as the org defines it
+                by_name = {key.lower(): value for key, value in rec.items()}
+                yield {cem: by_name.get(sf.lower()) for sf, cem in wanted.items()}
 
     return records()

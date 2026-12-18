@@ -86,6 +86,30 @@ Secrets come only from dlt configuration (never `CEM_` settings, never the repos
 
 The ServiceNow integration user's time zone must be UTC.
 
+### Source fields
+
+Each feed reads the source product's standard fields. To fill a CEM name from another field, set:
+
+| Setting | Source field name | CEM names (default field) |
+|---|---|---|
+| `SOURCES__SALESFORCE__ACCOUNT_FIELD_<CEM NAME>` | `[A-Za-z][A-Za-z0-9_]*` | `source_name` (`Name`), `source_parent_key` (`ParentId`) |
+| `SOURCES__SERVICENOW__TICKET_FIELD_<CEM NAME>` | `[a-z0-9_]+` | `source_number` (`number`), `source_class` (`sys_class_name`), `source_status` (`state`), `source_severity` (`severity`), `source_priority` (`priority`), `source_company_key` (`company`), `opened_at` (`opened_at`), `resolved_at` (`resolved_at`), `closed_at` (`closed_at`) |
+
+For example, `SOURCES__SERVICENOW__TICKET_FIELD_SOURCE_SEVERITY=u_severity`.
+
+**A configured field must hold no free text and no personal data** (no description, notes, comments,
+contact, caller, assignee, e-mail, phone or address). CEM checks only the form of the name, not what
+the field holds.
+
+- `source_key` and `source_updated_at` cannot be configured.
+- A field may fill only one CEM name. A badly formed or repeated name stops the run.
+- `source_parent_key` must still hold a Salesforce ID, and `opened_at`, `resolved_at` and
+  `closed_at` a timestamp; otherwise the row is rejected.
+- ServiceNow ignores a field name it does not know, so a misspelled one arrives empty. Check the
+  first load after a change.
+- A change applies to records as they are next read. Accounts are all listed on every run; tickets
+  already loaded and unchanged at the source keep their old values.
+
 **dlt's requests are not under the service's per-source rate limits or concurrency cap.** Limit
 them at the source (API user quota) and through the schedule.
 

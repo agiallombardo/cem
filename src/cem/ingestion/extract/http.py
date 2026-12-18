@@ -8,6 +8,7 @@ messages name the missing setting, never a value.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
@@ -20,6 +21,8 @@ if TYPE_CHECKING:
 
 DEFAULT_MAX_PAGES = 100_000
 MAX_PAGE_SIZE = 10_000
+#: Payload names whose source field is not configurable: paging and change detection rely on them.
+FIXED_FIELDS = ("source_key", "source_updated_at")
 
 
 class SourceConfigError(LoaderConfigError):
@@ -128,6 +131,30 @@ def require_pattern(section: str, name: str, value: str, pattern: str) -> str:
     if not re.fullmatch(pattern, value):
         raise SourceConfigError(f"sources.{section}.{name} has an invalid format")
     return value
+
+
+def field_map(
+    section: str, entity: str, defaults: Mapping[str, str], pattern: str
+) -> dict[str, str]:
+    """`defaults` (source field -> payload name) with each source field replaced by the one set in
+    ``sources.<section>.<entity>_field_<payload name>``. A configured name must match `pattern` (it
+    goes into the source's query) and may not repeat another field, ignoring case."""
+    fields: dict[str, str] = {}  # payload name -> source field
+    configured: list[str] = []
+    for source, name in defaults.items():
+        key = f"{entity}_field_{name}"
+        value = None if name in FIXED_FIELDS else setting(section, key)
+        if value is not None:
+            source = require_pattern(section, key, value, pattern)
+            configured.append(name)
+        fields[name] = source
+    used = [source.casefold() for source in fields.values()]
+    for name in configured:
+        if used.count(fields[name].casefold()) > 1:
+            raise SourceConfigError(
+                f"sources.{section}.{entity}_field_{name} repeats a field already in use"
+            )
+    return {source: name for name, source in fields.items()}
 
 
 def as_utc(since: datetime | None) -> datetime | None:

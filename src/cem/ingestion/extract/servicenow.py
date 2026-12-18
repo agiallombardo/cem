@@ -29,7 +29,8 @@ non-retryable one.
 
 Settings (dlt config / secrets, section `sources.servicenow`): base_url (instance https URL), table
 (default `incident`, [a-z0-9_]+), page_size (1..10000, default 1000), max_pages (default 100000),
-and either access_token or username + password. The integration user's time zone MUST be UTC: the
+and either access_token or username + password; ticket_field_<CEM name> reads a CEM name from
+another task field (see ``http.field_map``). The integration user's time zone MUST be UTC: the
 `sys_updated_on` filter is interpreted in it. The filter is `>=` (the boundary row is re-read; the
 payload hash makes that free).
 """
@@ -120,7 +121,8 @@ def servicenow_tickets(
     )
     page_size = http.int_setting(SECTION, "page_size", DEFAULT_PAGE_SIZE, 1, http.MAX_PAGE_SIZE)
     page_cap = http.max_pages(SECTION)
-    wanted = {sn: cem for sn, cem in TICKET_FIELDS.items() if cem in cfg.allow}
+    fields = http.field_map(SECTION, "ticket", TICKET_FIELDS, r"[a-z0-9_]+")
+    wanted = {sn: cem for sn, cem in fields.items() if cem in cfg.allow}
     for needed in ("sys_id", "sys_updated_on"):
         if needed not in wanted:
             raise http.SourceConfigError(f"feed allow-list must include {TICKET_FIELDS[needed]!r}")
