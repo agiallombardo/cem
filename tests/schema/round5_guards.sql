@@ -213,7 +213,7 @@ INSERT INTO core.sla_policy (source_system_id, name, metric, target_seconds) VAL
 UPDATE core.sla_policy SET target_seconds = 7200 WHERE sla_policy_id = :s6p;
 SELECT pg_temp.audits('core.sla_policy') = 2 AS ok_sla_policy_audited;
 INSERT INTO fin.fx_rate VALUES ('EUR','2026-01-01',1.1);
-UPDATE fin.fx_rate SET rate_to_reporting = 1.2 WHERE currency = 'EUR';
+UPDATE fin.fx_rate SET rate_to_usd = 1.2 WHERE currency = 'EUR';
 SELECT pg_temp.audits('fin.fx_rate') = 2 AS ok_fx_rate_audited,
        (SELECT row_pk FROM fin.audit_log WHERE table_name = 'fin.fx_rate' ORDER BY audit_id LIMIT 1) = 'EUR|2026-01-01' AS ok_fx_composite_key;
 INSERT INTO core.source_identity (source_system_id, source_key, norm_status) VALUES (:tix,'S6-ID','active') RETURNING source_identity_id AS s6i \gset

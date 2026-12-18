@@ -1783,9 +1783,12 @@ CREATE TRIGGER sold_line_price_audit AFTER INSERT OR UPDATE OR DELETE ON fin.sol
 CREATE TABLE fin.fx_rate (
   currency          char(3) NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
   rate_date         date NOT NULL,
-  rate_to_reporting numeric(18,8) NOT NULL CHECK (rate_to_reporting > 0),
-  PRIMARY KEY (currency, rate_date)
+  rate_to_usd       numeric(18,8) NOT NULL CHECK (rate_to_usd > 0),
+  PRIMARY KEY (currency, rate_date),
+  CONSTRAINT fx_rate_not_usd CHECK (currency <> 'USD')   -- the reporting currency is USD: its rate is 1, no row
 );
+COMMENT ON TABLE fin.fx_rate IS 'Exchange rates to the reporting currency, which is USD: one row per currency and date. USD itself has no row (its rate is 1 by definition).';
+COMMENT ON COLUMN fin.fx_rate.rate_to_usd IS 'Units of USD for one unit of the currency on rate_date (USD is the reporting currency).';
 CREATE TRIGGER fx_rate_audit AFTER INSERT OR UPDATE OR DELETE ON fin.fx_rate
   FOR EACH ROW EXECUTE FUNCTION core.audit_row('currency', 'rate_date');
 

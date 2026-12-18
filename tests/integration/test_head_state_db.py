@@ -119,6 +119,38 @@ def test_the_replaced_objects_are_gone_and_the_six_argument_deal_quantity_is_the
     assert old_trigger == []
 
 
+def test_the_reporting_currency_is_usd_and_the_table_refuses_a_usd_row(
+    conn: psycopg.Connection[Any],
+) -> None:
+    cols = [
+        r[0]
+        for r in _rows(
+            conn,
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = 'fin' AND table_name = 'fx_rate' ORDER BY ordinal_position",
+        )
+    ]
+    assert cols == ["currency", "rate_date", "rate_to_usd"]
+    assert "USD" in _one(conn, "SELECT col_description('fin.fx_rate'::regclass, 3)")
+    assert "USD" in _one(conn, "SELECT obj_description('fin.fx_rate'::regclass)")
+    conn.execute("INSERT INTO fin.fx_rate VALUES ('EUR', '2026-01-01', 1.08)")  # type: ignore[arg-type]
+    with pytest.raises(psycopg.errors.CheckViolation, match="fx_rate_not_usd"):
+        conn.execute("INSERT INTO fin.fx_rate VALUES ('USD', '2026-01-01', 1)")  # type: ignore[arg-type]
+
+
+def test_money_amounts_round_to_two_decimals(conn: psycopg.Connection[Any]) -> None:
+    assert str(_one(conn, "SELECT 12.345::numeric(18,2)")) == "12.35"
+    types = dict(
+        _rows(
+            conn,
+            "SELECT column_name, numeric_scale::text FROM information_schema.columns "
+            "WHERE table_schema = 'fin' AND table_name = 'sold_line_price' "
+            "AND column_name IN ('total_amount', 'discount_amount')",
+        )
+    )
+    assert set(types.values()) == {"2"}
+
+
 def test_a_non_http_url_is_refused(conn: psycopg.Connection[Any]) -> None:
     _seed_identity(conn)
     with pytest.raises(psycopg.errors.CheckViolation, match="ticket_source_url_check"):

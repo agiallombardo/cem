@@ -5529,10 +5529,14 @@ ALTER TABLE fin.cost_entry ALTER COLUMN cost_entry_id ADD GENERATED ALWAYS AS ID
 CREATE TABLE fin.fx_rate (
     currency character(3) NOT NULL,
     rate_date date NOT NULL,
-    rate_to_reporting numeric(18,8) NOT NULL,
+    rate_to_usd numeric(18,8) NOT NULL,
     CONSTRAINT fx_rate_currency_check CHECK ((currency ~ '^[A-Z]{3}$'::text)),
-    CONSTRAINT fx_rate_rate_to_reporting_check CHECK ((rate_to_reporting > (0)::numeric))
+    CONSTRAINT fx_rate_not_usd CHECK ((currency <> 'USD'::bpchar)),
+    CONSTRAINT fx_rate_rate_to_usd_check CHECK ((rate_to_usd > (0)::numeric))
 );
+
+COMMENT ON TABLE fin.fx_rate IS 'Exchange rates to the reporting currency, which is USD: one row per currency and date. USD itself has no row (its rate is 1 by definition).';
+COMMENT ON COLUMN fin.fx_rate.rate_to_usd IS 'Units of USD for one unit of the currency on rate_date (USD is the reporting currency).';
 
 -- Hourly cost of a team's time. Used only as a KEY for spreading entered labor cost across
 -- customers by effort; the entered cost in fin.cost_entry is the authoritative total.
