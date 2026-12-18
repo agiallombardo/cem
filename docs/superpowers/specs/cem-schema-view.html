@@ -393,7 +393,7 @@ ol.rules li::marker, ol.open li::marker { color: var(--muted); font-variant-nume
   <section class="sec" id="sec-ingest">
     <h2>Data ingestion</h2>
     <div class="sec-body">
-      <p>The ingestion service pulls one entity of one source system at a time into the landing schema. A scheduler queues a job for every feed that is due, a worker claims it and loads it page by page, and each page commits with a checkpoint, so a crashed job resumes where it stopped. The service ends at landing; a feed with <code>lands_in = 'core'</code> writes core through its loader instead.</p>
+      <p>The ingestion service pulls one entity of one source system at a time into the landing schema. A scheduler queues a job for every feed that is due, a worker claims it and loads it page by page, and each page commits with a checkpoint, so a crashed job resumes where it stopped. Two feeds are first staged by dlt (Figure 1a). The service ends at landing; a feed with <code>lands_in = 'core'</code> writes core through its loader instead.</p>
       <figure class="fig">
 <div class="scroll">
 <svg viewBox="0 0 1000 740" width="1000" height="740" role="img" aria-label="How a record gets from a source to the hub" aria-describedby="f1-d">
@@ -532,6 +532,45 @@ ol.rules li::marker, ol.open li::marker { color: var(--muted); font-variant-nume
 </svg>
 </div>
         <figcaption><b>Figure 1.</b> A job waits in <code>landing.ingest_job</code> (one active job per feed and lane), a worker claims it under a lease, and each page is fetched, written and committed with its checkpoint in one transaction. The finish step closes the load batch and, for live runs, moves the cursor. A core feed hands the page to the loader's own core writer, a shadow job stores only keys and hashes, and a parity job fetches nothing; a rejected row keeps its payload and source key when they can be stored; a row the loader itself rejects keeps no payload.</figcaption>
+      </figure>
+      <figure class="fig">
+<div class="scroll">
+<svg viewBox="0 0 1000 176" width="1000" height="176" role="img" aria-label="The two stages of a dlt feed" aria-describedby="f1s-d">
+    <title>The two stages of a dlt feed</title>
+    <desc id="f1s-d">The source API is extracted by dlt into the dlt_raw staging dataset. The loader reads that one load back page by page and writes it into the landing schema.</desc>
+    <defs><marker id="f1sa" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path class="lg-arrow" d="M0 0 L10 5 L0 10 z"/></marker></defs>
+    <text class="lg-d" font-weight="700" x="228" y="26">Stage 1: dlt</text>
+    <text class="lg-d" font-weight="700" x="618" y="26">Stage 2: CEM loader</text>
+    <rect class="lg-src" x="16" y="48" width="150" height="104"/>
+    <text class="lg-src-t" x="26" y="76">Source API</text>
+    <text class="lg-lbl" x="26" y="98">Salesforce accounts</text>
+    <text class="lg-lbl" x="26" y="114">ServiceNow tickets</text>
+    <path class="lg-line" d="M166 100 H226" marker-end="url(#f1sa)"/>
+    <rect class="lg-src" x="228" y="48" width="150" height="104"/>
+    <text class="lg-src-t" x="238" y="76">dlt extract</text>
+    <text class="lg-lbl" x="238" y="98">allow-listed fields</text>
+    <text class="lg-lbl" x="238" y="114">first page of a job</text>
+    <path class="lg-line" d="M378 100 H416" marker-end="url(#f1sa)"/>
+    <rect class="lg-src" x="418" y="48" width="160" height="104"/>
+    <text class="lg-src-t" x="428" y="76">dlt_raw</text>
+    <text class="lg-lbl" x="428" y="98">staging dataset in the</text>
+    <text class="lg-lbl" x="428" y="114">dlt destination,</text>
+    <text class="lg-lbl" x="428" y="130">configured separately</text>
+    <path class="lg-line" d="M578 100 H616" marker-end="url(#f1sa)"/>
+    <rect class="lg-src" x="618" y="48" width="150" height="104"/>
+    <text class="lg-src-t" x="628" y="76">loader.fetch_page</text>
+    <text class="lg-lbl" x="628" y="98">reads that one load</text>
+    <text class="lg-lbl" x="628" y="114">back, page by page</text>
+    <path class="lg-line" d="M768 100 H806" marker-end="url(#f1sa)"/>
+    <rect class="lg-box-landing" x="808" y="48" width="176" height="104"/>
+    <rect class="lg-bar-landing" x="808" y="48" width="176" height="6"/>
+    <text class="lg-src-t" x="818" y="76">landing</text>
+    <text class="lg-lbl" x="818" y="98">history, current rows,</text>
+    <text class="lg-lbl" x="818" y="114">rejects, cursor</text>
+    <text class="lg-lbl" x="818" y="130">(as in Figure 1)</text>
+</svg>
+</div>
+        <figcaption><b>Figure 1a.</b> For <code>salesforce</code>/<code>account</code> and <code>servicenow</code>/<code>ticket</code>, the <code>fetch_page</code> step of Figure 1 has two stages: dlt extracts the source into <code>dlt_raw</code>, then the loader reads that load back and writes <code>landing</code>. dlt never writes <code>landing</code> itself.</figcaption>
       </figure>
       <figure class="fig">
 <div class="scroll">

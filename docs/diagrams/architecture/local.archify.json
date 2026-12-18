@@ -112,10 +112,16 @@
    ]
   },
   {
+   "id": "dlt",
+   "type": "backend",
+   "label": "dlt extract",
+   "sublabel": "in the worker"
+  },
+  {
    "id": "raw",
    "type": "database",
-   "label": "dlt destination",
-   "sublabel": "dlt_raw, in postgres",
+   "label": "Stage 1: dlt_raw",
+   "sublabel": "in postgres",
    "sources": [
     {
      "path": "docker-compose.yml",
@@ -154,7 +160,7 @@
    "id": "worker-pg",
    "from": "worker",
    "to": "pg",
-   "label": "claim, write",
+   "label": "4 claim, land",
    "variant": "emphasis"
   },
   {
@@ -164,17 +170,24 @@
    "label": "upgrade"
   },
   {
-   "id": "worker-sources",
-   "from": "worker",
-   "to": "sources",
-   "label": "optional",
+   "id": "sources-dlt",
+   "from": "sources",
+   "to": "dlt",
+   "label": "1 extract",
    "variant": "dashed"
   },
   {
-   "id": "worker-raw",
-   "from": "worker",
+   "id": "dlt-raw",
+   "from": "dlt",
    "to": "raw",
-   "label": "optional",
+   "label": "2 stage",
+   "variant": "dashed"
+  },
+  {
+   "id": "raw-worker",
+   "from": "raw",
+   "to": "worker",
+   "label": "3 read back",
    "variant": "dashed"
   }
  ],

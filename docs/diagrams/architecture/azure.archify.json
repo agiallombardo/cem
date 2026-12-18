@@ -102,10 +102,23 @@
    "sublabel": "SF and SNOW"
   },
   {
+   "id": "dlt",
+   "type": "backend",
+   "label": "dlt extract",
+   "sublabel": "in the worker",
+   "sources": [
+    {
+     "path": "src/cem/ingestion/extract/staging.py",
+     "line": 172,
+     "end_line": 227
+    }
+   ]
+  },
+  {
    "id": "raw",
    "type": "database",
-   "label": "dlt destination",
-   "sublabel": "dataset dlt_raw",
+   "label": "Stage 1: dlt_raw",
+   "sublabel": "dlt destination",
    "sources": [
     {
      "path": "docs/ingestion-dlt.md",
@@ -139,20 +152,29 @@
    "id": "worker-pg",
    "from": "worker",
    "to": "pg",
-   "label": "claim, write",
+   "label": "4 claim, land",
    "variant": "emphasis"
   },
   {
-   "id": "worker-sources",
-   "from": "worker",
-   "to": "sources",
-   "label": "pull"
+   "id": "sources-dlt",
+   "from": "sources",
+   "to": "dlt",
+   "label": "1 extract",
+   "variant": "emphasis"
   },
   {
-   "id": "worker-raw",
-   "from": "worker",
+   "id": "dlt-raw",
+   "from": "dlt",
    "to": "raw",
-   "label": "stage, read"
+   "label": "2 stage",
+   "variant": "emphasis"
+  },
+  {
+   "id": "raw-worker",
+   "from": "raw",
+   "to": "worker",
+   "label": "3 read back",
+   "variant": "emphasis"
   }
  ],
  "cards": [

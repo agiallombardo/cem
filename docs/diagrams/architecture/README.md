@@ -4,8 +4,10 @@ How CEM is put together and the two ways to run it. Drawn with
 [Archify](https://github.com/tt-a1i/archify) from the code at commit `98931c6` (the local stack: `0bbd7a1`). They were drawn from
 reading the code and configuration; the Azure one has **not** been checked against a live deployment.
 
-Arrows in these architecture diagrams point from the initiator of a call or connection; the
-[ingestion data flow](../ingestion/README.md) arrows show data direction.
+Arrows in these architecture diagrams point from the initiator of a call or connection, except the
+numbered steps 1 to 3, which follow the data: the dlt feeds are first staged in `dlt_raw` (stage 1),
+then read back and written to `landing` (stage 2, step 4). The
+[ingestion data flow](../ingestion/README.md) arrows all show data direction.
 
 For how the dlt feeds run, see [the ingestion diagrams](../ingestion/README.md). For the database
 tables, see [the schema atlas](../../superpowers/specs/cem-schema-view.html).
@@ -22,6 +24,7 @@ node <archify>/bin/export-svg.mjs <file>.html <new-file>.svg light
 
 [![System overview](system.svg)](system.svg)
 
+- Steps 1 to 4 are the dlt feeds' path: extract, stage, read back, land.
 - The API, CLI and scheduler queue jobs; `cem ingest run` runs a loader itself, delta feeds only (dashed CLI arrows; the dashed Cube arrow means not yet run).
 - The dlt feeds' records reach `landing` only, so Cube's business cubes (tickets, alerts, contracts, overage) get none of them (feed health does cover them).
 - No Cube server has compiled or queried the models, and nothing calls the OpenRouter client.
