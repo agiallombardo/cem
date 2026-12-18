@@ -13,5 +13,6 @@ from cem.ingestion.staged import StagedLoader
 class ServiceNowTicketLoader(StagedLoader):
     source_system: ClassVar[str] = "servicenow"
     entity: ClassVar[str] = "ticket"
+    role: ClassVar[str | None] = "ticket"
     load_kind: ClassVar[str] = "delta"
     feed: ClassVar[FeedConfig] = SERVICENOW_TICKET

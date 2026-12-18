@@ -1,11 +1,16 @@
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import ClassVar
 
 import pytest
 
+from cem.derive.roles import ROLE_FIELDS, ROLES
 from cem.ingestion import registry
 from cem.ingestion.base import FetchContext, Loader, Page
+from cem.ingestion.extract import SALESFORCE_ACCOUNT
+from cem.ingestion.sources.salesforce_account import SalesforceAccountLoader
+from cem.ingestion.sources.servicenow_ticket import ServiceNowTicketLoader
 
 
 @pytest.fixture(autouse=True)
@@ -226,3 +231,39 @@ def test_a_stale_entry_of_a_gone_sources_module_is_dropped_before_the_first_impo
     registry.load_sources()
     assert ("t", "stale") not in registry._REGISTRY
     assert registry.get_loader("t", "elsewhere") is other
+
+
+# ---- roles ------------------------------------------------------------------------------------
+
+
+def test_unknown_role_refused() -> None:
+    cls = _make("sf", "invoice")
+    cls.role = "invoice"
+    with pytest.raises(ValueError, match=r"account.*organization.*ticket"):
+        registry.register(cls)
+    assert registry.all_loaders() == []
+
+
+def test_feed_field_outside_the_role_refused() -> None:
+    cls = _make("sf", "account")
+    cls.role = "account"
+    cls.feed = replace(SALESFORCE_ACCOUNT, allow=(*SALESFORCE_ACCOUNT.allow, "source_number"))
+    with pytest.raises(ValueError, match="source_number"):
+        registry.register(cls)
+    assert registry.all_loaders() == []
+
+
+def test_loader_without_a_role_registers_with_any_feed() -> None:
+    cls = _make("sf", "deal")
+    cls.feed = replace(SALESFORCE_ACCOUNT, allow=("anything",))
+    assert registry.register(cls).role is None
+
+
+def test_shipped_loaders_declare_their_roles() -> None:
+    assert SalesforceAccountLoader.role == "account"
+    assert ServiceNowTicketLoader.role == "ticket"
+
+
+def test_every_role_takes_the_key_and_update_time() -> None:
+    assert set(ROLE_FIELDS) == set(ROLES)
+    assert all({"source_key", "source_updated_at"} <= fields for fields in ROLE_FIELDS.values())

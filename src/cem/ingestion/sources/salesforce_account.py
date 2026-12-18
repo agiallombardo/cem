@@ -13,5 +13,6 @@ from cem.ingestion.staged import StagedLoader
 class SalesforceAccountLoader(StagedLoader):
     source_system: ClassVar[str] = "salesforce"
     entity: ClassVar[str] = "account"
+    role: ClassVar[str | None] = "account"
     load_kind: ClassVar[str] = "full_compare"
     feed: ClassVar[FeedConfig] = SALESFORCE_ACCOUNT

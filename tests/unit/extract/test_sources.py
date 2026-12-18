@@ -9,11 +9,12 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 import requests
+from dlt.common.configuration.providers.toml import StringTomlProvider
 from requests.adapters import BaseAdapter
 
 from cem.ingestion.extract import SALESFORCE_ACCOUNT, SERVICENOW_TICKET, http
-from cem.ingestion.extract.salesforce import salesforce_accounts
-from cem.ingestion.extract.servicenow import servicenow_tickets
+from cem.ingestion.extract.salesforce import ACCOUNT_FIELDS, salesforce_accounts
+from cem.ingestion.extract.servicenow import TICKET_FIELDS, servicenow_tickets
 from cem.ingestion.extract.transform import strip
 
 SF_BASE = "https://acme.example.invalid"
@@ -63,6 +64,7 @@ def env_only_dlt_lookup(monkeypatch):
     monkeypatch.setattr(
         http, "_lookup", lambda kind, key: os.environ.get(key.replace(".", "__").upper())
     )
+    monkeypatch.setattr(http, "_providers", lambda: [], raising=False)
 
 
 @pytest.fixture
@@ -767,3 +769,205 @@ def test_unexpected_next_url_is_not_retried():
     with pytest.raises(http.UnexpectedNextUrl) as e:
         http.check_host("https://evil.example.invalid/x", "acme.example.invalid")
     assert e.value.retryable is False
+
+
+# --- configurable source fields ----------------------------------------------------------------
+
+SN_PATTERN = r"[a-z0-9_]+"
+
+
+def ticket_map():
+    return http.field_map("servicenow", "ticket", TICKET_FIELDS, SN_PATTERN)
+
+
+def test_field_map_uses_the_defaults_when_nothing_is_set():
+    assert list(ticket_map().items()) == list(TICKET_FIELDS.items())
+    out = http.field_map("salesforce", "account", ACCOUNT_FIELDS, r"[A-Za-z][A-Za-z0-9_]*")
+    assert list(out.items()) == list(ACCOUNT_FIELDS.items())
+
+
+def test_field_map_replaces_a_configured_field(monkeypatch):
+    monkeypatch.setenv("SOURCES__SERVICENOW__TICKET_FIELD_SOURCE_SEVERITY", "u_sev")
+    out = ticket_map()
+    assert out["u_sev"] == "source_severity" and "severity" not in out
+    assert list(out.values()) == list(TICKET_FIELDS.values())  # order kept
+
+
+def test_field_map_allows_two_fields_to_swap(monkeypatch):
+    monkeypatch.setenv("SOURCES__SERVICENOW__TICKET_FIELD_SOURCE_SEVERITY", "priority")
+    monkeypatch.setenv("SOURCES__SERVICENOW__TICKET_FIELD_SOURCE_PRIORITY", "severity")
+    out = ticket_map()
+    assert out["priority"] == "source_severity" and out["severity"] == "source_priority"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "SOURCE_KEY",  # fixed
+        "SOURCE_UPDATED_AT",  # fixed
+        "SOURCE_SEVRITY",  # typo
+        "ACKNOWLEDGED_AT",  # a CEM name with no default source field
+    ],
+)
+def test_field_map_refuses_a_name_it_cannot_configure(monkeypatch, name):
+    monkeypatch.setenv(f"SOURCES__SERVICENOW__TICKET_FIELD_{name}", "u_canary")
+    with pytest.raises(http.SourceConfigError, match=f"ticket_field_{name.lower()}") as e:
+        ticket_map()
+    assert "canary" not in str(e.value)
+
+
+def test_field_map_refuses_an_env_name_dlt_would_not_read(monkeypatch):
+    monkeypatch.setenv("SOURCES__SERVICENOW__ticket_field_source_severity", "u_canary")
+    with pytest.raises(http.SourceConfigError, match="ticket_field_source_severity") as e:
+        ticket_map()
+    assert "canary" not in str(e.value)
+
+
+@pytest.mark.parametrize(
+    "key", ["ticket_field_SOURCE_SEVERITY", "Ticket_Field_source_severity", "ticket_field_sevrity"]
+)
+def test_field_map_refuses_an_unknown_toml_key(monkeypatch, key):
+    toml = StringTomlProvider(f'[sources.servicenow]\n{key} = "u_canary"\n')
+    monkeypatch.setattr(http, "_providers", lambda: [toml])
+    with pytest.raises(http.SourceConfigError, match=key) as e:
+        ticket_map()
+    assert "canary" not in str(e.value)
+
+
+def test_field_map_accepts_known_toml_keys_and_other_settings(monkeypatch):
+    toml = StringTomlProvider(
+        '[sources.servicenow]\nticket_field_source_severity = "u_sev"\npage_size = 5\n'
+        '[sources.salesforce]\naccount_field_nope = "x"\n'
+    )
+    monkeypatch.setattr(http, "_providers", lambda: [toml])
+    assert list(ticket_map().values()) == list(TICKET_FIELDS.values())
+
+
+def test_field_map_does_not_echo_an_unsafe_setting_name(monkeypatch):
+    toml = StringTomlProvider('[sources.servicenow]\n"ticket_field_zz canary" = "u_sev"\n')
+    monkeypatch.setattr(http, "_providers", lambda: [toml])
+    with pytest.raises(http.SourceConfigError, match="ticket_field_") as e:
+        ticket_map()
+    assert "canary" not in str(e.value)
+
+
+def test_field_map_ignores_an_empty_unknown_setting(monkeypatch):
+    monkeypatch.setenv("SOURCES__SERVICENOW__TICKET_FIELD_SOURCE_KEY", "")
+    assert ticket_map() == TICKET_FIELDS
+
+
+@pytest.mark.parametrize(
+    "bad", ["a b", "a,b", "x^ORsys_id", "u_sev\n", "U_sev", "number", "sys_id"]
+)
+def test_field_map_refuses_bad_or_repeated_fields(monkeypatch, bad):
+    monkeypatch.setenv("SOURCES__SERVICENOW__TICKET_FIELD_SOURCE_SEVERITY", bad)
+    with pytest.raises(http.SourceConfigError, match="ticket_field_source_severity"):
+        ticket_map()
+
+
+def test_field_map_errors_never_quote_the_configured_value(monkeypatch):
+    for bad in ("zz canary", "u_canary"):
+        monkeypatch.setenv("SOURCES__SERVICENOW__TICKET_FIELD_SOURCE_SEVERITY", bad)
+        monkeypatch.setenv("SOURCES__SERVICENOW__TICKET_FIELD_SOURCE_PRIORITY", "u_canary")
+        with pytest.raises(http.SourceConfigError) as e:
+            ticket_map()
+        assert "canary" not in str(e.value)
+
+
+def test_field_map_repeats_are_case_insensitive(monkeypatch):
+    # Salesforce field names are: "name" and "Name" are one field
+    monkeypatch.setenv("SOURCES__SALESFORCE__ACCOUNT_FIELD_SOURCE_PARENT_KEY", "name")
+    with pytest.raises(http.SourceConfigError, match="account_field_source_parent_key"):
+        http.field_map("salesforce", "account", ACCOUNT_FIELDS, r"[A-Za-z][A-Za-z0-9_]*")
+
+
+def test_unconfigured_requests_are_unchanged(sf_env, sn_env):
+    s, t = session_with((200, {}, {"done": True, "records": []}))
+    list(salesforce_accounts(SALESFORCE_ACCOUNT, None, session=s))
+    assert qs(t.requests[0])["q"] == [
+        "SELECT Id, Name, ParentId, SystemModstamp FROM Account "
+        "WHERE IsDeleted = false ORDER BY SystemModstamp ASC"
+    ]
+    s, t = session_with(sn_page())
+    list(servicenow_tickets(SERVICENOW_TICKET, None, session=s))
+    assert qs(t.requests[0])["sysparm_fields"] == [
+        "sys_id,number,sys_class_name,state,severity,priority,company,"
+        "opened_at,resolved_at,closed_at,sys_updated_on"
+    ]
+
+
+def test_salesforce_configured_field_is_requested_and_emitted(sf_env, monkeypatch):
+    monkeypatch.setenv("SOURCES__SALESFORCE__ACCOUNT_FIELD_SOURCE_NAME", "Trading_Name__c")
+    record = {**sf_record(ID15), "Trading_Name__c": "Acme Trading"}
+    s, t = session_with((200, {}, {"done": True, "records": [record]}))
+    raw = list(salesforce_accounts(SALESFORCE_ACCOUNT, None, session=s))
+    assert qs(t.requests[0])["q"][0].startswith(
+        "SELECT Id, Trading_Name__c, ParentId, SystemModstamp FROM Account "
+    )
+    assert raw[0]["source_name"] == "Acme Trading"
+
+
+def test_salesforce_configured_field_case_need_not_match_the_response(sf_env, monkeypatch):
+    """SOQL ignores case, and the response spells each key as the org defines it."""
+    monkeypatch.setenv("SOURCES__SALESFORCE__ACCOUNT_FIELD_SOURCE_NAME", "trading_name__c")
+    record = {**sf_record(ID15), "Trading_Name__c": "Acme Trading"}
+    s, _ = session_with((200, {}, {"done": True, "records": [record]}))
+    raw = list(salesforce_accounts(SALESFORCE_ACCOUNT, None, session=s))
+    assert raw[0]["source_name"] == "Acme Trading"
+
+
+@pytest.mark.parametrize(
+    "value, emitted",
+    [({"link": "https://x", "value": "c9"}, "c9"), ("", None), ({"value": ""}, None)],
+)
+def test_servicenow_configured_field_is_requested_and_cleaned(sn_env, monkeypatch, value, emitted):
+    monkeypatch.setenv("SOURCES__SERVICENOW__TICKET_FIELD_SOURCE_COMPANY_KEY", "u_customer")
+    s, t = session_with(sn_page(sn_record("a1", u_customer=value)), *SN_END)
+    raw = list(servicenow_tickets(SERVICENOW_TICKET, None, session=s))
+    fields = qs(t.requests[0])["sysparm_fields"][0].split(",")
+    assert "u_customer" in fields and "company" not in fields
+    assert raw[0]["source_company_key"] == emitted
+
+
+def test_a_field_dropped_from_the_allow_list_stays_dropped(sn_env, sf_env, monkeypatch):
+    monkeypatch.setenv("SOURCES__SERVICENOW__TICKET_FIELD_SOURCE_SEVERITY", "u_sev")
+    monkeypatch.setenv("SOURCES__SALESFORCE__ACCOUNT_FIELD_SOURCE_NAME", "Trading_Name__c")
+    narrow = ("source_key", "source_updated_at")
+    s, t = session_with(sn_page())
+    list(servicenow_tickets(replace(SERVICENOW_TICKET, allow=narrow), None, session=s))
+    assert qs(t.requests[0])["sysparm_fields"] == ["sys_id,sys_updated_on"]
+    s, t = session_with((200, {}, {"done": True, "records": []}))
+    list(salesforce_accounts(replace(SALESFORCE_ACCOUNT, allow=narrow), None, session=s))
+    assert qs(t.requests[0])["q"][0].startswith("SELECT Id, SystemModstamp FROM ")
+
+
+@pytest.mark.parametrize(
+    "setting, source, cfg, bad",
+    [
+        (
+            "SOURCES__SALESFORCE__ACCOUNT_FIELD_SOURCE_NAME",
+            salesforce_accounts,
+            SALESFORCE_ACCOUNT,
+            "Name FROM Contact",
+        ),
+        (
+            "SOURCES__SALESFORCE__ACCOUNT_FIELD_SOURCE_NAME",
+            salesforce_accounts,
+            SALESFORCE_ACCOUNT,
+            "_x",
+        ),
+        (
+            "SOURCES__SERVICENOW__TICKET_FIELD_SOURCE_STATUS",
+            servicenow_tickets,
+            SERVICENOW_TICKET,
+            "state,caller_id",
+        ),
+    ],
+)
+def test_sources_refuse_a_bad_field_when_called(
+    sf_env, sn_env, monkeypatch, setting, source, cfg, bad
+):
+    monkeypatch.setenv(setting, bad)
+    with pytest.raises(http.SourceConfigError) as e:
+        source(cfg, None)  # not iterated: nothing is requested
+    assert bad not in str(e.value)
