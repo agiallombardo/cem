@@ -9,7 +9,7 @@
   "repository": {
    "url": "https://github.com/agiallombardo/cem.git",
    "provider": "github",
-   "revision": "0bbd7a14ba0baa79f212f911b724b71036107f07"
+   "revision": "202c8fcae6b7845cda1379f016b25b77f22cac0c"
   },
   "feedback_links": false
  },
@@ -59,6 +59,24 @@
      "path": "docker-compose.yml",
      "line": 80,
      "end_line": 88
+    }
+   ]
+  },
+  {
+   "id": "rollup",
+   "type": "backend",
+   "label": "rollup",
+   "sublabel": "cem:local",
+   "sources": [
+    {
+     "path": "docker-compose.yml",
+     "line": 95,
+     "end_line": 99
+    },
+    {
+     "path": "scripts/run/rollup.sh",
+     "line": 1,
+     "end_line": 7
     }
    ]
   },
@@ -189,6 +207,12 @@
    "to": "worker",
    "label": "3 read back",
    "variant": "dashed"
+  },
+  {
+   "id": "rollup-pg",
+   "from": "rollup",
+   "to": "pg",
+   "label": "rebuild daily summaries"
   }
  ],
  "cards": [
@@ -196,7 +220,7 @@
    "dot": "cyan",
    "title": "Start order",
    "items": [
-    "api, worker and scheduler wait for a healthy postgres and a finished migrate",
+    "api, worker, scheduler and rollup wait for a healthy postgres and a finished migrate",
     "make db-up starts only postgres"
    ]
   },
