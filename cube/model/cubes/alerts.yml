@@ -3,7 +3,8 @@
 # joins; the customer comes from the view, so identity-link corrections apply to past days.
 cubes:
   - name: alerts
-    # Complete days only: a day still building, or never built, is not shown.
+    # Complete days only: a day still building, or never built, is not shown. A complete day whose rebuild
+    # failed keeps its earlier (possibly stale) totals until a retry succeeds.
     sql: >-
       SELECT * FROM summary.v_alert_daily_allocated v
       WHERE EXISTS (SELECT 1 FROM summary.day_state ds

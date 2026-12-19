@@ -25,7 +25,7 @@ Customer cuts use `customer_id` as the views resolve it. Ticket and alert counts
 an identity is allocated across customers.
 
 `tickets` and `alerts` show only days that `summary.day_state` marks complete. A missing day is not a
-zero day. `average_open_backlog_over_days_with_rows` averages only the days that have rows: a day with
+zero day. A complete day whose rebuild failed keeps its earlier totals (possibly stale) until a retry succeeds. `average_open_backlog_over_days_with_rows` averages only the days that have rows: a day with
 zero backlog and no row is not counted.
 
 ## Sums that mix units

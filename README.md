@@ -520,10 +520,10 @@ the `changed_fields` of a `merge` row.
 `INSERT ... SELECT` from `core.v_ticket_effective`, `core.v_ticket_audit_mode`, `core.v_alert_effective` and
 `core.alert_step`, mark complete) under an advisory lock per table and day, so a reader sees the old day or the new day.
 Per table it builds in full (every identity) the days from the start to yesterday (UTC, never today) that are not
-complete, the days from the earliest `from_day` of the table's unprocessed `<entity>_all_day` queue rows, and the last
+complete (a *waiting* day is planned apart, see below), the days from the earliest `from_day` of the table's unprocessed `<entity>_all_day` queue rows, and the last
 `CEM_ROLLUP_LOOKBACK_DAYS` (`alert_step_daily` has no queue). Over `CEM_ROLLUP_MAX_DAYS`, the last days and yesterday go
-first, then never-built days, then `*_all_day` rebuilds oldest first; when the cap stops a pass early it queues one
-`<entity>_all_day` row from the first day it left out. A queue row that names one identity (`ticket_day`, `alert_day`) or
+first, then never-built days, then `*_all_day` rebuilds oldest first (all of them days that are not waiting); when the cap stops a pass early it
+queues one `<entity>_all_day` row from the first of those days it left out. A queue row that names one identity (`ticket_day`, `alert_day`) or
 the records naming none (`ticket_noid_day`, `alert_noid_day`) rebuilds only those rows, per target (one identity, or the
 no-identity target): from the target's earliest `from_day` to yesterday, skipping days that are not complete (the full
 build handles those) and days built in full this pass, and leaving `day_state` alone. Targets are served oldest waiting row
@@ -532,8 +532,8 @@ is marked processed and queues one `rollup_cap_continuation` row (same scope and
 which waits behind everything queued before it; once other targets ran, a target that does not fit the rest of the budget is not started
 (it is first next pass, so a churning large target cannot rebuild the same first days forever); targets not reached keep their rows untouched.
 A day wanted by at least `CEM_ROLLUP_TARGET_CROSSOVER` targets (a bulk change touching many identities) is built in full instead, as far as
-`CEM_ROLLUP_MAX_DAYS` has room after the days the full plan already holds (the last days, the never-built ones and the `*_all_day` rebuild
-days), and is dropped from every target. The promoted days are the oldest block of such days (from the first day that many targets want),
+`CEM_ROLLUP_MAX_DAYS` has room after the days the full plan already holds (the last days, the never-built ones, the `*_all_day` rebuild
+days and the waiting days it takes), and none once the pass's day builds have stopped, and is dropped from every target. The promoted days are the oldest block of such days (from the first day that many targets want),
 so the targets that start inside it advance. A promoted build touches no queue row, so a target the pass does not reach whose leading days
 were built that way (or in the full plan) has its rows marked processed and gets one `rollup_crossover_continuation` row (same scope and
 identity) from its first day nothing built, in the targets' queue order, in the same transaction: the next pass does not promote the same
@@ -543,57 +543,61 @@ targets, not cost: on a large hub (many identities per day) raise `CEM_ROLLUP_TA
 about as much as that many identity days. Finished targets are marked
 processed together in one statement; a continuation is written in the transaction that marks its target. A target that fails (a
 statement error, a statement timeout (57014), a resource limit (53200, 53400, 54000, 54001) or a lock timeout, deadlock or serialization failure (55P03, 40P01, 40001; only these three are retried,
-once, never a statement timeout, which would time out again)) is logged (`rollup_target_failed`: table, identity id, `days_built`, `resume_from` (the failing day when it kept progress, else null), error type). A target that failed before building any day keeps its rows
-unprocessed; one that failed after building some days has its rows marked processed and one `rollup_cap_continuation` row queued
-from the failing day (same scope and identity, one transaction), so the next pass resumes there and does not rebuild the days it
-built (if that write fails too, `rollup_target_progress_lost` is logged and the rows stay unprocessed). Either way the rest of the
+once, never a statement timeout, which would time out again)) is logged (`rollup_target_failed`: table, identity id, `days_built`, `resume_from` (its failing day), error type). A failed target goes to the back of
+the line, whether it built some days first or none: its rows are marked processed and one `rollup_cap_continuation` row is queued
+from the failing day (same scope and identity, one transaction; the new `rebuild_id` is the newest), so the next pass resumes there behind the
+other targets and does not rebuild the days it built (if that write fails too, `rollup_target_progress_lost` is logged and the rows stay unprocessed).
+The failure counts for the pass stop below. The rest of the
 pass is planned again without it (up to three times, with only the budget left; once a target has built days the leftover is not given to an oversized target, which
 is left first for the next pass, but while no target day has been charged the oversized target is still split), and the days the
 failed target built are charged to the budget. So a bad target, even a first one larger than the budget, costs the others at most the
-days it built once (a target that keeps failing at its first day builds none, so it costs them nothing and cannot starve an oversized
-target behind it); only a lost database connection ends the table early. The table's result of that pass (what was built before and around the failure) is
+days it built once (a target that keeps failing at its first day builds none, so it costs them nothing, and it is behind them every pass); only a lost database connection ends the table early. The table's result of that pass (what was built before and around the failure) is
 still kept for the loop's pause, and the table then fails the pass (`rollup_table_failed`). So a steady stream of edits
 to old tickets of one identity costs that identity's rows only and cannot starve another target. Back-dated rows of any
 scope still lower the start, so a back-dated record becomes a gap and is built in full. A pass marks exactly the queue rows
 it read as processed once their work is built. One `rollup_table` log line per table per pass: `days_built` (full days, crossover days
 included), `crossover_days` (of those, the days promoted from identity targets), `target_days_built` (includes the days a target built before it failed), `targets_finished` (targets that built
 days and ended with no continuation; a target with nothing left to build is claimed but not counted), `targets_advanced` (unreached targets
-moved on by the crossover), `targets_left`, `target_failures`, `rows_written`, `queue_claimed`, `capped`, `day_failures` (full days that failed, promoted ones included), `duration_ms`.
+moved on by the crossover), `targets_left`, `target_failures`, `rows_written`, `queue_claimed`, `capped` (the cap left fresh days out, or the room left waiting days out), `waiting_left` (waiting days the room left out),
+`stopped` (the pass stopped, see below), `day_failures` (full days that failed, promoted and waiting ones included), `duration_ms`.
 
-A full day (the last days, a gap, a `*_all_day` row, or a day promoted by the crossover) that fails (a statement timeout, a resource limit,
-a data error; a lock timeout, deadlock or serialization failure is retried once first) is logged as `rollup_day_failed` (`table`, `day`, error type),
-counted in `day_failures`, and recorded in `summary.day_state` in its own small transaction: a day never built gets status `building` (a gap: it
-stays inside the table's start, which is the earliest `day_state` day, and Cube does not show it); a day that was complete stays `complete` with
-its earlier rows, so Cube keeps showing its earlier totals, and loses its `completed_at` (`NULL`). Either way the day now waits for a retry: it is
-wanted again like a gap (within `CEM_ROLLUP_MAX_DAYS` like any gap), it is not promoted or rebuilt by a target (its full rebuild covers every
-identity), and each pass builds it only after every other day, the days waiting for a retry in random order. A day that another rollup process
-built after this pass read `day_state` is left as that process wrote it.
+**Waiting days.** A day is *waiting* when its `summary.day_state` row is not `complete`, or is `complete` with no `completed_at`: `building` (never
+built, planned and not reached, or being built) or a complete day whose rebuild failed or was not reached. The rollup treats every such row as waiting,
+whoever wrote it. Cube counts only status `complete`, so a waiting complete day keeps its earlier totals in Cube, possibly stale, until a retry
+succeeds; a `building` day is not shown. `summary.v_missing_day` lists missing days only (no `complete` row); the waiting days are found with
+`status = 'building' OR completed_at IS NULL`.
 
-Each pass builds its full days in this order: yesterday and the last days first (newest first), the oldest wanted day second (whatever happens
-to it, it gets a `day_state` row, so the start keeps every day the pass does not reach), the other days newest first, then the days waiting for a
-retry. After two failed days in a row (in that order, not by date) the pass tries no more full days of that table: a systemic failure (a too-low
-`CEM_ROLLUP_STATEMENT_TIMEOUT_MS`, a broken view) costs two statement timeouts a pass, not one per day, and each pass may mark at most those two
-days as waiting (a complete one keeps its totals in Cube). What happens next depends on what was left untried:
+A full day (the last days, a gap, a `*_all_day` row, a promoted day or a waiting day) that fails (a statement timeout, a resource limit, a data
+error; a lock timeout, deadlock or serialization failure is retried once first) is logged as `rollup_day_failed` (`table`, `day`, `error_type`,
+`root_error_type`, `error_code`, `frames`, `causes`; `error_code` is the SQLSTATE of a database error, `57014` for a statement timeout, else the
+exception class) and counted in `day_failures`. The rules of a table's pass:
 
-- only days that were already waiting for a retry, and at least one day was built: the pass goes on as if the failed days had been built: the
-  `*_all_day` rows are claimed and the cap continuation queued as usual, and the crossover and the identity targets run. So days that always fail
-  cost each pass at most two attempts at the end, and never hold up yesterday, the other days, the queue or the targets.
-- days that were not waiting (their work would be claimed without being built), or every day tried failed: the rest of the table's pass is
-  held, logged as `rollup_table_held` (`table`, `days_built`, `days_failed`, `days_not_tried`). Nothing more is claimed or queued (the
-  `*_all_day` rows and the identity targets' rows stay unprocessed and keep their days wanted) and no promoted day or target is built. The
-  next pass plans again with the failed days last: a few days that always fail hold at most the one pass in which they first fail; a pass in
-  which every day tried fails is held every time, until the cause is fixed.
+1. **Plan.** The fresh days (not waiting: the last days, gaps, `*_all_day` days) within `CEM_ROLLUP_MAX_DAYS` as above. The waiting days are a last
+   tier that takes only the room the fresh days leave, in date order rotated by one each pass, so a few that always fail cannot keep the others from
+   being tried. A waiting day is never cut into the cap continuation (its row keeps it wanted).
+2. **Order.** Fresh days newest first (yesterday first), then the promoted days, then the identity targets, then the waiting days. Before building,
+   every planned fresh day with no `day_state` row gets a `building` row (one statement), so the start (the earliest row) covers it even after a crash.
+3. **Day stop.** Two day builds failing in a row end the pass's day builds (a built day resets the count; a target build neither resets nor adds).
+4. **Pass stop.** If the first two builds of a table's pass both fail (nothing built, targets included), the pass builds nothing more and logs
+   `rollup_pass_stopped` (`table`, `failures`); the result has `stopped`. A systemic failure (a too-low `CEM_ROLLUP_STATEMENT_TIMEOUT_MS`, a broken view)
+   costs two statement timeouts a pass, not one per day. The targets that did not run keep their rows; the result reports them (`targets_left`, `queue_head`).
+5. **Not built = waiting.** Every day a phase planned and did not build, failed or untried, is marked waiting in one statement: a day with no row
+   becomes `building`, a row loses its `completed_at` and keeps its status (a complete day stays `complete` for Cube). This is unconditional, also
+   for a day another rollup process just built (the next pass rebuilds it).
+6. **Claims always.** The `*_all_day` rows read at pass start are claimed and the cap continuation is queued on every pass, stopped or not: every day
+   they asked for is built, waiting, or covered by the continuation. The crossover's advanced targets are claimed likewise.
+7. **No promotion after a stop.** No day is promoted once the day builds have stopped; the room for promotion is `CEM_ROLLUP_MAX_DAYS` minus the
+   planned days (fresh and waiting). A promoted day follows rules 2 to 5 as any full day.
+8. **A failed target goes to the back** (above).
 
-The promoted days are built by the same code (the same failure handling and two-in-a-row stop, and the same hold: if two fail in a row with
-promoted days untried, or every one fails, the crossover's advanced targets are not claimed and no target runs that pass; the next pass
-promotes the untried days again, not the failed ones). A table with failed days still reports its result (for the loop's pause) and then fails
-the pass (`rollup_table_failed`, exit code as for any failed table); a lost database connection, a full disk (53100) or a failure to record a
-failed day also aborts the table.
+So days that always fail cost each pass at most two attempts, at the end, and never hold up yesterday, the other days, the queue or the targets. A table
+with failed days still reports its result (for the loop's pause) and then fails the pass (`rollup_table_failed`, exit code as for any failed
+table); a lost database connection, a full disk (53100) or a failure to record waiting days also aborts the table.
 
-To see and unblock it: `rollup_day_failed` names the day and the error type, and `summary.day_state` lists the days waiting
+To see and unblock it: `rollup_day_failed` names the day and the error, and `summary.day_state` lists the waiting days
 (`SELECT summary_table, day, status FROM summary.day_state WHERE status = 'building' OR completed_at IS NULL ORDER BY 1, 2`). Fix the data of
 that day, or raise `CEM_ROLLUP_STATEMENT_TIMEOUT_MS` for a day that is only slow, or move `CEM_ROLLUP_START_DATE` past days that should not be
-built at all; the next pass builds the waiting days after the others.
+built at all; the next passes build the waiting days (last, rotated).
 
 `cem summary rollup` owns the queue scopes `ticket_day`, `ticket_noid_day`, `ticket_all_day`, `alert_day`, `alert_noid_day` and
 `alert_all_day`. Any other consumer claims with `summary.claim_rebuild(text[])` and its own scopes; the zero-argument
@@ -621,13 +625,17 @@ earlier of today and its end times, since no day changes. A rebuild gives the sa
 A failing table is logged (`rollup_table_failed`) and the others
 still run (a table whose only failures are single targets still reports what it built, and that counts for the pause below), and one `rollup_pass_failed` event names them; the loop keeps going (compose restarts it if it dies). A one-shot run
 exits 3 when every failed table failed because the database is unavailable (see the exit codes), else 1. After a capped pass
-in which a capped table moved on (its first left-out day is later than the last pass's, fewer never-built days were left out, or its
-identity targets moved on: a target that built days finished, the crossover advanced targets, fewer targets are left, or days were built and the line moved, i.e. the oldest row of the oldest target the pass did not reach (the internal `queue_head`, not a log field; failed targets are left out) is later or gone or the split target's continuation starts later; or it was not capped or had no targets left before) the loop
-waits at most 60 s, not the full interval; a capped table that stands still (nothing built or finished, or the same days or the same split target's continuation built again; a target with no day to build
-does not count)
+in which a capped table moved on the loop waits at most 60 s, not the full interval. Capped means the cap left fresh days out (`first_cut`) or the room left
+waiting days out (`waiting_left`). Moved on: no earlier capped pass, or `first_cut` is later or gone, or fewer days are left out
+(`gaps_left + waiting_left`), or the identity targets moved on (a target that built days finished, the crossover advanced targets, fewer targets are left, or
+days were built and the line moved, i.e. the oldest row of the oldest target the pass did not reach (the internal `queue_head`, not a log field; failed targets are left out) is later
+or gone or the split target's continuation starts later), or the table was not capped or had no targets left before. A capped table that stands still (nothing built or
+finished, or the same days or the same split target's continuation built again; a target with no day to build does not count)
 gets the full interval and, from the third such pass, a `rollup_not_converging` warning (also when the same split target's
 continuation comes back unchanged three passes in a row while other targets progress; the event then names `split_identity_id` and
-`split_from_day`). Without `CEM_ROLLUP_START_DATE` the start is the earliest day already built, lowered
+`split_from_day`). Waiting days that keep failing count as work left: a table whose room leaves the same number of them out pass after pass, or a table
+whose pass stops with waiting days left out, gets the full interval and `rollup_not_converging`; a table whose waiting days all fit in the room is not capped,
+and its failing days show as `rollup_day_failed` and `rollup_table_failed` only. Without `CEM_ROLLUP_START_DATE` the start is the earliest day already built, lowered
 by queued rebuilds (never below the first real record; a queue row with no `from_day` means the first real record); once
 days exist, unsetting `CEM_ROLLUP_START_DATE` does not move the start earlier than them.
 
@@ -706,7 +714,7 @@ plain text plus [A2UI](docs/superpowers/specs/2026-12-04-cem-a2ui-catalog-design
 - Without its settings the API answers 503 `agent_not_configured` (the message names the variables) and the
   CLI exits 2. A model failure is 502 `agent_upstream_error`.
 - The Cube queries are read from `cube/examples/` in the source tree (the image copies them).
-- No surface carries a `DataFreshness` footer or an `asOf` property: nothing reads `summary.day_state` yet, and a request time would claim the summaries are complete to now (the rollup never builds today). Ticket and alert totals cover complete days only; contract and feed counts are live.
+- No surface carries a `DataFreshness` footer or an `asOf` property: nothing reads `summary.day_state` yet, and a request time would claim the summaries are complete to now (the rollup never builds today). Ticket and alert totals cover complete days only (a complete day whose rebuild failed keeps its earlier totals until a retry succeeds); contract and feed counts are live.
 - The agent does not offer `current_overage_by_offering` yet: `summary.v_current_overage` reads `customer_offering_daily`, which no job builds, so the tool would answer "nothing is over" to every question. The Cube example file stays; the tool appears once the table is built.
 - Compose (`docker compose --profile app`) does not configure the agent: no Cube service and no `CEM_AGENT_*` or `CEM_CUBE_*` are passed. Set them on the `api` service; `CEM_AGENT_API_URL` is `http://localhost:8000` on the `api` service itself and `http://api:8000` from any other container.
 

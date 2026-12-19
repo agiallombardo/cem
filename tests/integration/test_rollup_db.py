@@ -615,7 +615,7 @@ async def test_days_many_targets_want_are_built_in_full_and_dropped_from_the_tar
     assert ("2026-12-09", "ACC-tk", "low") in severities
 
 
-async def test_a_failing_target_is_logged_left_unclaimed_and_does_not_block_the_others(
+async def test_a_failing_target_is_logged_goes_to_the_back_and_does_not_block_the_others(
     eng: AsyncEngine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from cem.summary import rollup
@@ -651,7 +651,15 @@ async def test_a_failing_target_is_logged_left_unclaimed_and_does_not_block_the_
         ("ticket_daily", bad, "ValueError")
     ]
     state = await _queue_state(eng)
-    assert [(q[1], q[4]) for q in state] == [("ACC-B", False), ("ACC-tk", True)]  # B stays queued
+    # B built nothing and failed at its first day: its row is claimed and one continuation from that day goes to
+    # the back of the line (a new rebuild_id); tk is done
+    assert [(q[1], q[4]) for q in state[-3:]] == [
+        ("ACC-B", True),
+        ("ACC-tk", True),
+        ("ACC-B", False),
+    ]
+    assert state[-1][3] == "rollup_cap_continuation"
+    assert state[-1][2] == "2026-12-05"
     low = await _rows(
         eng,
         "SELECT count(*) FROM summary.ticket_daily d JOIN core.source_identity i USING (source_identity_id) "
@@ -751,7 +759,7 @@ async def test_a_failing_oversized_first_target_does_not_take_the_budget_from_th
     eng: AsyncEngine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """R5-minors 2: B (5 days) alone exceeds the budget of 4 and fails (a lock timeout, retried once). The
-    rest of the budget is planned again without it, so tk's 4 days still run; B stays queued and the table's
+    rest of the budget is planned again without it, so tk's 4 days still run; B goes to the back of the line and the table's
     result (with its failure) still reports what the pass did."""
     import psycopg
     from sqlalchemy.exc import OperationalError
@@ -792,7 +800,13 @@ async def test_a_failing_oversized_first_target_does_not_take_the_budget_from_th
     assert len(r.failures) == 1
     assert (r.target_days_built, r.targets_finished, r.targets_left) == (4, 1, 1)
     state = await _queue_state(eng)
-    assert [(q[1], q[4]) for q in state] == [("ACC-B", False), ("ACC-tk", True)]  # B waits, tk done
+    # tk is done; B is claimed with one continuation from its failing day (the back of the line)
+    assert [(q[1], q[4]) for q in state[-3:]] == [
+        ("ACC-B", True),
+        ("ACC-tk", True),
+        ("ACC-B", False),
+    ]
+    assert (state[-1][2], state[-1][3]) == ("2026-12-05", "rollup_cap_continuation")
     # B (failed) is the only waiting target, and it was planned: no unreached target, so no queue head
     assert r.queue_head is None
 
@@ -1167,8 +1181,8 @@ async def test_a_capped_span_with_a_failing_oldest_day_builds_the_days_after_the
     eng: AsyncEngine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """E11-1(b): cap 3, an ``all_day`` row from the 5th, the 5th always fails. The row is claimed and the
-    continuation (from the first cut day) carries on, so the 7th and 8th are built on later passes instead of
-    the same three days being rebuilt every pass."""
+    continuation (from the first cut day) carries on, so the 7th and 8th are built on the next pass instead of
+    the same three days being rebuilt every pass; the failed 5th waits and is tried last."""
     settings = _settings(rollup_lookback_days=1, rollup_max_days=3)
     await rollup_pass(eng, _settings(rollup_lookback_days=0), only="ticket_daily", today=TODAY)
     await _drain_queue(eng)
@@ -1189,7 +1203,8 @@ async def test_a_capped_span_with_a_failing_oldest_day_builds_the_days_after_the
         await rollup._run_pass(eng, settings, "ticket_daily", TODAY)
         seen.append(set(tried))
     assert seen[0] == {date(2026, 12, 5), date(2026, 12, 6), date(2026, 12, 9)}
-    assert date(2026, 12, 7) in seen[1] and date(2026, 12, 8) in seen[2]
+    assert seen[1] == {date(2026, 12, 7), date(2026, 12, 8), date(2026, 12, 9)}  # the continuation
+    assert seen[2] == {date(2026, 12, 5), date(2026, 12, 9)}  # the waiting 5th takes the spare room
     assert all(q[4] for q in await _queue_state(eng))
     wrong = await _rows(eng, "SELECT count(*) FROM summary.ticket_daily WHERE opened_count = 99")
     assert wrong[0][0] == 0  # every day after the 6th was rebuilt
@@ -1253,9 +1268,10 @@ async def test_a_failed_promoted_day_still_advances_the_targets_and_is_not_promo
         ("ACC-tk", "2026-12-07", False),
     ]
     assert await _waiting(eng) == ["2026-12-05"]
+    assert (await _states(eng))["2026-12-05"] == "complete"  # waiting, still counted by Cube
     tried.clear()
     await rollup._run_pass(eng, settings, "ticket_daily", TODAY)
-    assert tried.count(date(2026, 12, 5)) == 1  # the gap tier, not a promotion on top of it
+    assert tried.count(date(2026, 12, 5)) == 1  # the waiting tier, not a promotion on top of it
 
 
 _B0 = """
@@ -1275,27 +1291,30 @@ def _claimed(state: list[tuple[object, ...]], key: str) -> bool:
 
 
 @pytest.mark.parametrize(
-    ("bad", "held_first"),
+    ("bad", "tried_first", "waiting_first"),
     [
-        (
-            {date(2026, 12, 7), date(2026, 12, 8)},
-            True,
-        ),  # failing in a row in build order: pass 1 is held
-        (
-            {date(2026, 12, 5), date(2026, 12, 6)},
-            False,
-        ),  # adjacent old days, not in a row in build order
+        # failing in a row in build order: the 5th and 6th are not tried, and wait
+        ({7, 8}, [9, 8, 7], [5, 6, 7, 8]),
+        # adjacent old days: both tried (the last two of the order), nothing left untried
+        ({5, 6}, [9, 8, 7, 6, 5], [5, 6]),
     ],
 )
 async def test_two_days_that_always_fail_never_block_yesterday_the_claims_or_the_targets(
-    eng: AsyncEngine, monkeypatch: pytest.MonkeyPatch, bad: set[date], held_first: bool
+    eng: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    bad: set[int],
+    tried_first: list[int],
+    waiting_first: list[int],
 ) -> None:
-    """P12-1: two days that fail every time. Yesterday is built in pass 1; the ``*_all_day`` row and the
-    identity target's row are claimed by pass 2 at the latest and the target builds its day; from then on the
-    failing days are tried last, once each, and stay complete for Cube (their earlier build) until fixed."""
+    """P12-1, round 14: two days that fail every time. Pass 1 builds yesterday first, claims the ``*_all_day``
+    row and the identity target's row and runs the target (nothing is held); the failing days and the days
+    the stop left untried wait, complete for Cube with their earlier build. Later passes try the waiting
+    days last (rotated), each once, until the cause is fixed."""
     from cem.summary import rollup
 
+    bad_days = {date(2026, 12, n) for n in bad}
     settings = _settings(rollup_lookback_days=1)
+    monkeypatch.setitem(rollup._turns, "ticket_daily", 0)  # a fixed rotation
     await _seed_second_identity(eng)
     await _sql(eng, _B0)
     await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
@@ -1310,34 +1329,30 @@ async def test_two_days_that_always_fail_never_block_yesterday_the_claims_or_the
         eng, "UPDATE summary.ticket_daily SET opened_count = 99 WHERE activity_date = '2026-12-09'"
     )
     real = rollup._build_day
-    tried = _failing_days(monkeypatch, bad)
+    tried = _failing_days(monkeypatch, bad_days)
 
     (r1,), _ = await rollup._run_pass(eng, settings, "ticket_daily", TODAY)
-    assert tried[:2] == [date(2026, 12, 9), date(2026, 12, 5)]  # yesterday first, the oldest second
+    assert tried == [date(2026, 12, n) for n in tried_first]  # yesterday first, then newest first
     sentinel = await _rows(eng, "SELECT count(*) FROM summary.ticket_daily WHERE opened_count = 99")
     assert sentinel[0][0] == 0 and "2026-12-09" in await _days(eng, "ticket_daily")
     state = await _queue_state(eng)
-    assert _claimed(state, "old") is _claimed(state, "ACC-B") is (not held_first)
-    assert r1.target_days_built == (0 if held_first else 1)
-
-    tried.clear()
-    (r2,), _ = await rollup._run_pass(eng, settings, "ticket_daily", TODAY)
-    assert set(tried[-2:]) == bad and len(tried) == len(
-        set(tried)
-    )  # the failing days last, once each
-    state = await _queue_state(eng)
-    assert _claimed(state, "old") and _claimed(state, "ACC-B")
-    if held_first:
-        assert r2.target_days_built == 1  # the 4th, B's only day outside the full plan
-    good = [f"2026-12-0{n}" for n in range(4, 10) if date(2026, 12, n) not in bad]
-    assert await _days(eng, "ticket_daily") == good
-    assert await _waiting(eng) == sorted(d.isoformat() for d in bad)
-    states = await _states(eng)
-    assert all(states[d.isoformat()] == "complete" for d in bad)  # Cube keeps their earlier build
+    assert _claimed(state, "old") and _claimed(state, "ACC-B")  # claimed in pass 1
+    assert (
+        r1.target_days_built == 1 and not r1.stopped
+    )  # the 4th, B's only day outside the full plan
+    assert await _waiting(eng) == [f"2026-12-0{n}" for n in waiting_first]
+    assert all(
+        v == "complete" for v in (await _states(eng)).values()
+    )  # Cube keeps the earlier builds
 
     tried.clear()
     await rollup._run_pass(eng, settings, "ticket_daily", TODAY)
-    assert tried[0] == date(2026, 12, 9) and set(tried[1:]) == bad  # yesterday, then the retries
+    assert tried[0] == date(2026, 12, 9) and len(tried) == len(set(tried))
+    assert set(tried[1:]) <= {
+        date(2026, 12, n) for n in waiting_first
+    }  # the waiting days only, last
+    assert all(v == "complete" for v in (await _states(eng)).values())
+
     monkeypatch.setattr(rollup, "_build_day", real)
     await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
     assert await _waiting(eng) == [] and len(await _days(eng, "ticket_daily")) == 6
@@ -1346,36 +1361,37 @@ async def test_two_days_that_always_fail_never_block_yesterday_the_claims_or_the
 async def test_a_first_build_with_two_failing_days_keeps_its_range_and_builds_the_rest_next_pass(
     eng: AsyncEngine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """P12-1, E11-1(a): first build, the 8th and 7th fail in a row and the 6th and 5th are left untried. The
-    4th (the oldest, built second) holds the start, so the next pass builds the 5th and 6th; the failing days
-    stay inside the range as building and are retried last."""
+    """P12-1, round 14: first build, the 8th and 7th fail in a row after yesterday. The 4th..6th are not tried and
+    wait as ``building`` rows (the start stays the 4th); the next pass builds what the rotation reaches, the
+    failing days stay inside the range and are tried with the other waiting days, last."""
     from cem.summary import rollup
 
+    monkeypatch.setitem(rollup._turns, "ticket_daily", 0)
     settings = _settings(rollup_lookback_days=1)
     bad = {date(2026, 12, 7), date(2026, 12, 8)}
     tried = _failing_days(monkeypatch, bad)
     await rollup._run_pass(eng, settings, "ticket_daily", TODAY)
-    assert tried == [date(2026, 12, n) for n in (9, 4, 8, 7)]
-    assert await _days(eng, "ticket_daily") == ["2026-12-04", "2026-12-09"]
-    assert (await _states(eng))["2026-12-07"] == "building"
+    assert tried == [date(2026, 12, n) for n in (9, 8, 7)]
+    assert await _days(eng, "ticket_daily") == ["2026-12-09"]
+    assert await _waiting(eng) == [f"2026-12-0{n}" for n in range(4, 9)]
+    assert (await _states(eng))["2026-12-04"] == "building"
     tried.clear()
-    await rollup._run_pass(eng, settings, "ticket_daily", TODAY)
-    assert tried[:3] == [date(2026, 12, n) for n in (9, 5, 6)] and set(tried[3:]) == bad
-    assert await _days(eng, "ticket_daily") == [
-        "2026-12-04",
-        "2026-12-05",
-        "2026-12-06",
-        "2026-12-09",
-    ]
-    assert await _waiting(eng) == ["2026-12-07", "2026-12-08"]
+    await rollup._run_pass(
+        eng, settings, "ticket_daily", TODAY
+    )  # turn 1: the waiting days from the 5th
+    assert tried == [date(2026, 12, n) for n in (9, 5, 6, 7, 8)]
+    assert await _days(eng, "ticket_daily") == ["2026-12-05", "2026-12-06", "2026-12-09"]
+    assert await _waiting(eng) == ["2026-12-04", "2026-12-07", "2026-12-08"]
 
 
 async def test_a_systemic_timeout_costs_two_statements_a_pass_and_takes_no_day_out_of_cube(
     eng: AsyncEngine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """P12-1: every day times out for real (57014: a statement longer than CEM_ROLLUP_STATEMENT_TIMEOUT_MS). Each
-    pass tries two days and stops; no previously complete day leaves Cube however many passes run, nothing is
-    claimed and no target runs. Once the timeout is fixed one pass rebuilds everything and claims the rows."""
+    """P12-1, round 14: every day times out for real (57014: a statement longer than CEM_ROLLUP_STATEMENT_TIMEOUT_MS).
+    Each pass tries exactly two days and stops (the first pass is stopped: nothing built, the identity target
+    does not run); no previously complete day leaves Cube however many passes run (status stays ``complete``,
+    only ``completed_at`` goes). The ``*_all_day`` row is claimed by the first pass all the same, and the days
+    it planned wait. Once the timeout is fixed one pass rebuilds everything and claims the rest."""
     from cem.summary import rollup
 
     await _seed_second_identity(eng)
@@ -1398,29 +1414,38 @@ async def test_a_systemic_timeout_costs_two_statements_a_pass_and_takes_no_day_o
     monkeypatch.setattr(rollup, "_build_day", slow)
     monkeypatch.setattr(rollup.log, "error", lambda event, **kw: None)
     tight = _settings(rollup_statement_timeout_ms=50)
-    for _ in range(5):
+    for n in range(5):
         tried.clear()
         (r,), failed = await rollup._run_pass(eng, tight, "ticket_daily", TODAY)
         assert len(tried) == 2 and len(r.failures) == 2 and failed
-        assert r.target_days_built == 0 and r.queue_claimed == 0
+        if n == 0:
+            assert r.stopped and r.target_days_built == 0 and r.queue_claimed == 1
+            assert _claimed(await _queue_state(eng), "old")
+            assert not _claimed(await _queue_state(eng), "ACC-B")  # the target did not run
         assert all(s == "complete" for s in (await _states(eng)).values())
         assert len(await _states(eng)) == 6  # 4th..9th: all still complete for Cube
-    assert not any(q[4] for q in await _queue_state(eng))
     assert (
         len(await _waiting(eng)) == 5
-    )  # the 5th..9th: the wanted days, each tried once and waiting
+    )  # the 5th..9th: the planned days, each marked waiting (completed_at NULL)
+    null_at = await _rows(
+        eng,
+        "SELECT count(*) FROM summary.day_state WHERE summary_table = 'ticket_daily' "
+        "AND status = 'complete' AND completed_at IS NULL",
+    )
+    assert null_at[0][0] == 5  # status untouched, only completed_at went
     monkeypatch.setattr(rollup, "_build_day", real)
     await rollup_pass(eng, _settings(), only="ticket_daily", today=TODAY)
     assert await _waiting(eng) == [] and len(await _days(eng, "ticket_daily")) == 6
     assert all(q[4] for q in await _queue_state(eng))
 
 
-async def test_a_failed_build_does_not_undo_a_day_another_process_completed_meanwhile(
+async def test_a_failed_build_marks_the_day_waiting_even_if_another_process_completed_it_meanwhile(
     eng: AsyncEngine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """B12-1: another rollup process completes the day while this one's build of it fails (e.g. timed out on
-    the day lock). The failure must not mark that newer build as failed: for a never-built day (the 4th, first
-    build) or a complete one (the 9th, later pass)."""
+    """Round 14: another rollup process completes the day while this one's build of it fails (e.g. timed out on
+    the day lock). The mark is unconditional (there is no ``seen`` guard): the day loses its ``completed_at``
+    and waits (still ``complete`` for Cube, with the other process's rows), and the next pass rebuilds it:
+    for a never-built day (the 4th, first build) or a complete one (the 9th, later pass)."""
     from cem.summary import rollup
 
     real = rollup._build_day
@@ -1439,8 +1464,15 @@ async def test_a_failed_build_does_not_undo_a_day_another_process_completed_mean
     settings = _settings(rollup_lookback_days=1)
     racing({date(2026, 12, 4)})
     await rollup._run_pass(eng, settings, "ticket_daily", TODAY)
+    assert await _waiting(eng) == ["2026-12-04"]
+    assert (await _states(eng))["2026-12-04"] == "complete"
+    monkeypatch.setattr(rollup, "_build_day", real)
+    await rollup._run_pass(eng, settings, "ticket_daily", TODAY)
     assert await _waiting(eng) == [] and len(await _days(eng, "ticket_daily")) == 6
     racing({date(2026, 12, 9)})
+    await rollup._run_pass(eng, settings, "ticket_daily", TODAY)
+    assert await _waiting(eng) == ["2026-12-09"]
+    monkeypatch.setattr(rollup, "_build_day", real)
     await rollup._run_pass(eng, settings, "ticket_daily", TODAY)
     assert await _waiting(eng) == [] and len(await _days(eng, "ticket_daily")) == 6
 
@@ -1466,3 +1498,182 @@ async def test_a_resource_limit_skips_the_day_and_a_statement_timeout_is_tried_o
     tried = _failing_days(monkeypatch, {date(2026, 12, 5)}, OperationalError("stmt", {}, inner))
     await rollup._run_pass(eng, settings, "ticket_daily", TODAY)
     assert tried == [date(2026, 12, 5)]  # not retried at the same timeout
+
+
+# ---- round 14: the repros over several passes, and the two day_state statements ---------------------------
+
+
+async def _build_all(eng: AsyncEngine, **kw: object) -> None:
+    """Every day complete, the queue drained."""
+    await rollup_pass(
+        eng, _settings(rollup_lookback_days=0, **kw), only="ticket_daily", today=TODAY
+    )
+    await _drain_queue(eng)
+
+
+async def _unclaimed(eng: AsyncEngine, scope: str) -> list[tuple[object, ...]]:
+    return await _rows(
+        eng,
+        "SELECT from_day::text, reason FROM summary.rebuild_queue "  # noqa: S608
+        f"WHERE scope = '{scope}' AND processed_at IS NULL ORDER BY rebuild_id",
+    )
+
+
+async def test_a_old_waiting_days_that_always_fail_do_not_starve_the_newer_gaps(
+    eng: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """perf13: cap - lookback old days wait and always fail, and the 7th and 8th are never-built gaps. The gaps
+    (and yesterday) are built in pass 1; the waiting days take the room that is left, rotated, last."""
+    from cem.summary import rollup
+
+    monkeypatch.setitem(rollup._turns, "ticket_daily", 0)
+    await _build_all(eng)
+    await _sql(
+        eng,
+        "UPDATE summary.day_state SET completed_at = NULL WHERE summary_table = 'ticket_daily' "
+        "AND day IN ('2026-12-04', '2026-12-05')",
+    )
+    await _sql(
+        eng,
+        "DELETE FROM summary.day_state WHERE summary_table = 'ticket_daily' "
+        "AND day IN ('2026-12-07', '2026-12-08')",
+    )
+    settings = _settings(
+        rollup_lookback_days=1, rollup_max_days=3
+    )  # cap - lookback = 2 waiting days
+    bad = {date(2026, 12, 4), date(2026, 12, 5)}
+    tried = _failing_days(monkeypatch, bad)
+    (r1,), _ = await rollup._run_pass(eng, settings, "ticket_daily", TODAY)
+    assert tried == [date(2026, 12, n) for n in (9, 8, 7)]  # the cap is spent on the fresh days
+    assert {"2026-12-07", "2026-12-08", "2026-12-09"} <= set(await _days(eng, "ticket_daily"))
+    assert r1.waiting_left == 2 and r1.capped and r1.first_cut is None
+    tried.clear()
+    (r2,), _ = await rollup._run_pass(eng, settings, "ticket_daily", TODAY)
+    assert tried[0] == date(2026, 12, 9) and set(tried[1:]) == bad and r2.waiting_left == 0
+    assert await _waiting(eng) == ["2026-12-04", "2026-12-05"]
+
+
+async def test_b_a_block_of_failing_fresh_days_still_claims_the_queue_queues_the_continuation_and_runs_targets(
+    eng: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Seven adjacent always-failing fresh days (the 24th..30th November) inside a capped plan. Yesterday is
+    built first, the second failure ends the day builds, and the pass still claims the ``*_all_day`` row,
+    queues the cap continuation from the first day left out and runs the identity target."""
+    from cem.summary import rollup
+
+    monkeypatch.setitem(rollup._turns, "ticket_daily", 0)
+    start = date(2026, 11, 20)
+    await _build_all(eng, rollup_start_date=start)
+    await _sql(
+        eng,
+        "INSERT INTO summary.rebuild_queue (scope, from_day, reason) VALUES "
+        "('ticket_all_day', '2026-11-22', 'old')",
+    )
+    await _sql(eng, "UPDATE core.ticket SET norm_severity = 'low' WHERE source_key = 'T2'")
+    settings = _settings(rollup_lookback_days=0, rollup_max_days=10, rollup_start_date=start)
+    bad = {date(2026, 11, n) for n in range(24, 31)}
+    tried = _failing_days(monkeypatch, bad)
+    (r1,), _ = await rollup._run_pass(eng, settings, "ticket_daily", TODAY)
+    assert tried == [date(2026, 12, 9), date(2026, 11, 30), date(2026, 11, 29)]
+    assert not r1.stopped and r1.target_days_built == 3  # T2's identity: the 6th..8th
+    assert r1.first_cut == date(2026, 12, 1) and r1.queue_claimed >= 1
+    assert await _unclaimed(eng, "ticket_all_day") == [("2026-12-01", "rollup_cap_continuation")]
+    assert await _waiting(eng) == [
+        f"2026-11-{n}" for n in range(22, 31)
+    ]  # the failed and the untried
+    assert all(q[4] for q in await _queue_state(eng) if q[1] == "ACC-tk")
+    await rollup._run_pass(eng, settings, "ticket_daily", TODAY)
+    assert await _unclaimed(eng, "ticket_all_day") == []  # the continuation is claimed next pass
+
+
+async def test_c_two_failing_waiting_days_do_not_hold_back_an_identity_edit(
+    eng: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lookback 0: nothing is fresh, the 4th and 5th wait and always fail. An identity edit made afterwards is
+    built by the very next pass (the failing days never hold the targets), then the failing days are tried last."""
+    from cem.summary import rollup
+
+    await _build_all(eng)
+    await _sql(
+        eng,
+        "UPDATE summary.day_state SET completed_at = NULL WHERE summary_table = 'ticket_daily' "
+        "AND day IN ('2026-12-04', '2026-12-05')",
+    )
+    settings = _settings(rollup_lookback_days=0)
+    tried = _failing_days(monkeypatch, {date(2026, 12, 4), date(2026, 12, 5)})
+    await rollup._run_pass(eng, settings, "ticket_daily", TODAY)
+    await _sql(eng, "UPDATE core.ticket SET norm_severity = 'low' WHERE source_key = 'T2'")
+    tried.clear()
+    (r,), _ = await rollup._run_pass(eng, settings, "ticket_daily", TODAY)
+    assert r.target_days_built == 4 and set(tried) == {date(2026, 12, 4), date(2026, 12, 5)}
+    assert all(q[4] for q in await _queue_state(eng))
+    assert await _waiting(eng) == ["2026-12-04", "2026-12-05"]
+
+
+async def test_d_two_failing_adjacent_old_days_still_complete_yesterday_and_claim_the_queue(
+    eng: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A first build, the 5th and 6th always fail: pass 1 completes yesterday (and the 7th, 8th), claims the
+    queue row, and leaves the 4th (untried), 5th and 6th waiting as building rows; nothing is lost."""
+    from cem.summary import rollup
+
+    await _sql(
+        eng,
+        "INSERT INTO summary.rebuild_queue (scope, from_day, reason) VALUES "
+        "('ticket_all_day', '2026-12-05', 'old')",
+    )
+    settings = _settings(rollup_lookback_days=0)
+    bad = {date(2026, 12, 5), date(2026, 12, 6)}
+    tried = _failing_days(monkeypatch, bad)
+    await rollup._run_pass(eng, settings, "ticket_daily", TODAY)
+    assert tried == [date(2026, 12, n) for n in (9, 8, 7, 6, 5)]
+    assert await _days(eng, "ticket_daily") == ["2026-12-07", "2026-12-08", "2026-12-09"]
+    assert await _waiting(eng) == ["2026-12-04", "2026-12-05", "2026-12-06"]
+    assert await _unclaimed(eng, "ticket_all_day") == []
+    assert (await _states(eng))["2026-12-04"] == "building"
+
+
+async def test_g_ensure_rows_and_mark_waiting_write_what_the_design_says(eng: AsyncEngine) -> None:
+    from cem.summary import rollup
+
+    spec = rollup.TABLES["ticket_daily"]
+    await _sql(
+        eng,
+        "INSERT INTO summary.day_state (summary_table, day, status, completed_at) VALUES "
+        "('ticket_daily', '2026-12-04', 'complete', now()), "
+        "('ticket_daily', '2026-12-05', 'building', NULL), "
+        "('alert_daily', '2026-12-06', 'complete', now())",
+    )
+
+    async def snapshot() -> list[tuple[object, ...]]:
+        return await _rows(
+            eng,
+            "SELECT summary_table, day::text, status, completed_at IS NULL "
+            "FROM summary.day_state ORDER BY 1, 2",
+        )
+
+    d = date
+    await rollup._ensure_rows(eng, spec, [])  # nothing to do
+    await rollup._mark_waiting(eng, spec, [])
+    assert len(await snapshot()) == 3
+    # never-built days get building rows (duplicates fine); existing rows are left as they are
+    await rollup._ensure_rows(
+        eng, spec, [d(2026, 12, 4), d(2026, 12, 5), d(2026, 12, 6), d(2026, 12, 6)]
+    )
+    assert await snapshot() == [
+        ("alert_daily", "2026-12-06", "complete", False),
+        ("ticket_daily", "2026-12-04", "complete", False),
+        ("ticket_daily", "2026-12-05", "building", True),
+        ("ticket_daily", "2026-12-06", "building", True),
+    ]
+    # a waiting mark: completed_at NULL for a complete day (status untouched), a building row for a new day
+    await rollup._mark_waiting(
+        eng, spec, [d(2026, 12, 4), d(2026, 12, 5), d(2026, 12, 7), d(2026, 12, 7)]
+    )
+    assert await snapshot() == [
+        ("alert_daily", "2026-12-06", "complete", False),  # another table: untouched
+        ("ticket_daily", "2026-12-04", "complete", True),
+        ("ticket_daily", "2026-12-05", "building", True),
+        ("ticket_daily", "2026-12-06", "building", True),
+        ("ticket_daily", "2026-12-07", "building", True),
+    ]
