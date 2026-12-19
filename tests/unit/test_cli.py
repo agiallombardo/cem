@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import json
+import re
 import socket
 import ssl
 from collections.abc import Iterator
@@ -369,7 +370,11 @@ def test_feed_pause_confirms_only_without_until(monkeypatch: pytest.MonkeyPatch)
 
 def test_actor_help_shows_the_real_default() -> None:
     r = runner.invoke(cli.app, ["ingest", "pause", "--help"])
-    assert cli._USER in r.stdout and "cli/<person>" in r.stdout
+    # Rich emits ANSI codes under CI (GITHUB_ACTIONS) and wraps/boxes long defaults:
+    # strip escapes and panel borders, then join whitespace and de-wrap.
+    plain = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", r.stdout).replace("│", " ")
+    flat = "".join(plain.split())
+    assert cli._USER in flat and "cli/<person>" in flat
 
 
 def test_actor_is_prefixed_once() -> None:
