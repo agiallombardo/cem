@@ -218,8 +218,6 @@ def test_null_measures_are_left_out_not_drawn_as_zero() -> None:
         ("alert_automation_funnel", {"rows": []}),
         ("alert_automation_funnel", {"rows": [{"alerts.received_count": None}]}),
         ("open_backlog_by_severity", {"rows": []}),
-        ("contract_status_counts", {"rows": []}),
-        ("feed_health_totals", {"rows": []}),
     ],
 )
 def test_no_complete_days_is_said_not_drawn_as_zeros(tool: str, data: dict[str, Any]) -> None:
@@ -229,6 +227,22 @@ def test_no_complete_days_is_said_not_drawn_as_zeros(tool: str, data: dict[str, 
     assert "AutomationFunnel" not in {c["component"] for c in components}
     assert any(c["component"] == "Text" and "No complete days" in c["text"] for c in components)
     assert "funnel" not in messages[2]["updateDataModel"]["value"]
+
+
+@pytest.mark.parametrize(
+    "tool, text",
+    [
+        ("contract_status_counts", "No contracts."),
+        ("feed_health_totals", "No feeds registered."),
+    ],
+)
+def test_live_counts_with_no_rows_do_not_claim_missing_days(tool: str, text: str) -> None:
+    """U11-1: contract and feed counts are live, not day rollups: their empty text says so."""
+    messages = build_messages([Outcome("c", tool, {}, data={"rows": []})], now=NOW)
+    components = _components(messages)
+    check_components(components)
+    texts = [c["text"] for c in components if c["component"] == "Text"]
+    assert text in texts and not any("complete days" in t for t in texts)
 
 
 def test_a_funnel_measure_that_is_null_stays_out_not_zero() -> None:

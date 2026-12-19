@@ -7,9 +7,19 @@ never half of one. Day bounds are UTC ``timestamptz`` so the partitioned alert t
 
 Which days: see :func:`select_days` (gaps, ``*_all_day`` queue rows, a short lookback; never today;
 capped). Queue rows that name one identity (or the records naming none) are rebuilt for that identity
-only, oldest waiting first, see :func:`plan_targets` (a day many targets want is built in full). The unprocessed queue rows of the table's own
-scopes are read first and exactly those ids are marked processed once their work is built. A crash leaves
-them unprocessed and the next pass redoes the work.
+only, oldest waiting first, see :func:`plan_targets` (a day many targets want is built in full). The
+unprocessed queue rows of the table's own scopes are read first and exactly those ids are marked
+processed once their work is built (or its days wait). A crash leaves them unprocessed and the next
+pass redoes the work.
+
+A day is *waiting* when its ``day_state`` row is not ``complete`` or has no ``completed_at``. A full
+day that fails (or that a pass planned and did not reach) waits: a day with no row becomes ``building``,
+a row loses its ``completed_at`` and keeps its status (Cube counts only ``complete`` rows, so a waiting
+complete day keeps its earlier totals). A pass builds, in this order: the fresh days (not waiting)
+newest first, the promoted days, the identity targets, the waiting days last. Before building, every
+planned fresh day gets a row. Two failed day builds in a row end the day builds; two failed builds at
+the start of a pass (nothing built) end the pass. Neither holds back the queue: the ``*_all_day`` rows
+are claimed and the cap continuation queued on every pass.
 """
 
 from __future__ import annotations
@@ -38,9 +48,11 @@ ACTOR = "cem-rollup"
 
 @dataclass(frozen=True, slots=True)
 class DayPlan:
-    days: list[date]  # oldest first, at most the cap
-    first_cut: date | None  # the first wanted day the cap left out, else None
-    gaps_left: int = 0  # never-completed days the cap left out
+    days: list[date]  # the fresh (not waiting) days to build, oldest first, at most the cap
+    first_cut: date | None  # the oldest fresh wanted day the cap left out, else None
+    gaps_left: int = 0  # never-completed fresh days the cap left out
+    retry: list[date] = field(default_factory=list)  # waiting days to build last, in rotated order
+    waiting_left: int = 0  # waiting days the room left out
 
 
 def select_days(
@@ -51,26 +63,48 @@ def select_days(
     queue_from: Sequence[date | None],
     lookback: int,
     cap: int,
+    retry: Collection[date] = (),
+    turn: int = 0,
 ) -> DayPlan:
-    """The days to build, oldest first, at most ``cap``, never ``today`` (UTC).
+    """The days to build, never ``today`` (UTC): ``days`` (fresh, oldest first) and ``retry`` (waiting), in
+    all at most ``cap``.
 
-    Wanted: every day from ``start`` to yesterday that is not complete; every day from the earliest
-    queued ``from_day`` (``None`` = ``start``) to yesterday; the last ``lookback`` days. When more are
-    wanted than ``cap``, the lookback window (newest first, yesterday first of all) goes, then the days
-    never completed, then the queue-driven rebuilds oldest first, so old queue rows cannot starve the
-    newest days. ``first_cut`` is the oldest day left out; a queue row from it covers every cut day.
+    ``retry`` are the waiting days (their last build failed or was never reached); those within
+    ``start`` .. yesterday are the *waiting* days. Every other day is *fresh*. Fresh days wanted: every
+    day from ``start`` to yesterday that is not complete; every day from the earliest queued ``from_day``
+    (``None`` = ``start``) to yesterday; the last ``lookback`` days. When more are wanted than ``cap``,
+    the lookback window (newest first, yesterday first of all) goes, then the days never completed, then
+    the queue-driven rebuilds oldest first, so old queue rows cannot starve the newest days. The tiers are
+    computed over the fresh days only (a waiting day is in none of them; yesterday joins the lookback
+    tier only when it is a fresh gap or a queued day). ``first_cut`` is the oldest fresh day left out (a
+    waiting day is never cut: its row keeps it wanted); a queue row from it covers every cut day.
+
+    The waiting days are a last tier: they take only the room the fresh days leave (``cap`` minus the
+    days kept). They are sorted by date and rotated by ``turn`` modulo their number (a pass-by-pass
+    counter), so a few that always fail cannot keep the others from being tried for ever; the first ones
+    of the rotated list go to ``retry`` and ``waiting_left`` counts the rest.
     """
     yesterday = today - timedelta(days=1)
     if start is None or start > yesterday:
         return DayPlan([], None)
     n = (yesterday - start).days + 1
+    waiting = sorted(d for d in set(retry) if start <= d <= yesterday)
+    wait_set = set(waiting)
     done = set(complete)
-    gaps = {d for d in (start + timedelta(days=i) for i in range(n)) if d not in done}
+    gaps = {
+        d
+        for d in (start + timedelta(days=i) for i in range(n))
+        if d not in done and d not in wait_set
+    }
     queued: set[date] = set()
     if queue_from:
         earliest = min(start if d is None else max(d, start) for d in queue_from)
-        queued.update(earliest + timedelta(days=i) for i in range((yesterday - earliest).days + 1))
-    recent = {yesterday - timedelta(days=i) for i in range(min(lookback, n))}
+        queued.update(
+            d
+            for d in (earliest + timedelta(days=i) for i in range((yesterday - earliest).days + 1))
+            if d not in wait_set
+        )
+    recent = {yesterday - timedelta(days=i) for i in range(min(lookback, n))} - wait_set
     if yesterday in gaps or yesterday in queued:
         recent.add(yesterday)
     chosen: list[date] = []
@@ -83,7 +117,13 @@ def select_days(
     kept = chosen[:cap]
     cut = chosen[cap:]
     gaps_left = len(gaps.intersection(cut))
-    return DayPlan(sorted(kept), min(cut) if cut else None, gaps_left)
+    again: list[date] = []
+    if waiting:
+        k = turn % len(waiting)
+        again = (waiting[k:] + waiting[:k])[: max(0, cap - len(kept))]
+    return DayPlan(
+        sorted(kept), min(cut) if cut else None, gaps_left, again, len(waiting) - len(again)
+    )
 
 
 # ---- the SQL, one set per table ------------------------------------------------------------------
@@ -234,9 +274,10 @@ class TableResult:
     rows_written: int
     queue_claimed: int
     duration_ms: int
-    capped: bool = False  # the cap left wanted days for the next pass
-    first_cut: date | None = None  # the oldest day the cap left out (None when not capped)
-    gaps_left: int = 0  # never-completed days the cap left out
+    # the cap left fresh wanted days for the next pass, or the room left waiting days out
+    capped: bool = False
+    first_cut: date | None = None  # the oldest fresh day the cap left out (None: none cut)
+    gaps_left: int = 0  # never-completed fresh days the cap left out
     target_days_built: int = 0  # identity-scoped days rebuilt (not in days_built)
     targets_left: int = 0  # targets with queued work left after the pass
     # targets that built at least one day and ended with no continuation (a target with no day to build,
@@ -253,6 +294,8 @@ class TableResult:
     targets_advanced: int = 0
     # per-target failures of the pass (the table's other targets still ran); empty when none failed
     failures: tuple[Exception, ...] = ()
+    waiting_left: int = 0  # waiting days the room left out of the pass
+    stopped: bool = False  # the first two builds of the pass failed: nothing else was built
 
 
 class RollupFailedError(Exception):
@@ -582,29 +625,74 @@ async def _claim(conn: AsyncConnection, ids: Sequence[int]) -> None:
     )
 
 
+async def _ensure_rows(engine: AsyncEngine, spec: RollupTable, days: Sequence[date]) -> None:
+    """Give every day with no ``day_state`` row a ``building`` row, in one statement: the table's start (the
+    earliest row) then covers every day the pass plans, even after a crash. Existing rows are untouched."""
+    todo = sorted(set(days))
+    if not todo:
+        return
+    async with transaction(engine, ACTOR) as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO summary.day_state (summary_table, day, status) "
+                "SELECT CAST(:t AS text), u.d, 'building' "
+                "FROM unnest(CAST(:days AS date[])) AS u(d) "
+                "ON CONFLICT (summary_table, day) DO NOTHING"
+            ),
+            {"t": spec.name, "days": todo},
+        )
+
+
+async def _mark_waiting(engine: AsyncEngine, spec: RollupTable, days: Sequence[date]) -> None:
+    """Make days the pass planned and did not build (failed or untried) wait, in one statement and its own
+    transaction (a failure here is not caught: it aborts the table). A day with no row becomes ``building``
+    (a gap inside the table's start, not complete for Cube); a row loses its ``completed_at`` and keeps its
+    status (a complete day keeps its rows and its earlier totals in Cube)."""
+    todo = sorted(set(days))
+    if not todo:
+        return
+    async with transaction(engine, ACTOR) as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO summary.day_state (summary_table, day, status) "
+                "SELECT CAST(:t AS text), u.d, 'building' "
+                "FROM unnest(CAST(:days AS date[])) AS u(d) "
+                "ON CONFLICT (summary_table, day) DO UPDATE SET completed_at = NULL"
+            ),
+            {"t": spec.name, "days": todo},
+        )
+
+
 async def _build_full_days(
     engine: AsyncEngine,
     settings: Settings,
     spec: RollupTable,
     days: Sequence[date],
     failures: list[Exception],
+    ps: _PassState,
 ) -> tuple[int, list[date], list[date]]:
-    """Each full day in its own transaction (one retry when transient). A day whose build fails after that
-    (a statement timeout, a temp-file limit, a data error) is logged as ``rollup_day_failed``, kept in
-    ``failures`` and left out, so one bad day never blocks yesterday, the other days or the identity targets;
-    only a lost database connection aborts. Returns ``(rows, built days, failed days)``."""
+    """Each full day in its own transaction, in the order given (one retry for a lock timeout, deadlock or
+    serialization failure). A day that still fails (a statement timeout, a resource limit, a data error) is
+    logged as ``rollup_day_failed`` and kept in ``failures``, and the next day is built. ``ps`` is the
+    pass's state: a committed build sets ``ps.built`` and ends the failure streak, a failed one extends it,
+    and when ``ps.days_stopped`` (two failed day builds in a row, or the pass stopped) the days left are
+    not tried. A systemic failure thus costs two statement timeouts, not one per day.
+
+    Every day not built (failed or untried) is made to wait by one :func:`_mark_waiting` at the end. A lost
+    connection raises at once (nothing is marked). Returns ``(rows, built days, days not built)``."""
     rows = 0
     built: list[date] = []
-    failed: list[date] = []
-    for day in days:
+    not_built: list[date] = []
+    for i, day in enumerate(days):
+        if ps.days_stopped:
+            not_built.extend(days[i:])
+            break
         for attempt in (1, 2):
             try:
                 async with transaction(
                     engine, ACTOR, statement_timeout_ms=settings.rollup_statement_timeout_ms
                 ) as conn:
-                    rows += await _build_day(conn, spec, day)
-                built.append(day)
-                break
+                    day_rows = await _build_day(conn, spec, day)
             except Exception as exc:
                 if not _is_target_failure(exc):
                     raise
@@ -620,9 +708,92 @@ async def _build_full_days(
                     "rollup_day_failed", table=spec.name, day=day.isoformat(), **error_fields(exc)
                 )
                 failures.append(exc)
-                failed.append(day)
+                not_built.append(day)
+                ps.failed(spec, day=True)
                 break
-    return rows, built, failed
+            rows += day_rows
+            built.append(day)
+            ps.built = True
+            ps.day_streak = 0
+            break
+    await _mark_waiting(engine, spec, not_built)
+    return rows, built, not_built
+
+
+_turns: dict[str, int] = {}
+
+
+def _next_turn(table: str) -> int:
+    """The rotation counter of a table's waiting days: starts at the clock (milliseconds, so a restarted
+    process does not always start the rotation at the same day) and grows by one per pass."""
+    turn = _turns.get(table)
+    if turn is None:
+        turn = time.time_ns() // 1_000_000
+    _turns[table] = turn + 1
+    return turn
+
+
+async def _read_state(
+    engine: AsyncEngine,
+    spec: RollupTable,
+    starts: dict[str, date | None] | None,
+    queue: Sequence[QueueRow],
+    settings: Settings,
+) -> tuple[date | None, dict[date, datetime | None]]:
+    """The table's first day and its recorded days: ``completed_at`` of each, ``None`` for a day waiting for a
+    retry (``building``, or complete with no ``completed_at``: Cube still counts it)."""
+    async with transaction(engine, ACTOR) as conn:
+        start = settings.rollup_start_date
+        if start is None:
+            # every scope lowers the start: a back-dated record becomes a gap and is built in full
+            start = await _resolve_start(conn, spec, [r.from_day for r in queue], starts)
+            if starts is not None:
+                starts.setdefault(_RESOLVED + spec.start_sql, start)
+        state: dict[date, datetime | None] = {
+            r[0]: r[1]
+            for r in (
+                await conn.execute(
+                    text(
+                        "SELECT day, CASE WHEN status = 'complete' THEN completed_at END "
+                        "FROM summary.day_state WHERE summary_table = :t"
+                    ),
+                    {"t": spec.name},
+                )
+            ).all()
+        }
+    return start, state
+
+
+async def _claim_all_day(
+    engine: AsyncEngine, spec: RollupTable, ids: Sequence[int], cont: date | None
+) -> None:
+    """Claim the ``*_all_day`` rows read at pass start and queue the cap continuation, in one transaction."""
+    async with transaction(engine, ACTOR) as conn:
+        if ids:
+            await _claim(conn, ids)
+        if cont is not None:
+            await conn.execute(
+                text(
+                    "INSERT INTO summary.rebuild_queue (scope, from_day, reason) "
+                    "VALUES (:scope, :d, 'rollup_cap_continuation')"
+                ),
+                {"scope": spec.all_day_scope, "d": cont},
+            )
+
+
+def _queue_targets(spec: RollupTable, rows: Sequence[QueueRow]) -> tuple[int, int | None]:
+    """``(targets, oldest rebuild_id)`` of the identity-scoped rows given: what a stopped pass leaves."""
+    keys: set[int | None] = set()
+    head: int | None = None
+    for r in rows:
+        if r.scope == spec.day_scope:
+            keys.add(r.source_identity_id)
+        elif r.scope == spec.noid_scope:
+            keys.add(None)
+        else:
+            continue
+        head = r.rebuild_id if head is None else min(head, r.rebuild_id)
+    return len(keys), head
 
 
 async def rollup_table(
@@ -632,84 +803,85 @@ async def rollup_table(
     today: date,
     starts: dict[str, date | None] | None = None,
 ) -> TableResult:
-    """``starts`` caches the table-scan start query's answer for the rest of the pass (shared by the
-    two alert tables)."""
+    """One table's pass: read the queue and ``day_state``, plan (:func:`select_days`), then build, in order:
+
+    1. the planned fresh days (not waiting), newest first, after giving each a ``day_state`` row;
+    2. the ``*_all_day`` rows read at pass start are claimed and the cap continuation queued, always
+       (even when the pass stopped; every day left is then waiting or covered by the continuation);
+    3. the identity targets and promoted days (:func:`_run_targets`), unless the pass stopped (their rows
+       stay; the result reports them from the queue);
+    4. the waiting days, last.
+
+    Every day a phase planned and did not build waits (see :func:`_build_full_days`). Two failed day
+    builds in a row end the day builds; two failed builds with nothing built end the pass (``stopped``).
+    ``starts`` caches the table-scan start query's answer for the rest of the pass (shared by the two
+    alert tables)."""
     started = time.monotonic()
     queue = await _read_queue(engine, spec)
-    async with transaction(engine, ACTOR) as conn:
-        start = settings.rollup_start_date
-        if start is None:
-            # every scope lowers the start: a back-dated record becomes a gap and is built in full
-            start = await _resolve_start(conn, spec, [r.from_day for r in queue], starts)
-            if starts is not None:
-                starts.setdefault(_RESOLVED + spec.start_sql, start)
-        complete = {
-            r[0]
-            for r in (
-                await conn.execute(
-                    text(
-                        "SELECT day FROM summary.day_state "
-                        "WHERE summary_table = :t AND status = 'complete'"
-                    ),
-                    {"t": spec.name},
-                )
-            ).all()
-        }
+    start, state = await _read_state(engine, spec, starts, queue, settings)
+    complete = {d for d, at in state.items() if at is not None}
+    retry = set(state) - complete  # waiting: built after the others, with what room is left
     all_rows = [r for r in queue if r.scope == spec.all_day_scope]
+    cap = settings.rollup_max_days
     plan = select_days(
         start=start,
         today=today,
         complete=complete,
         queue_from=[r.from_day for r in all_rows],
         lookback=settings.rollup_lookback_days,
-        cap=settings.rollup_max_days,
+        cap=cap,
+        retry=retry,
+        turn=_next_turn(spec.name),
     )
+    ps = _PassState()
     day_failures: list[Exception] = []
-    rows, built_days, failed_days = await _build_full_days(
-        engine, settings, spec, plan.days, day_failures
+    await _ensure_rows(engine, spec, plan.days)
+    rows, built_days, not_built = await _build_full_days(
+        engine, settings, spec, sorted(plan.days, reverse=True), day_failures, ps
     )
-    # a queue row covers its from_day through today: one that reaches a failed day stays unclaimed
-    last_failed = max(failed_days) if failed_days else None
-    safe_ids = [
-        r.rebuild_id
-        for r in all_rows
-        if last_failed is None or (r.from_day or date.min) > last_failed
-    ]
-    # the continuation names days the cap left out, which this pass never tried: queued either way
-    if safe_ids or (plan.first_cut is not None and spec.all_day_scope):
-        async with transaction(engine, ACTOR) as conn:
-            if safe_ids:
-                await _claim(conn, safe_ids)
-            if plan.first_cut is not None and spec.all_day_scope:
-                await conn.execute(
-                    text(
-                        "INSERT INTO summary.rebuild_queue (scope, from_day, reason) "
-                        "VALUES (:scope, :d, 'rollup_cap_continuation')"
-                    ),
-                    {"scope": spec.all_day_scope, "d": plan.first_cut},
-                )
-    claimed = len(safe_ids)
+    # a day not built waits now: not a day the targets may build
+    complete.difference_update(not_built)
+    # days the day stop left untried (not built, not failed) wait and are counted as left out
+    untried = len(not_built) - len(day_failures)
+    # every day of the claimed rows is built, waiting, or covered by the continuation (the cut days)
+    claim_ids = [r.rebuild_id for r in all_rows]
+    cont = plan.first_cut if spec.all_day_scope else None
+    if claim_ids or cont is not None:
+        await _claim_all_day(engine, spec, claim_ids, cont)
+    claimed = len(claim_ids)
     run = _TargetRun()
     if spec.day_scope and spec.noid_scope:
-        run = await _run_targets(
-            engine,
-            settings,
-            spec,
-            queue,
-            start=start,
-            today=today,
-            complete=complete,
-            full_days=built_days,
-        )
+        if ps.stopped:
+            run.left, run.head = _queue_targets(spec, queue)
+        else:
+            run = await _run_targets(
+                engine,
+                settings,
+                spec,
+                queue,
+                start=start,
+                today=today,
+                complete=complete,
+                full_days=[*plan.days, *plan.retry],
+                room=0 if ps.days_stopped else max(0, cap - len(plan.days) - len(plan.retry)),
+                ps=ps,
+            )
         rows += run.rows
         claimed += run.claimed
+    failed_before = len(day_failures)
+    wait_rows, wait_built, wait_not_built = await _build_full_days(
+        engine, settings, spec, plan.retry, day_failures, ps
+    )
+    untried += len(wait_not_built) - (len(day_failures) - failed_before)
+    waiting_left = plan.waiting_left + untried
+    rows += wait_rows
     result = TableResult(
         spec.name,
-        len(built_days) + run.promoted,
+        len(built_days) + len(wait_built) + run.promoted,
         rows,
         claimed,
         round((time.monotonic() - started) * 1000),
-        plan.first_cut is not None,
+        plan.first_cut is not None or waiting_left > 0,
         plan.first_cut,
         plan.gaps_left,
         run.days,
@@ -719,7 +891,9 @@ async def rollup_table(
         run.continuation,
         run.promoted,
         run.advanced,
-        (*day_failures, *run.failures),
+        (*day_failures, *run.day_failures, *run.failures),
+        waiting_left,
+        ps.stopped,
     )
     log.info(
         "rollup_table",
@@ -732,29 +906,74 @@ async def rollup_table(
         crossover_days=result.crossover_days,
         rows_written=result.rows_written,
         queue_claimed=result.queue_claimed,
-        capped=plan.first_cut is not None,
+        capped=result.capped,
+        waiting_left=result.waiting_left,
+        stopped=result.stopped,
         target_failures=len(run.failures),
-        day_failures=len(day_failures),
+        day_failures=len(day_failures) + len(run.day_failures),
         duration_ms=result.duration_ms,
     )
     return result
 
 
-#: SQLSTATEs of a statement that timed out, lost a lock race or was rolled back for a retry: the target's
-#: failure, not the database's. psycopg files them under OperationalError, which ``is_db_unavailable`` counts.
-_TARGET_SQLSTATES = frozenset({"57014", "55P03", "40P01", "40001"})
+#: SQLSTATEs retried once: a lock timeout, a deadlock or a serialization failure (a rerun can pass).
+_RETRY_SQLSTATES = frozenset({"55P03", "40P01", "40001"})
+#: Failures of one day or target, not of the database: the retryable ones, a statement timeout (57014, never
+#: retried: it would time out again) and resource limits (53200 out of memory, 53400 configuration limit,
+#: 54000 program limit, 54001 statement too complex). psycopg files them under OperationalError, which
+#: ``is_db_unavailable`` counts; 53100 (disk full), 57P01 and connection errors still abort the table.
+_TARGET_SQLSTATES = _RETRY_SQLSTATES | {"57014", "53200", "53400", "54000", "54001"}
 #: Extra full-plan rounds in one pass after targets failed (each leaves the failed identities out).
 MAX_REPLANS = 3
+#: Failed day builds in a row after which the day builds of the pass stop; also the failed builds, with
+#: nothing built, after which the whole pass of a table stops.
+MAX_FAILED_DAYS_IN_A_ROW = 2
 
 
 def _is_transient(exc: BaseException) -> bool:
-    """A timeout, lock timeout, deadlock or serialization failure: worth one retry, never a lost connection."""
-    return is_db_unavailable(exc) and db_error_details(exc)[0] in _TARGET_SQLSTATES
+    """A lock timeout, deadlock or serialization failure: worth one retry, never a lost connection."""
+    return is_db_unavailable(exc) and db_error_details(exc)[0] in _RETRY_SQLSTATES
 
 
 def _is_target_failure(exc: BaseException) -> bool:
-    """One target's failure (log it, keep or leave its rows, go on) rather than the database being gone."""
-    return not is_db_unavailable(exc) or _is_transient(exc)
+    """One day's or target's failure (log it, keep or leave its rows, go on) rather than the database being gone."""
+    return not is_db_unavailable(exc) or db_error_details(exc)[0] in _TARGET_SQLSTATES
+
+
+@dataclass(slots=True)
+class _PassState:
+    """What one table's pass has built and failed so far (shared by the fresh, promoted, target and waiting
+    phases). ``built``: some build committed (a full, promoted, waiting or target day). ``failures``: builds
+    failed. ``day_streak``: day builds failed in a row (a committed day build resets it; a target build
+    neither resets nor adds)."""
+
+    built: bool = False
+    failures: int = 0
+    day_streak: int = 0
+    announced: bool = False
+
+    @property
+    def stopped(self) -> bool:
+        """The first builds of the pass failed and nothing was built: nothing more is built (the ``*_all_day`` claim and continuation still run)."""
+        return not self.built and self.failures >= MAX_FAILED_DAYS_IN_A_ROW
+
+    @property
+    def days_stopped(self) -> bool:
+        """No more day builds this pass: the pass stopped, or two day builds failed in a row."""
+        return self.stopped or self.day_streak >= MAX_FAILED_DAYS_IN_A_ROW
+
+    def failed(self, spec: RollupTable, *, day: bool) -> None:
+        self.failures += 1
+        if day:
+            self.day_streak += 1
+        if self.stopped and not self.announced:
+            self.announced = True
+            log.warning("rollup_pass_stopped", table=spec.name, failures=self.failures)
+
+
+def _stopped(ps: _PassState) -> bool:
+    """``ps.stopped``, read afresh (a type checker would keep the answer of an earlier check across awaits)."""
+    return ps.stopped
 
 
 @dataclass(slots=True)
@@ -769,6 +988,7 @@ class _TargetRun:
     head: int | None = None
     continuation: tuple[int | None, date] | None = None
     failures: list[Exception] = field(default_factory=list)
+    day_failures: list[Exception] = field(default_factory=list)  # promoted days that failed
 
 
 async def _queue_continuations(
@@ -797,11 +1017,12 @@ async def _build_target(
     work: TargetWork,
     built: list[int],
     statement_timeout_ms: int | None = None,
+    ps: _PassState | None = None,
 ) -> None:
     """The target's days, each in its own transaction; a transient failure of a day is retried once.
 
     ``built`` is ``[days, rows]``, updated after every committed day, so a target that fails late still
-    reports what it built (the caller charges those days to the budget)."""
+    reports what it built (the caller charges those days to the budget). A committed day sets ``ps.built``."""
     for day in work.days:
         for attempt in (1, 2):
             try:
@@ -811,6 +1032,8 @@ async def _build_target(
                     rows = await _build_target_day(conn, spec, day, work.identity_id)
                 built[0] += 1
                 built[1] += rows
+                if ps is not None:
+                    ps.built = True
                 break
             except Exception as exc:
                 if attempt == 2 or not _is_transient(exc):
@@ -826,10 +1049,11 @@ async def _build_target(
 async def _keep_progress(
     engine: AsyncEngine, spec: RollupTable, work: TargetWork, failing_day: date
 ) -> int:
-    """A target failed after building some days: claim its rows and queue one continuation from the failing
-    day, in one transaction, so the next pass does not rebuild the days it built. If this write fails too the
-    rows stay unclaimed (a retry from the start); only a lost database connection is raised. Returns the
-    number of queue rows claimed."""
+    """A target failed (after building some days or none): claim its rows and queue one continuation from the
+    failing day, in one transaction, so the next pass does not rebuild the days it built, and the target goes to
+    the back of the line (the continuation's ``rebuild_id`` is the newest). If this write fails too the rows
+    stay unclaimed (a retry from the start); only a lost database connection is raised. Returns the number of
+    queue rows claimed."""
     try:
         async with transaction(engine, ACTOR) as conn:
             await _claim(conn, list(work.row_ids))
@@ -863,15 +1087,24 @@ async def _run_targets(
     today: date,
     complete: Collection[date],
     full_days: Sequence[date],
+    room: int,
+    ps: _PassState,
 ) -> _TargetRun:
-    """Plan and run one pass of identity targets (see :func:`plan_targets`).
+    """Plan and run one pass of identity targets (see :func:`plan_targets`); ``room`` is what the pass's day
+    cap leaves for promoted days (0 once the day builds stopped), ``ps`` the pass's state.
 
-    Promoted days are built first, then the covered targets the budget does not reach are advanced (their
-    claim and continuations in one transaction). A target that fails (a statement error, a timeout, a lock
-    or deadlock) after one retry is logged (its rows stay unclaimed, or are claimed with a continuation
-    when it built some days first), and the rest of the budget is planned again
-    without it (at most ``MAX_REPLANS`` times), so one bad target never blocks the others. Only a lost
-    database connection aborts the table."""
+    Promoted days are built first, by the same :func:`_build_full_days` as the planned days (same stop
+    rules): one that fails, or is not reached, waits in ``day_state`` (still complete for Cube; its full
+    rebuild covers every identity) and is counted with the day failures. If that stopped the pass (nothing
+    built and two builds failed) no target runs: every target keeps its rows and is reported from the queue.
+    Otherwise the covered targets the budget does not reach are advanced (their claim and continuations in
+    one transaction, always: a promoted day is built or waiting). A target that fails (a statement error, a
+    timeout, a lock or deadlock) after one retry is logged and goes to the back of the line: its rows are
+    claimed and one continuation queued from its failing day, whether it built days first or none
+    (:func:`_keep_progress`); the rest of the budget is planned again without it (at most ``MAX_REPLANS``
+    times), so one bad target never blocks the others. Before each target and each replan the pass state is
+    checked: once stopped, the targets not yet run keep their rows. Only a lost database connection aborts
+    the table."""
     assert spec.day_scope and spec.noid_scope  # noqa: S101
     day_scope, noid_scope = spec.day_scope, spec.noid_scope
     out = _TargetRun()
@@ -885,26 +1118,17 @@ async def _run_targets(
         day_scope=day_scope,
         noid_scope=noid_scope,
         crossover=settings.rollup_target_crossover,
-        room=max(0, settings.rollup_max_days - len(full_days)),
+        room=room,
     )
-    day_rows, promoted, failed_promoted = await _build_full_days(
-        engine, settings, spec, plan.promoted, out.failures
-    )  # wanted by many targets: one full build each, before the targets
+    day_rows, promoted, _not_built = await _build_full_days(
+        engine, settings, spec, plan.promoted, out.day_failures, ps
+    )  # wanted by many targets: one full build each, before the targets; one not built waits
     out.rows += day_rows
     out.promoted = len(promoted)
-    if failed_promoted:
-        # the plan left those days to the full build, which failed: plan again with the days that were
-        # built as full days and no crossover, so the targets take the failed days themselves
-        plan = plan_targets(
-            queue,
-            start=start,
-            today=today,
-            complete=complete,
-            full_days=[*full_days, *promoted],
-            budget=settings.rollup_max_target_days,
-            day_scope=day_scope,
-            noid_scope=noid_scope,
-        )
+    if ps.stopped:
+        out.left, out.head = _queue_targets(spec, queue)
+        return out
+    attempted = [*full_days, *plan.promoted]  # a promoted day not built is no target day either
     handled: set[int] = set()  # queue rows whose target is done (claimed, or about to be)
     if plan.advance:
         ids = [i for a in plan.advance for i in a.row_ids]
@@ -922,40 +1146,43 @@ async def _run_targets(
     budget = settings.rollup_max_target_days
     pending: list[int] = []  # finished (and no-day) targets' rows, claimed together
     rounds = 0
+    halted = False
     try:
         while True:
             new_failures = False
             for work in plan.work:
+                if _stopped(ps):
+                    halted = True
+                    break
                 built = [0, 0]  # days and rows this target committed, also when it fails late
                 try:
                     await _build_target(
-                        engine, spec, work, built, settings.rollup_statement_timeout_ms
+                        engine, spec, work, built, settings.rollup_statement_timeout_ms, ps
                     )
-                except Exception as exc:  # log it; its rows stay (or move on, see below); the other targets still run
+                except (
+                    Exception
+                ) as exc:  # log it; it goes to the back of the line; the other targets still run
                     out.days += built[0]  # what it built is spent budget all the same
                     out.rows += built[1]
                     budget -= built[0]
                     if not _is_target_failure(exc):
                         raise
+                    failing_day = work.days[built[0]]
                     log.error(
                         "rollup_target_failed",
                         table=spec.name,
                         identity_id=work.identity_id,
                         days_built=built[0],
-                        resume_from=(
-                            work.days[built[0]].isoformat()
-                            if 0 < built[0] < len(work.days)
-                            else None
-                        ),
+                        resume_from=failing_day.isoformat(),
                         **error_fields(exc),
                     )
                     out.failures.append(exc)
+                    ps.failed(spec, day=False)
                     failed[work.identity_id] = work.row_ids[0]
-                    if built[0] > 0:  # keep its progress: the next pass resumes at the failing day
-                        kept_rows = await _keep_progress(engine, spec, work, work.days[built[0]])
-                        out.claimed += kept_rows
-                        if kept_rows:
-                            kept = (work.identity_id, work.days[built[0]])
+                    kept_rows = await _keep_progress(engine, spec, work, failing_day)
+                    out.claimed += kept_rows
+                    if kept_rows:
+                        kept = (work.identity_id, failing_day)
                     new_failures = True
                     continue
                 out.rows += built[1]
@@ -978,9 +1205,14 @@ async def _run_targets(
                     )
                 out.claimed += len(work.row_ids) + len(pending)
                 pending = []
+            if halted:
+                break
             if plan.continuation is not None and plan.continuation[0] not in failed:
                 out.continuation = plan.continuation
             if not new_failures or rounds >= MAX_REPLANS or budget <= 0:
+                break
+            if _stopped(ps):
+                halted = True
                 break
             rounds += 1
             rest = [
@@ -994,7 +1226,7 @@ async def _run_targets(
                 start=start,
                 today=today,
                 complete=complete,
-                full_days=[*full_days, *promoted],
+                full_days=attempted,
                 budget=budget,
                 day_scope=day_scope,
                 noid_scope=noid_scope,
@@ -1014,14 +1246,26 @@ async def _run_targets(
         async with transaction(engine, ACTOR) as conn:
             await _claim(conn, pending)
         out.claimed += len(pending)
+    if halted:
+        # the pass stopped (nothing built, two builds failed): the targets not run keep their rows
+        rest = [
+            r
+            for r in queue
+            if r.rebuild_id not in handled
+            and (r.source_identity_id if r.scope == day_scope else None) not in failed
+        ]
+        out.left, out.head = _queue_targets(spec, rest)
+        out.left += len(failed) + advanced_left
+        out.continuation = kept
+        return out
     # what is still waiting: the last plan's unreached and split targets, the failed ones, the advanced
     # ones (a continuation each; the first plan already counted them in ``left``)
     split_failed = (
         plan.continuation is not None and plan.continuation[0] in failed
     )  # counted in plan.left
     out.left = plan.left + len(failed) - int(split_failed) + (advanced_left if rounds else 0)
-    # the oldest row of a target the plan did not reach; a persistently failing target's rows stay out
-    # (they are the oldest, so the head would never move while it fails)
+    # the oldest row of a target the plan did not reach; a failing target's rows are claimed (its
+    # continuation is the newest row), so the head moves on
     out.head = plan.head
     if (
         out.continuation is None
@@ -1118,14 +1362,17 @@ async def rollup_loop(
     engine: AsyncEngine, settings: Settings, stop: asyncio.Event, *, only: str | None = None
 ) -> None:
     """Repeat the pass every ``rollup_interval_s`` until ``stop`` is set. After a pass in which a
-    capped table made progress (its first left-out day moved later, fewer never-built days were left
-    out than the pass before, or its identity targets moved on, see :func:`_targets_progressed`, or it
-    was not capped or had no targets left before) the pause is at most ``CAPPED_PAUSE_S``; a capped
-    table that stands still (old queue rows keep re-queuing the same days, nothing built or finished)
-    gets the full interval and, from the third such pass, a ``rollup_not_converging`` warning. A table
-    that failed outright is ignored for the pause; one that only had failing targets counts by what it did. A failing pass is logged and the loop goes on."""
+    cut table made progress (cut: the cap left fresh days out, or the room left waiting days out; progress:
+    its first left-out day moved later or went away, or fewer never-built and waiting days were left out
+    than the pass before, or its identity targets moved on, see :func:`_targets_progressed`, or it was not
+    cut or had no targets left before) the pause is at most ``CAPPED_PAUSE_S``; a cut table that stands
+    still (old queue rows keep re-queuing the same days, nothing built or finished) gets the full interval
+    and, from the third such pass, a ``rollup_not_converging`` warning. A table that failed outright (an
+    exception: a lost connection) is ignored for the pause; one with failing days or targets counts by
+    what it did. A failing pass is logged and the loop goes on."""
     log.info("rollup_started", interval_s=settings.rollup_interval_s)
-    last_cut: dict[str, tuple[date, int]] = {}  # per capped table: (first_cut, gaps_left) last pass
+    # per cut table: (first_cut or None, never-built + waiting days left out) last pass
+    last_cut: dict[str, tuple[date | None, int]] = {}
     last_targets: dict[str, _TargetState] = {}  # per table with identity work left
     stalled: dict[str, int] = {}  # per capped table: consecutive capped passes without progress
     # per table: the split target's continuation and how many passes in a row it came back unchanged
@@ -1139,7 +1386,7 @@ async def rollup_loop(
         else:
             progressed = False
             for r in results:
-                cut = r.capped and r.first_cut is not None
+                cut = r.capped
                 if not cut and r.targets_left <= 0:
                     last_cut.pop(r.table, None)
                     last_targets.pop(r.table, None)
@@ -1147,10 +1394,17 @@ async def rollup_loop(
                     split.pop(r.table, None)
                     continue
                 moved = False
-                if cut and r.first_cut is not None:
+                if cut:
                     before = last_cut.get(r.table)
-                    last_cut[r.table] = (r.first_cut, r.gaps_left)
-                    moved = before is None or r.first_cut > before[0] or r.gaps_left < before[1]
+                    left = r.gaps_left + r.waiting_left
+                    last_cut[r.table] = (r.first_cut, left)
+                    moved = before is None or (
+                        left < before[1]
+                        or (
+                            before[0] is not None
+                            and (r.first_cut is None or r.first_cut > before[0])
+                        )
+                    )
                 else:
                     last_cut.pop(r.table, None)
                 if r.targets_left > 0:
@@ -1170,6 +1424,9 @@ async def rollup_loop(
                     seen = split.get(r.table)
                     repeats = seen[1] + 1 if seen is not None and seen[0] == r.continuation else 1
                     split[r.table] = (r.continuation, repeats)
+                if r.stopped:
+                    # a stopped pass marks untried days waiting, so first_cut moves later with nothing built
+                    moved = False
                 if moved:
                     progressed = True
                     stalled[r.table] = 0

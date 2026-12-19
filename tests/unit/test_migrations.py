@@ -311,8 +311,11 @@ def test_0003_runs_the_function_file_then_the_index_in_autocommit_with_no_sessio
         def first(self) -> tuple[int] | None:
             return None if "NOT i.indisvalid" in log[-1] else (1,)
 
-        def all(self) -> list[tuple[str]]:
-            return []  # the preflight: no role can update core.ticket without SELECT on core.norm_status
+        def one(self) -> tuple[bool, list[str]]:
+            return (
+                False,
+                [],
+            )  # the preflight: no role (PUBLIC included) can update core.ticket without SELECT on core.norm_status
 
     class Bind:
         connection = SimpleNamespace(driver_connection=SimpleNamespace(cursor=Cursor))

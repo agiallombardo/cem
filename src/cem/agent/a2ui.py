@@ -228,13 +228,11 @@ def _stats(surface: Surface, tiles: list[tuple[str, Any]]) -> None:
         )
 
 
-def _no_complete_days(surface: Surface) -> None:
+def _no_complete_days(
+    surface: Surface, message: str = "No complete days in the range, so there is nothing to total."
+) -> None:
     """A missing day is not a zero day: say there is nothing to show rather than draw zeros."""
-    surface.components.append(
-        _component(
-            "nodata", "Text", text="No complete days in the range, so there is nothing to total."
-        )
-    )
+    surface.components.append(_component("nodata", "Text", text=message))
 
 
 def _items(outcome: Outcome) -> list[dict[str, Any]]:
@@ -494,7 +492,7 @@ def _contract_status(o: Outcome, now: str) -> Surface:
         ],
     )
     if not s.data["stats"]:
-        _no_complete_days(s)
+        _no_complete_days(s, "No contracts.")  # live counts, not day rollups
     return s
 
 
@@ -508,7 +506,7 @@ def _feed_totals(o: Outcome, now: str) -> Surface:
     s = Surface()
     _stats(s, [(_feed_label(key), _num(v)) for key, v in row.items()])
     if not s.data["stats"]:
-        _no_complete_days(s)
+        _no_complete_days(s, "No feeds registered.")  # live counts, not day rollups
     return s
 
 

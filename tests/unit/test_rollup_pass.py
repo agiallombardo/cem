@@ -26,17 +26,19 @@ def _result(
     **kw: Any,
 ) -> TableResult:
     first_cut = date(2026, 12, cut) if cut else None
+    waiting_left = kw.pop("waiting_left", 0)
     return TableResult(
         name,
         1,
         1,
         0,
         1,
-        cut is not None,
+        cut is not None or waiting_left > 0,
         first_cut,
         gaps_left,
         kw.pop("built", 0),
         targets_left,
+        waiting_left=waiting_left,
         **kw,
     )
 
@@ -151,6 +153,21 @@ async def test_a_capped_table_that_stands_still_gets_the_full_interval_and_a_war
     monkeypatch.setattr(rollup.log, "warning", lambda event, **kw: events.append((event, kw)))
     waits = await _loop_waits(monkeypatch, [_pass(ticket_daily=3)] * 5)
     assert waits == [rollup.CAPPED_PAUSE_S, 3600, 3600, 3600, 3600]  # the first pass was news
+    assert events == [
+        ("rollup_not_converging", {"table": "ticket_daily", "passes": 3}),
+        ("rollup_not_converging", {"table": "ticket_daily", "passes": 4}),
+    ]
+
+
+async def test_stopped_passes_are_standing_still_even_when_first_cut_advances(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """L14-1: a stopped pass marks untried days waiting, so first_cut moves later with nothing built."""
+    events: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(rollup.log, "warning", lambda event, **kw: events.append((event, kw)))
+    plan = [_pass(ticket_daily={"cut": c, "stopped": True}) for c in (3, 5, 7, 9)]
+    waits = await _loop_waits(monkeypatch, plan)
+    assert waits[1:] == [3600, 3600, 3600]  # no pass after the first counts as moved
     assert events == [
         ("rollup_not_converging", {"table": "ticket_daily", "passes": 3}),
         ("rollup_not_converging", {"table": "ticket_daily", "passes": 4}),
@@ -426,7 +443,24 @@ def test_timeouts_locks_deadlocks_and_serialization_failures_are_a_targets_failu
     import psycopg
 
     exc = _db_error(psycopg.OperationalError, sqlstate)
-    assert rollup._is_target_failure(exc) and rollup._is_transient(exc)
+    assert rollup._is_target_failure(exc)
+    # only a lock timeout, a deadlock or a serialization failure is worth a rerun; a statement timeout is not
+    assert rollup._is_transient(exc) == (sqlstate != "57014")
+
+
+@pytest.mark.parametrize("sqlstate", ["53200", "53400", "54000", "54001"])
+def test_resource_limits_are_one_days_failure_and_never_retried(sqlstate: str) -> None:
+    import psycopg
+
+    exc = _db_error(psycopg.OperationalError, sqlstate)
+    assert rollup._is_target_failure(exc) and not rollup._is_transient(exc)
+
+
+def test_disk_full_and_an_admin_shutdown_still_abort_the_table() -> None:
+    import psycopg
+
+    for sqlstate in ("53100", "57P01"):
+        assert not rollup._is_target_failure(_db_error(psycopg.OperationalError, sqlstate))
 
 
 def test_a_lost_connection_aborts_the_table_and_a_statement_error_is_a_targets_failure() -> None:
@@ -464,11 +498,11 @@ async def test_a_split_continuation_that_moves_on_is_not_a_repeat(
     assert events == []
 
 
-async def test_a_failing_full_day_is_skipped_and_the_other_days_still_build(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """One old day that always fails must not stop yesterday (built after it): it is logged, kept as a failure
-    and left out of the built days; a lost connection still aborts."""
+def _fake_full_day_build(
+    monkeypatch: pytest.MonkeyPatch, fail: dict[date, Exception]
+) -> tuple[list[str], list[list[date]]]:
+    """Patch the day build to raise ``fail[day]``; returns the logged error events and the day lists
+    ``_mark_waiting`` was called with."""
     from contextlib import asynccontextmanager
 
     @asynccontextmanager
@@ -476,24 +510,222 @@ async def test_a_failing_full_day_is_skipped_and_the_other_days_still_build(
         yield "conn"
 
     async def fake_build(conn: Any, spec: Any, day: date) -> int:
-        if day == date(2026, 12, 5):
-            raise ValueError("boom")
+        if day in fail:
+            raise fail[day]
         return 2
 
     errors: list[str] = []
+    marked: list[list[date]] = []
+
+    async def fake_mark(engine: Any, spec: Any, days: Any) -> None:
+        marked.append(list(days))
+
     monkeypatch.setattr(rollup, "transaction", fake_tx)
     monkeypatch.setattr(rollup, "_build_day", fake_build)
+    monkeypatch.setattr(rollup, "_mark_waiting", fake_mark)
     monkeypatch.setattr(rollup.log, "error", lambda event, **kw: errors.append(event))
+    monkeypatch.setattr(rollup.log, "warning", lambda event, **kw: None)
+    return errors, marked
+
+
+async def test_a_failing_full_day_is_skipped_and_the_other_days_still_build(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One old day that always fails must not stop yesterday (built after it): it is logged, kept as a failure,
+    marked waiting once at the end and left out of the built days; a lost connection still aborts."""
+    errors, marked = _fake_full_day_build(monkeypatch, {date(2026, 12, 5): ValueError("boom")})
     failures: list[Exception] = []
     days = [date(2026, 12, 5), date(2026, 12, 8), date(2026, 12, 9)]
     spec = rollup.TABLES["ticket_daily"]
-    rows, built, failed = await rollup._build_full_days(None, _settings(), spec, days, failures)  # type: ignore[arg-type]
-    assert (rows, built, failed) == (4, days[1:], days[:1])
+    ps = rollup._PassState()
+    rows, built, not_built = await rollup._build_full_days(
+        None,  # type: ignore[arg-type]
+        _settings(),
+        spec,
+        days,
+        failures,
+        ps,
+    )
+    assert (rows, built, not_built) == (4, days[1:], days[:1])
     assert errors == ["rollup_day_failed"] and len(failures) == 1
+    assert marked == [days[:1]]
+    assert ps.built and ps.failures == 1 and ps.day_streak == 0  # a built day ended the streak
 
     async def gone(conn: Any, spec: Any, day: date) -> int:
         raise psycopg.OperationalError("connection refused")
 
     monkeypatch.setattr(rollup, "_build_day", gone)
     with pytest.raises(psycopg.OperationalError):
-        await rollup._build_full_days(None, _settings(), spec, days, [])  # type: ignore[arg-type]
+        await rollup._build_full_days(None, _settings(), spec, days, [], rollup._PassState())  # type: ignore[arg-type]
+
+
+async def test_two_failed_days_in_a_row_stop_the_day_builds_and_every_day_not_built_waits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The second failure in a row ends the day builds without raising; the failed and the untried days are
+    marked waiting by one call; a day built in between resets the streak."""
+    boom = ValueError("boom")
+    days = [date(2026, 12, d) for d in range(5, 10)]
+    spec = rollup.TABLES["ticket_daily"]
+    _errors, marked = _fake_full_day_build(
+        monkeypatch, {days[0]: boom, days[1]: boom, days[2]: boom}
+    )
+    ps = rollup._PassState()
+    _rows, built, not_built = await rollup._build_full_days(None, _settings(), spec, days, [], ps)  # type: ignore[arg-type]
+    assert (built, not_built) == ([], days) and marked == [days]
+    assert ps.stopped and ps.days_stopped  # nothing built, two failed
+
+    _errors, marked = _fake_full_day_build(
+        monkeypatch, {days[0]: boom, days[2]: boom, days[4]: boom}
+    )
+    ps = rollup._PassState()
+    _rows, built, not_built = await rollup._build_full_days(None, _settings(), spec, days, [], ps)  # type: ignore[arg-type]
+    assert not_built == [days[0], days[2], days[4]] and built == [days[1], days[3]]
+    assert marked == [not_built]
+    assert not ps.stopped and not ps.days_stopped  # the last failure is a streak of one
+
+
+async def test_a_pass_that_built_something_is_not_stopped_but_its_day_builds_can_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    boom = ValueError("boom")
+    days = [date(2026, 12, d) for d in range(5, 10)]
+    spec = rollup.TABLES["ticket_daily"]
+    _errors, marked = _fake_full_day_build(monkeypatch, {days[1]: boom, days[2]: boom})
+    ps = rollup._PassState()
+    _rows, built, not_built = await rollup._build_full_days(None, _settings(), spec, days, [], ps)  # type: ignore[arg-type]
+    assert built == [days[0]] and not_built == days[1:] and marked == [days[1:]]
+    assert ps.built and not ps.stopped and ps.days_stopped
+    # a later phase with the same state tries nothing, and marks what it was given
+    _rows, built, not_built = await rollup._build_full_days(
+        None, _settings(), spec, days[:2], [], ps
+    )  # type: ignore[arg-type]
+    assert built == [] and not_built == days[:2] and marked[-1] == days[:2]
+
+
+def test_the_pass_state_counts_targets_for_the_stop_but_not_for_the_day_streak(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(rollup.log, "warning", lambda event, **kw: events.append((event, kw)))
+    spec = rollup.TABLES["ticket_daily"]
+    ps = rollup._PassState()
+    ps.failed(spec, day=True)
+    ps.failed(spec, day=False)  # a target: counts for the stop, adds nothing to the streak
+    assert ps.stopped and ps.day_streak == 1 and ps.days_stopped
+    ps.failed(spec, day=False)
+    assert events == [("rollup_pass_stopped", {"table": "ticket_daily", "failures": 2})]  # once
+    built = rollup._PassState(built=True, failures=5, day_streak=1)
+    assert not built.stopped and not built.days_stopped
+    built.failed(spec, day=True)
+    assert not built.stopped and built.days_stopped
+
+
+async def test_a_resource_limit_skips_the_day_and_a_statement_timeout_is_not_retried(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _errors, marked = _fake_full_day_build(
+        monkeypatch,
+        {
+            date(2026, 12, 5): _db_error(psycopg.OperationalError, "53400"),
+            date(2026, 12, 7): _db_error(psycopg.OperationalError, "57014"),
+        },
+    )
+    calls: list[date] = []
+    inner = rollup._build_day
+
+    async def counting(conn: Any, spec: Any, day: date) -> int:
+        calls.append(day)
+        return await inner(conn, spec, day)
+
+    monkeypatch.setattr(rollup, "_build_day", counting)
+    days = [date(2026, 12, 5), date(2026, 12, 6), date(2026, 12, 7)]
+    spec = rollup.TABLES["ticket_daily"]
+    _rows, built, not_built = await rollup._build_full_days(
+        None,  # type: ignore[arg-type]
+        _settings(),
+        spec,
+        days,
+        [],
+        rollup._PassState(),
+    )
+    assert (built, not_built) == (
+        [days[1]],
+        [days[0], days[2]],
+    ) and calls == days  # one attempt each
+    assert marked == [not_built]
+
+
+async def test_a_lock_timeout_is_retried_once_and_a_failing_mark_aborts_the_table(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lock = _db_error(psycopg.OperationalError, "55P03")
+    _errors, _marked = _fake_full_day_build(monkeypatch, {date(2026, 12, 5): lock})
+    calls: list[date] = []
+    inner = rollup._build_day
+
+    async def counting(conn: Any, spec: Any, day: date) -> int:
+        calls.append(day)
+        return await inner(conn, spec, day)
+
+    async def broken_mark(engine: Any, spec: Any, days: Any) -> None:
+        raise ValueError("cannot mark")
+
+    monkeypatch.setattr(rollup, "_build_day", counting)
+    monkeypatch.setattr(rollup, "_mark_waiting", broken_mark)
+    spec = rollup.TABLES["ticket_daily"]
+    with pytest.raises(ValueError, match="cannot mark"):
+        await rollup._build_full_days(
+            None,  # type: ignore[arg-type]
+            _settings(),
+            spec,
+            [date(2026, 12, 5)],
+            [],
+            rollup._PassState(),
+        )
+    assert calls == [date(2026, 12, 5)] * 2  # retried once, then marked (and the mark failed)
+
+
+async def test_waiting_days_left_out_are_progress_while_the_count_falls_or_the_cut_goes_away(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A table with only waiting days left out (no first_cut) is capped: fewer left is progress, the same
+    number pass after pass is a stall with the warning; a first_cut that goes away is progress too."""
+    events: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(rollup.log, "warning", lambda event, **kw: events.append((event, kw)))
+    only_waiting = {"waiting_left": 5}
+    waits = await _loop_waits(
+        monkeypatch,
+        [_pass(ticket_daily=dict(only_waiting))] * 5,
+    )
+    assert waits == [rollup.CAPPED_PAUSE_S, 3600, 3600, 3600, 3600]
+    assert events == [
+        ("rollup_not_converging", {"table": "ticket_daily", "passes": 3}),
+        ("rollup_not_converging", {"table": "ticket_daily", "passes": 4}),
+    ]
+    events.clear()
+    plan = [_pass(ticket_daily={"waiting_left": n}) for n in (9, 7, 4)]
+    assert await _loop_waits(monkeypatch, [*plan, _pass()]) == [rollup.CAPPED_PAUSE_S] * 3 + [3600]
+    assert events == []
+    # the cut is gone (first_cut -> None) while waiting days remain at the same count: progress
+    plan = [
+        _pass(ticket_daily={"cut": 4, "waiting_left": 3}),
+        _pass(ticket_daily={"waiting_left": 3}),
+    ]
+    assert await _loop_waits(monkeypatch, [*plan, _pass()]) == [
+        rollup.CAPPED_PAUSE_S,
+        rollup.CAPPED_PAUSE_S,
+        3600,
+    ]
+    # first_cut later is progress, none to a date is not
+    plan = [
+        _pass(ticket_daily={"cut": 4}),
+        _pass(ticket_daily={"cut": 6}),
+        _pass(ticket_daily={"cut": 6}),
+    ]
+    assert await _loop_waits(monkeypatch, plan) == [
+        rollup.CAPPED_PAUSE_S,
+        rollup.CAPPED_PAUSE_S,
+        3600,
+    ]
+    assert events == []
