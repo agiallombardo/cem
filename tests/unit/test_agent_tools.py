@@ -46,7 +46,8 @@ def test_every_tool_is_an_openai_function_and_every_tool_can_be_drawn() -> None:
 
 
 def test_totals_tools_are_the_example_files() -> None:
-    assert {n for n in _box().names if n in EXAMPLES} == set(EXAMPLES) and len(EXAMPLES) == 8
+    offered = set(EXAMPLES) - {"current_overage_by_offering"}
+    assert {n for n in _box().names if n in EXAMPLES} == offered and len(EXAMPLES) == 8
     spec = next(s for s in _box().specs() if s["function"]["name"] == "tickets_opened_per_week")
     params = spec["function"]["parameters"]
     assert set(params["properties"]) == {"from_date", "to_date", "customer_id"}
@@ -64,6 +65,16 @@ def test_an_omitted_optional_parameter_drops_its_filter_and_values_are_substitut
         {"member": "tickets.customer_id", "operator": "equals", "values": ["42"]}
     ]
     assert json.dumps(example["query"]).count("$") == 3  # the file itself is untouched
+
+
+def test_the_toolbox_does_not_offer_current_overage_until_its_table_is_built() -> None:
+    """summary.v_current_overage reads customer_offering_daily, which no job builds: the tool would answer
+    'nowhere' to every question. The example file stays for Cube."""
+    box = _box()
+    assert "current_overage_by_offering" in EXAMPLES
+    assert "current_overage_by_offering" not in box.names
+    assert "current_overage_by_offering" not in {s["function"]["name"] for s in box.specs()}
+    assert "current_overage_by_offering" not in a2ui.RENDERERS
 
 
 def test_overage_keeps_its_fixed_filter_when_the_customer_is_left_out() -> None:

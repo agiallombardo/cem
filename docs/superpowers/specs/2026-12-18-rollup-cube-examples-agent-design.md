@@ -66,7 +66,7 @@ and cut-over shadows out), grouped by source system, identity, offering, class a
 |---|---|
 | `opened_count`, `top_level_opened_count` | `effective_opened_at` on the day (top level: `is_top_level`) |
 | `resolved_count`, `closed_count` | `resolved_at` / `closed_at` on the day |
-| `open_backlog_count` | opened before the end of the day and not ended before it. Ended = `resolved_at` or `closed_at` before the day's end, whatever the status (a cancelled ticket with a `closed_at` counts until then). A ticket whose status is not open (`core.norm_status.is_open`) with neither timestamp has no usable end time and is in no day's backlog. `updated_at` is not an end time (it moves on every re-pull). Computed from timestamps, so a rebuild gives the same answer unless the records changed (a status change of a ticket with no resolved or closed time queues its rebuild from the open day, migration 0010) |
+| `open_backlog_count` | opened before the end of the day and not ended before it. Ended = `resolved_at` or `closed_at` before the day's end, whatever the status (a cancelled ticket with a `closed_at` counts until then). A ticket whose status is not open (`core.norm_status.is_open`) with neither timestamp has no usable end time and is in no day's backlog. `updated_at` is not an end time (it moves on every re-pull). Computed from timestamps, so a rebuild gives the same answer unless the records changed (a status change queues its rebuild from the ticket's first day when it flips the counted state, `is_open` or a `resolved_at` or `closed_at` before and after, and only today or its resolved or closed day otherwise, migration b0003) |
 | `sum_ack_seconds`, `sum_first_response_seconds` | on the day of the acknowledgement / first response, from `effective_opened_at`, never negative |
 | `sum_resolve_seconds`, `sum_time_worked_seconds` | on the resolve day; time worked is `chain_time_worked_seconds` |
 | `audit_mode_opened_count` | `core.v_ticket_audit_mode` opened on the day; in no other count |
@@ -105,7 +105,7 @@ the alert automation funnel, contract status, current overage (always sliced by 
 every member exists, every time dimension has a range, overage always has `unit_code`, and backlog is
 never summed across days.
 
-The agent's totals tools are these files: one source for every number.
+The agent's totals tools are these files: one source for every number. `current_overage_by_offering` is not offered (`NOT_OFFERED` in `tools.py`): it reads `summary.v_current_overage`, built from `customer_offering_daily`, which no job builds, so it would always answer "nothing is over". The file stays for Cube; the tool and its renderer return when the table is built.
 
 ## 3. The read-only agent (`cem.agent`)
 
@@ -118,7 +118,7 @@ New read endpoints the record tools need, over views that exist (no schema chang
 
 | Endpoint | Reads |
 |---|---|
-| `GET /api/v1/customers/{customer_id}/tickets` (keyset paged) | `core.v_ticket_effective` for the customer's identities, per identity: unchained tickets by `ticket_identity_opened_idx`, chained ones by `ticket_chain_identity_idx` (0010), each skipping rows the view hides by cheap tests before the view is probed |
+| `GET /api/v1/customers/{customer_id}/tickets` (keyset paged) | `core.v_ticket_effective` for the customer's identities, per identity: unchained tickets by `ticket_identity_opened_idx`, chained ones by `ticket_chain_identity_idx` (b0003), each skipping rows the view hides by cheap tests before the view is probed |
 | `GET /api/v1/customers/{customer_id}/contracts` | `core.v_contract` |
 | `GET /api/v1/customers/{customer_id}/offboarding-gaps` | `core.v_offboarding_gap` |
 | `GET /api/v1/offboarding/due` | `core.v_offboarding_due` |
@@ -132,7 +132,7 @@ The model's final answer is a short text plus which tool results to show.
 (`createSurface`, `updateComponents`, `updateDataModel`) using catalog components from the catalog design:
 `IdentityRow`, `TicketRow`, `ContractCard`, `OffboardingChecklist`, `FeedHealthRow`, `TicketTrend`,
 `AutomationFunnel`, `OverageCard`, `StatTile`, `DataFreshness`. Every emitted component is checked against
-that closed list. No action that writes is emitted (`OverageCard` has no send-to-sales).
+that closed list. None of the renderers emits `DataFreshness` or an `asOf` property yet: the catalog defines them as "complete to asOf", which needs `summary.day_state` (not read yet), and a request time would claim completeness to now. They are emitted once the agent reads `day_state`. No action that writes is emitted (`OverageCard` has no send-to-sales).
 
 **Entry points.** `POST /api/v1/agent/ask` (read key) returns `{"text", "messages"}`; `cem agent ask "…"`
 prints the same JSON. No renderer or app shell (the client framework is still an open question).

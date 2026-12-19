@@ -1,5 +1,11 @@
 """Backlog trigger and chained-ticket index (round-4 review fixes).
 
+Refuses first (catalog reads only, before any DDL) when a role can UPDATE core.ticket but cannot SELECT
+core.norm_status: the new core.queue_ticket_rebuild() is SECURITY INVOKER and reads core.norm_status on every
+UPDATE of core.ticket, so that role's writes would fail with 42501 the moment this commits. The error names the
+roles (names only) and the GRANT to run; the version stays at b0002. Superusers, the table owner and roles that
+are members of the owner are not checked.
+
 Executes migrations/sql/0003_ticket_backlog_trigger.sql as raw SQL (replaces core.queue_ticket_rebuild), then,
 in autocommit after that transaction committed, migrations/sql/0003_ticket_chain_identity_idx.sql
 (CREATE INDEX CONCURRENTLY, which cannot run in a transaction). In the transaction that stamps the version the
@@ -45,8 +51,32 @@ _VALID_INDEX_SQL = (
     "AND i.indrelid = 'core.ticket'::regclass AND i.indisvalid"
 )
 
+# Roles that can UPDATE core.ticket (table- or column-level) and cannot SELECT core.norm_status. Catalog reads
+# only: no lock, no DDL, one statement (pooler-safe).
+_UNGRANTED_WRITERS_SQL = """
+SELECT r.rolname FROM pg_roles r
+WHERE NOT r.rolsuper
+  AND r.rolname !~ '^pg_'
+  AND NOT pg_has_role(r.oid, (SELECT relowner FROM pg_class WHERE oid = 'core.ticket'::regclass), 'MEMBER')
+  AND has_any_column_privilege(r.oid, 'core.ticket', 'UPDATE')
+  AND NOT has_table_privilege(r.oid, 'core.norm_status', 'SELECT')
+ORDER BY r.rolname
+"""
+
+
+def _refuse_writers_without_norm_status_select() -> None:
+    roles = [r[0] for r in op.get_bind().execute(sa.text(_UNGRANTED_WRITERS_SQL)).all()]
+    if roles:
+        raise CommandError(
+            "0003 refused: these roles can UPDATE core.ticket but cannot SELECT core.norm_status, which the "
+            "new core.queue_ticket_rebuild() reads on every UPDATE of core.ticket (their writes would fail "
+            f"with 42501): {', '.join(roles)}. Run GRANT SELECT ON core.norm_status TO <role> for each "
+            "(README, 'Migration b0003'), then `cem db upgrade` again; the version stays at b0002"
+        )
+
 
 def upgrade() -> None:
+    _refuse_writers_without_norm_status_select()
     raw = op.get_bind().connection.driver_connection
     with raw.cursor() as cur:  # type: ignore[union-attr]
         cur.execute(FUNCTION_FILE.read_text(encoding="utf-8"))

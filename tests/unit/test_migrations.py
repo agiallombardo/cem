@@ -311,6 +311,9 @@ def test_0003_runs_the_function_file_then_the_index_in_autocommit_with_no_sessio
         def first(self) -> tuple[int] | None:
             return None if "NOT i.indisvalid" in log[-1] else (1,)
 
+        def all(self) -> list[tuple[str]]:
+            return []  # the preflight: no role can update core.ticket without SELECT on core.norm_status
+
     class Bind:
         connection = SimpleNamespace(driver_connection=SimpleNamespace(cursor=Cursor))
 
@@ -335,11 +338,13 @@ def test_0003_runs_the_function_file_then_the_index_in_autocommit_with_no_sessio
     )
     mod.upgrade()
     kinds = [entry.split(":", 1)[0] for entry in log]
-    assert kinds == ["file", "autocommit", "query", "op", "autocommit", "query"]
-    assert "CREATE INDEX CONCURRENTLY IF NOT EXISTS ticket_chain_identity_idx" in log[3]
-    assert "WHERE chain_depth > 0" in log[3]
+    # the preflight query (a catalog read, before any DDL) comes first
+    assert kinds == ["query", "file", "autocommit", "query", "op", "autocommit", "query"]
+    assert "has_any_column_privilege" in log[0]
+    assert "CREATE INDEX CONCURRENTLY IF NOT EXISTS ticket_chain_identity_idx" in log[4]
+    assert "WHERE chain_depth > 0" in log[4]
     for entry in log[
-        1:
+        2:
     ]:  # the autocommit steps (the function file's own SET clauses are not session state)
         assert _SESSION_STATE.search(re.sub(r"(?m)--.*$", "", entry.split(":", 1)[1])) is None
     with pytest.raises(NotImplementedError, match="forward-fix only"):

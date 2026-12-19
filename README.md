@@ -96,8 +96,8 @@ Each calling app has a Bearer API key, configured in `CEM_API_KEYS` as comma-sep
 
 | Scope | May call |
 |---|---|
-| `read` | every GET route |
-| `operate` | GET routes and every write (POST) route |
+| `read` | every GET route and `POST /agent/ask` (it writes nothing) |
+| `operate` | GET routes, `POST /agent/ask` and every write (POST) route |
 
 A write with a `read` key is refused: 403 `forbidden_scope`. So is `GET /ingest/jobs/{job_id}/controls`,
 the one read that needs `operate`: it names the people who paused, resumed or cancelled a job. The old `name:secret` form is still
@@ -161,7 +161,7 @@ Interactive OpenAPI docs (`/docs`, `/redoc`, schema at `/openapi.json`) are serv
 | GET | `/ingest/parity/{parity_id}` | A parity run's summary |
 | GET | `/ingest/parity/{parity_id}/diffs` | A parity run's differences, paged |
 
-POST routes need the `operate` scope and `X-CEM-Actor`. Feed pause and resume return the feed's current
+Write routes (every POST except `/agent/ask`) need the `operate` scope and `X-CEM-Actor`. Feed pause and resume return the feed's current
 state (`is_enabled`, `paused_until`, `health`). Request bodies are strict: an unknown field (a typo such as
 `untill`) is 422 `validation_error`, never silently ignored; `until` on a feed pause must be in the future and
 at most 3650 days ahead (a little under 10 calendar years; the CLI `feed-pause --until` applies the same rule). Free-text query, path and body values
@@ -558,7 +558,18 @@ scope still lower the start, so a back-dated record becomes a gap and is built i
 it read as processed once their work is built. One `rollup_table` log line per table per pass: `days_built` (full days, crossover days
 included), `crossover_days` (of those, the days promoted from identity targets), `target_days_built` (includes the days a target built before it failed), `targets_finished` (targets that built
 days and ended with no continuation; a target with nothing left to build is claimed but not counted), `targets_advanced` (unreached targets
-moved on by the crossover), `targets_left`, `target_failures`, `rows_written`, `queue_claimed`, `capped`, `duration_ms`.
+moved on by the crossover), `targets_left`, `target_failures`, `rows_written`, `queue_claimed`, `capped`, `day_failures` (full days that failed), `duration_ms`.
+
+A full day (the last days, a gap or a `*_all_day` row) that fails after one retry when transient (a statement timeout, a temp-file
+limit, a data error) is logged as `rollup_day_failed` (`table`, `day`) and skipped: the other days, yesterday and the identity
+targets still run in that pass. A `*_all_day` queue row whose span includes a failed day stays unprocessed (rows that start after
+it are claimed), and the table is reported failed like a failing target (exit code as for any failed table); only a lost database
+connection aborts the table. The cap continuation row is queued either way.
+
+`cem summary rollup` owns the queue scopes `ticket_day`, `ticket_noid_day`, `ticket_all_day`, `alert_day`, `alert_noid_day` and
+`alert_all_day`. Any other consumer claims with `summary.claim_rebuild(text[])` and its own scopes; the zero-argument
+`summary.claim_rebuild()` must not run while the rollup does. Changing `core.norm_status.is_open` for a status changes which
+tickets count as backlog for every past day, and nothing queues that: insert a `ticket_all_day` row with the `INSERT` below.
 
 To rebuild every ticket day (for instance after tickets with no times changed status while the b0002 trigger was live), queue one
 full rebuild; `NULL` means from the first record, or give the first day:
@@ -598,6 +609,7 @@ days exist, unsetting `CEM_ROLLUP_START_DATE` does not move the start earlier th
 | `CEM_ROLLUP_TARGET_CROSSOVER` | 50 | a day wanted by at least this many identity targets is built in full instead (one statement for every identity), within the room `CEM_ROLLUP_MAX_DAYS` leaves; at least 2 |
 | `CEM_ROLLUP_LOOKBACK_DAYS` | 3 | last days rebuilt every pass (late records the triggers do not queue) |
 | `CEM_ROLLUP_INTERVAL_S` | 3600 | seconds between passes of `--loop` |
+| `CEM_ROLLUP_STATEMENT_TIMEOUT_MS` | unset | `statement_timeout` (milliseconds) of every full-day and target-day build; unset keeps the role or database default. A timed-out day or target is logged and left for the next pass |
 | `CEM_ROLLUP_START_DATE` | unset | first day to build (default: the earliest day already built, else first ticket open / alert receipt day, which scans the whole table). Setting it is recommended in production |
 
 Grants of the rollup role (group `rollup`; it must not get `DELETE` on the queue or `UPDATE` beyond `processed_at`):
@@ -665,12 +677,14 @@ plain text plus [A2UI](docs/superpowers/specs/2026-12-04-cem-a2ui-catalog-design
 - Without its settings the API answers 503 `agent_not_configured` (the message names the variables) and the
   CLI exits 2. A model failure is 502 `agent_upstream_error`.
 - The Cube queries are read from `cube/examples/` in the source tree (the image copies them).
-- The `DataFreshness` footer says when the numbers were read; it does not yet check `summary.day_state`.
+- No surface carries a `DataFreshness` footer or an `asOf` property: nothing reads `summary.day_state` yet, and a request time would claim the summaries are complete to now (the rollup never builds today). Totals cover complete days only.
+- The agent does not offer `current_overage_by_offering` yet: `summary.v_current_overage` reads `customer_offering_daily`, which no job builds, so the tool would answer "nothing is over" to every question. The Cube example file stays; the tool appears once the table is built.
+- Compose (`docker compose --profile app`) does not configure the agent: no Cube service and no `CEM_AGENT_*` or `CEM_CUBE_*` are passed. Set them on the `api` service; inside the stack `CEM_AGENT_API_URL` is `http://api:8000`, not `http://localhost:8000`.
 
 | Variable | Meaning |
 |---|---|
 | `CEM_OPENROUTER_API_KEY`, `CEM_OPENROUTER_CHAT_MODEL` | The model (see above) |
-| `CEM_AGENT_API_URL` | Base URL of the CEM API the agent reads records from, e.g. `http://localhost:8000` |
+| `CEM_AGENT_API_URL` | Base URL of the CEM API the agent reads records from, e.g. `http://localhost:8000` (`http://api:8000` inside the compose stack) |
 | `CEM_AGENT_API_KEY` | A `read` key from `CEM_API_KEYS` for the agent's own use (secret) |
 | `CEM_CUBE_API_URL` | Base URL of Cube, e.g. `http://localhost:4000` |
 | `CEM_CUBE_API_SECRET` | Cube's `CUBEJS_API_SECRET`; signs a 60-second HS256 token per request (secret) |
@@ -791,7 +805,7 @@ one-line JSON events (`CEM_LOG_JSON=false` for a console renderer) with `timesta
 migrations, then runs the API on `http://127.0.0.1:8000` (`CEM_API_PORT` moves it), the worker, the
 scheduler and the daily rollup, all with `CEM_ENVIRONMENT=dev`. This needs Docker Compose 2.24+ (with podman-compose only 1.6.0 is
 verified); an older Docker Compose cannot parse the file at all, so `make db-up` fails too. Set `CEM_API_KEYS`
-in `.env` or the shell first; of the other settings in `.env` only `CEM_OPENROUTER_*` reach the containers. For
+in `.env` or the shell first; of the other settings in `.env` only `CEM_OPENROUTER_*` and `CEM_ROLLUP_*` (for the `rollup` service; set `CEM_ROLLUP_START_DATE` in production) reach the containers. Compose does not configure the read-only agent: it has no Cube service and passes no `CEM_AGENT_*` or `CEM_CUBE_*`, so `POST /agent/ask` answers 503 `agent_not_configured` until you add those variables to the `api` service yourself (see "The read-only agent"). For
 the dlt feeds, copy `.env.ingest.example` to `.env.ingest` (optional; read by the worker only) and
 [register the feeds](docs/ingestion-dlt.md). Stop with `docker compose --profile app down` (the data volume stays).
 
@@ -1013,7 +1027,7 @@ except that entering costs needs at least one `fin.cost_category` row (the pack 
   `core.deal_quantity` with six arguments.
 - Every insert, every delete and every update of a column that counts, on a ticket, an alert or an SLA result, queues
   rebuild rows: `summary.rebuild_queue` grows from the first commit on, before any consumer exists to claim them.
-- Queue consumers claim work with `summary.claim_rebuild()` (or `summary.claim_rebuild(text[])` for named scopes).
+- Queue consumers claim work with `summary.claim_rebuild(text[])` for their own scopes (the zero-argument `summary.claim_rebuild()` claims every scope, including the rollup's; do not run it alongside `cem summary rollup`).
   `summary.v_rebuild_pending` has no `max_rebuild_id`, and a failed run cannot clear `processed_at`.
 - `core.ensure_year_partitions()` does not raise when it cannot create a partition: it logs `WARNING partition creation failed for: ...`
   and returns. Alert on any row of `core.v_partition_horizon` with `below_minimum` (see "Operations to schedule"); the view lists every
@@ -1147,7 +1161,7 @@ partition yourself after it: the no-truncate trigger on a `landing.source_record
 
 **Operations to schedule.** Nightly: `SELECT core.refresh_cutover_windows();` (group `job_refresh`). Daily:
 `SELECT summary.purge_rebuild_queue();` (group `job_purge`; deletes processed queue rows older than 30 days; the argument
-changes that). The rebuild job claims work with `SELECT * FROM summary.claim_rebuild();` (group `job_claim`). Alert on any row of
+changes that). A rebuild job of your own claims work with `SELECT * FROM summary.claim_rebuild(ARRAY[...]);` (group `job_claim`), naming only its own scopes. `cem summary rollup` owns `ticket_day`, `ticket_noid_day`, `ticket_all_day`, `alert_day`, `alert_noid_day` and `alert_all_day`: it reads them with a plain `SELECT` and marks only the rows it read, so the zero-argument `summary.claim_rebuild()` (which marks every unprocessed row processed) must not run while the rollup does, or it takes the rollup's rows and those days stay complete with stale data. Alert on any row of
 `core.v_cutover_window_drift` (it must stay empty) and on any row of `core.v_partition_horizon` with `below_minimum` (a year
 partition could not be created: `core.ensure_year_partitions` only warns).
 
@@ -1161,7 +1175,10 @@ PostgreSQL checks that right when the statement starts, whatever rows it touches
 `core.ticket`, even of `source_url` alone, needs `SELECT` on `core.norm_status`**, and a writer without it is refused with
 `42501 permission denied for table norm_status`. Before running the upgrade, `GRANT SELECT ON core.norm_status TO <role>` to
 every role that updates `core.ticket` (the groups `ticket_read` and `ticket_read_cols` of "Grants" include it; the table exists
-at b0002, so the grant can be made first and is harmless to the old function).
+at b0002, so the grant can be made first and is harmless to the old function). The upgrade checks this first, from the catalogs, before any
+change: it refuses (`CommandError`, exit 2 `migration_error`) and names the roles (names only) that hold `UPDATE` on `core.ticket`, on the table or on
+any column, and lack `SELECT` on `core.norm_status`; the version stays at b0002 until the grants are made. Superusers, the table's owner, roles that are
+members of the owner and the built-in `pg_*` roles are not checked.
 
 1. `core.queue_ticket_rebuild()` is replaced (one transaction, `lock_timeout` 5 s, no table locked). The daily rollup counts a ticket
    in `open_backlog_count` on the days before its first end time only while it is *counted*: its status is open

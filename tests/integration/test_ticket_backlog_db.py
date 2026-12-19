@@ -7,6 +7,7 @@ tested against the daily rollup in ``test_rollup_db.py`` and in ``tests/schema/r
 
 from __future__ import annotations
 
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -119,3 +120,37 @@ def test_a_missing_index_keeps_the_version_at_b0002_and_a_rerun_finishes(
         with psycopg.connect(libpq_url(url)) as conn:
             assert _version(conn) == "b0003"
             assert _index(conn) == (True,)
+
+
+@pytest.mark.parametrize("grant", ["UPDATE ON core.ticket", "UPDATE (source_url) ON core.ticket"])
+def test_the_upgrade_refuses_a_writer_without_select_on_norm_status_until_granted(
+    grant: str,
+) -> None:
+    """The new function reads core.norm_status as the updating role: a role that can UPDATE core.ticket (the table or
+    one column) without SELECT on it would fail with 42501 after the upgrade, so the upgrade names it and stops."""
+    role = f"cem_it_writer_{uuid.uuid4().hex[:10]}"
+    with throwaway_database() as url:
+        command.upgrade(alembic_config(url), "b0002")
+        with psycopg.connect(libpq_url(url), autocommit=True) as conn:
+            source = _function_source(conn)
+            conn.execute(f'CREATE ROLE "{role}"')  # type: ignore[arg-type]
+            conn.execute(f'GRANT USAGE ON SCHEMA core TO "{role}"')  # type: ignore[arg-type]
+            conn.execute(f'GRANT {grant} TO "{role}"')  # type: ignore[arg-type]
+        try:
+            with pytest.raises(CommandError, match=role) as info:
+                command.upgrade(alembic_config(url), "head")
+            assert "GRANT SELECT ON core.norm_status" in str(info.value)
+            with psycopg.connect(libpq_url(url)) as conn:
+                assert _version(conn) == "b0002"
+                assert _function_source(conn) == source  # unchanged
+                assert _index(conn) is None
+            with psycopg.connect(libpq_url(url), autocommit=True) as conn:
+                conn.execute(f'GRANT SELECT ON core.norm_status TO "{role}"')  # type: ignore[arg-type]
+            command.upgrade(alembic_config(url), "head")
+            with psycopg.connect(libpq_url(url)) as conn:
+                assert _version(conn) == "b0003"
+                assert _index(conn) == (True,)
+        finally:
+            with psycopg.connect(libpq_url(url), autocommit=True) as conn:
+                conn.execute(f'DROP OWNED BY "{role}"')  # type: ignore[arg-type]
+                conn.execute(f'DROP ROLE "{role}"')  # type: ignore[arg-type]

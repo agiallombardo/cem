@@ -8,7 +8,7 @@ One JSON file per question: `{"title", "question", "params", "query"}`.
   parameter the caller left out is dropped.
 - An optional `note` says how to read the result.
 
-The CEM agent's totals tools are these files, so there is one source for every number. Dates are UTC days;
+The CEM agent's totals tools are these files, so there is one source for every number (except `current_overage_by_offering`, which the agent leaves out until `summary.customer_offering_daily` is built). Dates are UTC days;
 only days the rollup marked complete are counted.
 
 | File | Question |
@@ -19,7 +19,7 @@ only days the rollup marked complete are counted.
 | `ticket_activity_by_source_system.json` | Tickets opened per week, one series per ticketing system |
 | `alert_automation_funnel.json` | Alerts received and what became of them over a date range |
 | `contract_status_counts.json` | Contracts per status |
-| `current_overage_by_offering.json` | Observed above sold, per offering and `unit_code` |
+| `current_overage_by_offering.json` | Observed above sold, per offering and `unit_code` (the CEM agent does not offer it yet: `customer_offering_daily` is not built, so it would return no rows) |
 | `feed_health_totals.json` | Feed counts by health |
 
 ## REST API

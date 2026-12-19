@@ -115,6 +115,12 @@ _PARAM_TYPES: dict[str, Any] = {
 }
 
 
+#: Examples whose data nothing builds yet: ``summary.v_current_overage`` reads ``customer_offering_daily``, which no
+#: job fills, so the tool would answer "nothing is over" for every question. The file stays (it is Cube's example);
+#: the agent offers it once the table is built.
+NOT_OFFERED: frozenset[str] = frozenset({"current_overage_by_offering"})
+
+
 def load_examples(directory: Path | None = None) -> dict[str, dict[str, Any]]:
     """Every ``*.json`` example by file stem."""
     found: dict[str, dict[str, Any]] = {}
@@ -185,6 +191,8 @@ class Toolbox:
         for tool in self._record_tools(records):
             self._tools[tool.name] = tool
         for stem, example in (load_examples() if examples is None else examples).items():
+            if stem in NOT_OFFERED:
+                continue
             self._tools[stem] = self._totals_tool(stem, example, cube)
 
     @staticmethod

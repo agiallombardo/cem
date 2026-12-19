@@ -257,6 +257,8 @@ class Settings(BaseSettings):
     # identities is cheaper than that many per-identity statements).
     rollup_target_crossover: int = Field(50, ge=2)
     rollup_interval_s: float = Field(3600.0, gt=0)
+    # Statement timeout (ms) of every day and target build of the rollup; None keeps the role/database default.
+    rollup_statement_timeout_ms: int | None = Field(None, ge=1)
     rollup_start_date: date | None = None  # default: the first ticket open / alert receipt day
 
     # Job queue / workers (cem.ingestion.worker, cem.ingestion.scheduler).

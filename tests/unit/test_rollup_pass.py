@@ -6,6 +6,7 @@ import asyncio
 from datetime import date
 from typing import Any
 
+import psycopg
 import pytest
 
 from cem.config import Settings
@@ -461,3 +462,38 @@ async def test_a_split_continuation_that_moves_on_is_not_a_repeat(
     plan = [_targets(built=2000, continuation=(7, date(2026, 12, d))) for d in (3, 3, 4, 4, 5)]
     await _loop_waits(monkeypatch, [*plan, _pass()])
     assert events == []
+
+
+async def test_a_failing_full_day_is_skipped_and_the_other_days_still_build(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One old day that always fails must not stop yesterday (built after it): it is logged, kept as a failure
+    and left out of the built days; a lost connection still aborts."""
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def fake_tx(engine: Any, actor: str, **kw: Any) -> Any:
+        yield "conn"
+
+    async def fake_build(conn: Any, spec: Any, day: date) -> int:
+        if day == date(2026, 12, 5):
+            raise ValueError("boom")
+        return 2
+
+    errors: list[str] = []
+    monkeypatch.setattr(rollup, "transaction", fake_tx)
+    monkeypatch.setattr(rollup, "_build_day", fake_build)
+    monkeypatch.setattr(rollup.log, "error", lambda event, **kw: errors.append(event))
+    failures: list[Exception] = []
+    days = [date(2026, 12, 5), date(2026, 12, 8), date(2026, 12, 9)]
+    spec = rollup.TABLES["ticket_daily"]
+    rows, built, failed = await rollup._build_full_days(None, _settings(), spec, days, failures)  # type: ignore[arg-type]
+    assert (rows, built, failed) == (4, days[1:], days[:1])
+    assert errors == ["rollup_day_failed"] and len(failures) == 1
+
+    async def gone(conn: Any, spec: Any, day: date) -> int:
+        raise psycopg.OperationalError("connection refused")
+
+    monkeypatch.setattr(rollup, "_build_day", gone)
+    with pytest.raises(psycopg.OperationalError):
+        await rollup._build_full_days(None, _settings(), spec, days, [])  # type: ignore[arg-type]

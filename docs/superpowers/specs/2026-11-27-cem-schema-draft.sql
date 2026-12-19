@@ -2569,9 +2569,10 @@ CREATE TRIGGER customer_rebuild AFTER UPDATE ON core.customer
 --
 -- EXCEPTION, so that hourly status churn stays cheap: when the only columns that changed outside that list are
 -- norm_status, source_status, resolved_at and closed_at, the day is the current UTC day or the old or new resolved or
--- closed day, whichever is earliest, with no chain start. When old and new resolved_at and closed_at are ALL NULL
--- the ticket has no end time, its current status alone decides whether it counts in the open backlog on every day
--- since it opened, so the change queues from the first day like any other (migration b0003).
+-- closed day, whichever is earliest, with no chain start, but only when the ticket's counted state is the same
+-- before and after: (is_open of norm_status OR resolved_at OR closed_at) old = new. A ticket counts in the open
+-- backlog on the days before its first end time only while it is counted, so a status-only change that flips the
+-- counted state changes every day since it opened and queues from the first day like any other (migration b0003).
 CREATE FUNCTION core.queue_ticket_rebuild() RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp

@@ -24,7 +24,8 @@
 --
 -- Grant note (no SQL here): the new function reads core.norm_status as the updating role (it is not SECURITY
 -- DEFINER), so every role that updates core.ticket needs SELECT on core.norm_status before this runs, and a
--- database already at b0002 needs the grant before it upgrades (README, "Grants").
+-- database already at b0002 needs the grant before it upgrades (README, "Grants"). The Alembic revision checks this
+-- before this file runs and refuses the upgrade, naming the roles, when a role can UPDATE core.ticket without it.
 --
 -- Runs in one transaction. Locks: CREATE OR REPLACE FUNCTION takes a lock on the function only; no table is
 -- locked. The lock timeout is the transaction's, so a blocked catalog update fails fast instead of queueing.

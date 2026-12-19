@@ -582,6 +582,49 @@ async def _claim(conn: AsyncConnection, ids: Sequence[int]) -> None:
     )
 
 
+async def _build_full_days(
+    engine: AsyncEngine,
+    settings: Settings,
+    spec: RollupTable,
+    days: Sequence[date],
+    failures: list[Exception],
+) -> tuple[int, list[date], list[date]]:
+    """Each full day in its own transaction (one retry when transient). A day whose build fails after that
+    (a statement timeout, a temp-file limit, a data error) is logged as ``rollup_day_failed``, kept in
+    ``failures`` and left out, so one bad day never blocks yesterday, the other days or the identity targets;
+    only a lost database connection aborts. Returns ``(rows, built days, failed days)``."""
+    rows = 0
+    built: list[date] = []
+    failed: list[date] = []
+    for day in days:
+        for attempt in (1, 2):
+            try:
+                async with transaction(
+                    engine, ACTOR, statement_timeout_ms=settings.rollup_statement_timeout_ms
+                ) as conn:
+                    rows += await _build_day(conn, spec, day)
+                built.append(day)
+                break
+            except Exception as exc:
+                if not _is_target_failure(exc):
+                    raise
+                if attempt == 1 and _is_transient(exc):
+                    log.warning(
+                        "rollup_day_retry",
+                        table=spec.name,
+                        day=day.isoformat(),
+                        **error_fields(exc),
+                    )
+                    continue
+                log.error(
+                    "rollup_day_failed", table=spec.name, day=day.isoformat(), **error_fields(exc)
+                )
+                failures.append(exc)
+                failed.append(day)
+                break
+    return rows, built, failed
+
+
 async def rollup_table(
     engine: AsyncEngine,
     settings: Settings,
@@ -613,7 +656,6 @@ async def rollup_table(
             ).all()
         }
     all_rows = [r for r in queue if r.scope == spec.all_day_scope]
-    all_ids = [r.rebuild_id for r in all_rows]
     plan = select_days(
         start=start,
         today=today,
@@ -622,14 +664,22 @@ async def rollup_table(
         lookback=settings.rollup_lookback_days,
         cap=settings.rollup_max_days,
     )
-    rows = 0
-    for day in plan.days:
+    day_failures: list[Exception] = []
+    rows, built_days, failed_days = await _build_full_days(
+        engine, settings, spec, plan.days, day_failures
+    )
+    # a queue row covers its from_day through today: one that reaches a failed day stays unclaimed
+    last_failed = max(failed_days) if failed_days else None
+    safe_ids = [
+        r.rebuild_id
+        for r in all_rows
+        if last_failed is None or (r.from_day or date.min) > last_failed
+    ]
+    # the continuation names days the cap left out, which this pass never tried: queued either way
+    if safe_ids or (plan.first_cut is not None and spec.all_day_scope):
         async with transaction(engine, ACTOR) as conn:
-            rows += await _build_day(conn, spec, day)
-    if all_ids or (plan.first_cut is not None and spec.all_day_scope):
-        async with transaction(engine, ACTOR) as conn:
-            if all_ids:
-                await _claim(conn, all_ids)
+            if safe_ids:
+                await _claim(conn, safe_ids)
             if plan.first_cut is not None and spec.all_day_scope:
                 await conn.execute(
                     text(
@@ -638,7 +688,7 @@ async def rollup_table(
                     ),
                     {"scope": spec.all_day_scope, "d": plan.first_cut},
                 )
-    claimed = len(all_ids)
+    claimed = len(safe_ids)
     run = _TargetRun()
     if spec.day_scope and spec.noid_scope:
         run = await _run_targets(
@@ -649,13 +699,13 @@ async def rollup_table(
             start=start,
             today=today,
             complete=complete,
-            full_days=plan.days,
+            full_days=built_days,
         )
         rows += run.rows
         claimed += run.claimed
     result = TableResult(
         spec.name,
-        len(plan.days) + run.promoted,
+        len(built_days) + run.promoted,
         rows,
         claimed,
         round((time.monotonic() - started) * 1000),
@@ -669,7 +719,7 @@ async def rollup_table(
         run.continuation,
         run.promoted,
         run.advanced,
-        tuple(run.failures),
+        (*day_failures, *run.failures),
     )
     log.info(
         "rollup_table",
@@ -683,7 +733,8 @@ async def rollup_table(
         rows_written=result.rows_written,
         queue_claimed=result.queue_claimed,
         capped=plan.first_cut is not None,
-        target_failures=len(result.failures),
+        target_failures=len(run.failures),
+        day_failures=len(day_failures),
         duration_ms=result.duration_ms,
     )
     return result
@@ -741,7 +792,11 @@ async def _queue_continuations(
 
 
 async def _build_target(
-    engine: AsyncEngine, spec: RollupTable, work: TargetWork, built: list[int]
+    engine: AsyncEngine,
+    spec: RollupTable,
+    work: TargetWork,
+    built: list[int],
+    statement_timeout_ms: int | None = None,
 ) -> None:
     """The target's days, each in its own transaction; a transient failure of a day is retried once.
 
@@ -750,7 +805,9 @@ async def _build_target(
     for day in work.days:
         for attempt in (1, 2):
             try:
-                async with transaction(engine, ACTOR) as conn:
+                async with transaction(
+                    engine, ACTOR, statement_timeout_ms=statement_timeout_ms
+                ) as conn:
                     rows = await _build_target_day(conn, spec, day, work.identity_id)
                 built[0] += 1
                 built[1] += rows
@@ -830,11 +887,24 @@ async def _run_targets(
         crossover=settings.rollup_target_crossover,
         room=max(0, settings.rollup_max_days - len(full_days)),
     )
-    promoted = list(plan.promoted)
-    for day in promoted:  # wanted by many targets: one full build each, before the targets
-        async with transaction(engine, ACTOR) as conn:
-            out.rows += await _build_day(conn, spec, day)
+    day_rows, promoted, failed_promoted = await _build_full_days(
+        engine, settings, spec, plan.promoted, out.failures
+    )  # wanted by many targets: one full build each, before the targets
+    out.rows += day_rows
     out.promoted = len(promoted)
+    if failed_promoted:
+        # the plan left those days to the full build, which failed: plan again with the days that were
+        # built as full days and no crossover, so the targets take the failed days themselves
+        plan = plan_targets(
+            queue,
+            start=start,
+            today=today,
+            complete=complete,
+            full_days=[*full_days, *promoted],
+            budget=settings.rollup_max_target_days,
+            day_scope=day_scope,
+            noid_scope=noid_scope,
+        )
     handled: set[int] = set()  # queue rows whose target is done (claimed, or about to be)
     if plan.advance:
         ids = [i for a in plan.advance for i in a.row_ids]
@@ -858,7 +928,9 @@ async def _run_targets(
             for work in plan.work:
                 built = [0, 0]  # days and rows this target committed, also when it fails late
                 try:
-                    await _build_target(engine, spec, work, built)
+                    await _build_target(
+                        engine, spec, work, built, settings.rollup_statement_timeout_ms
+                    )
                 except Exception as exc:  # log it; its rows stay (or move on, see below); the other targets still run
                     out.days += built[0]  # what it built is spent budget all the same
                     out.rows += built[1]

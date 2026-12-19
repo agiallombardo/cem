@@ -1042,3 +1042,53 @@ async def test_a_kept_progress_pass_counts_as_progress(
     r = await _failing_identity_pass(eng, monkeypatch, settings, fail_from=date(2026, 12, 8))
     assert r.continuation is not None and r.continuation[1] == date(2026, 12, 8)
     assert _targets_progressed(_TargetState(r.targets_left, r.queue_head, None), r)
+
+
+async def test_a_failing_old_full_day_does_not_block_yesterday_or_the_targets(
+    eng: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cem.summary import rollup
+    from cem.summary.rollup import RollupFailedError
+
+    settings = _settings(rollup_lookback_days=1)
+    await _seed_second_identity(eng)
+    await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
+    await _drain_queue(eng)
+    await _sql(eng, "UPDATE core.ticket SET norm_severity = 'low' WHERE source_key = 'B1'")
+    await _sql(
+        eng,
+        "INSERT INTO summary.rebuild_queue (scope, from_day, reason) VALUES "
+        "('ticket_all_day', '2026-12-05', 'old'), ('ticket_all_day', '2026-12-08', 'recent')",
+    )
+
+    real = rollup._build_day
+
+    async def flaky(conn: Any, spec: Any, day: date) -> int:
+        if day == date(2026, 12, 5):
+            raise ValueError("boom")
+        return await real(conn, spec, day)
+
+    events: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(rollup, "_build_day", flaky)
+    monkeypatch.setattr(rollup.log, "error", lambda event, **kw: events.append((event, kw)))
+    with pytest.raises(RollupFailedError) as info:
+        await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
+    assert info.value.tables == ["ticket_daily"]
+    failed = [kw for event, kw in events if event == "rollup_day_failed"]
+    assert [(k["table"], k["day"], k["error_type"]) for k in failed] == [
+        ("ticket_daily", "2026-12-05", "ValueError")
+    ]
+    state = await _queue_state(eng)
+    by_reason = {q[3]: q[4] for q in state if q[3] in ("old", "recent")}
+    assert by_reason == {"old": False, "recent": True}  # the row reaching the failed day stays
+    # the identity target ran (it also builds the failed day, which is not a full day this pass)
+    assert all(q[4] for q in state if q[1] == "ACC-B")
+    low = await _rows(
+        eng,
+        "SELECT count(*) FROM summary.ticket_daily d JOIN core.source_identity i USING (source_identity_id) "
+        "WHERE i.source_key = 'ACC-B' AND d.norm_severity = 'low' AND d.norm_class = 'incident'",
+    )
+    assert low[0][0] == 5  # the 5th .. the 9th
+    monkeypatch.setattr(rollup, "_build_day", real)  # fixed: the next pass claims the old row
+    await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
+    assert all(q[4] for q in await _queue_state(eng))

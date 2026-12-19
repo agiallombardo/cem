@@ -213,11 +213,9 @@ def _rows(surface: Surface, name: str, rows: list[dict[str, Any]], mapping: dict
         surface.components.append(_component(f"{name.lower()}-{i}", name, **props))
 
 
-def _stats(surface: Surface, tiles: list[tuple[str, Any]], as_of: str) -> None:
+def _stats(surface: Surface, tiles: list[tuple[str, Any]]) -> None:
     surface.data["stats"] = [
-        {"label": label, "value": value, "asOf": as_of}
-        for label, value in tiles
-        if value is not None
+        {"label": label, "value": value} for label, value in tiles if value is not None
     ]
     for i in range(len(surface.data["stats"])):
         surface.components.append(
@@ -226,7 +224,6 @@ def _stats(surface: Surface, tiles: list[tuple[str, Any]], as_of: str) -> None:
                 "StatTile",
                 label=_bind(f"/stats/{i}/label"),
                 value=_bind(f"/stats/{i}/value"),
-                asOf=_bind(f"/stats/{i}/asOf"),
             )
         )
 
@@ -237,13 +234,6 @@ def _no_complete_days(surface: Surface) -> None:
         _component(
             "nodata", "Text", text="No complete days in the range, so there is nothing to total."
         )
-    )
-
-
-def _fresh(surface: Surface, as_of: str) -> None:
-    surface.data["freshness"] = {"asOf": as_of}
-    surface.components.append(
-        _component("freshness", "DataFreshness", asOf=_bind("/freshness/asOf"))
     )
 
 
@@ -353,7 +343,7 @@ def _due(o: Outcome, now: str) -> Surface:
     items = _items(o)
     more = isinstance(o.data, dict) and o.data.get("next_cursor") is not None
     s = Surface()
-    _stats(s, [("Families due for offboarding" + (" (at least)" if more else ""), len(items))], now)
+    _stats(s, [("Families due for offboarding" + (" (at least)" if more else ""), len(items))])
     s.data["lines"] = [
         {
             "text": f"{i['customer_name']}: last contract end {i.get('last_end_date') or 'open'}, "
@@ -404,7 +394,6 @@ def _trend(
     s.data["trend"] = {
         "series": [p for p in (point(r) for r in _cube_rows(o)) if p is not None],
         "metric": metric,
-        "asOf": now,
     }
     s.components.append(
         _component(
@@ -412,14 +401,8 @@ def _trend(
             "TicketTrend",
             series=_bind("/trend/series"),
             metric=metric,  # static: a literal
-            asOf=_bind("/trend/asOf"),
         )
     )
-    return _with_freshness(s, now)
-
-
-def _with_freshness(s: Surface, now: str) -> Surface:
-    _fresh(s, now)
     return s
 
 
@@ -467,11 +450,10 @@ def _backlog(o: Outcome, now: str) -> Surface:
             )
             for r in _cube_rows(o)
         ],
-        now,
     )
     if not s.data["stats"]:
         _no_complete_days(s)
-    return _with_freshness(s, now)
+    return s
 
 
 def _funnel(o: Outcome, now: str) -> Surface:
@@ -488,15 +470,15 @@ def _funnel(o: Outcome, now: str) -> Surface:
     values = {k: _num(row.get(v)) for k, v in mapping.items()}
     if all(v is None for v in values.values()):
         _no_complete_days(s)
-        return _with_freshness(s, now)
+        return s
     # a measure Cube left null is left out, not drawn as 0
-    s.data["funnel"] = {k: v for k, v in values.items() if v is not None} | {"asOf": now}
+    s.data["funnel"] = {k: v for k, v in values.items() if v is not None}
     s.components.append(
         _component(
             "funnel", "AutomationFunnel", **{k: _bind(f"/funnel/{k}") for k in s.data["funnel"]}
         )
     )
-    return _with_freshness(s, now)
+    return s
 
 
 def _contract_status(o: Outcome, now: str) -> Surface:
@@ -510,35 +492,10 @@ def _contract_status(o: Outcome, now: str) -> Surface:
             )
             for r in _cube_rows(o)
         ],
-        now,
     )
     if not s.data["stats"]:
         _no_complete_days(s)
-    return _with_freshness(s, now)
-
-
-def _overage(o: Outcome, now: str) -> Surface:
-    s = Surface()
-    customer = o.args.get("customer_id")
-    rows = [
-        {
-            **({"customerName": f"customer {customer}"} if customer is not None else {}),
-            "offering": f"offering {r.get('current_overage.offering_id')}",
-            "unit": r.get("current_overage.unit_code"),
-            "sold": _num(r.get("current_overage.sold_quantity")),
-            "observed": _num(r.get("current_overage.observed_quantity")),
-            "asOf": now,
-        }
-        for r in _cube_rows(o)
-    ]
-    s.data["rows"] = [{k: v for k, v in r.items() if v is not None} for r in rows]
-    for i, values in enumerate(s.data["rows"]):
-        s.components.append(
-            _component(
-                f"overagecard-{i}", "OverageCard", **{k: _bind(f"/rows/{i}/{k}") for k in values}
-            )
-        )
-    return _with_freshness(s, now)
+    return s
 
 
 def _feed_label(key: str) -> str:
@@ -549,12 +506,14 @@ def _feed_label(key: str) -> str:
 def _feed_totals(o: Outcome, now: str) -> Surface:
     row = (_cube_rows(o) or [{}])[0]
     s = Surface()
-    _stats(s, [(_feed_label(key), _num(v)) for key, v in row.items()], now)
+    _stats(s, [(_feed_label(key), _num(v)) for key, v in row.items()])
     if not s.data["stats"]:
         _no_complete_days(s)
-    return _with_freshness(s, now)
+    return s
 
 
+# The second argument is the request time. It is not shown: "complete to" needs ``summary.day_state``, which
+# nothing here reads yet, and a request time would claim completeness to now (see README, "Agent").
 Renderer = Callable[[Outcome, str], Surface]
 RENDERERS: dict[str, Renderer] = {
     "find_customer": _identities,
@@ -570,7 +529,6 @@ RENDERERS: dict[str, Renderer] = {
     "ticket_activity_by_source_system": _by_system,
     "alert_automation_funnel": _funnel,
     "contract_status_counts": _contract_status,
-    "current_overage_by_offering": _overage,
     "feed_health_totals": _feed_totals,
 }
 

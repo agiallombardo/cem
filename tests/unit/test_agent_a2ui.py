@@ -73,10 +73,6 @@ SAMPLES: dict[str, Any] = {
          "alerts.handed_to_person_count": "25", "alerts.pending_count": "5"}]},
     "contract_status_counts": {"rows": [
         {"contracts.contract_status": "in_term", "contracts.contract_count": "7"}]},
-    "current_overage_by_offering": {"rows": [
-        {"current_overage.offering_id": 3, "current_overage.unit_code": "endpoint",
-         "current_overage.sold_quantity": "100", "current_overage.observed_quantity": "120",
-         "current_overage.overage_quantity": "20"}]},
     "feed_health_totals": {"rows": [
         {"feed_health.feed_count": "10", "feed_health.healthy_count": "8",
          "feed_health.late_count": None}]},
@@ -200,25 +196,15 @@ def test_legacy_and_new_systems_are_separate_series() -> None:
     assert {p["sourceSystem"] for p in series} == {"system 1", "system 2"}
 
 
-def test_overage_always_shows_its_unit_and_has_no_send_action() -> None:
-    [row] = _surface("current_overage_by_offering", {"customer_id": 9})[2]["updateDataModel"][
-        "value"
-    ]["rows"]
-    assert row["unit"] == "endpoint" and row["customerName"] == "customer 9"
-    assert row["sold"] == 100 and row["observed"] == 120
-    card = next(
-        c
-        for c in _components(_surface("current_overage_by_offering"))
-        if c["component"] == "OverageCard"
-    )
-    assert set(card) <= {"id", "component", *a2ui.CEM_COMPONENTS["OverageCard"]}
-
-
-def test_summary_surfaces_end_with_a_freshness_footer_and_record_surfaces_do_not() -> None:
-    assert _components(_surface("feed_health_totals"))[-1]["component"] == "DataFreshness"
-    assert "DataFreshness" not in {
-        c["component"] for c in _components(_surface("customer_tickets"))
-    }
+def test_no_surface_claims_freshness_or_an_as_of_time() -> None:
+    """Nothing reads summary.day_state yet, so a request time would claim completeness to now."""
+    for tool in SAMPLES:
+        messages = _surface(tool)
+        names = {c["component"] for c in _components(messages)}
+        assert "DataFreshness" not in names, tool
+        model = json.dumps(messages[2]["updateDataModel"]["value"])
+        assert "asOf" not in model and "freshness" not in model, tool
+        assert all("asOf" not in c for c in _components(messages)), tool
 
 
 def test_null_measures_are_left_out_not_drawn_as_zero() -> None:
