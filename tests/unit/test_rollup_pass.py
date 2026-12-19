@@ -318,3 +318,123 @@ async def test_failures_are_chained_and_carry_every_cause(
     assert info.value.__cause__ is first
     assert info.value.causes == [first, second]
     assert info.value.tables == ["ticket_daily", "alert_daily"]
+
+
+async def test_advancing_unreached_targets_is_progress_even_when_nothing_else_moves(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    waits = await _loop_waits(
+        monkeypatch,
+        [_targets(targets_left=3, targets_advanced=3, crossover_days=97)] * 2 + [_pass()],
+    )
+    assert waits == [rollup.CAPPED_PAUSE_S] * 2 + [3600]
+
+
+async def test_a_pass_that_only_claims_zero_day_targets_is_not_progress_for_a_churning_split(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The split target's continuation goes back to the same day every pass; targets with no day to build are
+    claimed along the way (targets_finished stays 0 for them), so the table is stalled and warned about."""
+    events: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(rollup.log, "warning", lambda event, **kw: events.append((event, kw)))
+    still = _targets(built=2000, continuation=(7, date(2026, 12, 3)), targets_finished=0)
+    waits = await _loop_waits(monkeypatch, [still] * 4)
+    assert waits == [rollup.CAPPED_PAUSE_S, 3600, 3600, 3600]
+    assert events == [("rollup_not_converging", {"table": "ticket_daily", "passes": 3})]
+
+
+async def test_the_partial_result_of_a_table_with_failed_targets_feeds_the_pause(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stop = asyncio.Event()
+    waits: list[float] = []
+
+    async def fake(engine: Any, settings: Any, spec: Any, today: date, starts: Any = None) -> Any:
+        if spec.name != "ticket_daily":
+            return _result(spec.name)
+        stop.set()
+        return _result(
+            spec.name, targets_left=2, built=40, targets_finished=1, failures=(ValueError("t"),)
+        )
+
+    real_wait_for = asyncio.wait_for
+
+    async def spy(aw: Any, secs: float) -> Any:
+        waits.append(secs)
+        return await real_wait_for(aw, 0.001)
+
+    monkeypatch.setattr(rollup, "rollup_table", fake)
+    monkeypatch.setattr(rollup.asyncio, "wait_for", spy)
+    await rollup_loop(None, _settings(rollup_interval_s=3600), stop)  # type: ignore[arg-type]
+    assert waits == [rollup.CAPPED_PAUSE_S]  # the table failed, its finished target still counted
+
+
+async def test_a_table_with_failed_targets_makes_the_pass_fail_but_keeps_its_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    boom = ValueError("one target")
+
+    async def fake(engine: Any, settings: Any, spec: Any, today: date, starts: Any = None) -> Any:
+        return _result(spec.name, failures=(boom,) if spec.name == "ticket_daily" else ())
+
+    monkeypatch.setattr(rollup, "rollup_table", fake)
+    results, failed = await rollup._run_pass(None, _settings(), None, date(2026, 12, 18))  # type: ignore[arg-type]
+    assert [r.table for r in results] == ["ticket_daily", "alert_daily", "alert_step_daily"]
+    assert failed == [("ticket_daily", boom)]
+    with pytest.raises(RollupFailedError) as info:
+        await rollup_pass(None, _settings())  # type: ignore[arg-type]
+    assert info.value.causes == [boom]
+
+
+def _db_error(cls: type, sqlstate: str | None) -> Exception:
+    from sqlalchemy.exc import OperationalError
+
+    inner = cls("x")
+    if sqlstate is not None:
+        inner.sqlstate = sqlstate  # type: ignore[attr-defined]
+    return OperationalError("stmt", {}, inner)
+
+
+@pytest.mark.parametrize("sqlstate", ["57014", "55P03", "40P01", "40001"])
+def test_timeouts_locks_deadlocks_and_serialization_failures_are_a_targets_failure(
+    sqlstate: str,
+) -> None:
+    import psycopg
+
+    exc = _db_error(psycopg.OperationalError, sqlstate)
+    assert rollup._is_target_failure(exc) and rollup._is_transient(exc)
+
+
+def test_a_lost_connection_aborts_the_table_and_a_statement_error_is_a_targets_failure() -> None:
+    import psycopg
+
+    assert not rollup._is_target_failure(_db_error(psycopg.OperationalError, None))
+    assert not rollup._is_target_failure(_db_error(psycopg.OperationalError, "08006"))
+    assert rollup._is_target_failure(ValueError("bad data"))
+    assert not rollup._is_transient(ValueError("bad data"))
+
+
+async def test_the_same_split_continuation_three_passes_in_a_row_is_warned_even_when_others_finish(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Other targets finish (real progress, short pause) while the split target's continuation comes back to the
+    same (identity, day) every pass: it is a churn, so the warning names it."""
+    events: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(rollup.log, "warning", lambda event, **kw: events.append((event, kw)))
+    still = _targets(built=2000, continuation=(7, date(2026, 12, 3)), targets_finished=2)
+    waits = await _loop_waits(monkeypatch, [still] * 4)
+    assert waits == [rollup.CAPPED_PAUSE_S] * 4
+    assert [(e, kw["passes"], kw["split_identity_id"]) for e, kw in events] == [
+        ("rollup_not_converging", 3, 7),
+        ("rollup_not_converging", 4, 7),
+    ]
+
+
+async def test_a_split_continuation_that_moves_on_is_not_a_repeat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(rollup.log, "warning", lambda event, **kw: events.append((event, kw)))
+    plan = [_targets(built=2000, continuation=(7, date(2026, 12, d))) for d in (3, 3, 4, 4, 5)]
+    await _loop_waits(monkeypatch, [*plan, _pass()])
+    assert events == []

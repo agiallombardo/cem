@@ -2596,6 +2596,8 @@ BEGIN
              n.chain_root_ticket_id AS nroot, o.chain_root_ticket_id AS oroot,
              n.opened_at AS n_opened, o.opened_at AS o_opened,
              n.resolved_at AS n_res, o.resolved_at AS o_res, n.closed_at AS n_clo, o.closed_at AS o_clo,
+             (SELECT s.is_open FROM core.norm_status s WHERE s.code = o.norm_status) AS o_open,
+             (SELECT s.is_open FROM core.norm_status s WHERE s.code = n.norm_status) AS n_open,
              (%2$s) AS status_only,        -- nothing changed but status, resolved and closed (and housekeeping)
              n.chain_depth > 0 OR EXISTS (SELECT 1 FROM core.ticket s WHERE s.migrated_from_ticket_id = n.ticket_id) AS nchained
       FROM new_rows n
@@ -2603,8 +2605,8 @@ BEGIN
       WHERE %1$s
     ), r AS (
       SELECT j.*,
-             CASE WHEN j.status_only AND (j.o_res IS NOT NULL OR j.n_res IS NOT NULL
-                                          OR j.o_clo IS NOT NULL OR j.n_clo IS NOT NULL)
+             CASE WHEN j.status_only AND (j.o_open OR j.o_res IS NOT NULL OR j.o_clo IS NOT NULL)
+                                       = (j.n_open OR j.n_res IS NOT NULL OR j.n_clo IS NOT NULL)
                   THEN LEAST($1, (LEAST(j.o_res, j.n_res, j.o_clo, j.n_clo) AT TIME ZONE 'UTC')::date)
                   ELSE (LEAST(j.o_opened, j.n_opened, j.o_res, j.n_res, j.o_clo, j.n_clo,
                               CASE WHEN j.nchained THEN core.ticket_chain_start(j.nroot) END,

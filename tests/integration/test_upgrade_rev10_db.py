@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import atexit
+import contextlib
 import importlib.util
 import os
 import subprocess
@@ -523,9 +525,28 @@ def no_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(alembic.util, "load_python_file", load)
 
 
+_CLEAN_0008: dict[str, str] = {}
+_CLOSE_AT_EXIT = contextlib.ExitStack()
+atexit.register(_CLOSE_AT_EXIT.close)
+
+
+def _clean_0008_url() -> str:
+    """A database migrated to 0008 only (built once per process, dropped at exit): what the runbook's stopping
+    point has to equal before 0010 runs. The locks tests call ``_equals_a_clean_head`` too, so no fixture."""
+    if "url" not in _CLEAN_0008:
+        url = _CLOSE_AT_EXIT.enter_context(throwaway_database())
+        upgrade(url, "0008")
+        _CLEAN_0008["url"] = url
+    return _CLEAN_0008["url"]
+
+
 def _equals_a_clean_head(url: str, clean_head_url: str) -> None:
-    """The database the runbook stopped at (0008, or head already) goes on to head, then has what a clean one has:
-    0009's extensions are not in the snapshot, 0010's function and index are."""
+    """The database the runbook stopped at (0008, or head already) has what a clean one has at 0008 BEFORE it
+    goes on (0010 replaces queue_ticket_rebuild, so comparing only at head could hide a wrong 0008 state), then
+    goes on to head and has what a clean head has: 0009's extensions are not in the snapshot, 0010's function
+    and index are."""
+    if revision_of(url) == "0008":
+        assert compare(snapshot(libpq_url(_clean_0008_url())), snapshot(libpq_url(url))) == []
     upgrade(url, "head")
     assert compare(snapshot(libpq_url(clean_head_url)), snapshot(libpq_url(url))) == []
 

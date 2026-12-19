@@ -9,7 +9,7 @@
   "repository": {
    "url": "https://github.com/agiallombardo/cem.git",
    "provider": "github",
-   "revision": "780eba676d7db528bb40f5264984b6a86b7f120c"
+   "revision": "add89a59d76ccaf054377c877eff871b121a8ffb"
   },
   "feedback_links": false
  },
@@ -173,13 +173,13 @@
    "sources": [
     {
      "path": "src/cem/summary/rollup.py",
-     "line": 279,
-     "end_line": 333
+     "line": 308,
+     "end_line": 392
     },
     {
      "path": "src/cem/summary/rollup.py",
-     "line": 603,
-     "end_line": 678
+     "line": 585,
+     "end_line": 652
     },
     {
      "path": "scripts/run/rollup.sh",

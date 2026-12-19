@@ -276,7 +276,9 @@ def test_a_cancelled_read_is_a_query_timeout_not_an_outage(
     )
     app.dependency_overrides[get_engine] = lambda: FakeEngine(error=boom)
     r = client.get(LOOKUP, params={"key": "x"}, headers=auth())
-    assert r.status_code == 503 and r.headers["Retry-After"]
+    assert (
+        r.status_code == 503 and "Retry-After" not in r.headers
+    )  # the same request would time out again
     assert r.json()["error"]["code"] == "query_timeout"
     assert (
         "SELECT" not in r.text and "SECRET-KEY" not in r.text and "statement timeout" not in r.text

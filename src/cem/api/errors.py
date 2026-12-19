@@ -194,9 +194,8 @@ async def _database_error(request: Request, exc: Exception) -> JSONResponse:
     fields["db_unavailable"] = unavailable and not timed_out
     if timed_out:
         fields["query_timeout"] = True
-        return error_response(
-            request, 503, code, "The query took too long and was cancelled", retry_after_header()
-        )
+        # no Retry-After: the same request would be cancelled again
+        return error_response(request, 503, code, "The query took too long and was cancelled")
     if unavailable:
         return error_response(
             request, 503, code, "The database is unavailable", retry_after_header()

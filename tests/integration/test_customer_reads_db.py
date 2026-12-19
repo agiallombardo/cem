@@ -240,11 +240,11 @@ async def client(engine: AsyncEngine) -> AsyncIterator[httpx.AsyncClient]:
 
 
 async def _ticket_pages(
-    client: httpx.AsyncClient, customer: int, limit: int
+    client: httpx.AsyncClient, customer: int, limit: int, max_pages: int = 20
 ) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     cursor: str | None = None
-    for _ in range(20):
+    for _ in range(max_pages):
         r = await client.get(
             f"/customers/{customer}/tickets",
             params={"limit": limit, **({"cursor": cursor} if cursor else {})},
@@ -661,3 +661,244 @@ async def test_plans_of_a_migrated_customer_page_read_about_a_page_of_the_view_n
                 or "using ticket_chain_identity_idx" in line
             )
         )
+
+
+# ---- chained tickets of one identity: the chain part is bounded by W (R5-3) --------------------------------
+
+
+async def _make_customer(conn: Any, tag: str) -> tuple[int, int, int, int, int]:
+    """(customer, legacy system, successor system, legacy identity, successor identity)."""
+    legacy_sys = await _one(
+        conn,
+        "INSERT INTO core.source_system (code, name, domain) VALUES (:c, :c, 'ticketing') "
+        "RETURNING source_system_id",
+        c=f"it_cl_{tag}",
+    )
+    succ_sys = await _one(
+        conn,
+        "INSERT INTO core.source_system (code, name, domain) VALUES (:c, :c, 'ticketing') "
+        "RETURNING source_system_id",
+        c=f"it_cs_{tag}",
+    )
+    customer = await _one(
+        conn,
+        "INSERT INTO core.customer (display_name) VALUES (:n) RETURNING customer_id",
+        n=f"Chained {tag}",
+    )
+    idents = []
+    for system, key in ((legacy_sys, "cl"), (succ_sys, "cs")):
+        ident = await _one(
+            conn,
+            "INSERT INTO core.source_identity (source_system_id, source_key, source_name, norm_status) "
+            "VALUES (:s, :k, :k, 'active') RETURNING source_identity_id",
+            s=system,
+            k=f"{key}-{tag}",
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, "
+                "confidence, link_status, decided_by) VALUES (:i, :c, 'manual', 1, 'confirmed', 't')"
+            ),
+            {"i": ident, "c": customer},
+        )
+        idents.append(ident)
+    return customer, legacy_sys, succ_sys, idents[0], idents[1]
+
+
+async def test_chained_tickets_page_like_one_sorted_query_with_late_hops_and_cutover_drops(
+    engine: AsyncEngine, client: httpx.AsyncClient
+) -> None:
+    """The chain part keeps only rows with opened_at >= W. Hops opened late whose chain started long before
+    (eot far below opened_at) must still surface at their eot, and the newest chained rows, which a cut-over
+    window hides in the view, must not fix W too high. The pages concatenate to the single-query order."""
+    tag = uuid.uuid4().hex[:8]
+    async with transaction(engine, "test") as conn:
+        customer, legacy_sys, succ_sys, legacy_i, succ_i = await _make_customer(conn, tag)
+        ins = (
+            "INSERT INTO core.ticket (source_system_id, source_key, source_identity_id, opened_at, "
+            "norm_status{extra_cols}) SELECT {sel} FROM {src}"
+        )
+        # 120 roots on the legacy identity, each with one hop on the successor an hour later
+        await conn.execute(
+            text(
+                ins.format(
+                    extra_cols="",
+                    sel=(
+                        ":s, 'R' || g || '-' || :tag, :i, timestamptz '2025-01-01 00:00+00' "
+                        "+ g * interval '1 hour', 'closed'"
+                    ),
+                    src="generate_series(1, 120) g",
+                )
+            ),
+            {"s": legacy_sys, "tag": tag, "i": legacy_i},
+        )
+        # 10 old roots; their hops open much later: effective time = the root's, far below opened_at
+        await conn.execute(
+            text(
+                ins.format(
+                    extra_cols="",
+                    sel=(
+                        ":s, 'O' || g || '-' || :tag, :i, timestamptz '2024-01-01 00:00+00' "
+                        "+ g * interval '1 day', 'closed'"
+                    ),
+                    src="generate_series(1, 10) g",
+                )
+            ),
+            {"s": legacy_sys, "tag": tag, "i": legacy_i},
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO core.ticket (source_system_id, source_key, source_identity_id, opened_at, "
+                "norm_status, migrated_from_ticket_id) SELECT :s, 'H' || l.source_key, :i, "
+                "CASE WHEN l.source_key LIKE 'O%' THEN timestamptz '2025-03-01 00:00+00' "
+                "+ (split_part(substring(l.source_key FROM 2), '-', 1)::int) * interval '1 hour' "
+                "ELSE l.opened_at + interval '1 hour' END, 'in_progress', l.ticket_id "
+                "FROM core.ticket l WHERE l.source_identity_id = :li AND l.source_key LIKE '%-' || :tag"
+            ),
+            {"s": succ_sys, "i": succ_i, "li": legacy_i, "tag": tag},
+        )
+        # 15 more hops on the successor, the newest chained rows of the identity: a second cut-over (successor ->
+        # a third system, 2025-04-01) hides the successor's tickets from that day, so the view drops them while
+        # the cheap tests keep them
+        await conn.execute(
+            text(
+                ins.format(
+                    extra_cols="",
+                    sel=(
+                        ":s, 'D' || g || '-' || :tag, :i, timestamptz '2025-05-01 00:00+00' "
+                        "+ g * interval '1 hour', 'closed'"
+                    ),
+                    src="generate_series(1, 15) g",
+                )
+            ),
+            {"s": legacy_sys, "tag": tag, "i": legacy_i},
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO core.ticket (source_system_id, source_key, source_identity_id, opened_at, "
+                "norm_status, migrated_from_ticket_id) SELECT :s, 'X' || l.source_key, :i, "
+                "l.opened_at + interval '30 days', 'in_progress', l.ticket_id "
+                "FROM core.ticket l WHERE l.source_identity_id = :li AND l.source_key LIKE 'D%-' || :tag"
+            ),
+            {"s": succ_sys, "i": succ_i, "li": legacy_i, "tag": tag},
+        )
+        third = await _one(
+            conn,
+            "INSERT INTO core.source_system (code, name, domain) VALUES (:c, :c, 'ticketing') "
+            "RETURNING source_system_id",
+            c=f"it_c3_{tag}",
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO core.source_cutover (legacy_source_system_id, successor_source_system_id, "
+                "entity, cutover_at, decided_by) VALUES (:l, :s, 'ticket', :at, 't')"
+            ),
+            {"l": legacy_sys, "s": succ_sys, "at": "2025-01-03 00:00+00"},
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO core.source_cutover (legacy_source_system_id, successor_source_system_id, "
+                "entity, cutover_at, decided_by) VALUES (:l, :s, 'ticket', :at, 't')"
+            ),
+            {"l": succ_sys, "s": third, "at": "2025-04-01 00:00+00"},
+        )
+        expected = [r[0] for r in (await conn.execute(text(_OLD_ORDER), {"c": customer})).all()]
+    assert 100 <= len(expected) <= 130, len(expected)  # the cut-over hides part of them
+
+    for limit in (6, 7, 50, 200):
+        items = await _ticket_pages(client, customer, limit=limit, max_pages=40)
+        assert [i["ticket_id"] for i in items] == expected, limit
+
+
+_LARGE = 20_000  # chained tickets of one identity
+
+
+async def _build_large_chained(engine: AsyncEngine) -> tuple[int, int, int]:
+    """(customer, legacy identity, successor identity): the legacy identity has _LARGE roots, every one with a
+    live hop on the successor identity (so all _LARGE successor tickets are chained and all legacy ones are
+    superseded)."""
+    tag = uuid.uuid4().hex[:8]
+    async with transaction(engine, "test") as conn:
+        customer, legacy_sys, succ_sys, legacy_i, succ_i = await _make_customer(conn, tag)
+        await conn.execute(
+            text(
+                "INSERT INTO core.ticket (source_system_id, source_key, source_identity_id, opened_at, "
+                "norm_status) SELECT :s, 'LR' || g || '-' || :tag, :i, "
+                "timestamptz '2023-01-01 00:00+00' + g * interval '20 minutes', 'closed' "
+                "FROM generate_series(1, :n) g"
+            ),
+            {"s": legacy_sys, "tag": tag, "i": legacy_i, "n": _LARGE},
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO core.ticket (source_system_id, source_key, source_identity_id, opened_at, "
+                "norm_status, migrated_from_ticket_id) SELECT :s, 'LH' || l.source_key, :i, "
+                "l.opened_at + interval '5 minutes', 'in_progress', l.ticket_id "
+                "FROM core.ticket l WHERE l.source_identity_id = :li"
+            ),
+            {"s": succ_sys, "i": succ_i, "li": legacy_i},
+        )
+    async with transaction(engine, "test") as conn:
+        await conn.execute(text("ANALYZE core.ticket"))
+    return customer, legacy_i, succ_i
+
+
+async def test_a_page_of_an_identity_with_20k_chained_tickets_reads_about_a_page_of_the_chain_part(
+    engine: AsyncEngine,
+) -> None:
+    """Page 1 and a deep page (offset 10,000) of one identity with 20,000 chained tickets and a fully
+    superseded legacy identity of 20,000: the pages equal the single-query order, and the chain part reads
+    about limit + 1 rows of ticket_chain_identity_idx on page 1 (a deep page also computes the effective time of
+    the rows above the cursor, see customers.py)."""
+    import re
+    import time
+
+    from cem.repositories.customers import tickets_sql
+
+    customer, _legacy_i, succ_i = await _build_large_chained(engine)
+    limit = 50
+    async with transaction(engine, "test") as conn:
+        expected = [r[0] for r in (await conn.execute(text(_OLD_ORDER), {"c": customer})).all()]
+        assert len(expected) == _LARGE
+        deep = (
+            await conn.execute(
+                text(
+                    "SELECT effective_opened_at, ticket_id FROM core.v_ticket_effective "
+                    "WHERE source_identity_id = :i ORDER BY effective_opened_at DESC, ticket_id DESC "
+                    "OFFSET 9999 LIMIT 1"
+                ),
+                {"i": succ_i},
+            )
+        ).one()
+    for cursor, params, offset in (
+        (False, {}, 0),
+        (True, {"after_at": deep[0], "after_id": deep[1]}, 10_000),
+    ):
+        sql = tickets_sql(keyset=cursor)
+        args: dict[str, object] = {"customer_id": customer, "limit": limit + 1, **params}
+        timings = []
+        async with transaction(engine, "test") as conn:
+            for _ in range(5):
+                started = time.perf_counter()
+                rows = (await conn.execute(text(sql), args)).all()
+                timings.append((time.perf_counter() - started) * 1000)
+            plan = "\n".join(
+                r[0]
+                for r in (await conn.execute(text("EXPLAIN (ANALYZE, BUFFERS) " + sql), args)).all()
+            )
+        assert [r[0] for r in rows][:limit] == expected[offset : offset + limit]
+
+        def scans(index: str, plan: str = plan) -> list[tuple[float, int]]:
+            pattern = rf"using {index} on ticket \w+ .*?actual time=[\d.]+\.\.[\d.]+ rows=([\d.]+) loops=(\d+)"
+            return [(float(m.group(1)), int(m.group(2))) for m in re.finditer(pattern, plan)]
+
+        chain = scans("ticket_chain_identity_idx")  # the bound (g) and the bounded set (h)
+        plain = scans("ticket_identity_opened_idx")
+        label = "deep page (offset 10000)" if cursor else "page 1"
+        print(f"\n==== {label}: query ms over 5 runs {sorted(round(t) for t in timings)}")
+        print("chain part index scans (rows per loop, loops):", chain, "| plain part:", plain)
+        print("EXPLAIN ANALYZE:", re.findall(r"(?:Planning|Execution) Time: [\d.]+ ms", plan))
+        print(plan)
+        assert "Seq Scan on ticket" not in plan
+        if not cursor:
+            assert sum(r * n for r, n in chain) <= 6 * (limit + 1) * 2  # about a page, not 20,000

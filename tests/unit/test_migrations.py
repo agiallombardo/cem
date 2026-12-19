@@ -1144,8 +1144,10 @@ def _queue_ticket_rebuild_body(sql: str) -> str:
 
 
 def test_0010_replaces_the_ticket_trigger_with_0008s_body_but_one_condition() -> None:
-    """The function is 0008's character for character except the first WHEN of the CASE that picks a status-only
-    change's day: with no resolved or closed time at all (old or new) the day is the first day, not today."""
+    """The function is 0008's character for character except two scalar subqueries in j (is_open of the old and
+    the new norm_status) and the first WHEN of the CASE that picks a status-only change's day: the cheap day (the
+    earlier of today and the resolved/closed days) only when the counted state (open, or has a resolved/closed
+    time) is the same before and after; otherwise the ticket's first day."""
     old = _queue_ticket_rebuild_body(
         (REPO / "migrations" / "sql" / "0008_schema_rev10.sql").read_text(encoding="utf-8")
     )
@@ -1154,16 +1156,21 @@ def test_0010_replaces_the_ticket_trigger_with_0008s_body_but_one_condition() ->
             encoding="utf-8"
         )
     )
+    select_list = "n.resolved_at AS n_res, o.resolved_at AS o_res, n.closed_at AS n_clo, o.closed_at AS o_clo,\n"
     changed = "CASE WHEN j.status_only\n"
+    assert old.count(select_list) == 1
     assert old.count(changed) == 1
-    assert (
-        old.replace(
-            changed,
-            "CASE WHEN j.status_only AND (j.o_res IS NOT NULL OR j.n_res IS NOT NULL\n"
-            "                                          OR j.o_clo IS NOT NULL OR j.n_clo IS NOT NULL)\n",
-        )
-        == new
+    expected = old.replace(
+        select_list,
+        select_list  # noqa: S608
+        + "             (SELECT s.is_open FROM core.norm_status s WHERE s.code = o.norm_status) AS o_open,\n"
+        + "             (SELECT s.is_open FROM core.norm_status s WHERE s.code = n.norm_status) AS n_open,\n",
+    ).replace(
+        changed,
+        "CASE WHEN j.status_only AND (j.o_open OR j.o_res IS NOT NULL OR j.o_clo IS NOT NULL)\n"
+        "                                       = (j.n_open OR j.n_res IS NOT NULL OR j.n_clo IS NOT NULL)\n",
     )
+    assert expected == new
 
 
 def test_0010_runs_the_function_file_then_the_index_in_autocommit_with_no_session_state(

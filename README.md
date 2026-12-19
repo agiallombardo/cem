@@ -107,8 +107,8 @@ first part of 16 or more characters is accepted as part of the secret). A refusa
 
 - `Authorization: Bearer <secret>` on every call except `/api/v1/health/*`.
 - Every read route runs its statements under `CEM_API_STATEMENT_TIMEOUT_MS` (default 15000, `SET LOCAL` in the
-  request's transaction); a slower statement is cancelled and answered as `503 query_timeout` (with `Retry-After`; the request log
-  carries `query_timeout=true`, not `db_unavailable`). An unreachable database stays `503 database_unavailable`.
+  request's transaction); a slower statement is cancelled and answered as `503 query_timeout` (no `Retry-After`: the same request
+  would be cancelled again; the request log carries `query_timeout=true`, not `db_unavailable`). An unreachable database stays `503 database_unavailable`.
 - `X-CEM-Actor: <person>` names the signed-in person (UTF-8, no control or format characters). The audit
   actor `<app>/<person>` must fit 200 characters, so the person may use `200 - len(app) - 1`: a longer
   value is refused (400 `invalid_actor`), never clipped. It is **required on writes** (400
@@ -208,7 +208,7 @@ An answer that needs no write (a running or paused equivalent job: 200 `coalesce
 | 413 `payload_too_large` | The request body is over **1 MiB**; nothing was done (a declared `Content-Length` is refused before any byte is read; a chunked body is counted as a route reads it: a route that takes no body, such as a pause, ignores it) | Send less |
 | 422 `validation_error`, `invalid_cursor`, `invalid_job_request` | The request is not valid | Fix the request; do not retry as is |
 | 500 `internal_error`, `database_error` | A fault on our side | Report the `request_id`; retry only an idempotent call |
-| 503 `query_timeout` | A read statement ran longer than `CEM_API_STATEMENT_TIMEOUT_MS` and was cancelled (SQLSTATE 57014): the database answered, the query was too slow. Writes keep `database_unavailable` | The same request will hit it again: narrow it (a smaller `limit`, a filter) or raise the timeout; `Retry-After` (5 s) only covers a one-off slow moment |
+| 503 `query_timeout` | A read statement ran longer than `CEM_API_STATEMENT_TIMEOUT_MS` and was cancelled (SQLSTATE 57014): the database answered, the query was too slow. Writes keep `database_unavailable` | The same request will hit it again: narrow it (a smaller `limit`, a filter) or raise the timeout; no `Retry-After` is sent |
 | 503 `database_unavailable`, `not_ready` | The database is unreachable or timed out (`/health/ready` answers `not_ready` after 5 s; the check is cut off and finishes draining in the background, and a probe that arrives meanwhile is answered `not_ready` without a second connection) | Retry after `Retry-After` (5 s) with the same request, except `POST /ingest/jobs`: see the recipe below |
 
 A write that got no answer (a timeout, a dropped connection, a 5xx) may or may not have been applied.
@@ -529,30 +529,57 @@ is marked processed and queues one `rollup_cap_continuation` row (same scope and
 which waits behind everything queued before it; once other targets ran, a target that does not fit the rest of the budget is not started
 (it is first next pass, so a churning large target cannot rebuild the same first days forever); targets not reached keep their rows untouched.
 A day wanted by at least `CEM_ROLLUP_TARGET_CROSSOVER` targets (a bulk change touching many identities) is built in full instead, as far as
-`CEM_ROLLUP_MAX_DAYS` has room after the last days and the never-built ones, and is dropped from every target. Finished targets are marked
-processed together in one statement; a continuation is written in the transaction that marks its target. A target that fails is logged
-(`rollup_target_failed`: table, identity id, error type), keeps its rows unprocessed and the other targets still run; the table then fails
-the pass (`rollup_table_failed`). So a steady stream of edits
+`CEM_ROLLUP_MAX_DAYS` has room after the days the full plan already holds (the last days, the never-built ones and the `*_all_day` rebuild
+days), and is dropped from every target. The promoted days are the oldest block of such days (from the first day that many targets want),
+so the targets that start inside it advance. A promoted build touches no queue row, so a target the pass does not reach whose leading days
+were built that way (or in the full plan) has its rows marked processed and gets one `rollup_crossover_continuation` row (same scope and
+identity) from its first day nothing built, in the targets' queue order, in the same transaction: the next pass does not promote the same
+days again, and a bulk change of 2,000 identities over a year converges in a few passes (4 passes, 362 full days and 5,691 target-days
+instead of 400 passes and 724,000 target-days without crossover; the plan is checked by `tests/unit/test_rollup_targets.py`). The threshold counts
+targets, not cost: on a large hub (many identities per day) raise `CEM_ROLLUP_TARGET_CROSSOVER` with the hub, since one full day costs
+about as much as that many identity days. Finished targets are marked
+processed together in one statement; a continuation is written in the transaction that marks its target. A target that fails (a
+statement error, or a timeout, lock timeout, deadlock or serialization failure: SQLSTATE 57014, 55P03, 40P01, 40001; a transient one is retried
+once) is logged (`rollup_target_failed`: table, identity id, error type), keeps its rows unprocessed, and the rest of the pass is planned
+again without it (up to three times), so one bad target, even a first one larger than the budget, does not take the budget from the others;
+only a lost database connection ends the table early. The table's result of that pass (what was built before and around the failure) is
+still kept for the loop's pause, and the table then fails the pass (`rollup_table_failed`). So a steady stream of edits
 to old tickets of one identity costs that identity's rows only and cannot starve another target. Back-dated rows of any
 scope still lower the start, so a back-dated record becomes a gap and is built in full. A pass marks exactly the queue rows
-it read as processed once their work is built. One `rollup_table` log line per table per pass (`days_built`,
-`target_days_built`, `targets_left`, `rows_written`, `queue_claimed`, `capped`, `duration_ms`).
+it read as processed once their work is built. One `rollup_table` log line per table per pass: `days_built` (full days, crossover days
+included), `crossover_days` (of those, the days promoted from identity targets), `target_days_built`, `targets_finished` (targets that built
+days and ended with no continuation; a target with nothing left to build is claimed but not counted), `targets_advanced` (unreached targets
+moved on by the crossover), `targets_left`, `target_failures`, `rows_written`, `queue_claimed`, `capped`, `duration_ms`.
+
+To rebuild every ticket day (for instance after tickets with no times changed status while a pre-0010 trigger was live), queue one
+full rebuild; `NULL` means from the first record, or give the first day:
+
+```sql
+INSERT INTO summary.rebuild_queue (scope, from_day, reason)
+VALUES ('ticket_all_day', NULL, 'rebuild after 0010');  -- or DATE '2026-01-01'
+```
 
 *Open backlog.* A ticket counts in a day's `open_backlog_count` when it was opened before the day's end and not ended
 before it. Ended means `resolved_at` or `closed_at` before the day's end, whatever the status (a cancelled ticket with a
 `closed_at` counts until then). A ticket whose current status is not open (`core.norm_status.is_open`) and that has neither
 `resolved_at` nor `closed_at` has no usable end time and is left out of the backlog for every day. `updated_at` is not an
-end time: it moves on every re-pull. Because that status decides every day since the ticket opened, a status change of such a ticket queues its
-rebuild from the opened day (migration 0010), so a rebuild gives the same answer as the days built before.
+end time: it moves on every re-pull. A ticket is *counted* on the days before its first end time while its status is open or it has a
+`resolved_at` or `closed_at`. A status-only change that flips that (an open ticket closed with no time, a closed ticket whose end time is
+filled in or cleared, a reopen) changes every day since the ticket opened, so it queues its rebuild from the opened day (the start of its
+chain), see migration 0010; a status-only change that leaves it as it was (a raw `source_status`, an open to open move) queues only the
+earlier of today and its end times, since no day changes. A rebuild gives the same answer as the days built before.
 
 A failing table is logged (`rollup_table_failed`) and the others
-still run, and one `rollup_pass_failed` event names them; the loop keeps going (compose restarts it if it dies). A one-shot run
+still run (a table whose only failures are single targets still reports what it built, and that counts for the pause below), and one `rollup_pass_failed` event names them; the loop keeps going (compose restarts it if it dies). A one-shot run
 exits 3 when every failed table failed because the database is unavailable (see the exit codes), else 1. After a capped pass
 in which a capped table moved on (its first left-out day is later than the last pass's, fewer never-built days were left out, or its
-identity targets moved on: a target finished, fewer targets are left, or days were built and the line moved, i.e. the oldest waiting
+identity targets moved on: a target that built days finished, the crossover advanced targets, fewer targets are left, or days were built and the line moved, i.e. the oldest waiting
 queue row is later or gone or the split target's continuation starts later; or it was not capped or had no targets left before) the loop
-waits at most 60 s, not the full interval; a capped table that stands still (nothing built or finished, or the same days built again)
-gets the full interval and, from the third such pass, a `rollup_not_converging` warning. Without `CEM_ROLLUP_START_DATE` the start is the earliest day already built, lowered
+waits at most 60 s, not the full interval; a capped table that stands still (nothing built or finished, or the same days or the same split target's continuation built again; a target with no day to build
+does not count)
+gets the full interval and, from the third such pass, a `rollup_not_converging` warning (also when the same split target's
+continuation comes back unchanged three passes in a row while other targets progress; the event then names `split_identity_id` and
+`split_from_day`). Without `CEM_ROLLUP_START_DATE` the start is the earliest day already built, lowered
 by queued rebuilds (never below the first real record; a queue row with no `from_day` means the first real record); once
 days exist, unsetting `CEM_ROLLUP_START_DATE` does not move the start earlier than them.
 
@@ -1326,18 +1353,46 @@ preloaded`. Retrying does not help: fix the setting.
 in the chain, so a database at 0008 reaches it only through 0009). It is `uv run cem db upgrade 0010` (or a bare
 `cem db upgrade`, which is head).
 
-1. `core.queue_ticket_rebuild()` is replaced (one transaction, `lock_timeout` 5 s, no table locked). A status-only change of
-   a ticket that has neither `resolved_at` nor `closed_at` (old or new) now queues the rebuild from the ticket's first day,
-   like any other change: such a ticket is in `open_backlog_count` on every day since it opened while its status is open, so
-   opening, closing or reopening it changes all of them. Before 0010 only today was queued and the built days older than
-   `CEM_ROLLUP_LOOKBACK_DAYS` kept the old answer. A change that has a resolved or closed time is queued as before (the
-   earlier of today and those days). Rebuild queue rows queued before 0010 are not corrected; if tickets with no times
-   changed status while the old function was live, queue a full rebuild (`ticket_all_day`).
+1. `core.queue_ticket_rebuild()` is replaced (one transaction, `lock_timeout` 5 s, no table locked). The daily rollup counts a ticket
+   in `open_backlog_count` on the days before its first end time only while it is *counted*: its status is open
+   (`core.norm_status.is_open`) or it has a `resolved_at` or `closed_at`. A status-only change (nothing but `norm_status`,
+   `source_status`, `resolved_at`, `closed_at` changed) now takes the cheap path (the earlier of today and its resolved and
+   closed days) only when that state is the same before and after; any other status-only change queues the rebuild from the
+   ticket's first day, like any other change. So an open ticket closed with no time, a closed ticket whose time is filled in
+   or cleared, an open ticket whose only time is cleared as it closes, and a reopen all reach back to the opened day; a
+   `source_status`-only change, or an open to open `norm_status` move, on a long-open ticket with no times queues only today
+   (no churn). Before 0010 these queued only today and the built days older than `CEM_ROLLUP_LOOKBACK_DAYS` kept the old
+   answer. Rebuild queue rows queued before 0010 are not corrected; if tickets changed status while the old function was live,
+   queue a full rebuild (`ticket_all_day`, the `INSERT` in "Daily rollups").
 2. `ticket_chain_identity_idx` on `core.ticket (source_identity_id, opened_at DESC, ticket_id DESC) WHERE chain_depth > 0`
    (the customer ticket page reads one identity's migrated tickets through it). It is built after the transaction commits, in
    autocommit, with `CREATE INDEX CONCURRENTLY` (no write is blocked; it waits for transactions older than its snapshot,
    database-wide, so run it in a quiet window; no session-level `SET`, see 0003). If it is interrupted, run the command again:
    an invalid leftover is dropped and rebuilt, and the version is stamped only when the index exists and is valid.
+
+**Run one upgrader at a time.** A second `cem db upgrade` that starts while the first is building the index finds the first's
+invalid, in-progress index and drops it; the first then fails its final check (below). Run the command again (it builds the
+index once more); do not start two.
+
+**0009 first, or stamp it.** 0010 sits after 0009 in the chain. Until the planned squash of 0001-0009, a hub whose server does not
+have the extensions (0009 refuses without `timescaledb`, `vector` and `age`) reaches 0010 only by marking 0009 as applied:
+`uv run alembic stamp 0009` (from the repository root, `CEM_DATABASE_URL` set), then `uv run cem db upgrade`. 0009 itself stays
+undone, which is what "extensions optional" means. The squash must keep 0010 reachable the same way.
+
+| Printed on stderr | Exit | What it means and what to do |
+| --- | --- | --- |
+| ``error: migration_error: 0010 is not complete: core.ticket_chain_identity_idx is missing or invalid; the version stays at 0009, run `cem db upgrade` again`` | 2 | The index build was interrupted, cancelled, or dropped by a second upgrader. The function change is committed. Run the command again. |
+
+*Customer ticket page cost.* `GET /customers/{id}/tickets` reads, per identity of the customer, the identity's unchained tickets in
+`ticket_identity_opened_idx` order and its chained tickets through `ticket_chain_identity_idx`. The chained part is bounded: it
+computes the effective time only for rows no older than the smallest effective time among the first `limit + 1` surviving rows (see
+the comment in `src/cem/repositories/customers.py`), so a first page reads about `limit + 1` rows of that index per identity; a deep
+page also computes the effective time of the rows above its cursor (cheap, no view probe, no sort). The unchained part stops after
+`limit + 1` visible rows, but a *fully superseded legacy identity* (every ticket has a live successor, so none shows) and a successor
+identity's chained rows (no index covers `chain_depth = 0`) are still walked end to end on every page, in cheap steps: measured on
+PostgreSQL 18 with an identity of N legacy tickets all superseded and N successor tickets, a page takes about 31 ms at N = 10,000,
+44 ms at 20,000 and 67 ms at 40,000 (page 1 and a page at offset N/2 alike), i.e. about 19 ms fixed plus 12 ms per 10,000 tickets of
+history (per identity pair), so the 15 s read timeout is reached only at about 12 million.
 
 Run the background processes in separate shells: `uv run cem ingest scheduler` and `uv run cem ingest worker`.
 Build the daily summaries once with `uv run cem summary rollup` (see "Daily rollups").

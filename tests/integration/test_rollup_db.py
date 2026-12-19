@@ -688,3 +688,231 @@ async def test_finished_targets_are_claimed_together_and_a_continuation_with_its
     (r,) = await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
     assert r.queue_claimed == 3 and r.targets_finished == 3
     assert claims == [3]  # three finished targets, one UPDATE
+
+
+_THIRD_IDENTITY = """
+INSERT INTO core.source_identity (source_system_id, source_key)
+SELECT source_system_id, 'ACC-C' FROM core.source_system WHERE code = 'tk';
+INSERT INTO core.ticket (source_system_id, source_key, source_identity_id, opened_at, norm_class, norm_severity,
+                         norm_status)
+SELECT s.source_system_id, 'C-1', i.source_identity_id, '2026-12-05 11:00+00', 'incident', 'high', 'new'
+FROM core.source_system s JOIN core.source_identity i USING (source_system_id)
+WHERE s.code = 'tk' AND i.source_key = 'ACC-C'
+"""
+
+
+async def test_a_crossover_pass_advances_the_targets_it_covered_and_the_bulk_change_converges(
+    eng: AsyncEngine,
+) -> None:
+    """R5-1: B, C (from the 5th) and tk (from the 6th) are queued. Room 2, budget 3: the 5th and 6th are built in
+    full, B builds the 7th..9th, C and tk do not fit the budget but their leading days were built, so their
+    rows are claimed and one continuation each starts on the 7th, in queue order. The next pass promotes the
+    7th and 8th (not the 5th and 6th again) and the rest finishes. The result equals a rebuild from scratch."""
+    settings = _settings(
+        rollup_lookback_days=0,
+        rollup_max_days=2,
+        rollup_max_target_days=3,
+        rollup_target_crossover=2,
+    )
+    await _seed_second_identity(eng)
+    for stmt in _THIRD_IDENTITY.split(";\n"):
+        await _sql(eng, stmt)
+    await rollup_pass(eng, _settings(rollup_lookback_days=0), only="ticket_daily", today=TODAY)
+    await _drain_queue(eng)
+    for key in ("B1", "C-1", "T2"):
+        await _sql(eng, f"UPDATE core.ticket SET norm_severity = 'low' WHERE source_key = '{key}'")  # noqa: S608
+
+    (r1,) = await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
+
+    assert (r1.crossover_days, r1.targets_advanced, r1.targets_finished) == (2, 2, 1)
+    assert (r1.target_days_built, r1.targets_left, r1.queue_head) == (3, 2, None)
+    assert r1.queue_claimed == 3
+    assert await _queue_state(eng) == [
+        ("ticket_day", "ACC-B", "2026-12-05", "ticket update", True),
+        ("ticket_day", "ACC-C", "2026-12-05", "ticket update", True),
+        ("ticket_day", "ACC-tk", "2026-12-06", "ticket update", True),
+        ("ticket_day", "ACC-C", "2026-12-07", "rollup_crossover_continuation", False),
+        ("ticket_day", "ACC-tk", "2026-12-07", "rollup_crossover_continuation", False),
+    ]
+
+    (r2,) = await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
+    assert (r2.crossover_days, r2.targets_advanced, r2.targets_left) == (2, 0, 0)  # the 7th, 8th
+    assert (r2.target_days_built, r2.targets_finished) == (2, 2)  # the 9th for C and for tk
+    assert all(q[4] for q in await _queue_state(eng))
+    incremental = await _rows(eng, _TICKETS_ALL)
+
+    await _sql(eng, "DELETE FROM summary.ticket_daily")
+    await _sql(eng, "DELETE FROM summary.day_state WHERE summary_table = 'ticket_daily'")
+    await rollup_pass(eng, _settings(rollup_lookback_days=0), only="ticket_daily", today=TODAY)
+    assert await _rows(eng, _TICKETS_ALL) == incremental
+
+
+async def test_a_failing_oversized_first_target_does_not_take_the_budget_from_the_others(
+    eng: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R5-minors 2: B (5 days) alone exceeds the budget of 4 and fails (a statement timeout, retried once). The
+    rest of the budget is planned again without it, so tk's 4 days still run; B stays queued and the table's
+    result (with its failure) still reports what the pass did."""
+    import psycopg
+    from sqlalchemy.exc import OperationalError
+
+    from cem.summary import rollup
+
+    settings = _settings(rollup_lookback_days=0, rollup_max_target_days=4)
+    await _seed_second_identity(eng)
+    await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
+    await _drain_queue(eng)
+    await _sql(eng, "UPDATE core.ticket SET norm_severity = 'low' WHERE source_key = 'B1'")
+    await _sql(eng, "UPDATE core.ticket SET norm_severity = 'low' WHERE source_key = 'T2'")
+    bad = (
+        await _rows(
+            eng, "SELECT source_identity_id FROM core.source_identity WHERE source_key = 'ACC-B'"
+        )
+    )[0][0]
+    real = rollup._build_target_day
+    attempts: list[date] = []
+
+    async def timing_out(conn: Any, spec: Any, day: date, identity_id: int | None) -> int:
+        if identity_id == bad:
+            attempts.append(day)
+            inner = psycopg.OperationalError("canceling statement due to statement timeout")
+            inner.sqlstate = "57014"  # type: ignore[attr-defined]
+            raise OperationalError("stmt", {}, inner)
+        return await real(conn, spec, day, identity_id)
+
+    monkeypatch.setattr(rollup, "_build_target_day", timing_out)
+    monkeypatch.setattr(rollup.log, "error", lambda event, **kw: None)
+    results, failed = await rollup._run_pass(eng, settings, "ticket_daily", TODAY)
+
+    assert [name for name, _ in failed] == ["ticket_daily"]
+    assert (
+        attempts == [date(2026, 12, 5)] * 2
+    )  # one retry of the first day, then the target is given up
+    (r,) = results
+    assert len(r.failures) == 1
+    assert (r.target_days_built, r.targets_finished, r.targets_left) == (4, 1, 1)
+    state = await _queue_state(eng)
+    assert [(q[1], q[4]) for q in state] == [("ACC-B", False), ("ACC-tk", True)]  # B waits, tk done
+    assert (
+        r.queue_head
+        == (
+            await _rows(
+                eng, "SELECT min(rebuild_id) FROM summary.rebuild_queue WHERE processed_at IS NULL"
+            )
+        )[0][0]
+    )
+
+
+async def test_a_lost_connection_still_aborts_the_table(
+    eng: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import psycopg
+    from sqlalchemy.exc import OperationalError
+
+    from cem.summary import rollup
+
+    settings = _settings(rollup_lookback_days=0)
+    await _seed_second_identity(eng)
+    await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
+    await _drain_queue(eng)
+    await _sql(eng, "UPDATE core.ticket SET norm_severity = 'low' WHERE source_key = 'B1'")
+    await _sql(eng, "UPDATE core.ticket SET norm_severity = 'low' WHERE source_key = 'T2'")
+    calls: list[int | None] = []
+
+    async def gone(conn: Any, spec: Any, day: date, identity_id: int | None) -> int:
+        calls.append(identity_id)
+        raise OperationalError("stmt", {}, psycopg.OperationalError("server closed the connection"))
+
+    monkeypatch.setattr(rollup, "_build_target_day", gone)
+    monkeypatch.setattr(rollup.log, "error", lambda event, **kw: None)
+    results, failed = await rollup._run_pass(eng, settings, "ticket_daily", TODAY)
+    assert results == [] and [n for n, _ in failed] == ["ticket_daily"]
+    assert len(calls) == 1  # the other target never ran
+
+
+# ---- migration 0010's ticket trigger: a status-only change is queued from the day it can first alter ----
+
+_STATUS_CASES = [
+    # (id, status, closed_at, the UPDATE, the day it is queued from: "opened", "today" or a given day)
+    (
+        "A",
+        "closed",
+        None,
+        "closed_at = '2026-12-08 10:00+00'",
+        "opened",
+    ),  # non-open, gets an end time
+    (
+        "B",
+        "closed",
+        "2026-12-07 12:00+00",
+        "closed_at = NULL",
+        "opened",
+    ),  # its only time is cleared
+    (
+        "F",
+        "in_progress",
+        "2026-12-08 12:00+00",
+        "norm_status = 'closed', closed_at = NULL",
+        "opened",
+    ),
+    (
+        "plain",
+        "in_progress",
+        None,
+        "norm_status = 'closed'",
+        "opened",
+    ),  # closed with no time at all
+    ("reopen", "closed", None, "norm_status = 'in_progress'", "opened"),
+    ("churn_raw", "in_progress", None, "source_status = 'Waiting on vendor'", "today"),
+    ("churn_open", "new", None, "norm_status = 'in_progress'", "today"),  # open to open
+    ("timed", "closed", "2026-12-07 12:00+00", "closed_at = '2026-12-06 12:00+00'", "2026-12-06"),
+]
+
+
+@pytest.mark.parametrize(
+    ("case", "status", "closed_at", "change", "expected"),
+    _STATUS_CASES,
+    ids=[c[0] for c in _STATUS_CASES],
+)
+async def test_a_status_only_change_is_queued_from_the_opened_day_only_when_the_backlog_can_change(
+    eng: AsyncEngine, case: str, status: str, closed_at: str | None, change: str, expected: str
+) -> None:
+    """R5-2: the backlog counts a ticket on the days before its first end time only while it is open or has a
+    resolved/closed time. A status-only change that flips that is queued from the opened day (the 5th) and the
+    incremental rebuild equals one from scratch; one that does not (a raw status, open to open) is queued from today, with no churn of the old days, and a
+    time moved while the ticket stays counted from the earlier of the two."""
+    settings = _settings(rollup_lookback_days=0)
+    closed = "NULL" if closed_at is None else f"'{closed_at}'"
+    await _sql(
+        eng,
+        "INSERT INTO core.source_identity (source_system_id, source_key) "
+        "SELECT source_system_id, 'ACC-R5' FROM core.source_system WHERE code = 'tk'",
+    )
+    await _sql(
+        eng,
+        "INSERT INTO core.ticket (source_system_id, source_key, source_identity_id, opened_at, norm_class, "  # noqa: S608
+        "norm_severity, norm_status, closed_at) "
+        "SELECT s.source_system_id, 'R5-T', i.source_identity_id, '2026-12-05 10:00+00', 'task', 'low', "
+        f"'{status}', {closed} FROM core.source_system s JOIN core.source_identity i USING (source_system_id) "
+        "WHERE s.code = 'tk' AND i.source_key = 'ACC-R5'",
+    )
+    await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
+    await _drain_queue(eng)
+
+    await _sql(eng, f"UPDATE core.ticket SET {change} WHERE source_key = 'R5-T'")  # noqa: S608
+    queued = await _rows(
+        eng,
+        "SELECT q.from_day::text, core.utc_today()::text FROM summary.rebuild_queue q "
+        "JOIN core.source_identity i USING (source_identity_id) "
+        "WHERE q.processed_at IS NULL AND i.source_key = 'ACC-R5'",
+    )
+    assert len(queued) == 1
+    from_day, today_utc = queued[0]
+    assert from_day == {"opened": "2026-12-05", "today": today_utc}.get(expected, expected), case
+
+    await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
+    incremental = await _rows(eng, _TICKETS_ALL)
+    await _sql(eng, "DELETE FROM summary.ticket_daily")
+    await _sql(eng, "DELETE FROM summary.day_state WHERE summary_table = 'ticket_daily'")
+    await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
+    assert await _rows(eng, _TICKETS_ALL) == incremental, case

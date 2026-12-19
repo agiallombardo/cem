@@ -1,15 +1,21 @@
--- 0010: two fixes found by the round-4 review. Nothing else changes.
+-- 0010: two fixes found by the cold reviews. Nothing else changes.
 --
--- 1. core.queue_ticket_rebuild(): a status-only change queued LEAST(today, resolved/closed day), which is today
---    when the ticket has no resolved_at and no closed_at (old or new). The daily rollup counts such a ticket
---    in open_backlog_count on every day since it opened while its current status is open (summary.ticket_daily,
---    src/cem/summary/rollup.py), so opening, closing or reopening it with no times at all changes every one of
---    those days, and a rebuild queued from today left all of them but the lookback wrong (a from-scratch
---    rebuild then gave a different answer). When old and new resolved_at and closed_at are ALL NULL, a
---    status-only change now queues from the ticket's first day, as any other change does (its opened day, or the
---    start of its chain). A status change that has a resolved or closed time is unchanged: the earlier of today
---    and those days. The function body is 0008's, character for character, except for the condition of the
---    first WHEN of the CASE that picks the day (status_only AND (...)).
+-- 1. core.queue_ticket_rebuild(): a status-only change queued LEAST(today, resolved/closed day) whenever the ticket
+--    has no resolved_at and no closed_at (old or new), which is today. The daily rollup counts a ticket in
+--    open_backlog_count on the days before its first end time only while it is counted: its current norm_status is
+--    open, or it has a resolved_at or a closed_at (src/cem/summary/rollup.py). A status-only change that flips
+--    that counted state (an open ticket closed with no time, a non-open ticket whose time is filled in or cleared,
+--    an open ticket with a closed_at that goes non-open with the time cleared, a reopen) changes every day since
+--    the ticket opened, and a rebuild queued from today left all of them but the lookback wrong (a from-scratch
+--    rebuild then gave a different answer). j now looks up is_open of the old and the new norm_status (a primary
+--    key lookup on core.norm_status). A status-only change takes the cheap branch (the earlier of today and the
+--    resolved/closed days) only when the counted state is the same before and after:
+--    (old is_open OR old resolved_at OR old closed_at) = (new ...). Any other status-only change is queued from the
+--    ticket's first day (its opened day, or the start of its chain), as every other change is. This also stops
+--    over-queuing: a source_status-only change, or an open to open norm_status move, on a long-open ticket with no
+--    times changes no day and queues only today. The function body is 0008's, character for character, except for
+--    the two scalar subqueries added to the select list of j and the condition of the first WHEN of the CASE that
+--    picks the day.
 --
 -- 2. ticket_chain_identity_idx (core.ticket (source_identity_id, opened_at DESC, ticket_id DESC) WHERE
 --    chain_depth > 0), built by the wrapper in autocommit (CREATE INDEX CONCURRENTLY, 0010_ticket_chain_identity_idx.sql):
@@ -80,6 +86,8 @@ BEGIN
              n.chain_root_ticket_id AS nroot, o.chain_root_ticket_id AS oroot,
              n.opened_at AS n_opened, o.opened_at AS o_opened,
              n.resolved_at AS n_res, o.resolved_at AS o_res, n.closed_at AS n_clo, o.closed_at AS o_clo,
+             (SELECT s.is_open FROM core.norm_status s WHERE s.code = o.norm_status) AS o_open,
+             (SELECT s.is_open FROM core.norm_status s WHERE s.code = n.norm_status) AS n_open,
              (%2$s) AS status_only,        -- nothing changed but status, resolved and closed (and housekeeping)
              n.chain_depth > 0 OR EXISTS (SELECT 1 FROM core.ticket s WHERE s.migrated_from_ticket_id = n.ticket_id) AS nchained
       FROM new_rows n
@@ -87,8 +95,8 @@ BEGIN
       WHERE %1$s
     ), r AS (
       SELECT j.*,
-             CASE WHEN j.status_only AND (j.o_res IS NOT NULL OR j.n_res IS NOT NULL
-                                          OR j.o_clo IS NOT NULL OR j.n_clo IS NOT NULL)
+             CASE WHEN j.status_only AND (j.o_open OR j.o_res IS NOT NULL OR j.o_clo IS NOT NULL)
+                                       = (j.n_open OR j.n_res IS NOT NULL OR j.n_clo IS NOT NULL)
                   THEN LEAST($1, (LEAST(j.o_res, j.n_res, j.o_clo, j.n_clo) AT TIME ZONE 'UTC')::date)
                   ELSE (LEAST(j.o_opened, j.n_opened, j.o_res, j.n_res, j.o_clo, j.n_clo,
                               CASE WHEN j.nchained THEN core.ticket_chain_start(j.nroot) END,

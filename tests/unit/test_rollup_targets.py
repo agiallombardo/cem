@@ -140,7 +140,8 @@ def test_a_target_that_alone_exceeds_the_budget_is_split_even_when_it_is_not_fir
         (1, [], None),
         (2, [d(2), d(3), d(4)], d(5)),
     ]
-    assert p.continuation == (2, d(5)) and p.head is None and p.left == 1 and p.finished == 1
+    # target 1 has no day to build: it is claimed at once but is not a finished target that built days
+    assert p.continuation == (2, d(5)) and p.head is None and p.left == 1 and p.finished == 0
 
 
 def test_no_day_targets_behind_a_deferred_target_are_still_finished() -> None:
@@ -240,7 +241,8 @@ def crossover_rows(n: int, day: int) -> list[QueueRow]:
 def test_days_wanted_by_enough_targets_are_promoted_and_dropped_from_every_target() -> None:
     p = plan(crossover_rows(5, 7), crossover=5, room=10)
     assert p.promoted == [d(7), d(8), d(9)]
-    assert all(w.days == [] for w in p.work) and p.finished == 5 and p.left == 0
+    assert all(w.days == [] for w in p.work) and p.left == 0
+    assert p.finished == 0  # nothing left to build per target: no target that built days finished
 
 
 def test_fewer_targets_than_the_threshold_promote_nothing() -> None:
@@ -258,11 +260,14 @@ def test_demand_counts_each_day_separately() -> None:
     assert p.work[3].days == []
 
 
-def test_promotion_is_limited_to_the_room_left_and_takes_the_most_wanted_days_first() -> None:
+def test_promotion_is_limited_to_the_room_left_and_is_the_oldest_block_of_high_demand_days() -> (
+    None
+):
     rows = [row(1, 1, 3), row(2, 2, 3), row(3, 3, 3), row(4, 4, 7), row(5, 5, 7)]
     p = plan(rows, crossover=2, room=2)
-    # the 7th, 8th and 9th are wanted by 5 targets, the 3rd to 6th by 3: two of the three most wanted days
-    assert len(p.promoted) == 2 and set(p.promoted) <= {d(7), d(8), d(9)}
+    # demand reaches 2 on the 3rd: the promoted days are the oldest block from there, so targets that start in
+    # it (all three of the 3rd) have their leading days covered
+    assert p.promoted == [d(3), d(4)]
     assert not set(p.promoted) & {day for w in p.work for day in w.days}
 
 
@@ -285,3 +290,122 @@ def test_only_complete_days_outside_the_full_plan_are_promoted() -> None:
 def test_other_scopes_are_ignored() -> None:
     p = plan([QueueRow(1, "ticket_all_day", None, d(1)), QueueRow(2, "identity", 7, None)])
     assert p.work == [] and p.left == 0
+
+
+# ---- crossover: unreached targets whose leading days were promoted are advanced -------------------------
+
+
+def settle(
+    rows: list[QueueRow], p: TargetPlan, next_id: int
+) -> tuple[list[QueueRow], int, list[QueueRow]]:
+    """What the pass does to the queue: the rows of every worked or advanced target are claimed, each split or
+    advanced target gets one continuation (new ids, in plan order). ``(queue, next id, continuations)``."""
+    claimed: set[int] = set()
+    new: list[QueueRow] = []
+    for a in p.advance:
+        claimed.update(a.row_ids)
+        if a.from_day is not None:
+            new.append(QueueRow(next_id, a.scope, a.identity_id, a.from_day))
+            next_id += 1
+    for w in p.work:
+        claimed.update(w.row_ids)
+        if w.continue_from is not None:
+            new.append(QueueRow(next_id, w.scope, w.identity_id, w.continue_from))
+            next_id += 1
+    return [r for r in rows if r.rebuild_id not in claimed] + new, next_id, new
+
+
+def test_unreached_targets_covered_by_the_promoted_block_are_advanced_in_queue_order() -> None:
+    rows = [row(i + 1, 100 + i, 1) for i in range(6)]
+    p = plan(rows, crossover=3, room=4, budget=8)
+    assert p.promoted == [d(1), d(2), d(3), d(4)]
+    # 5 days left per target (the 5th..9th): the budget of 8 reaches the first, the others are advanced
+    assert [w.identity_id for w in p.work] == [100]
+    assert [(a.identity_id, a.row_ids, a.from_day) for a in p.advance] == [
+        (101 + i, (2 + i,), d(5)) for i in range(5)
+    ]
+    assert p.left == 5 and p.head is None  # advanced targets are not "the oldest waiting row"
+
+
+def test_a_target_whose_leading_days_were_not_promoted_is_left_alone() -> None:
+    # the 1st is wanted by too few targets to be promoted: the unreached target 4 (from the 1st) is untouched
+    rows = [row(1, 1, 5), row(2, 2, 5), row(3, 3, 5), row(4, 4, 1)]
+    p = plan(rows, crossover=3, room=2, budget=3)
+    assert p.promoted == [d(5), d(6)]
+    assert [w.identity_id for w in p.work] == [1]  # days 7-9 use the budget
+    assert [a.identity_id for a in p.advance] == [2, 3]  # their leading days were promoted
+    assert (
+        p.left == 3 and p.head == 4
+    )  # target 4 starts at the 1st, which nothing promoted: it waits as is
+
+
+def test_a_covered_target_with_nothing_left_after_the_block_has_no_continuation() -> None:
+    rows = [row(1, 1, 8), row(2, 2, 8), row(3, 3, 8), row(4, 4, 8)]
+    p = plan(
+        rows, crossover=3, room=2, budget=1
+    )  # the 8th and 9th promoted: no day left for anyone
+    assert p.promoted == [d(8), d(9)]
+    assert (
+        p.advance == [] and p.left == 0
+    )  # every target has no day to build: all are in work, finished
+    assert [w.days for w in p.work] == [[], [], [], []]
+
+
+def test_leading_full_plan_days_count_as_covered_but_alone_do_not_advance() -> None:
+    rows = [row(i + 1, 100 + i, 1) for i in range(4)]
+    alone = plan(rows, full_days={d(1), d(2)}, budget=7)  # nothing promoted
+    assert alone.advance == [] and alone.left == 3
+    with_block = plan(rows, full_days={d(1), d(2)}, crossover=2, room=2, budget=5)
+    assert with_block.promoted == [d(3), d(4)]
+    assert [(a.identity_id, a.from_day) for a in with_block.advance] == [
+        (101, d(5)),
+        (102, d(5)),
+        (103, d(5)),
+    ]
+
+
+def run_to_the_end(
+    n_ids: int, crossover: int | None, room: int, budget: int
+) -> tuple[int, list[date], int]:
+    today = date(2026, 12, 18)
+    start = today - timedelta(days=365)
+    complete = {start + timedelta(days=i) for i in range(365)}
+    lookback = {today - timedelta(days=k) for k in range(1, 4)}  # built in full every pass
+    rows = [QueueRow(i + 1, "ticket_day", 1000 + i, start) for i in range(n_ids)]
+    next_id = n_ids + 1
+    promoted: list[date] = []
+    target_days = 0
+    for passes in range(1, 1000):
+        p = plan_targets(
+            rows,
+            start=start,
+            today=today,
+            complete=complete,
+            full_days=lookback,
+            budget=budget,
+            day_scope="ticket_day",
+            noid_scope="ticket_noid_day",
+            crossover=crossover,
+            room=room,
+        )
+        promoted += p.promoted
+        target_days += sum(len(w.days) for w in p.work)
+        rows, next_id, _ = settle(rows, p, next_id)
+        if not rows:
+            return passes, promoted, target_days
+    raise AssertionError("did not converge")
+
+
+def test_a_bulk_change_converges_without_promoting_a_day_twice_and_builds_far_fewer_target_days() -> (
+    None
+):
+    """2000 identities all wanting 365 days, budget 2000 target-days a pass, room 97, crossover 50. Before the
+    advance, the same 97 days were promoted every pass (289 passes, 27,930 full-day builds, 534,559 target-days);
+    without crossover it is 400 passes and 724,000 target-days."""
+    passes, promoted, target_days = run_to_the_end(2000, 50, 97, 2000)
+    assert len(promoted) == len(set(promoted))  # no promoted day is built twice
+    assert len(promoted) == 365 - 3  # every day but the three of the lookback, built in full once
+    assert passes <= 6
+    assert target_days < 10_000
+    _, _, plain_target_days = run_to_the_end(2000, None, 97, 2000)
+    assert plain_target_days == 2000 * 362 and target_days * 50 < plain_target_days
