@@ -36,6 +36,7 @@ ACTOR = "cem-rollup"
 class DayPlan:
     days: list[date]  # oldest first, at most the cap
     first_cut: date | None  # the first wanted day the cap left out, else None
+    gaps_left: int = 0  # never-completed days the cap left out
 
 
 def select_days(
@@ -77,7 +78,8 @@ def select_days(
             chosen.append(day)
     kept = chosen[:cap]
     cut = chosen[cap:]
-    return DayPlan(sorted(kept), min(cut) if cut else None)
+    gaps_left = len(gaps.intersection(cut))
+    return DayPlan(sorted(kept), min(cut) if cut else None, gaps_left)
 
 
 # ---- the SQL, one set per table ------------------------------------------------------------------
@@ -220,6 +222,7 @@ class TableResult:
     duration_ms: int
     capped: bool = False  # the cap left wanted days for the next pass
     first_cut: date | None = None  # the oldest day the cap left out (None when not capped)
+    gaps_left: int = 0  # never-completed days the cap left out
 
 
 class RollupFailedError(Exception):
@@ -387,6 +390,7 @@ async def rollup_table(
         round((time.monotonic() - started) * 1000),
         plan.first_cut is not None,
         plan.first_cut,
+        plan.gaps_left,
     )
     log.info(
         "rollup_table",
@@ -446,13 +450,14 @@ async def rollup_loop(
     engine: AsyncEngine, settings: Settings, stop: asyncio.Event, *, only: str | None = None
 ) -> None:
     """Repeat the pass every ``rollup_interval_s`` until ``stop`` is set. After a pass in which a
-    capped table made progress (its first left-out day moved later, or it was not capped before) the
+    capped table made progress (its first left-out day moved later, fewer never-built days were left
+    out than the pass before, or it was not capped before) the
     pause is at most ``CAPPED_PAUSE_S``; a capped table that stands still (old queue rows keep
     re-queuing the same days) gets the full interval and, from the third such pass, a
     ``rollup_not_converging`` warning. A failed table is ignored for the pause. A failing pass is
     logged and the loop goes on."""
     log.info("rollup_started", interval_s=settings.rollup_interval_s)
-    last_cut: dict[str, date] = {}  # per capped table: first_cut of the previous pass
+    last_cut: dict[str, tuple[date, int]] = {}  # per capped table: (first_cut, gaps_left) last pass
     stalled: dict[str, int] = {}  # per capped table: consecutive capped passes without progress
     while not stop.is_set():
         pause = settings.rollup_interval_s
@@ -468,8 +473,8 @@ async def rollup_loop(
                     stalled.pop(r.table, None)
                     continue
                 before = last_cut.get(r.table)
-                last_cut[r.table] = r.first_cut
-                if before is None or r.first_cut > before:
+                last_cut[r.table] = (r.first_cut, r.gaps_left)
+                if before is None or r.first_cut > before[0] or r.gaps_left < before[1]:
                     progressed = True
                     stalled[r.table] = 0
                 else:

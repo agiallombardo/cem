@@ -105,6 +105,15 @@ def test_first_cut_covers_every_cut_day() -> None:
     assert plan.first_cut == min(cut)
 
 
+def test_gaps_left_counts_the_never_completed_days_the_cap_cut() -> None:
+    # gaps 1..4 and 8; the queue wants 1..9 (the rest is queue-only); cap 3
+    plan = pick(complete={d(5), d(6), d(7), d(9)}, queue_from=[d(1)], cap=3)
+    assert plan.days == [d(1), d(2), d(9)]  # yesterday first, then the oldest gaps
+    assert plan.gaps_left == 3  # the 3rd, 4th and 8th
+    assert pick(complete=set(), cap=9).gaps_left == 0
+    assert pick(complete=set(), cap=4).gaps_left == 5  # 1..9 minus the 4 kept
+
+
 def test_cap_exactly_met_has_no_continuation() -> None:
     plan = pick(complete=set(), cap=9)
     assert len(plan.days) == 9

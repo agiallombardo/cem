@@ -17,9 +17,9 @@ def _settings(**kw: Any) -> Settings:
     return Settings(_env_file=None, **kw)
 
 
-def _result(name: str, cut: int | None = None) -> TableResult:
+def _result(name: str, cut: int | None = None, gaps_left: int = 0) -> TableResult:
     first_cut = date(2026, 12, cut) if cut else None
-    return TableResult(name, 1, 1, 0, 1, cut is not None, first_cut)
+    return TableResult(name, 1, 1, 0, 1, cut is not None, first_cut, gaps_left)
 
 
 async def test_one_failing_table_does_not_skip_the_others_and_is_reported(
@@ -90,6 +90,8 @@ async def _loop_waits(
                 stop.set()
         if isinstance(outcome, Exception):
             raise outcome
+        if isinstance(outcome, tuple):  # (first_cut day, gaps_left)
+            return _result(spec.name, *outcome)
         return _result(spec.name, outcome)
 
     real_wait_for = asyncio.wait_for
@@ -132,6 +134,27 @@ async def test_a_capped_table_that_stands_still_gets_the_full_interval_and_a_war
         ("rollup_not_converging", {"table": "ticket_daily", "passes": 3}),
         ("rollup_not_converging", {"table": "ticket_daily", "passes": 4}),
     ]
+
+
+async def test_fewer_gaps_left_is_progress_even_when_first_cut_stands_still(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(rollup.log, "warning", lambda event, **kw: events.append((event, kw)))
+    plan = [_pass(ticket_daily=(3, g)) for g in (90, 60, 30, 10)] + [_pass()]
+    waits = await _loop_waits(monkeypatch, plan)
+    assert waits == [rollup.CAPPED_PAUSE_S] * 4 + [3600]
+    assert events == []
+
+
+async def test_equal_first_cut_and_gaps_left_is_still_stalled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(rollup.log, "warning", lambda event, **kw: events.append((event, kw)))
+    waits = await _loop_waits(monkeypatch, [_pass(ticket_daily=(3, 50))] * 4)
+    assert waits == [rollup.CAPPED_PAUSE_S, 3600, 3600, 3600]
+    assert events == [("rollup_not_converging", {"table": "ticket_daily", "passes": 3})]
 
 
 async def test_a_failing_table_does_not_block_another_tables_short_pause(
