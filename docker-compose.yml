@@ -1,34 +1,26 @@
 # `make db-up` starts only postgres. The whole application:
 #   docker compose --profile app up --build
+x-app-env: &app-env
+  CEM_ENVIRONMENT: dev
+  CEM_DATABASE_URL: postgresql+psycopg://cem:cem@postgres:5432/cem
+  # CEM_ENVIRONMENT is dev, so the api service falls back to the owner URL above (and logs
+  # api_db_url_fallback); outside dev that would be refused. To run it as the
+  # least-privilege role instead, see README "Database roles" (Docker Compose) and set
+  # CEM_API_DATABASE_URL on the api service.
+  # From your shell or .env. Empty = every authenticated call is refused.
+  CEM_API_KEYS: ${CEM_API_KEYS:-}
+  CEM_OPENROUTER_API_KEY: ${CEM_OPENROUTER_API_KEY:-}
+  CEM_OPENROUTER_CHAT_MODEL: ${CEM_OPENROUTER_CHAT_MODEL:-}
+  CEM_OPENROUTER_EMBEDDING_MODEL: ${CEM_OPENROUTER_EMBEDDING_MODEL:-}
+  # No CEM_AGENT_* or CEM_CUBE_* here and no Cube service: the agent is not configured in this stack
+  # (POST /agent/ask answers 503 agent_not_configured). To run it, set them on the api service yourself,
+  # with CEM_AGENT_API_URL=http://localhost:8000 (on the api service itself; http://api:8000 from any other container).
+
 x-app: &app
   build: .
   image: cem:local
   profiles: [app]
-  environment:
-    CEM_ENVIRONMENT: dev
-    CEM_DATABASE_URL: postgresql+psycopg://cem:cem@postgres:5432/cem
-    # CEM_ENVIRONMENT is dev, so the api service falls back to the owner URL above (and logs
-    # api_db_url_fallback); outside dev that would be refused. To run it as the
-    # least-privilege role instead, see README "Database roles" (Docker Compose) and set
-    # CEM_API_DATABASE_URL on the api service.
-    # From your shell or .env. Empty = every authenticated call is refused.
-    CEM_API_KEYS: ${CEM_API_KEYS:-}
-    CEM_OPENROUTER_API_KEY: ${CEM_OPENROUTER_API_KEY:-}
-    CEM_OPENROUTER_CHAT_MODEL: ${CEM_OPENROUTER_CHAT_MODEL:-}
-    CEM_OPENROUTER_EMBEDDING_MODEL: ${CEM_OPENROUTER_EMBEDDING_MODEL:-}
-    # The rollup settings (README "Daily rollups"): a key with no value passes the shell or .env value through
-    # and leaves the variable unset when there is none (an empty string would not parse as a date or a number).
-    # Recommended in production: CEM_ROLLUP_START_DATE.
-    CEM_ROLLUP_START_DATE:
-    CEM_ROLLUP_MAX_DAYS:
-    CEM_ROLLUP_MAX_TARGET_DAYS:
-    CEM_ROLLUP_TARGET_CROSSOVER:
-    CEM_ROLLUP_LOOKBACK_DAYS:
-    CEM_ROLLUP_INTERVAL_S:
-    CEM_ROLLUP_STATEMENT_TIMEOUT_MS:
-    # No CEM_AGENT_* or CEM_CUBE_* here and no Cube service: the agent is not configured in this stack
-    # (POST /agent/ask answers 503 agent_not_configured). To run it, set them on the api service yourself,
-    # with CEM_AGENT_API_URL=http://api:8000 (inside the stack localhost is the container itself).
+  environment: *app-env
   depends_on:
     postgres:
       condition: service_healthy
@@ -112,6 +104,19 @@ services:
   rollup:
     <<: *app
     command: ["/app/scripts/run/rollup.sh"]
+    environment:
+      <<: *app-env
+      # The rollup settings (README "Daily rollups"): only this service gets them, so a bad value cannot stop
+      # the api, worker or scheduler. A key with no value passes the shell or .env value through (Docker
+      # Compose v2) and leaves the variable unset when there is none (an empty string would not parse as a
+      # date or a number). Recommended in production: CEM_ROLLUP_START_DATE.
+      CEM_ROLLUP_START_DATE:
+      CEM_ROLLUP_MAX_DAYS:
+      CEM_ROLLUP_MAX_TARGET_DAYS:
+      CEM_ROLLUP_TARGET_CROSSOVER:
+      CEM_ROLLUP_LOOKBACK_DAYS:
+      CEM_ROLLUP_INTERVAL_S:
+      CEM_ROLLUP_STATEMENT_TIMEOUT_MS:
     restart: unless-stopped
     stop_grace_period: 60s
 

@@ -581,3 +581,9 @@ def test_api_read_statement_timeout_setting(monkeypatch: pytest.MonkeyPatch) -> 
         monkeypatch.setenv("CEM_API_READ_STATEMENT_TIMEOUT_MS", bad)
         with pytest.raises(ValidationError):
             Settings(_env_file=None)  # type: ignore[call-arg]
+
+
+def test_rollup_statement_timeout_accepts_zero_as_none_and_refuses_negatives() -> None:
+    assert Settings(_env_file=None, rollup_statement_timeout_ms=0).rollup_statement_timeout_ms == 0  # type: ignore[call-arg]
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, rollup_statement_timeout_ms=-1)  # type: ignore[call-arg]

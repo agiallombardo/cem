@@ -582,6 +582,20 @@ async def _claim(conn: AsyncConnection, ids: Sequence[int]) -> None:
     )
 
 
+async def _mark_building(engine: AsyncEngine, spec: RollupTable, day: date) -> None:
+    """Record a day whose build failed as ``building``: a gap (the gaps tier retries it), inside
+    ``min(day_state)``, and not complete for Cube. Its own small transaction; a failure here is not caught."""
+    async with transaction(engine, ACTOR) as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO summary.day_state (summary_table, day, status) "
+                "VALUES (:t, :day, 'building') "
+                "ON CONFLICT (summary_table, day) DO UPDATE SET status = 'building', completed_at = NULL"
+            ),
+            {"t": spec.name, "day": day},
+        )
+
+
 async def _build_full_days(
     engine: AsyncEngine,
     settings: Settings,
@@ -589,22 +603,23 @@ async def _build_full_days(
     days: Sequence[date],
     failures: list[Exception],
 ) -> tuple[int, list[date], list[date]]:
-    """Each full day in its own transaction (one retry when transient). A day whose build fails after that
-    (a statement timeout, a temp-file limit, a data error) is logged as ``rollup_day_failed``, kept in
-    ``failures`` and left out, so one bad day never blocks yesterday, the other days or the identity targets;
-    only a lost database connection aborts. Returns ``(rows, built days, failed days)``."""
+    """Each full day in its own transaction (one retry for a lock timeout, deadlock or serialization failure).
+    A day that still fails (a statement timeout, a resource limit, a data error) is logged as
+    ``rollup_day_failed``, kept in ``failures`` and recorded as ``building`` (a gap the gaps tier retries), so
+    one bad day never blocks yesterday, the other days or the identity targets. After ``MAX_FAILED_DAYS_IN_A_ROW``
+    failed days in a row the last error is raised (the table fails, nothing is claimed) instead of burning the
+    timeout on every remaining day; a lost connection raises at once. Returns ``(rows, built days, failed days)``."""
     rows = 0
     built: list[date] = []
     failed: list[date] = []
+    streak = 0
     for day in days:
         for attempt in (1, 2):
             try:
                 async with transaction(
                     engine, ACTOR, statement_timeout_ms=settings.rollup_statement_timeout_ms
                 ) as conn:
-                    rows += await _build_day(conn, spec, day)
-                built.append(day)
-                break
+                    day_rows = await _build_day(conn, spec, day)
             except Exception as exc:
                 if not _is_target_failure(exc):
                     raise
@@ -621,7 +636,15 @@ async def _build_full_days(
                 )
                 failures.append(exc)
                 failed.append(day)
+                await _mark_building(engine, spec, day)
+                streak += 1
+                if streak >= MAX_FAILED_DAYS_IN_A_ROW:
+                    raise
                 break
+            rows += day_rows
+            built.append(day)
+            streak = 0
+            break
     return rows, built, failed
 
 
@@ -668,18 +691,16 @@ async def rollup_table(
     rows, built_days, failed_days = await _build_full_days(
         engine, settings, spec, plan.days, day_failures
     )
-    # a queue row covers its from_day through today: one that reaches a failed day stays unclaimed
-    last_failed = max(failed_days) if failed_days else None
-    safe_ids = [
-        r.rebuild_id
-        for r in all_rows
-        if last_failed is None or (r.from_day or date.min) > last_failed
-    ]
+    complete.difference_update(
+        failed_days
+    )  # a failed day is a gap now, not a day the targets may build
+    # a failed day is a ``building`` gap the gaps tier retries: the queue rows are claimed as if it were built
+    claim_ids = [r.rebuild_id for r in all_rows]
     # the continuation names days the cap left out, which this pass never tried: queued either way
-    if safe_ids or (plan.first_cut is not None and spec.all_day_scope):
+    if claim_ids or (plan.first_cut is not None and spec.all_day_scope):
         async with transaction(engine, ACTOR) as conn:
-            if safe_ids:
-                await _claim(conn, safe_ids)
+            if claim_ids:
+                await _claim(conn, claim_ids)
             if plan.first_cut is not None and spec.all_day_scope:
                 await conn.execute(
                     text(
@@ -688,7 +709,7 @@ async def rollup_table(
                     ),
                     {"scope": spec.all_day_scope, "d": plan.first_cut},
                 )
-    claimed = len(safe_ids)
+    claimed = len(claim_ids)
     run = _TargetRun()
     if spec.day_scope and spec.noid_scope:
         run = await _run_targets(
@@ -719,7 +740,7 @@ async def rollup_table(
         run.continuation,
         run.promoted,
         run.advanced,
-        (*day_failures, *run.failures),
+        (*day_failures, *run.day_failures, *run.failures),
     )
     log.info(
         "rollup_table",
@@ -734,27 +755,33 @@ async def rollup_table(
         queue_claimed=result.queue_claimed,
         capped=plan.first_cut is not None,
         target_failures=len(run.failures),
-        day_failures=len(day_failures),
+        day_failures=len(day_failures) + len(run.day_failures),
         duration_ms=result.duration_ms,
     )
     return result
 
 
-#: SQLSTATEs of a statement that timed out, lost a lock race or was rolled back for a retry: the target's
-#: failure, not the database's. psycopg files them under OperationalError, which ``is_db_unavailable`` counts.
-_TARGET_SQLSTATES = frozenset({"57014", "55P03", "40P01", "40001"})
+#: SQLSTATEs retried once: a lock timeout, a deadlock or a serialization failure (a rerun can pass).
+_RETRY_SQLSTATES = frozenset({"55P03", "40P01", "40001"})
+#: Failures of one day or target, not of the database: the retryable ones, a statement timeout (57014, never
+#: retried: it would time out again) and resource limits (53200 out of memory, 53400 configuration limit,
+#: 54000 program limit, 54001 statement too complex). psycopg files them under OperationalError, which
+#: ``is_db_unavailable`` counts; 53100 (disk full), 57P01 and connection errors still abort the table.
+_TARGET_SQLSTATES = _RETRY_SQLSTATES | {"57014", "53200", "53400", "54000", "54001"}
 #: Extra full-plan rounds in one pass after targets failed (each leaves the failed identities out).
 MAX_REPLANS = 3
+#: Failed full days in a row after which the table's pass stops (the rest would fail the same way).
+MAX_FAILED_DAYS_IN_A_ROW = 2
 
 
 def _is_transient(exc: BaseException) -> bool:
-    """A timeout, lock timeout, deadlock or serialization failure: worth one retry, never a lost connection."""
-    return is_db_unavailable(exc) and db_error_details(exc)[0] in _TARGET_SQLSTATES
+    """A lock timeout, deadlock or serialization failure: worth one retry, never a lost connection."""
+    return is_db_unavailable(exc) and db_error_details(exc)[0] in _RETRY_SQLSTATES
 
 
 def _is_target_failure(exc: BaseException) -> bool:
-    """One target's failure (log it, keep or leave its rows, go on) rather than the database being gone."""
-    return not is_db_unavailable(exc) or _is_transient(exc)
+    """One day's or target's failure (log it, keep or leave its rows, go on) rather than the database being gone."""
+    return not is_db_unavailable(exc) or db_error_details(exc)[0] in _TARGET_SQLSTATES
 
 
 @dataclass(slots=True)
@@ -769,6 +796,7 @@ class _TargetRun:
     head: int | None = None
     continuation: tuple[int | None, date] | None = None
     failures: list[Exception] = field(default_factory=list)
+    day_failures: list[Exception] = field(default_factory=list)  # promoted days that failed
 
 
 async def _queue_continuations(
@@ -866,7 +894,8 @@ async def _run_targets(
 ) -> _TargetRun:
     """Plan and run one pass of identity targets (see :func:`plan_targets`).
 
-    Promoted days are built first, then the covered targets the budget does not reach are advanced (their
+    Promoted days are built first (one that fails is recorded as a ``building`` gap, left to the gaps tier,
+    and counted with the day failures), then the covered targets the budget does not reach are advanced (their
     claim and continuations in one transaction). A target that fails (a statement error, a timeout, a lock
     or deadlock) after one retry is logged (its rows stay unclaimed, or are claimed with a continuation
     when it built some days first), and the rest of the budget is planned again
@@ -887,24 +916,12 @@ async def _run_targets(
         crossover=settings.rollup_target_crossover,
         room=max(0, settings.rollup_max_days - len(full_days)),
     )
-    day_rows, promoted, failed_promoted = await _build_full_days(
-        engine, settings, spec, plan.promoted, out.failures
-    )  # wanted by many targets: one full build each, before the targets
+    day_rows, promoted, _failed = await _build_full_days(
+        engine, settings, spec, plan.promoted, out.day_failures
+    )  # wanted by many targets: one full build each, before the targets; a failed one is a gap now
     out.rows += day_rows
     out.promoted = len(promoted)
-    if failed_promoted:
-        # the plan left those days to the full build, which failed: plan again with the days that were
-        # built as full days and no crossover, so the targets take the failed days themselves
-        plan = plan_targets(
-            queue,
-            start=start,
-            today=today,
-            complete=complete,
-            full_days=[*full_days, *promoted],
-            budget=settings.rollup_max_target_days,
-            day_scope=day_scope,
-            noid_scope=noid_scope,
-        )
+    attempted = [*full_days, *plan.promoted]  # a failed promoted day is no target day either
     handled: set[int] = set()  # queue rows whose target is done (claimed, or about to be)
     if plan.advance:
         ids = [i for a in plan.advance for i in a.row_ids]
@@ -994,7 +1011,7 @@ async def _run_targets(
                 start=start,
                 today=today,
                 complete=complete,
-                full_days=[*full_days, *promoted],
+                full_days=attempted,
                 budget=budget,
                 day_scope=day_scope,
                 noid_scope=noid_scope,

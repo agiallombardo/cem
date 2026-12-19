@@ -3,8 +3,11 @@
 Refuses first (catalog reads only, before any DDL) when a role can UPDATE core.ticket but cannot SELECT
 core.norm_status: the new core.queue_ticket_rebuild() is SECURITY INVOKER and reads core.norm_status on every
 UPDATE of core.ticket, so that role's writes would fail with 42501 the moment this commits. The error names the
-roles (names only) and the GRANT to run; the version stays at b0002. Superusers, the table owner and roles that
-are members of the owner are not checked.
+roles (names only) and the GRANT to run; the version stays at b0002. Every non-superuser role is checked, the
+table owner included (it must be able to read core.norm_status too); the built-in pg_* roles are not. The right
+needed is SELECT on the columns the trigger reads (code, is_open), table-level or column-level, own or inherited
+(a group role that holds UPDATE is named too: grant it to that role). When PUBLIC holds UPDATE on core.ticket
+and cannot read them, the error says so once and suggests GRANT ... TO PUBLIC instead of listing every role.
 
 Executes migrations/sql/0003_ticket_backlog_trigger.sql as raw SQL (replaces core.queue_ticket_rebuild), then,
 in autocommit after that transaction committed, migrations/sql/0003_ticket_chain_identity_idx.sql
@@ -51,27 +54,43 @@ _VALID_INDEX_SQL = (
     "AND i.indrelid = 'core.ticket'::regclass AND i.indisvalid"
 )
 
-# Roles that can UPDATE core.ticket (table- or column-level) and cannot SELECT core.norm_status. Catalog reads
-# only: no lock, no DDL, one statement (pooler-safe).
+# One row: whether PUBLIC can UPDATE core.ticket without reading the two columns the trigger reads
+# (core.norm_status code and is_open: the right may be column-level), and the non-superuser roles (the owner
+# included) that can. Catalog reads only: no lock, no DDL, one statement (pooler-safe).
 _UNGRANTED_WRITERS_SQL = """
-SELECT r.rolname FROM pg_roles r
-WHERE NOT r.rolsuper
-  AND r.rolname !~ '^pg_'
-  AND NOT pg_has_role(r.oid, (SELECT relowner FROM pg_class WHERE oid = 'core.ticket'::regclass), 'MEMBER')
-  AND has_any_column_privilege(r.oid, 'core.ticket', 'UPDATE')
-  AND NOT has_table_privilege(r.oid, 'core.norm_status', 'SELECT')
-ORDER BY r.rolname
+SELECT
+  has_any_column_privilege('public', 'core.ticket', 'UPDATE')
+    AND NOT (has_column_privilege('public', 'core.norm_status', 'code', 'SELECT')
+             AND has_column_privilege('public', 'core.norm_status', 'is_open', 'SELECT')) AS via_public,
+  COALESCE((
+    SELECT array_agg(r.rolname ORDER BY r.rolname) FROM pg_roles r
+    WHERE NOT r.rolsuper
+      AND r.rolname !~ '^pg_'
+      AND has_any_column_privilege(r.oid, 'core.ticket', 'UPDATE')
+      AND NOT (has_column_privilege(r.oid, 'core.norm_status', 'code', 'SELECT')
+               AND has_column_privilege(r.oid, 'core.norm_status', 'is_open', 'SELECT'))
+  ), CAST('{}' AS name[])) AS roles
 """
+
+_WHY = (
+    "which the new core.queue_ticket_rebuild() reads on every UPDATE of core.ticket (their writes would fail "
+    "with 42501)"
+)
+_THEN = "(README, 'Migration b0003'), then `cem db upgrade` again; the version stays at b0002"
 
 
 def _refuse_writers_without_norm_status_select() -> None:
-    roles = [r[0] for r in op.get_bind().execute(sa.text(_UNGRANTED_WRITERS_SQL)).all()]
+    via_public, roles = op.get_bind().execute(sa.text(_UNGRANTED_WRITERS_SQL)).one()
+    if via_public:
+        raise CommandError(
+            "b0003 refused: PUBLIC can UPDATE core.ticket but cannot SELECT core.norm_status, "
+            f"{_WHY}. Run GRANT SELECT ON core.norm_status TO PUBLIC {_THEN}"
+        )
     if roles:
         raise CommandError(
-            "0003 refused: these roles can UPDATE core.ticket but cannot SELECT core.norm_status, which the "
-            "new core.queue_ticket_rebuild() reads on every UPDATE of core.ticket (their writes would fail "
-            f"with 42501): {', '.join(roles)}. Run GRANT SELECT ON core.norm_status TO <role> for each "
-            "(README, 'Migration b0003'), then `cem db upgrade` again; the version stays at b0002"
+            "b0003 refused: these roles can UPDATE core.ticket (a group role included) but cannot SELECT "
+            f"core.norm_status, {_WHY}: {', '.join(roles)}. Run GRANT SELECT ON core.norm_status TO <role> "
+            f"for each, a group role that holds the UPDATE included {_THEN}"
         )
 
 

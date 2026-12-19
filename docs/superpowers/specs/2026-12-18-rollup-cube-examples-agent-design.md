@@ -43,7 +43,7 @@ alone exceeds the budget is split; once other target work ran, a target that doe
 (first next pass), so a churning large target does not rebuild its first days forever. Crossover: a day wanted by at
 least `CEM_ROLLUP_TARGET_CROSSOVER` (50, at least 2) targets is built in full, within the room `CEM_ROLLUP_MAX_DAYS`
 leaves, and dropped from every target (a bulk change over 2000 identities costs its days, not 2000 times its days).
-Finished targets are claimed in one statement; a target that fails is logged (`rollup_target_failed`), left unclaimed (superseded: one that built days first keeps its progress, see the README),
+A full day that fails (see the README) is recorded as a `building` gap in `summary.day_state` and the pass goes on as if it were built; after two failed full days in a row the table's pass stops and fails, claiming nothing. Finished targets are claimed in one statement; a target that fails is logged (`rollup_target_failed`), left unclaimed (superseded: one that built days first keeps its progress, see the README),
 the others run, and the table fails the pass at the end. Back-dated rows of any
 scope still lower the start, so a back-dated record becomes a gap and is built in full.
 

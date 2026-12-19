@@ -53,7 +53,7 @@ These come straight from the schema design and are why the catalog is closed.
 | Audit-mode tickets never counted (§5) | Count components bind to `summary` columns that already exclude them; `TicketRow` shows an "audit mode" badge, never a count |
 | Everything is UTC (§5, rev. 4) | `formatTime` and `formatDate` render UTC and say so; no time-zone property exists |
 | Money sits apart in `fin` (§4.1) | Money components live in a second catalog, `cem-fin`, that only clients allowed to see `fin` advertise (section 7) |
-| Nothing fails silently (anti-goal) | Every summary-backed component takes `asOf` and `stale`; `DataFreshness` is required on any surface built from `summary` |
+| Nothing fails silently (anti-goal) | Every summary-backed component takes `asOf` and `stale`; `DataFreshness` is required on any surface built from `summary` (the read-only agent omits `DataFreshness` until it reads `summary.day_state`; its totals say they cover complete days only) |
 
 ## 4. Basic components
 

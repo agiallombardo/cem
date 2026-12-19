@@ -154,3 +154,113 @@ def test_the_upgrade_refuses_a_writer_without_select_on_norm_status_until_grante
             with psycopg.connect(libpq_url(url), autocommit=True) as conn:
                 conn.execute(f'DROP OWNED BY "{role}"')  # type: ignore[arg-type]
                 conn.execute(f'DROP ROLE "{role}"')  # type: ignore[arg-type]
+
+
+def _preflight(setup: list[str], teardown: list[str]) -> tuple[str, str]:
+    """On a b0002 database run ``setup``; try the upgrade; return ``(refusal message or "", version after)``.
+    ``teardown`` runs before the database is dropped."""
+    with throwaway_database() as url:
+        command.upgrade(alembic_config(url), "b0002")
+        with psycopg.connect(libpq_url(url), autocommit=True) as conn:
+            for stmt in setup:
+                conn.execute(stmt)  # type: ignore[arg-type]
+        try:
+            message = ""
+            try:
+                command.upgrade(alembic_config(url), "head")
+            except CommandError as exc:
+                message = str(exc)
+            with psycopg.connect(libpq_url(url)) as conn:
+                return message, _version(conn)
+        finally:
+            with psycopg.connect(libpq_url(url), autocommit=True) as conn:
+                for stmt in teardown:
+                    conn.execute(stmt)  # type: ignore[arg-type]
+
+
+def _role_sql(*roles: str) -> list[str]:
+    return [f'DROP OWNED BY "{r}"' for r in roles] + [f'DROP ROLE "{r}"' for r in roles]
+
+
+def test_a_group_role_that_holds_the_update_is_named_and_a_member_with_its_own_select_is_not() -> (
+    None
+):
+    """G11-1(d): UPDATE inherited from a group. The group itself cannot read norm_status and is named; granting
+    SELECT to the group fixes it, and a member alone with SELECT does not clear the group."""
+    tag = uuid.uuid4().hex[:10]
+    group, member = f"cem_it_grp_{tag}", f"cem_it_mem_{tag}"
+    setup = [
+        f'CREATE ROLE "{group}" NOLOGIN',
+        f'CREATE ROLE "{member}" IN ROLE "{group}"',
+        f'GRANT USAGE ON SCHEMA core TO "{group}"',
+        f'GRANT UPDATE ON core.ticket TO "{group}"',
+        f'GRANT SELECT ON core.norm_status TO "{member}"',
+    ]
+    message, version = _preflight(setup, _role_sql(member, group))
+    assert version == "b0002" and message.startswith("b0003 refused:")
+    assert group in message and member not in message
+    assert "a group role that holds the UPDATE included" in message
+    fixed = [*setup, f'GRANT SELECT ON core.norm_status TO "{group}"']
+    message, version = _preflight(fixed, _role_sql(member, group))
+    assert (message, version) == ("", "b0003")
+
+
+def test_column_level_select_on_the_two_columns_the_trigger_reads_is_enough() -> None:
+    role = f"cem_it_cols_{uuid.uuid4().hex[:10]}"
+    base = [
+        f'CREATE ROLE "{role}"',
+        f'GRANT USAGE ON SCHEMA core TO "{role}"',
+        f'GRANT UPDATE ON core.ticket TO "{role}"',
+    ]
+    message, version = _preflight(
+        [*base, f'GRANT SELECT (code) ON core.norm_status TO "{role}"'], _role_sql(role)
+    )
+    assert role in message and version == "b0002"  # is_open is missing too
+    message, version = _preflight(
+        [*base, f'GRANT SELECT (code, is_open) ON core.norm_status TO "{role}"'], _role_sql(role)
+    )
+    assert (message, version) == ("", "b0003")
+
+
+def test_the_table_owner_is_checked_too_and_passes_when_it_can_read_norm_status() -> None:
+    """G11-1(a)(b): no owner or member exclusion. An owner of core.ticket that cannot read core.norm_status
+    (another role owns it, and nothing was granted) is named; one that owns both, as on a normal install, passes."""
+    owner = f"cem_it_own_{uuid.uuid4().hex[:10]}"
+    setup = [f'CREATE ROLE "{owner}"', f'ALTER TABLE core.ticket OWNER TO "{owner}"']
+    message, version = _preflight(
+        setup, ["ALTER TABLE core.ticket OWNER TO CURRENT_USER", *_role_sql(owner)]
+    )
+    assert owner in message and version == "b0002"
+    both = [*setup, f'ALTER TABLE core.norm_status OWNER TO "{owner}"']
+    message, version = _preflight(
+        both,
+        [
+            "ALTER TABLE core.ticket OWNER TO CURRENT_USER",
+            "ALTER TABLE core.norm_status OWNER TO CURRENT_USER",
+            *_role_sql(owner),
+        ],
+    )
+    assert (message, version) == ("", "b0003")
+
+
+def test_update_granted_to_public_gets_one_public_hint_not_a_list_of_every_role() -> None:
+    role = f"cem_it_other_{uuid.uuid4().hex[:10]}"
+    message, version = _preflight(
+        [f'CREATE ROLE "{role}"', "GRANT UPDATE ON core.ticket TO PUBLIC"],
+        ["REVOKE UPDATE ON core.ticket FROM PUBLIC", *_role_sql(role)],
+    )
+    assert version == "b0002" and message.startswith("b0003 refused: PUBLIC can UPDATE")
+    assert "GRANT SELECT ON core.norm_status TO PUBLIC" in message and role not in message
+    message, version = _preflight(
+        [
+            f'CREATE ROLE "{role}"',
+            "GRANT UPDATE ON core.ticket TO PUBLIC",
+            "GRANT SELECT ON core.norm_status TO PUBLIC",
+        ],
+        [
+            "REVOKE UPDATE ON core.ticket FROM PUBLIC",
+            "REVOKE SELECT ON core.norm_status FROM PUBLIC",
+            *_role_sql(role),
+        ],
+    )
+    assert (message, version) == ("", "b0003")

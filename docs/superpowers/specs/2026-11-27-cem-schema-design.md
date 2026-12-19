@@ -422,7 +422,7 @@ them to work on: the non-goal on ticket, alert and finding content stands.
     created in Salesforce. For a deal loaded long after it was signed, almost any renewal of the family
     counts as "created after" the end date. A link in `renews_deal_id` avoids the guess. A renewal that is
     linked to another contract can also serve as the fallback for one with no link.
-36. **The rollup job claims queue rows and rebuilds in one transaction.** The Python rollup (`cem summary rollup`) owns `ticket_day`, `ticket_noid_day`, `ticket_all_day` and the three alert scopes: it reads them with a plain `SELECT` and marks only the rows it read; any other consumer uses `summary.claim_rebuild(text[])` with its own scopes, and the zero-argument form must not run while the rollup does. `summary.claim_rebuild()` marks every
+36. **Queue rows are marked only after their work is built.** The Python rollup (`cem summary rollup`) owns `ticket_day`, `ticket_noid_day`, `ticket_all_day` and the three alert scopes: it reads them with a plain `SELECT` and marks only the rows it read; any other consumer uses `summary.claim_rebuild(text[])` with its own scopes, and the zero-argument form must not run while the rollup does. `summary.claim_rebuild()` marks every
     unprocessed row processed in one statement and returns one row per scope and target, with the earliest day
     and a row count. A failed run rolls the claim back. A trigger never reads another transaction's queue rows.
     It skips a row only when its own transaction (matched by transaction id) already queued the same scope and

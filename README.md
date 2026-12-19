@@ -542,8 +542,8 @@ instead of 400 passes and 724,000 target-days without crossover; the test bounds
 targets, not cost: on a large hub (many identities per day) raise `CEM_ROLLUP_TARGET_CROSSOVER` with the hub, since one full day costs
 about as much as that many identity days. Finished targets are marked
 processed together in one statement; a continuation is written in the transaction that marks its target. A target that fails (a
-statement error, or a timeout, lock timeout, deadlock or serialization failure: SQLSTATE 57014, 55P03, 40P01, 40001; a transient one is retried
-once) is logged (`rollup_target_failed`: table, identity id, `days_built`, `resume_from` (the failing day when it kept progress, else null), error type). A target that failed before building any day keeps its rows
+statement error, a statement timeout (57014), a resource limit (53200, 53400, 54000, 54001) or a lock timeout, deadlock or serialization failure (55P03, 40P01, 40001; only these three are retried,
+once, never a statement timeout, which would time out again)) is logged (`rollup_target_failed`: table, identity id, `days_built`, `resume_from` (the failing day when it kept progress, else null), error type). A target that failed before building any day keeps its rows
 unprocessed; one that failed after building some days has its rows marked processed and one `rollup_cap_continuation` row queued
 from the failing day (same scope and identity, one transaction), so the next pass resumes there and does not rebuild the days it
 built (if that write fails too, `rollup_target_progress_lost` is logged and the rows stay unprocessed). Either way the rest of the
@@ -558,13 +558,18 @@ scope still lower the start, so a back-dated record becomes a gap and is built i
 it read as processed once their work is built. One `rollup_table` log line per table per pass: `days_built` (full days, crossover days
 included), `crossover_days` (of those, the days promoted from identity targets), `target_days_built` (includes the days a target built before it failed), `targets_finished` (targets that built
 days and ended with no continuation; a target with nothing left to build is claimed but not counted), `targets_advanced` (unreached targets
-moved on by the crossover), `targets_left`, `target_failures`, `rows_written`, `queue_claimed`, `capped`, `day_failures` (full days that failed), `duration_ms`.
+moved on by the crossover), `targets_left`, `target_failures`, `rows_written`, `queue_claimed`, `capped`, `day_failures` (full days that failed, promoted ones included), `duration_ms`.
 
-A full day (the last days, a gap or a `*_all_day` row) that fails after one retry when transient (a statement timeout, a temp-file
-limit, a data error) is logged as `rollup_day_failed` (`table`, `day`) and skipped: the other days, yesterday and the identity
-targets still run in that pass. A `*_all_day` queue row whose span includes a failed day stays unprocessed (rows that start after
-it are claimed), and the table is reported failed like a failing target (exit code as for any failed table); only a lost database
-connection aborts the table. The cap continuation row is queued either way.
+A full day (the last days, a gap, a `*_all_day` row, or a day promoted by the crossover) that fails (a statement timeout, a resource limit,
+a data error; a lock timeout, deadlock or serialization failure is retried once first) is logged as `rollup_day_failed` (`table`, `day`),
+counted in `day_failures`, and recorded in its own small transaction as `summary.day_state` status `building`. It is then a gap like any
+never-built day: it stays inside the table's start (the start is the earliest `day_state` day), Cube does not count it as complete, and the gaps tier
+retries it, one slot per pass. Everything else goes on as if it had been built: the `*_all_day` rows are claimed and the cap continuation queued as
+usual, identity targets and the crossover's advanced targets proceed (the gap rebuild covers every identity), yesterday and the other days are built.
+A failed day is not promoted or rebuilt by a target in the same pass (it is no longer complete). After two failed full days in a row the pass
+stops building full days for that table, marks nothing else, claims nothing and fails the table (`rollup_table_failed`): the rest would fail the
+same way, and the next pass starts over. The table is reported failed like a failing target (exit code as for any failed table); a lost database
+connection, a full disk (53100) or a failure to record the `building` row also aborts the table.
 
 `cem summary rollup` owns the queue scopes `ticket_day`, `ticket_noid_day`, `ticket_all_day`, `alert_day`, `alert_noid_day` and
 `alert_all_day`. Any other consumer claims with `summary.claim_rebuild(text[])` and its own scopes; the zero-argument
@@ -609,7 +614,7 @@ days exist, unsetting `CEM_ROLLUP_START_DATE` does not move the start earlier th
 | `CEM_ROLLUP_TARGET_CROSSOVER` | 50 | a day wanted by at least this many identity targets is built in full instead (one statement for every identity), within the room `CEM_ROLLUP_MAX_DAYS` leaves; at least 2 |
 | `CEM_ROLLUP_LOOKBACK_DAYS` | 3 | last days rebuilt every pass (late records the triggers do not queue) |
 | `CEM_ROLLUP_INTERVAL_S` | 3600 | seconds between passes of `--loop` |
-| `CEM_ROLLUP_STATEMENT_TIMEOUT_MS` | unset | `statement_timeout` (milliseconds) of every full-day and target-day build; unset keeps the role or database default. A timed-out day or target is logged and left for the next pass |
+| `CEM_ROLLUP_STATEMENT_TIMEOUT_MS` | unset | `statement_timeout` (milliseconds) of every full-day and target-day build; unset keeps the role or database default. `0` is the same as unset. A timed-out day becomes a `building` gap retried by a later pass; a timed-out target is logged and left for the next pass |
 | `CEM_ROLLUP_START_DATE` | unset | first day to build (default: the earliest day already built, else first ticket open / alert receipt day, which scans the whole table). Setting it is recommended in production |
 
 Grants of the rollup role (group `rollup`; it must not get `DELETE` on the queue or `UPDATE` beyond `processed_at`):
@@ -677,14 +682,14 @@ plain text plus [A2UI](docs/superpowers/specs/2026-12-04-cem-a2ui-catalog-design
 - Without its settings the API answers 503 `agent_not_configured` (the message names the variables) and the
   CLI exits 2. A model failure is 502 `agent_upstream_error`.
 - The Cube queries are read from `cube/examples/` in the source tree (the image copies them).
-- No surface carries a `DataFreshness` footer or an `asOf` property: nothing reads `summary.day_state` yet, and a request time would claim the summaries are complete to now (the rollup never builds today). Totals cover complete days only.
+- No surface carries a `DataFreshness` footer or an `asOf` property: nothing reads `summary.day_state` yet, and a request time would claim the summaries are complete to now (the rollup never builds today). Ticket and alert totals cover complete days only; contract and feed counts are live.
 - The agent does not offer `current_overage_by_offering` yet: `summary.v_current_overage` reads `customer_offering_daily`, which no job builds, so the tool would answer "nothing is over" to every question. The Cube example file stays; the tool appears once the table is built.
-- Compose (`docker compose --profile app`) does not configure the agent: no Cube service and no `CEM_AGENT_*` or `CEM_CUBE_*` are passed. Set them on the `api` service; inside the stack `CEM_AGENT_API_URL` is `http://api:8000`, not `http://localhost:8000`.
+- Compose (`docker compose --profile app`) does not configure the agent: no Cube service and no `CEM_AGENT_*` or `CEM_CUBE_*` are passed. Set them on the `api` service; `CEM_AGENT_API_URL` is `http://localhost:8000` on the `api` service itself and `http://api:8000` from any other container.
 
 | Variable | Meaning |
 |---|---|
 | `CEM_OPENROUTER_API_KEY`, `CEM_OPENROUTER_CHAT_MODEL` | The model (see above) |
-| `CEM_AGENT_API_URL` | Base URL of the CEM API the agent reads records from, e.g. `http://localhost:8000` (`http://api:8000` inside the compose stack) |
+| `CEM_AGENT_API_URL` | Base URL of the CEM API the agent reads records from, e.g. `http://localhost:8000` on the `api` service itself, `http://api:8000` from any other container of the compose stack |
 | `CEM_AGENT_API_KEY` | A `read` key from `CEM_API_KEYS` for the agent's own use (secret) |
 | `CEM_CUBE_API_URL` | Base URL of Cube, e.g. `http://localhost:4000` |
 | `CEM_CUBE_API_SECRET` | Cube's `CUBEJS_API_SECRET`; signs a 60-second HS256 token per request (secret) |
@@ -805,7 +810,7 @@ one-line JSON events (`CEM_LOG_JSON=false` for a console renderer) with `timesta
 migrations, then runs the API on `http://127.0.0.1:8000` (`CEM_API_PORT` moves it), the worker, the
 scheduler and the daily rollup, all with `CEM_ENVIRONMENT=dev`. This needs Docker Compose 2.24+ (with podman-compose only 1.6.0 is
 verified); an older Docker Compose cannot parse the file at all, so `make db-up` fails too. Set `CEM_API_KEYS`
-in `.env` or the shell first; of the other settings in `.env` only `CEM_OPENROUTER_*` and `CEM_ROLLUP_*` (for the `rollup` service; set `CEM_ROLLUP_START_DATE` in production) reach the containers. Compose does not configure the read-only agent: it has no Cube service and passes no `CEM_AGENT_*` or `CEM_CUBE_*`, so `POST /agent/ask` answers 503 `agent_not_configured` until you add those variables to the `api` service yourself (see "The read-only agent"). For
+in `.env` or the shell first; of the other settings in `.env` only `CEM_OPENROUTER_*` and `CEM_ROLLUP_*` (for the `rollup` service only, so a bad rollup value cannot stop the API, worker or scheduler; set `CEM_ROLLUP_START_DATE` in production) reach the containers. Passing `CEM_ROLLUP_*` through from `.env` needs Docker Compose v2 (its bare-key form); with podman-compose export them in the shell instead (not verified). Compose does not configure the read-only agent: it has no Cube service and passes no `CEM_AGENT_*` or `CEM_CUBE_*`, so `POST /agent/ask` answers 503 `agent_not_configured` until you add those variables to the `api` service yourself (see "The read-only agent"). For
 the dlt feeds, copy `.env.ingest.example` to `.env.ingest` (optional; read by the worker only) and
 [register the feeds](docs/ingestion-dlt.md). Stop with `docker compose --profile app down` (the data volume stays).
 
@@ -1176,9 +1181,13 @@ PostgreSQL checks that right when the statement starts, whatever rows it touches
 `42501 permission denied for table norm_status`. Before running the upgrade, `GRANT SELECT ON core.norm_status TO <role>` to
 every role that updates `core.ticket` (the groups `ticket_read` and `ticket_read_cols` of "Grants" include it; the table exists
 at b0002, so the grant can be made first and is harmless to the old function). The upgrade checks this first, from the catalogs, before any
-change: it refuses (`CommandError`, exit 2 `migration_error`) and names the roles (names only) that hold `UPDATE` on `core.ticket`, on the table or on
-any column, and lack `SELECT` on `core.norm_status`; the version stays at b0002 until the grants are made. Superusers, the table's owner, roles that are
-members of the owner and the built-in `pg_*` roles are not checked.
+change: it refuses (`CommandError`, exit 2 `migration_error`, message `b0003 refused:`) and names the roles (names only) that hold `UPDATE` on
+`core.ticket`, on the table or on any column, own or inherited, and cannot `SELECT` the two columns the trigger reads, `core.norm_status.code`
+and `is_open` (table-level or column-level `SELECT` is enough); the version stays at b0002 until the grants are made. Every
+non-superuser role is checked, the table's owner included (it needs the right too: a different owner of `core.norm_status` is
+named), and so is a group role that holds the `UPDATE`: grant `SELECT` to the role that holds the `UPDATE`, a group role included. Only the built-in
+`pg_*` roles and superusers are not checked. When `PUBLIC` holds `UPDATE` on `core.ticket` and cannot read them, the error says so once
+(instead of listing every role) and the fix is `GRANT SELECT ON core.norm_status TO PUBLIC`.
 
 1. `core.queue_ticket_rebuild()` is replaced (one transaction, `lock_timeout` 5 s, no table locked). The daily rollup counts a ticket
    in `open_backlog_count` on the days before its first end time only while it is *counted*: its status is open
