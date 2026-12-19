@@ -86,9 +86,9 @@ queue rows claimed, duration). A table that fails is logged (`rollup_table_faile
 other tables still run (one `rollup_pass_failed` event per pass); the loop carries on to the next pass and a
 one-shot run exits 3 when every failure is the database being unavailable, else 1. After a capped pass in which
 a capped table made progress the loop waits at most 60 s instead of the full interval. Capped: the cap left fresh days out (first_cut) or the room left
-waiting days out (waiting_left, which also counts the days a day stop left untried). Progress: first_cut later or gone, or fewer gaps_left + waiting_left. A pass that stopped never counts
-as progress (it marks untried days waiting, so first_cut moves later with nothing built). A capped table that stands still gets the full interval and a `rollup_not_converging` warning from
-the third pass; waiting days that keep failing lead to the full interval and `rollup_not_converging`. Identity targets count as progress when a target finished, fewer are left, or days were built and the
+waiting days out (waiting_left, which also counts the days a day stop left untried, promoted days included). Progress: no earlier capped pass, first_cut later or gone, or fewer gaps_left + waiting_left. A pass that stopped never counts
+as progress (it marks untried days waiting, so first_cut moves later with nothing built). After a day stop (two failed day builds in a row; `days_stopped`) only fewer days left out counts: first_cut moving later does not. A capped table that stands still gets the full interval and a `rollup_not_converging` warning from
+the third pass; waiting days that keep failing lead to the full interval and `rollup_not_converging` only while the table is capped (days left out); a table whose failing waiting days all fit in the room is not capped (unless a day stop left days untried) and gets no warning. Identity targets count as progress when a target finished, fewer are left, or days were built and the
 line moved (the oldest waiting queue row is later or gone, or the split target's continuation starts later): the count of
 targets alone cannot tell, since one oversized target, or five of them taking turns, keep it flat while every pass builds a full budget. `CEM_ROLLUP_MAX_DAYS` must exceed `CEM_ROLLUP_LOOKBACK_DAYS` + 1.
 

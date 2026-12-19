@@ -632,15 +632,15 @@ still run (a table whose only failures are single targets still reports what it 
 exits 3 when every failed table failed because the database is unavailable (see the exit codes), else 1. After a capped pass
 in which a capped table moved on the loop waits at most 60 s, not the full interval. Capped means the cap left fresh days out or the room left
 waiting days out (`waiting_left`, which also counts the days a day stop left untried; the result's `capped` is logged). Moved on: no earlier capped pass, or the first left-out fresh day (internal, like `gaps_left`; not log fields) is later or gone, or fewer days are left out
-(never-built plus waiting days; `waiting_left` is logged, and counts the days a day stop left untried), or the identity targets moved on (a target that built days finished, the crossover advanced targets, fewer targets are left, or
+(never-built plus waiting days; `waiting_left` is logged, and counts the days a day stop left untried, promoted days included), or the identity targets moved on (a target that built days finished, the crossover advanced targets, fewer targets are left, or
 days were built and the line moved, i.e. the oldest row of the oldest target the pass did not reach (internal, not a log field; failed targets are left out; `targets_left` is logged) is later
-or gone or the split target's continuation starts later), or the table was not capped or had no targets left before. A pass that stopped (`stopped`) never counts as moved: it marks untried days waiting, so the first left-out day moves later with nothing built. A capped table that stands still (nothing built or
+or gone or the split target's continuation starts later), or the table was not capped or had no targets left before. A pass that stopped (`stopped`) never counts as moved: it marks untried days waiting, so the first left-out day moves later with nothing built. After a day stop (two failed day builds in a row; `days_stopped` is logged) only fewer days left out counts as moved: the first left-out day moving later does not. A capped table that stands still (nothing built or
 finished, or the same days or the same split target's continuation built again; a target with no day to build does not count)
 gets the full interval and, from the third such pass, a `rollup_not_converging` warning (also when the same split target's
 continuation comes back unchanged three passes in a row while other targets progress; the event then names `split_identity_id` and
 `split_from_day`). Waiting days that keep failing count as work left: a table whose room leaves the same number of them out pass after pass, or a table
-whose pass stops (`rollup_pass_stopped`) with days left out, or whose waiting days keep failing, gets the full interval and `rollup_not_converging`; a table whose waiting days all fit in the room is not capped,
-and its failing days show as `rollup_day_failed` and `rollup_table_failed` only. Without `CEM_ROLLUP_START_DATE` the start is the earliest day already built, lowered
+whose pass stops (`rollup_pass_stopped`) with days left out, or whose waiting days keep failing while it is capped (days left out), gets the full interval and `rollup_not_converging`; a table whose failing waiting days all fit in the room is not capped, unless a day stop left days untried or the cap left fresh days out, and gets no warning:
+its failing days show as `rollup_day_failed` and `rollup_table_failed` only. Without `CEM_ROLLUP_START_DATE` the start is the earliest day already built, lowered
 by queued rebuilds (never below the first real record; a queue row with no `from_day` means the first real record); once
 days exist, unsetting `CEM_ROLLUP_START_DATE` does not move the start earlier than them.
 
@@ -1229,7 +1229,7 @@ named), and so is a group role that holds the `UPDATE`: grant `SELECT` to the ro
 **Upgraded with the first b0003?** The release first shipped as b0003 ran an older check that skipped `core.ticket`'s owner and every role
 that is a member of the owner (a `NOINHERIT` member included); the check above came later, as an edit to the same revision (catalog reads before any
 DDL, so the schema b0003 leaves is the same). A hub already at b0003 does not run it again: run the same check yourself (any role that can
-read the catalogs) and grant what it lists, `GRANT SELECT ON core.norm_status TO <role>` (or `TO PUBLIC` for the `PUBLIC` line). Until then
+read the catalogs) and grant what it lists, `GRANT SELECT ON core.norm_status TO <role>` (for the `PUBLIC` line `TO PUBLIC`, or the narrower fix above: `REVOKE UPDATE ON core.ticket FROM PUBLIC` and grant `UPDATE` on `core.ticket` plus `SELECT` on `core.norm_status` to the writer roles only). Until then
 those roles' updates of `core.ticket` fail with `42501`.
 
 ```sql

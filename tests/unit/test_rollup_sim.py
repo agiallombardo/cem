@@ -440,6 +440,14 @@ async def step(db: FakeDb, p: Params, settings: Settings, where: str) -> TableRe
             assert first is not None and first[:2] == ("full", yesterday), (
                 f"{where}: I2 first build {first}"
             )
+    # a day left waiting without a build attempt (the day stop left it untried, a planned or a promoted one)
+    # is counted in waiting_left, and the pass is capped
+    attempted = {b[1] for b in db.builds if b[0] == "full"}
+    untried = [d for d in db.state if db.is_waiting(d) and d not in waiting0 and d not in attempted]
+    if untried:
+        assert result.capped and result.waiting_left >= len(untried), (
+            f"{where}: {len(untried)} untried days, waiting_left {result.waiting_left}"
+        )
     check_nothing_lost(db, where)  # I4
     if snap is not None:  # I1
         for d in waiting0:
@@ -895,3 +903,26 @@ async def test_the_loop_state_of_a_stopped_pass_reports_targets_from_the_queue()
     res = await step(db, p, s, "p1")
     head = min(r.rid for r in db.queue if r.scope in (DAY, NOID))
     assert (res.stopped, res.targets_left, res.queue_head) == (True, 3, head)
+
+
+async def test_p14_promoted_days_the_day_stop_left_untried_count_as_left_out() -> None:
+    """Three identities want every day (crossover 3): the days are promoted to full builds. Two adjacent
+    always-failing promoted days stop the day builds; the later promoted days are left untried (waiting)
+    and the pass is capped and counts them in ``waiting_left``."""
+    p = Params(
+        L=14,
+        lookback=0,
+        max_days=14,
+        max_target_days=100,
+        crossover=3,
+        mode="incr",
+        full_fail=((1, None), (2, None)),
+        id_rows=((1, 0), (2, 0), (3, 0)),
+    )
+    db, _ = make(p)
+    (res,) = await passes(db, p, 1)
+    assert res.days_stopped and not res.stopped
+    assert res.crossover_days == 1  # only day 0 was built
+    assert res.capped
+    assert res.waiting_left == 11  # days 3..13 untried; the two failed days are not counted
+    assert all(db.is_waiting(day_of(i)) for i in range(1, 14))

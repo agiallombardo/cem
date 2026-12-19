@@ -174,6 +174,33 @@ async def test_stopped_passes_are_standing_still_even_when_first_cut_advances(
     ]
 
 
+async def test_day_stopped_passes_are_standing_still_when_only_first_cut_advances(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """L14-1: after a day stop untried days wait, so first_cut moves later with nothing built."""
+    events: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(rollup.log, "warning", lambda event, **kw: events.append((event, kw)))
+    plan = [
+        _pass(ticket_daily={"cut": c, "gaps_left": 50, "days_stopped": True}) for c in (3, 5, 7, 9)
+    ]
+    waits = await _loop_waits(monkeypatch, plan)
+    assert waits == [rollup.CAPPED_PAUSE_S, 3600, 3600, 3600]  # the first pass was news
+    assert events == [("rollup_not_converging", {"table": "ticket_daily", "passes": 3})]
+
+
+async def test_day_stopped_passes_with_fewer_days_left_out_are_progress(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(rollup.log, "warning", lambda event, **kw: events.append((event, kw)))
+    plan = [
+        _pass(ticket_daily={"cut": 3, "gaps_left": g, "days_stopped": True}) for g in (90, 60, 30)
+    ] + [_pass()]
+    waits = await _loop_waits(monkeypatch, plan)
+    assert waits == [rollup.CAPPED_PAUSE_S] * 3 + [3600]
+    assert events == []
+
+
 async def test_fewer_gaps_left_is_progress_even_when_first_cut_stands_still(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
