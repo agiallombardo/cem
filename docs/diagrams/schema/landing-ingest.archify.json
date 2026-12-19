@@ -1,0 +1,1424 @@
+{
+  "schema_version": 1,
+  "diagram_type": "erd",
+  "meta": {
+    "title": "Landing schema: feeds, records, ingest jobs and parity",
+    "locale": "en",
+    "output": "landing-ingest.html",
+    "quality_profile": "standard",
+    "feedback_links": false,
+    "repository": {
+      "url": "https://github.com/agiallombardo/cem.git",
+      "provider": "github",
+      "revision": "fd6a2b4b8614f0bc571aeeeac04b8ca878905fa6"
+    }
+  },
+  "layout": {
+    "mode": "grid"
+  },
+  "entities": [
+    {
+      "id": "feed",
+      "label": "feed",
+      "sublabel": "feed registry",
+      "tag": "feeds & loads",
+      "row": 0,
+      "col": 0,
+      "attributes": [
+        {
+          "name": "feed_id",
+          "type": "smallint identity",
+          "key": "pk"
+        },
+        {
+          "name": "source_system_id",
+          "type": "smallint -> core.source_system",
+          "key": "uk"
+        },
+        {
+          "name": "entity",
+          "type": "text",
+          "key": "uk"
+        },
+        {
+          "name": "description",
+          "type": "text"
+        },
+        {
+          "name": "lands_in",
+          "type": "text"
+        },
+        {
+          "name": "expected_interval",
+          "type": "interval"
+        },
+        {
+          "name": "late_after",
+          "type": "interval"
+        },
+        {
+          "name": "max_run_time",
+          "type": "interval"
+        },
+        {
+          "name": "max_reject_ratio",
+          "type": "numeric(5,4)"
+        },
+        {
+          "name": "zero_rows_is_suspect",
+          "type": "boolean"
+        },
+        {
+          "name": "owner_team_id",
+          "type": "integer -> core.team"
+        },
+        {
+          "name": "is_enabled",
+          "type": "boolean"
+        },
+        {
+          "name": "paused_until",
+          "type": "timestamptz"
+        },
+        {
+          "name": "retired_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "created_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamptz"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 5634,
+          "end_line": 5656,
+          "label": "CREATE TABLE"
+        },
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 7117,
+          "end_line": 7121,
+          "label": "PK / unique"
+        },
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 8913,
+          "end_line": 8917,
+          "label": "foreign keys"
+        }
+      ]
+    },
+    {
+      "id": "load_batch",
+      "label": "load_batch",
+      "sublabel": "one row per feed run",
+      "tag": "feeds & loads",
+      "row": 1,
+      "col": 0,
+      "attributes": [
+        {
+          "name": "load_batch_id",
+          "type": "bigint identity",
+          "key": "pk"
+        },
+        {
+          "name": "source_system_id",
+          "type": "smallint",
+          "key": [
+            "fk"
+          ],
+          "references": "feed.source_system_id"
+        },
+        {
+          "name": "entity",
+          "type": "text",
+          "key": "fk",
+          "references": "feed.entity"
+        },
+        {
+          "name": "load_kind",
+          "type": "text"
+        },
+        {
+          "name": "status",
+          "type": "text"
+        },
+        {
+          "name": "started_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "finished_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "rows_received",
+          "type": "bigint"
+        },
+        {
+          "name": "rows_changed",
+          "type": "bigint"
+        },
+        {
+          "name": "rows_rejected",
+          "type": "bigint"
+        },
+        {
+          "name": "watermark_to",
+          "type": "text"
+        },
+        {
+          "name": "error",
+          "type": "text"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 5829,
+          "end_line": 5846,
+          "label": "CREATE TABLE"
+        },
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 7144,
+          "end_line": 7145,
+          "label": "PK / unique"
+        },
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 8937,
+          "end_line": 8941,
+          "label": "foreign keys"
+        }
+      ]
+    },
+    {
+      "id": "source_cursor",
+      "label": "source_cursor",
+      "sublabel": "where each feed left off",
+      "tag": "feeds & loads",
+      "row": 2,
+      "col": 0,
+      "attributes": [
+        {
+          "name": "source_system_id",
+          "type": "smallint",
+          "key": [
+            "pk",
+            "fk"
+          ],
+          "references": "feed.source_system_id"
+        },
+        {
+          "name": "entity",
+          "type": "text",
+          "key": [
+            "pk",
+            "fk"
+          ],
+          "references": "feed.entity"
+        },
+        {
+          "name": "watermark",
+          "type": "text"
+        },
+        {
+          "name": "last_success_at",
+          "type": "timestamptz"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 6024,
+          "end_line": 6029,
+          "label": "CREATE TABLE"
+        },
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 7171,
+          "end_line": 7172,
+          "label": "PK / unique"
+        },
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 8970,
+          "end_line": 8974,
+          "label": "foreign keys"
+        }
+      ]
+    },
+    {
+      "id": "rejected_row",
+      "label": "rejected_row",
+      "sublabel": "rows a loader could not place",
+      "tag": "feeds & loads",
+      "row": 3,
+      "col": 0,
+      "attributes": [
+        {
+          "name": "rejected_row_id",
+          "type": "bigint identity",
+          "key": "pk"
+        },
+        {
+          "name": "source_system_id",
+          "type": "smallint -> core.source_system"
+        },
+        {
+          "name": "entity",
+          "type": "text"
+        },
+        {
+          "name": "source_key",
+          "type": "text"
+        },
+        {
+          "name": "load_batch_id",
+          "type": "bigint",
+          "key": "fk",
+          "references": "load_batch.load_batch_id"
+        },
+        {
+          "name": "reason",
+          "type": "text"
+        },
+        {
+          "name": "payload",
+          "type": "jsonb"
+        },
+        {
+          "name": "rejected_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "resolved_at",
+          "type": "timestamptz"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 5979,
+          "end_line": 5989,
+          "label": "CREATE TABLE"
+        },
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 7165,
+          "end_line": 7166,
+          "label": "PK / unique"
+        },
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 8964,
+          "end_line": 8968,
+          "label": "foreign keys"
+        }
+      ]
+    },
+    {
+      "id": "source_record",
+      "label": "source_record",
+      "sublabel": "parent only: range-partitioned by received_at, one partition per year (2025-2028 shown as parent)",
+      "tag": "records",
+      "row": 0,
+      "col": 1,
+      "attributes": [
+        {
+          "name": "source_record_id",
+          "type": "bigint identity",
+          "key": "pk"
+        },
+        {
+          "name": "received_at",
+          "type": "timestamptz",
+          "key": "pk"
+        },
+        {
+          "name": "source_system_id",
+          "type": "smallint -> core.source_system"
+        },
+        {
+          "name": "entity",
+          "type": "text"
+        },
+        {
+          "name": "source_key",
+          "type": "text"
+        },
+        {
+          "name": "load_batch_id",
+          "type": "bigint",
+          "key": "fk",
+          "references": "load_batch.load_batch_id"
+        },
+        {
+          "name": "payload",
+          "type": "jsonb"
+        },
+        {
+          "name": "payload_hash",
+          "type": "bytea"
+        },
+        {
+          "name": "is_deleted",
+          "type": "boolean"
+        },
+        {
+          "name": "source_updated_at",
+          "type": "timestamptz"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 6033,
+          "end_line": 6045,
+          "label": "CREATE TABLE"
+        },
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 7174,
+          "end_line": 7175,
+          "label": "PK / unique"
+        },
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 8979,
+          "end_line": 8983,
+          "label": "foreign keys"
+        }
+      ]
+    },
+    {
+      "id": "source_record_current",
+      "label": "source_record_current",
+      "sublabel": "latest version per record",
+      "tag": "records",
+      "row": 1,
+      "col": 1,
+      "attributes": [
+        {
+          "name": "source_system_id",
+          "type": "smallint -> core.source_system",
+          "key": "pk"
+        },
+        {
+          "name": "entity",
+          "type": "text",
+          "key": "pk"
+        },
+        {
+          "name": "source_key",
+          "type": "text",
+          "key": "pk"
+        },
+        {
+          "name": "payload_hash",
+          "type": "bytea"
+        },
+        {
+          "name": "is_deleted",
+          "type": "boolean"
+        },
+        {
+          "name": "last_received_at",
+          "type": "timestamptz"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 6100,
+          "end_line": 6107,
+          "label": "CREATE TABLE"
+        },
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 7189,
+          "end_line": 7190,
+          "label": "PK / unique"
+        },
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 8976,
+          "end_line": 8977,
+          "label": "foreign keys"
+        }
+      ]
+    },
+    {
+      "id": "ingest_job",
+      "label": "ingest_job",
+      "sublabel": "one row per unit of ingest work; at most one active job per feed and lane",
+      "tag": "job queue",
+      "row": 0,
+      "col": 2,
+      "attributes": [
+        {
+          "name": "job_id",
+          "type": "bigint identity",
+          "key": "pk"
+        },
+        {
+          "name": "kind",
+          "type": "text"
+        },
+        {
+          "name": "lane",
+          "type": "text generated"
+        },
+        {
+          "name": "source_system_id",
+          "type": "smallint",
+          "key": "fk",
+          "references": "feed.source_system_id"
+        },
+        {
+          "name": "entity",
+          "type": "text",
+          "key": "fk",
+          "references": "feed.entity"
+        },
+        {
+          "name": "status",
+          "type": "text"
+        },
+        {
+          "name": "control_request",
+          "type": "text"
+        },
+        {
+          "name": "control_requested_by",
+          "type": "text"
+        },
+        {
+          "name": "priority",
+          "type": "smallint"
+        },
+        {
+          "name": "requested_by",
+          "type": "text"
+        },
+        {
+          "name": "params",
+          "type": "jsonb"
+        },
+        {
+          "name": "start_watermark",
+          "type": "text"
+        },
+        {
+          "name": "window_from",
+          "type": "timestamptz"
+        },
+        {
+          "name": "window_to",
+          "type": "timestamptz"
+        },
+        {
+          "name": "not_before",
+          "type": "timestamptz"
+        },
+        {
+          "name": "lease_owner",
+          "type": "text"
+        },
+        {
+          "name": "lease_until",
+          "type": "timestamptz"
+        },
+        {
+          "name": "attempts",
+          "type": "smallint"
+        },
+        {
+          "name": "max_attempts",
+          "type": "smallint"
+        },
+        {
+          "name": "last_error",
+          "type": "text"
+        },
+        {
+          "name": "created_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "started_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "finished_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "shadow_purged_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "shadow_purge_started_at",
+          "type": "timestamptz"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 5722,
+          "end_line": 5769,
+          "label": "CREATE TABLE"
+        },
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 7141,
+          "end_line": 7142,
+          "label": "PK / unique"
+        },
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 8934,
+          "end_line": 8935,
+          "label": "foreign keys"
+        }
+      ]
+    },
+    {
+      "id": "ingest_job_batch",
+      "label": "ingest_job_batch",
+      "sublabel": "load_batch rows a job produced, one per run segment",
+      "tag": "job queue",
+      "row": 1,
+      "col": 2,
+      "attributes": [
+        {
+          "name": "load_batch_id",
+          "type": "bigint",
+          "key": [
+            "pk",
+            "fk"
+          ],
+          "references": "load_batch.load_batch_id"
+        },
+        {
+          "name": "job_id",
+          "type": "bigint",
+          "key": [
+            "uk",
+            "fk"
+          ],
+          "references": "ingest_job.job_id"
+        },
+        {
+          "name": "segment",
+          "type": "integer",
+          "key": "uk"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 5784,
+          "end_line": 5789,
+          "label": "CREATE TABLE"
+        },
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 7132,
+          "end_line": 7136,
+          "label": "PK / unique"
+        },
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 8925,
+          "end_line": 8929,
+          "label": "foreign keys"
+        }
+      ]
+    },
+    {
+      "id": "ingest_checkpoint",
+      "label": "ingest_checkpoint",
+      "sublabel": "resume point of a job",
+      "tag": "job queue",
+      "row": 2,
+      "col": 2,
+      "attributes": [
+        {
+          "name": "job_id",
+          "type": "bigint",
+          "key": [
+            "pk",
+            "fk"
+          ],
+          "references": "ingest_job.job_id"
+        },
+        {
+          "name": "page_token",
+          "type": "text"
+        },
+        {
+          "name": "watermark",
+          "type": "text"
+        },
+        {
+          "name": "window_cursor",
+          "type": "timestamptz"
+        },
+        {
+          "name": "pages_done",
+          "type": "integer"
+        },
+        {
+          "name": "rows_done",
+          "type": "bigint"
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamptz"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 5700,
+          "end_line": 5710,
+          "label": "CREATE TABLE"
+        },
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 7129,
+          "end_line": 7130,
+          "label": "PK / unique"
+        },
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 8922,
+          "end_line": 8923,
+          "label": "foreign keys"
+        }
+      ]
+    },
+    {
+      "id": "ingest_job_control",
+      "label": "ingest_job_control",
+      "sublabel": "audit of pause / resume / cancel / merge calls",
+      "tag": "job queue",
+      "row": 3,
+      "col": 2,
+      "attributes": [
+        {
+          "name": "control_id",
+          "type": "bigint identity",
+          "key": "pk"
+        },
+        {
+          "name": "job_id",
+          "type": "bigint",
+          "key": "fk",
+          "references": "ingest_job.job_id"
+        },
+        {
+          "name": "action",
+          "type": "text"
+        },
+        {
+          "name": "outcome",
+          "type": "text"
+        },
+        {
+          "name": "actor",
+          "type": "text"
+        },
+        {
+          "name": "error_code",
+          "type": "text"
+        },
+        {
+          "name": "request_id",
+          "type": "text"
+        },
+        {
+          "name": "at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "changed_fields",
+          "type": "text[]"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 5791,
+          "end_line": 5808,
+          "label": "CREATE TABLE"
+        },
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 7138,
+          "end_line": 7139,
+          "label": "PK / unique"
+        },
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 8931,
+          "end_line": 8932,
+          "label": "foreign keys"
+        }
+      ]
+    },
+    {
+      "id": "shadow_record",
+      "label": "shadow_record",
+      "sublabel": "parent only: list-partitioned by job_id, one partition per shadow job; no FK to ingest_job",
+      "tag": "shadow & parity",
+      "row": 0,
+      "col": 3,
+      "attributes": [
+        {
+          "name": "job_id",
+          "type": "bigint",
+          "key": "pk"
+        },
+        {
+          "name": "source_key",
+          "type": "text",
+          "key": "pk"
+        },
+        {
+          "name": "payload_hash",
+          "type": "bytea"
+        },
+        {
+          "name": "projection_hash",
+          "type": "bytea"
+        },
+        {
+          "name": "is_deleted",
+          "type": "boolean"
+        },
+        {
+          "name": "seen_at",
+          "type": "timestamptz"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 6013,
+          "end_line": 6021,
+          "label": "CREATE TABLE"
+        },
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 7168,
+          "end_line": 7169,
+          "label": "PK / unique"
+        }
+      ]
+    },
+    {
+      "id": "parity_run",
+      "label": "parity_run",
+      "sublabel": "one comparison of two sides",
+      "tag": "shadow & parity",
+      "row": 1,
+      "col": 3,
+      "attributes": [
+        {
+          "name": "parity_id",
+          "type": "bigint identity",
+          "key": "pk"
+        },
+        {
+          "name": "job_id",
+          "type": "bigint",
+          "key": [
+            "uk",
+            "fk"
+          ],
+          "references": "ingest_job.job_id"
+        },
+        {
+          "name": "left_source_system_id",
+          "type": "smallint",
+          "key": "fk",
+          "references": "feed.source_system_id"
+        },
+        {
+          "name": "left_entity",
+          "type": "text",
+          "key": "fk",
+          "references": "feed.entity"
+        },
+        {
+          "name": "left_shadow_job_id",
+          "type": "bigint",
+          "key": "fk",
+          "references": "ingest_job.job_id"
+        },
+        {
+          "name": "right_source_system_id",
+          "type": "smallint",
+          "key": "fk",
+          "references": "feed.source_system_id"
+        },
+        {
+          "name": "right_entity",
+          "type": "text",
+          "key": "fk",
+          "references": "feed.entity"
+        },
+        {
+          "name": "right_shadow_job_id",
+          "type": "bigint",
+          "key": "fk",
+          "references": "ingest_job.job_id"
+        },
+        {
+          "name": "compare_mode",
+          "type": "text"
+        },
+        {
+          "name": "key_map",
+          "type": "text"
+        },
+        {
+          "name": "status",
+          "type": "text"
+        },
+        {
+          "name": "matched",
+          "type": "bigint"
+        },
+        {
+          "name": "missing_left",
+          "type": "bigint"
+        },
+        {
+          "name": "missing_right",
+          "type": "bigint"
+        },
+        {
+          "name": "differing",
+          "type": "bigint"
+        },
+        {
+          "name": "error",
+          "type": "text"
+        },
+        {
+          "name": "truncated",
+          "type": "boolean"
+        },
+        {
+          "name": "started_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "finished_at",
+          "type": "timestamptz"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 5912,
+          "end_line": 5941,
+          "label": "CREATE TABLE"
+        },
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 7156,
+          "end_line": 7160,
+          "label": "PK / unique"
+        },
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 8946,
+          "end_line": 8959,
+          "label": "foreign keys"
+        }
+      ]
+    },
+    {
+      "id": "parity_diff",
+      "label": "parity_diff",
+      "sublabel": "one row per key that did not match",
+      "tag": "shadow & parity",
+      "row": 2,
+      "col": 3,
+      "attributes": [
+        {
+          "name": "parity_diff_id",
+          "type": "bigint identity",
+          "key": "pk"
+        },
+        {
+          "name": "parity_id",
+          "type": "bigint",
+          "key": [
+            "uk",
+            "fk"
+          ],
+          "references": "parity_run.parity_id"
+        },
+        {
+          "name": "diff_kind",
+          "type": "text"
+        },
+        {
+          "name": "left_key",
+          "type": "text",
+          "key": "uk"
+        },
+        {
+          "name": "right_key",
+          "type": "text",
+          "key": "uk"
+        },
+        {
+          "name": "left_hash",
+          "type": "bytea"
+        },
+        {
+          "name": "right_hash",
+          "type": "bytea"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 5871,
+          "end_line": 5886,
+          "label": "CREATE TABLE"
+        },
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 7147,
+          "end_line": 7151,
+          "label": "PK / unique"
+        },
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 8943,
+          "end_line": 8944,
+          "label": "foreign keys"
+        }
+      ]
+    },
+    {
+      "id": "parity_slice",
+      "label": "parity_slice",
+      "sublabel": "one row per committed key-range slice",
+      "tag": "shadow & parity",
+      "row": 3,
+      "col": 3,
+      "attributes": [
+        {
+          "name": "parity_id",
+          "type": "bigint",
+          "key": [
+            "pk",
+            "fk"
+          ],
+          "references": "parity_run.parity_id"
+        },
+        {
+          "name": "slice_no",
+          "type": "integer",
+          "key": "pk"
+        },
+        {
+          "name": "lo_key",
+          "type": "text"
+        },
+        {
+          "name": "hi_key",
+          "type": "text"
+        },
+        {
+          "name": "left_count",
+          "type": "bigint"
+        },
+        {
+          "name": "right_count",
+          "type": "bigint"
+        },
+        {
+          "name": "matched",
+          "type": "bigint"
+        },
+        {
+          "name": "missing_left",
+          "type": "bigint"
+        },
+        {
+          "name": "missing_right",
+          "type": "bigint"
+        },
+        {
+          "name": "differing",
+          "type": "bigint"
+        },
+        {
+          "name": "done_at",
+          "type": "timestamptz"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 5956,
+          "end_line": 5976,
+          "label": "CREATE TABLE"
+        },
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 7162,
+          "end_line": 7163,
+          "label": "PK / unique"
+        },
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 8961,
+          "end_line": 8962,
+          "label": "foreign keys"
+        }
+      ]
+    },
+    {
+      "id": "parity_pair",
+      "label": "parity_pair",
+      "sublabel": "unlogged scratch: key-map pairs, rebuilt if lost; no FK to parity_run",
+      "tag": "shadow & parity",
+      "row": 4,
+      "col": 3,
+      "attributes": [
+        {
+          "name": "parity_id",
+          "type": "bigint",
+          "key": "pk"
+        },
+        {
+          "name": "left_key",
+          "type": "text",
+          "key": "pk"
+        },
+        {
+          "name": "right_key",
+          "type": "text"
+        },
+        {
+          "name": "left_hash",
+          "type": "bytea"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 5902,
+          "end_line": 5907,
+          "label": "CREATE TABLE"
+        },
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 7153,
+          "end_line": 7154,
+          "label": "PK / unique"
+        }
+      ]
+    },
+    {
+      "id": "full_compare_state",
+      "label": "full_compare_state",
+      "sublabel": "one row per full_compare job",
+      "tag": "full compare",
+      "row": 0,
+      "col": 4,
+      "attributes": [
+        {
+          "name": "job_id",
+          "type": "bigint",
+          "key": [
+            "pk",
+            "fk"
+          ],
+          "references": "ingest_job.job_id"
+        },
+        {
+          "name": "started_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "phase",
+          "type": "text"
+        },
+        {
+          "name": "seen_count",
+          "type": "bigint"
+        },
+        {
+          "name": "live_count",
+          "type": "bigint"
+        },
+        {
+          "name": "candidate_count",
+          "type": "bigint"
+        },
+        {
+          "name": "deleted_count",
+          "type": "bigint"
+        },
+        {
+          "name": "sweep_after_key",
+          "type": "text"
+        },
+        {
+          "name": "restarts",
+          "type": "smallint"
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamptz"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 5674,
+          "end_line": 5694,
+          "label": "CREATE TABLE"
+        },
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 7126,
+          "end_line": 7127,
+          "label": "PK / unique"
+        },
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 8919,
+          "end_line": 8920,
+          "label": "foreign keys"
+        }
+      ]
+    },
+    {
+      "id": "full_compare_seen",
+      "label": "full_compare_seen",
+      "sublabel": "unlogged scratch: keys seen by a job; no FK to ingest_job",
+      "tag": "full compare",
+      "row": 1,
+      "col": 4,
+      "attributes": [
+        {
+          "name": "job_id",
+          "type": "bigint",
+          "key": "pk"
+        },
+        {
+          "name": "source_key",
+          "type": "text",
+          "key": "pk"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 5668,
+          "end_line": 5671,
+          "label": "CREATE TABLE"
+        },
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 7123,
+          "end_line": 7124,
+          "label": "PK / unique"
+        }
+      ]
+    }
+  ],
+  "relationships": [
+    {
+      "id": "load_batch_feed",
+      "from": "load_batch",
+      "to": "feed",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "source_cursor_feed",
+      "from": "source_cursor",
+      "to": "feed",
+      "fromCardinality": "one",
+      "toCardinality": "one",
+      "fromOptional": true,
+      "identifying": true
+    },
+    {
+      "id": "ingest_job_feed",
+      "from": "ingest_job",
+      "to": "feed",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "parity_left_feed",
+      "from": "parity_run",
+      "to": "feed",
+      "fromCardinality": "many",
+      "toCardinality": "one",
+      "label": "left side"
+    },
+    {
+      "id": "parity_right_feed",
+      "from": "parity_run",
+      "to": "feed",
+      "fromCardinality": "many",
+      "toCardinality": "one",
+      "label": "right side"
+    },
+    {
+      "id": "rejected_row_batch",
+      "from": "rejected_row",
+      "to": "load_batch",
+      "fromCardinality": "many",
+      "toCardinality": "one",
+      "fromOptional": true,
+      "identifying": false,
+      "variant": "dashed"
+    },
+    {
+      "id": "source_record_batch",
+      "from": "source_record",
+      "to": "load_batch",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "ingest_job_batch_batch",
+      "from": "ingest_job_batch",
+      "to": "load_batch",
+      "fromCardinality": "one",
+      "toCardinality": "one",
+      "identifying": true
+    },
+    {
+      "id": "ingest_job_batch_job",
+      "from": "ingest_job_batch",
+      "to": "ingest_job",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "checkpoint_job",
+      "from": "ingest_checkpoint",
+      "to": "ingest_job",
+      "fromCardinality": "one",
+      "toCardinality": "one",
+      "identifying": true
+    },
+    {
+      "id": "control_job",
+      "from": "ingest_job_control",
+      "to": "ingest_job",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "full_compare_job",
+      "from": "full_compare_state",
+      "to": "ingest_job",
+      "fromCardinality": "one",
+      "toCardinality": "one",
+      "identifying": true
+    },
+    {
+      "id": "parity_run_job",
+      "from": "parity_run",
+      "to": "ingest_job",
+      "fromCardinality": "one",
+      "toCardinality": "one",
+      "label": "run of"
+    },
+    {
+      "id": "parity_left_shadow",
+      "from": "parity_run",
+      "to": "ingest_job",
+      "fromCardinality": "many",
+      "toCardinality": "one",
+      "label": "left shadow",
+      "fromOptional": true,
+      "identifying": false,
+      "variant": "dashed"
+    },
+    {
+      "id": "parity_right_shadow",
+      "from": "parity_run",
+      "to": "ingest_job",
+      "fromCardinality": "many",
+      "toCardinality": "one",
+      "label": "right shadow",
+      "fromOptional": true,
+      "identifying": false,
+      "variant": "dashed"
+    },
+    {
+      "id": "parity_diff_run",
+      "from": "parity_diff",
+      "to": "parity_run",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "parity_slice_run",
+      "from": "parity_slice",
+      "to": "parity_run",
+      "fromCardinality": "many",
+      "toCardinality": "one",
+      "identifying": true
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "Scope and sources",
+      "items": [
+        "Landing schema as if all migrations applied: 0001_baseline.sql; 0002_review_fixes*.sql add no landing columns.",
+        "feed is the hub: load_batch, source_cursor, ingest_job and both sides of parity_run reference (source_system_id, entity).",
+        "Foreign keys out to core (source_system, team) show as 'type -> core.table' in the column type; core tables are not drawn."
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Partitions and scratch",
+      "items": [
+        "source_record (range by received_at, yearly partitions) and shadow_record (list by job_id, one partition per shadow job) are drawn as parent tables only.",
+        "parity_pair and full_compare_seen are unlogged scratch tables with no foreign keys, rebuilt if lost.",
+        "shadow_record has no FK to ingest_job on purpose: it would lock the hottest table."
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "Reading the keys",
+      "items": [
+        "Composite FKs to feed(source_system_id, entity) are drawn as one line; both columns carry fk.",
+        "Dashed lines are optional links: rejected_row.load_batch_id and parity_run shadow job ids.",
+        "ingest_job_active_uq allows one active job per feed and lane; lane is a generated column."
+      ]
+    }
+  ]
+}

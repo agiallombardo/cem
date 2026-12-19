@@ -223,7 +223,14 @@ def test_webjob_forwards_a_stop_signal(
         else:
             process.send_signal(sig)
         assert process.wait(timeout=10) == 7
-    assert (tmp_path / "record").read_text().splitlines() == ["ready", "TERM"]
+    lines = (tmp_path / "record").read_text().splitlines()
+    if group:
+        # The job gets the signal twice: from the group kill and again from run.sh forwarding it. On a slow
+        # host the second can arrive while the job's trap is still running and run the trap again.
+        assert lines[0] == "ready"
+        assert lines[1:] in (["TERM"], ["TERM", "TERM"])
+    else:
+        assert lines == ["ready", "TERM"]
 
 
 @pytest.mark.parametrize("shell", SHELLS)

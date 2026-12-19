@@ -9,7 +9,7 @@
   "repository": {
    "url": "https://github.com/agiallombardo/cem.git",
    "provider": "github",
-   "revision": "382e1e0f5f0eef9d13df37342e75e6cb4019f490"
+   "revision": "fd6a2b4b8614f0bc571aeeeac04b8ca878905fa6"
   },
   "feedback_links": false
  },
@@ -41,8 +41,8 @@
    "sources": [
     {
      "path": "src/cem/ingestion/extract/salesforce.py",
-     "line": 99,
-     "end_line": 168
+     "line": 101,
+     "end_line": 193
     }
    ]
   },
@@ -56,8 +56,8 @@
    "sources": [
     {
      "path": "src/cem/ingestion/extract/servicenow.py",
-     "line": 192,
-     "end_line": 340
+     "line": 194,
+     "end_line": 361
     }
    ]
   },
@@ -71,8 +71,8 @@
    "sources": [
     {
      "path": "src/cem/ingestion/extract/staging.py",
-     "line": 188,
-     "end_line": 243
+     "line": 258,
+     "end_line": 319
     },
     {
      "path": "src/cem/ingestion/extract/transform.py",
@@ -91,13 +91,13 @@
    "sources": [
     {
      "path": "src/cem/ingestion/extract/staging.py",
-     "line": 45,
-     "end_line": 47
+     "line": 48,
+     "end_line": 50
     },
     {
      "path": "src/cem/ingestion/extract/staging.py",
-     "line": 282,
-     "end_line": 305
+     "line": 358,
+     "end_line": 381
     }
    ]
   },
@@ -111,8 +111,8 @@
    "sources": [
     {
      "path": "src/cem/ingestion/staged.py",
-     "line": 74,
-     "end_line": 156
+     "line": 88,
+     "end_line": 138
     },
     {
      "path": "src/cem/ingestion/runner.py",
@@ -131,8 +131,8 @@
    "sources": [
     {
      "path": "src/cem/ingestion/store.py",
-     "line": 645,
-     "end_line": 694
+     "line": 644,
+     "end_line": 693
     }
    ]
   },
@@ -146,8 +146,8 @@
    "sources": [
     {
      "path": "src/cem/ingestion/store.py",
-     "line": 696,
-     "end_line": 713
+     "line": 695,
+     "end_line": 712
     }
    ]
   },
@@ -167,7 +167,7 @@
     {
      "path": "src/cem/ingestion/runner.py",
      "line": 486,
-     "end_line": 514
+     "end_line": 518
     }
    ]
   }
@@ -246,7 +246,8 @@
     "ServiceNow feeds are delta: since the watermark minus 5 minutes; a first load can start at <entity>_initial_since",
     "Only allow-listed fields are staged; a bad row is staged as a reject",
     "ServiceNow reading fewer rows than its first count fails the extract",
-    "A value the destination cannot store rejects its row"
+    "A value the destination cannot store rejects its row",
+    "The extract stops at its time limit (when set) or when the run stops; a stopped extract is never read as a load"
    ]
   },
   {

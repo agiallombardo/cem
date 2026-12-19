@@ -274,12 +274,12 @@ ol.rules li::marker, ol.open li::marker { color: var(--muted); font-variant-nume
     <p class="meta-line"><span>Hub draft revision <b class="num">10</b></span><span class="status">Draft for approval</span><span>PostgreSQL 18, Azure flexible server</span><span>Extensions: pg_trgm, btree_gist; optional, not used: timescaledb, vector, age (cem db extensions enable)</span></p>
     <ul class="stats" id="stats">
       <li><b class="num" id="st-schemas">4</b><span>schemas</span></li>
-      <li><b class="num" id="st-tables">74</b><span>tables</span></li>
+      <li><b class="num" id="st-tables">76</b><span>tables</span></li>
       <li><b class="num" id="st-part">6</b><span>partitioned</span></li>
       <li><b class="num" id="st-views">50</b><span>views</span></li>
     </ul>
     <nav class="jump" aria-label="Sections">
-      <a href="#sec-layers">Layers</a><a href="#sec-ingest">Data ingestion</a><a href="#sec-api">API</a><a href="#sec-domains">Domain diagrams</a><a href="#sec-browser">Table browser</a><a href="#sec-questions">Questions</a><a href="#sec-rules">Key rules</a><a href="#sec-open">Open questions</a>
+      <a href="#sec-layers">Layers</a><a href="#sec-ingest">Data ingestion</a><a href="#sec-api">API</a><a href="#sec-domains">Domain diagrams</a><a href="#sec-diagrams">More diagrams</a><a href="#sec-browser">Table browser</a><a href="#sec-questions">Questions</a><a href="#sec-rules">Key rules</a><a href="#sec-open">Open questions</a>
     </nav>
   </div>
 
@@ -327,7 +327,7 @@ ol.rules li::marker, ol.open li::marker { color: var(--muted); font-variant-nume
         <rect class="lg-box-core" x="490" y="36" width="180" height="360"/>
         <rect class="lg-bar-core" x="490" y="36" width="180" height="6"/>
         <text class="lg-h" x="502" y="66">core</text>
-        <text class="lg-n" x="502" y="86"><tspan id="lg-n-core">44</tspan> tables, <tspan id="lg-n-corev">39</tspan> views</text>
+        <text class="lg-n" x="502" y="86"><tspan id="lg-n-core">46</tspan> tables, <tspan id="lg-n-corev">39</tspan> views</text>
         <text class="lg-d" x="502" y="108">normalized: identity,</text>
         <text class="lg-d" x="502" y="124">catalog, deals, tickets,</text>
         <text class="lg-d" x="502" y="140">alerts, health, journey</text>
@@ -576,7 +576,7 @@ ol.rules li::marker, ol.open li::marker { color: var(--muted); font-variant-nume
 <div class="scroll">
 <svg viewBox="0 0 1000 548" width="1000" height="548" role="img" aria-label="The states of an ingest job" aria-describedby="f2-d">
     <title>The states of an ingest job</title>
-    <desc id="f2-d">Six states. Queued goes to running when a worker claims it. Running ends succeeded, failed or cancelled, or goes back to queued after a retry, a reclaimed lease, a deferral or a release, or to paused. Paused goes back to queued on resume. Queued and paused can be cancelled at once. A failed run, a retry and a reclaimed lease each cost an attempt; claiming, pausing, resuming, cancelling, deferring and releasing cost none.</desc>
+    <desc id="f2-d">Six states. Queued goes to running when a worker claims it. Running ends succeeded, failed or cancelled, or goes back to queued after a retry, a reclaimed lease, a deferral or a release, or to paused. Queued can also be paused at once. Paused goes back to queued on resume. Queued and paused can be cancelled at once. A failed run, a retry and a reclaimed lease each cost an attempt; claiming, pausing, resuming, cancelling, deferring and releasing cost none.</desc>
     <defs><marker id="f2a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path class="lg-arrow" d="M0 0 L10 5 L0 10 z"/></marker><marker id="f2d" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path class="lg-arrow-d" d="M0 0 L10 5 L0 10 z"/></marker></defs>
     <rect class="lg-box-landing" x="24" y="200" width="132" height="52"/>
     <text class="lg-src-t" x="34" y="222">queued</text>
@@ -622,7 +622,7 @@ ol.rules li::marker, ol.open li::marker { color: var(--muted); font-variant-nume
     <text class="lg-lbl" x="356" y="490">cancel: between pages</text>
 </svg>
 </div>
-        <figcaption><b>Figure 2.</b> Dashed lines cost an attempt (limit 5 by default, set per job); every other transition is free. A retry waits until <code>not_before</code> (30 seconds doubling to a one-hour cap, with jitter, or longer when the source sent a <code>Retry-After</code>, up to the same cap); a lease that lapses is reclaimed by the next claim, and a reclaim can also end the job failed (attempts used up), paused or cancelled; a deferral is a shadow run waiting out a purge's partition lock, and a release happens on worker shutdown or when the feed is switched off after the claim. A pause or cancel asked for a running job is honoured between pages, a pending one also applies on requeue, defer and release, and a finished job never changes status again.</figcaption>
+        <figcaption><b>Figure 2.</b> Full diagram with sources: <a href="../../diagrams/ingestion/job-lifecycle.html">job states</a>. Dashed lines cost an attempt (limit 5 by default, set per job); every other transition is free. A retry waits until <code>not_before</code> (30 seconds doubling to a one-hour cap, with jitter, or longer when the source sent a <code>Retry-After</code>, up to the same cap); a lease that lapses is reclaimed by the next claim, and a reclaim can also end the job failed (attempts used up), paused or cancelled; a deferral is a shadow run waiting out a purge's partition lock, and a release happens on worker shutdown or when the feed is switched off after the claim. A pause or cancel asked for a running job is honoured between pages, a pending one also applies on requeue, defer and release, and a finished job never changes status again.</figcaption>
       </figure>
       <div class="legend" aria-label="Legend">
         <span><i class="sw landing"></i>active state</span><span><i class="sw core"></i>final state</span>
@@ -646,7 +646,7 @@ ol.rules li::marker, ol.open li::marker { color: var(--muted); font-variant-nume
   <section class="sec" id="sec-api">
     <h2>API</h2>
     <div class="sec-body">
-      <p>The API serves reads over the hub and controls the ingestion service. A caller is an app with a Bearer API key of scope <code>read</code> or <code>operate</code>; the signed-in person travels in <code>X-CEM-Actor</code> and is recorded as <code>app/person</code>. Writes need the operate scope and the header. Every failure has one shape, <code>{"error": {"code", "message", "request_id"}}</code>.</p>
+      <p>The API serves reads over the hub and controls the ingestion service. A caller is an app with a Bearer API key of scope <code>read</code> or <code>operate</code>; the signed-in person travels in <code>X-CEM-Actor</code> and is recorded as <code>app/person</code>. Writes need the operate scope and the header. Every failure has one shape, <code>{"error": {"code", "message", "request_id"}}</code>. The API connects to the database as its own least-privilege role (<code>CEM_API_DATABASE_URL</code>, granted by <code>cem db api-role grant</code>): reads, the job queue, its control log and the feed switch, nothing on <code>fin</code>, <code>summary</code> or the record tables. Outside development it will not start without that role, or on a role with owner rights, unless <code>CEM_API_DATABASE_URL_FALLBACK=allow</code>. The owner role runs migrations, the worker, the scheduler and the CLI. Reads run with a 15-second statement timeout by default.</p>
       <figure class="fig">
 <div class="scroll">
 <svg viewBox="0 0 1000 490" width="1000" height="490" role="img" aria-label="What happens to an API call" aria-describedby="f3-d">
@@ -753,7 +753,7 @@ ol.rules li::marker, ol.open li::marker { color: var(--muted); font-variant-nume
     <text class="lg-lbl" x="330" y="464">2xx with JSON body, X-Request-ID header</text>
 </svg>
 </div>
-        <figcaption><b>Figure 3.</b> The middleware gives the call a request id (the caller's <code>X-Request-ID</code> when it is 1 to 64 safe characters) and logs one event when it ends; a failure at any stage ends in the error envelope. A read runs in a pooled-connection transaction with UTC, ISO dates and the actor set, and the connection is released when the route function returns, before the body is sent. Starting a job inserts the row and answers at once, with the job read in the same transaction (201 with a Location header, or 200 with <code>coalesced</code> when an equal job is already active; a running or paused equal job is answered without waiting for a lock, a queued one waits about 2 seconds for its row lock, else 409 <code>job_busy</code>; creating a job may wait behind another start's or a tick's uncommitted insert, then answers as for any active job: coalesce, 409 conflict, or 201 if the other rolled back) and a worker claims it later (figure 1); pause, resume and cancel answer from the transaction that made the change and append a control-log row and emit a <code>job_control</code> audit event, and a denied key, scope or actor header emits <code>auth_denied</code>. A body over 1 MiB is refused 413 between the context and auth layers, also for callers without a key (a declared <code>Content-Length</code> before any byte is read; a chunked body as a route reads it, so a route that takes no body ignores it; nothing is done), and a 503 for an unreachable database (<code>database_unavailable</code>, <code>not_ready</code>) carries <code>Retry-After</code>; <code>query_timeout</code> does not (the same request would be cancelled again). A different request for a lane that has an active job is 409 <code>conflicting_active_job</code>, not drawn.</figcaption>
+        <figcaption><b>Figure 3.</b> Step by step with sources: <a href="../../diagrams/api/request-sequence.html">one API call</a>. The middleware gives the call a request id (the caller's <code>X-Request-ID</code> when it is 1 to 64 safe characters) and logs one event when it ends; a failure at any stage ends in the error envelope. A read runs in a pooled-connection transaction with UTC, ISO dates and the actor set, and the connection is released when the route function returns, before the body is sent. Starting a job inserts the row and answers at once, with the job read in the same transaction (201 with a Location header, or 200 with <code>coalesced</code> when an equal job is already active; a running or paused equal job is answered without waiting for a lock, a queued one waits about 2 seconds for its row lock, else 409 <code>job_busy</code>; creating a job may wait behind another start's or a tick's uncommitted insert, then answers as for any active job: coalesce, 409 conflict, or 201 if the other rolled back) and a worker claims it later (figure 1); pause, resume and cancel answer from the transaction that made the change and append a control-log row and emit a <code>job_control</code> audit event, and a denied key, scope or actor header emits <code>auth_denied</code>. A body over 1 MiB is refused 413 between the context and auth layers, also for callers without a key (a declared <code>Content-Length</code> before any byte is read; a chunked body as a route reads it, so a route that takes no body ignores it; nothing is done), and a 503 for an unreachable database (<code>database_unavailable</code>, <code>not_ready</code>) carries <code>Retry-After</code>; <code>query_timeout</code> does not (the same request would be cancelled again). A different request for a lane that has an active job is 409 <code>conflicting_active_job</code>, not drawn.</figcaption>
       </figure>
       <h3 class="sub">Routes</h3>
       <p>All 23 routes, under <code>/api/v1</code>. Object names open the table browser. In a development environment the app also serves <code>/docs</code>, <code>/redoc</code> and <code>/openapi.json</code>.</p>
@@ -933,6 +933,31 @@ return renderCards(rows);</pre></div></div>
       <p>Each box lists only primary-key and foreign-key columns. A line runs from the referenced table (single bar) to the referencing table (crow's foot). A chip such as <code>-&gt; customer</code> is a foreign key to a table in another domain. Select a box or a chip to open the table.</p>
       <div class="tabs" role="tablist" aria-label="Domains" id="tabs"></div>
       <div id="dom-panel" role="tabpanel" aria-live="polite"></div>
+    </div>
+  </section>
+
+  <section class="sec" id="sec-diagrams">
+    <h2>More diagrams</h2>
+    <div class="sec-body">
+      <p>Drawn with Archify from the code and migrations, each with a static SVG, an interactive HTML page and its <code>.archify.json</code> source in <a href="../../diagrams/">docs/diagrams</a>. The schema diagrams show every column; the domain diagrams above show keys only.</p>
+      <div class="scroll">
+        <table class="qs">
+          <thead><tr><th>Area</th><th>Diagram</th><th>What it shows</th><th>Image</th></tr></thead>
+          <tbody>
+          <tr><td>Architecture</td><td><a href="../../diagrams/architecture/system.html">System overview</a></td><td>The parts of CEM and how a dlt feed reaches <code>landing</code>.</td><td class="nw"><a href="../../diagrams/architecture/system.svg">SVG</a></td></tr>
+          <tr><td>Architecture</td><td><a href="../../diagrams/architecture/azure.html">Azure App Service</a></td><td>The deployment: web app, WebJob worker, Postgres flexible server.</td><td class="nw"><a href="../../diagrams/architecture/azure.svg">SVG</a></td></tr>
+          <tr><td>Architecture</td><td><a href="../../diagrams/architecture/local.html">Local stack</a></td><td><code>docker compose</code> services and ports.</td><td class="nw"><a href="../../diagrams/architecture/local.svg">SVG</a></td></tr>
+          <tr><td>Ingestion</td><td><a href="../../diagrams/ingestion/dataflow.html">dlt data flow</a></td><td>Source API to <code>dlt_raw</code> to <code>landing</code>, history and rejects.</td><td class="nw"><a href="../../diagrams/ingestion/dataflow.svg">SVG</a></td></tr>
+          <tr><td>Ingestion</td><td><a href="../../diagrams/ingestion/run-sequence.html">One job, including resume</a></td><td>Pages, checkpoints, the full-compare sweep and the finish.</td><td class="nw"><a href="../../diagrams/ingestion/run-sequence.svg">SVG</a></td></tr>
+          <tr><td>Ingestion</td><td><a href="../../diagrams/ingestion/job-lifecycle.html">Job states</a></td><td>Every <code>ingest_job</code> transition and what costs an attempt.</td><td class="nw"><a href="../../diagrams/ingestion/job-lifecycle.svg">SVG</a></td></tr>
+          <tr><td>API</td><td><a href="../../diagrams/api/request-sequence.html">One API call</a></td><td>Middleware, auth, handler and database for a read and a control call, with the error returns.</td><td class="nw"><a href="../../diagrams/api/request-sequence.svg">SVG</a></td></tr>
+          <tr><td>Schema</td><td><a href="../../diagrams/schema/customers.html">Customers and identity</a></td><td>Every column of the customer, identity and cut-over tables.</td><td class="nw"><a href="../../diagrams/schema/customers.svg">SVG</a></td></tr>
+          <tr><td>Schema</td><td><a href="../../diagrams/schema/products.html">Products and deals</a></td><td>Every column of the catalog, mappings, units, deals and sold lines.</td><td class="nw"><a href="../../diagrams/schema/products.svg">SVG</a></td></tr>
+          <tr><td>Schema</td><td><a href="../../diagrams/schema/tickets-alerts.html">Tickets and alerts</a></td><td>Every column of tickets, teams, SLAs, alerts and automation.</td><td class="nw"><a href="../../diagrams/schema/tickets-alerts.svg">SVG</a></td></tr>
+          <tr><td>Schema</td><td><a href="../../diagrams/schema/landing-ingest.html">Landing and ingest service</a></td><td>Every column of feeds, loads, records, the job queue, parity and full compare.</td><td class="nw"><a href="../../diagrams/schema/landing-ingest.svg">SVG</a></td></tr>
+          </tbody>
+        </table>
+      </div>
     </div>
   </section>
 
@@ -1137,13 +1162,13 @@ return renderCards(rows);</pre></div></div>
 
 
   var DOMAINS = [
-    { id: "customers", name: "Customers and identity", note: "The neutral customer record, every source ID attached to it, the evidence used to match them, shared-identity splits and the phased cut-over to new systems.",
+    { id: "customers", erd: "customers", name: "Customers and identity", note: "The neutral customer record, every source ID attached to it, the evidence used to match them, shared-identity splits and the phased cut-over to new systems.",
       t: ["customer", "source_domain", "source_system", "source_cutover", "cutover_identity_window", "cutover_refresh_request", "cutover_refresh_xact", "source_identity", "identity_link", "identity_allocation", "identity_xref", "shared_key_rule"] },
-    { id: "products", name: "Products and deals", note: "Catalog from product family to SKU, and what Salesforce deals sold.",
+    { id: "products", erd: "products", name: "Products and deals", note: "Catalog from product family to SKU, and what Salesforce deals sold.",
       t: ["product_family", "offering", "sku", "sku_offering_map", "product_map", "unit", "unit_conversion", "deal", "sold_line", "deal_offering_override"] },
-    { id: "tickets", name: "Tickets", note: "Legacy and new ticketing side by side, with assignees, teams and service targets.",
+    { id: "tickets", erd: "tickets-alerts", name: "Tickets", note: "Legacy and new ticketing side by side, with assignees, teams and service targets.",
       t: ["ticket", "assignee", "team_function", "team", "sla_policy", "ticket_sla_result"] },
-    { id: "alerts", name: "Alerts and automation", note: "Alerts, the steps they pass through, and the jobs and rules behind them.",
+    { id: "alerts", erd: "tickets-alerts", name: "Alerts and automation", note: "Alerts, the steps they pass through, and the jobs and rules behind them.",
       t: ["alert", "alert_step", "automation_job", "automation_rule"] },
     { id: "health", name: "Health, measures, journey and risk", note: "Health findings, daily measures, the customer journey and churn-risk models.",
       t: ["health_finding", "measure_definition", "measure_daily", "journey_event_type", "journey_event", "risk_model"] },
@@ -1151,11 +1176,11 @@ return renderCards(rows);</pre></div></div>
       t: ["norm_status", "norm_identity_status", "norm_deal_stage", "norm_severity", "norm_priority", "norm_class", "code_map", "core.audit_log"] },
     { id: "money", name: "Money (fin)", note: "Prices, exchange rates, labor rates and entered costs, in their own schema.",
       t: ["cost_category", "cost_entry", "labor_rate", "fx_rate", "sold_line_price", "fin.audit_log"] },
-    { id: "landing", name: "Landing", note: "What each source sent, stored as changes, plus the feed registry, load bookkeeping and rejects.",
+    { id: "landing", erd: "landing-ingest", name: "Landing", note: "What each source sent, stored as changes, plus the feed registry, load bookkeeping and rejects.",
       t: ["feed", "load_batch", "source_cursor", "source_record", "source_record_current", "rejected_row"] },
     { id: "summaries", name: "Summaries", note: "Daily rollups and the bookkeeping that says which days are complete.",
       t: ["ticket_daily", "alert_daily", "alert_step_daily", "customer_offering_daily", "customer_risk_daily", "day_state", "rebuild_queue"] },
-    { id: "ingest", name: "Ingest service", note: "The part of the service that runs the loads: the job queue and its leases, checkpoints, the control log, shadow runs, parity comparisons and full-compare bookkeeping.",
+    { id: "ingest", erd: "landing-ingest", name: "Ingest service", note: "The part of the service that runs the loads: the job queue and its leases, checkpoints, the control log, shadow runs, parity comparisons and full-compare bookkeeping.",
       t: ["ingest_job", "ingest_job_batch", "ingest_checkpoint", "ingest_job_control", "shadow_record", "parity_run", "parity_diff", "parity_slice", "parity_pair", "full_compare_state", "full_compare_seen"] }
   ];
 
@@ -1701,6 +1726,16 @@ return renderCards(rows);</pre></div></div>
     var head = h("div", { class: "dom-head" }, [h("h3", { text: d.name }), h("p", { text: d.note })]);
     panelEl.appendChild(head);
     panelEl.appendChild(h("p", { class: "dom-facts num", text: res.nodes + " tables, " + res.edges + " foreign keys drawn as lines, " + res.chips + " foreign keys to other domains shown as chips." }));
+    if (d.erd) {
+      var erdBase = "../../diagrams/schema/" + d.erd;
+      panelEl.appendChild(h("p", { class: "dom-facts" }, [
+        document.createTextNode("Every column: "),
+        h("a", { href: erdBase + ".html", text: "full ERD" }),
+        document.createTextNode(" ("),
+        h("a", { href: erdBase + ".svg", text: "SVG" }),
+        document.createTextNode(").")
+      ]));
+    }
     var lg = h("div", { class: "legend", "aria-label": "Schema colors" });
     SCHEMA_ORDER.forEach(function (s) { lg.appendChild(h("span", null, [h("i", { class: "sw " + s }), s])); });
     panelEl.appendChild(lg);

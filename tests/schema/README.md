@@ -155,7 +155,7 @@ decide a status (`smoke3.sql` T7, the `round5_paths.sql` and `round5_queue.sql` 
 - **A timing assertion (W3), loosened.** `ok_v4_a_10000_row_date_move_after_twenty_small_updates_takes_under_2500_ms`
   in `round8_fixes.sql` is a wall-clock limit (measured 325 to 395 ms on an idle server; it was 1,500 ms, about 1.3 times
   headroom on a busy one, and is now 2,500 ms for shared CI runners). Still a timing check: re-run it alone if it fails under load.
-- **A load-dependent assertion (W4).** `ok_v2_limit2_s1_holds_cem2_exclusive` waits 1 s (the default of `pg_temp.q`) for a
-  full refresh and failed in 4 of 16 parallel runs. The fix would be an explicit long wait.
+- **A load-dependent assertion (W4), fixed.** `ok_v2_limit2_s1_holds_cem2_exclusive` waited 1 s (the default of `pg_temp.q`)
+  for a full refresh and failed in 4 of 16 parallel runs and on a slow CI runner. Limit 2's refresh and edit now wait up to 60 s.
 - **Deadlock cases (W1).** Only the row lock and `CEM2` examples of the rule are tested; the rule and its other examples are
   in design item 55 (limits 3 and 4).
