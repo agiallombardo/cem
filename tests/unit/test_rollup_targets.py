@@ -409,3 +409,16 @@ def test_a_bulk_change_converges_without_promoting_a_day_twice_and_builds_far_fe
     assert target_days < 10_000
     _, _, plain_target_days = run_to_the_end(2000, None, 97, 2000)
     assert plain_target_days == 2000 * 362 and target_days * 50 < plain_target_days
+
+
+def test_a_replan_never_splits_an_oversized_target() -> None:
+    # a replan after failures plans with what is left (budget 3 < the target's 9 days) but other work ran:
+    # the first target is not split, it is left for the next pass with the others behind it
+    rows = [row(1, 1, 1), row(2, 2, 8)]
+    first = plan(rows, budget=3)  # a first pass with the full budget does split it
+    assert [(w.identity_id, w.days, w.continue_from) for w in first.work] == [
+        (1, [d(1), d(2), d(3)], d(4))
+    ]
+    p = plan(rows, budget=3, full_budget=False)
+    assert p.work == [] and p.continuation is None
+    assert p.left == 2 and p.head == 1

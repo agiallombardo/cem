@@ -856,11 +856,39 @@ async def test_days_built_before_a_late_failure_are_charged_to_the_budget(
     eng: AsyncEngine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """B6-1 minor: B builds two days of its first four, then fails. Those two are spent: the replan has 2 left,
-    not 4, so the pass builds 4 target days in all (before: 6)."""
+    not 4, so the pass builds 4 target days in all (before, tk got the full budget and finished:
+    targets_finished == 1)."""
     settings = _settings(rollup_lookback_days=0, rollup_max_target_days=4)
     r = await _failing_identity_pass(eng, monkeypatch, settings, fail_from=date(2026, 12, 7))
     assert len(r.failures) == 1
-    assert (r.target_days_built, r.targets_finished) == (4, 0)
+    # B's 2 built days are spent and the replan (2 left) does not split tk (4 days): it waits for next pass
+    assert (r.target_days_built, r.targets_finished) == (2, 0)
+
+
+async def test_a_target_failing_late_keeps_its_progress_and_the_others_get_their_budget(
+    eng: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P7-1: B (5 days, the 5th..9th, budget 4) builds the 5th..7th and fails on the 8th, the last day of its
+    budget, every time. Pass 1 charges the 3 days, claims B's rows and queues one continuation from the 8th. Pass 2
+    starts B at the 8th: it fails at once (0 days charged), so tk gets its whole budget of 4 days and finishes.
+    Before, B was unclaimed with no continuation, so every pass rebuilt the 5th..7th and tk got 1 day."""
+    from cem.summary import rollup
+
+    settings = _settings(rollup_lookback_days=0, rollup_max_target_days=4)
+    r1 = await _failing_identity_pass(eng, monkeypatch, settings, fail_from=date(2026, 12, 8))
+    assert len(r1.failures) == 1 and r1.target_days_built == 3
+    waiting = [q for q in await _queue_state(eng) if not q[4]]
+    assert [(q[1], q[2], q[3]) for q in waiting if q[1] == "ACC-B"] == [
+        ("ACC-B", "2026-12-08", "rollup_cap_continuation")
+    ]
+    results, _failed = await rollup._run_pass(eng, settings, "ticket_daily", TODAY)
+    (r2,) = results
+    assert (r2.target_days_built, r2.targets_finished) == (
+        4,
+        1,
+    )  # tk ran in full, B's early days not rebuilt
+    waiting2 = [(q[1], q[2]) for q in await _queue_state(eng) if not q[4]]
+    assert ("ACC-B", "2026-12-08") in waiting2 and not any(w[0] == "ACC-tk" for w in waiting2)
 
 
 async def test_a_lost_connection_still_aborts_the_table(

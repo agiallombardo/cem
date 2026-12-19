@@ -22,6 +22,10 @@
 --    the customer ticket page (src/cem/repositories/customers.py) reads one identity's chained tickets
 --    without reading the whole hub's chained tickets (ticket_chain_idx is keyed by chain root).
 --
+-- Grant note (no SQL here): the new function reads core.norm_status as the updating role (it is not SECURITY
+-- DEFINER), so every role that updates core.ticket needs SELECT on core.norm_status before this runs, and a
+-- database already at 0010 from an earlier build needs the grant now (README "Migration 0010").
+--
 -- Runs in one transaction. Locks: CREATE OR REPLACE FUNCTION takes a lock on the function only; no table is
 -- locked. The lock timeout is the transaction's, so a blocked catalog update fails fast instead of queueing.
 SET LOCAL lock_timeout = '5s';

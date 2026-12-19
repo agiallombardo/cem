@@ -359,6 +359,7 @@ def plan_targets(
     noid_scope: str,
     crossover: int | None = None,
     room: int = 0,
+    full_budget: bool = True,
 ) -> TargetPlan:
     """The identity-scoped rebuilds of one pass, oldest waiting first, at most ``budget`` days in all.
 
@@ -371,6 +372,8 @@ def plan_targets(
     day left out. Once other target work ran, a target that does not fit the rest of the budget is not
     started (it is first next pass), so a churning large target cannot restart the same days forever;
     targets after it are left untouched, except that targets with no day to build are finished.
+    ``full_budget=False`` says other work already ran in this pass (a replan after failures): ``budget`` is
+    then only what is left, so no target is split, and an oversized first one is left for the next pass.
 
     Crossover: a day wanted by at least ``crossover`` targets is built in full instead (one statement for
     every identity beats that many per-identity ones). The promoted days are the oldest ``room`` qualifying
@@ -421,7 +424,7 @@ def plan_targets(
         if days and remaining <= 0:
             unreached = True  # its rows stay as they are
         elif len(days) > remaining:
-            if remaining < budget:
+            if remaining < budget or not full_budget:
                 unreached = True  # other work ran and it does not fit: first next pass
                 remaining = 0  # the targets behind it wait too
             else:
@@ -763,6 +766,36 @@ async def _build_target(
                 )
 
 
+async def _keep_progress(
+    engine: AsyncEngine, spec: RollupTable, work: TargetWork, failing_day: date
+) -> int:
+    """A target failed after building some days: claim its rows and queue one continuation from the failing
+    day, in one transaction, so the next pass does not rebuild the days it built. If this write fails too the
+    rows stay unclaimed (a retry from the start); only a lost database connection is raised. Returns the
+    number of queue rows claimed."""
+    try:
+        async with transaction(engine, ACTOR) as conn:
+            await _claim(conn, list(work.row_ids))
+            await conn.execute(
+                text(
+                    "INSERT INTO summary.rebuild_queue (scope, source_identity_id, from_day, reason) "
+                    "VALUES (:scope, :sid, :d, 'rollup_cap_continuation')"
+                ),
+                {"scope": work.scope, "sid": work.identity_id, "d": failing_day},
+            )
+        return len(work.row_ids)
+    except Exception as exc:
+        if not _is_target_failure(exc):
+            raise
+        log.error(
+            "rollup_target_progress_lost",
+            table=spec.name,
+            identity_id=work.identity_id,
+            **error_fields(exc),
+        )
+        return 0
+
+
 async def _run_targets(
     engine: AsyncEngine,
     settings: Settings,
@@ -838,6 +871,8 @@ async def _run_targets(
                     )
                     out.failures.append(exc)
                     failed[work.identity_id] = work.row_ids[0]
+                    if built[0] > 0:  # keep its progress: the next pass resumes at the failing day
+                        out.claimed += await _keep_progress(engine, spec, work, work.days[built[0]])
                     new_failures = True
                     continue
                 out.rows += built[1]
@@ -880,6 +915,7 @@ async def _run_targets(
                 budget=budget,
                 day_scope=day_scope,
                 noid_scope=noid_scope,
+                full_budget=False,
             )
             if not plan.work:
                 break

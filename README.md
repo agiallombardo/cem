@@ -540,15 +540,19 @@ targets, not cost: on a large hub (many identities per day) raise `CEM_ROLLUP_TA
 about as much as that many identity days. Finished targets are marked
 processed together in one statement; a continuation is written in the transaction that marks its target. A target that fails (a
 statement error, or a timeout, lock timeout, deadlock or serialization failure: SQLSTATE 57014, 55P03, 40P01, 40001; a transient one is retried
-once) is logged (`rollup_target_failed`: table, identity id, error type), keeps its rows unprocessed, and the rest of the pass is planned
-again without it (up to three times), so one bad target, even a first one larger than the budget, does not take the budget from the others;
-only a lost database connection ends the table early. The table's result of that pass (what was built before and around the failure) is
+once) is logged (`rollup_target_failed`: table, identity id, error type). A target that failed before building any day keeps its rows
+unprocessed; one that failed after building some days has its rows marked processed and one `rollup_cap_continuation` row queued
+from the failing day (same scope and identity, one transaction), so the next pass resumes there and does not rebuild the days it
+built (if that write fails too, `rollup_target_progress_lost` is logged and the rows stay unprocessed). Either way the rest of the
+pass is planned again without it (up to three times, with only the budget left: a replan never splits an oversized target, it
+leaves it first for the next pass), and the days the failed target built are charged to the budget. So a bad target, even a first
+one larger than the budget, costs the others at most the days it built once; only a lost database connection ends the table early. The table's result of that pass (what was built before and around the failure) is
 still kept for the loop's pause, and the table then fails the pass (`rollup_table_failed`). So a steady stream of edits
 to old tickets of one identity costs that identity's rows only and cannot starve another target. Back-dated rows of any
 scope still lower the start, so a back-dated record becomes a gap and is built in full. A pass marks exactly the queue rows
 it read as processed once their work is built. One `rollup_table` log line per table per pass: `days_built` (full days, crossover days
 included), `crossover_days` (of those, the days promoted from identity targets), `target_days_built`, `targets_finished` (targets that built
-days and ended with no continuation; a target with nothing left to build is claimed but not counted), `targets_advanced` (unreached targets
+days and ended with no continuation; a target with nothing left to build is claimed but not counted; `target_days_built` includes the days a target built before it failed), `targets_advanced` (unreached targets
 moved on by the crossover), `targets_left`, `target_failures`, `rows_written`, `queue_claimed`, `capped`, `duration_ms`.
 
 To rebuild every ticket day (for instance after tickets with no times changed status while a pre-0010 trigger was live), queue one
@@ -573,8 +577,7 @@ A failing table is logged (`rollup_table_failed`) and the others
 still run (a table whose only failures are single targets still reports what it built, and that counts for the pause below), and one `rollup_pass_failed` event names them; the loop keeps going (compose restarts it if it dies). A one-shot run
 exits 3 when every failed table failed because the database is unavailable (see the exit codes), else 1. After a capped pass
 in which a capped table moved on (its first left-out day is later than the last pass's, fewer never-built days were left out, or its
-identity targets moved on: a target that built days finished, the crossover advanced targets, fewer targets are left, or days were built and the line moved, i.e. the oldest waiting
-queue row is later or gone or the split target's continuation starts later; or it was not capped or had no targets left before) the loop
+identity targets moved on: a target that built days finished, the crossover advanced targets, fewer targets are left, or days were built and the line moved, i.e. the oldest row of the oldest target the pass did not reach (`queue_head`; failed targets are left out) is later or gone or the split target's continuation starts later; or it was not capped or had no targets left before) the loop
 waits at most 60 s, not the full interval; a capped table that stands still (nothing built or finished, or the same days or the same split target's continuation built again; a target with no day to build
 does not count)
 gets the full interval and, from the third such pass, a `rollup_not_converging` warning (also when the same split target's
@@ -1360,7 +1363,8 @@ PostgreSQL checks that right when the statement starts, whatever rows it touches
 `core.ticket`, even of `source_url` alone, needs `SELECT` on `core.norm_status`**, and a writer without it is refused with
 `42501 permission denied for table norm_status`. Before running the upgrade, `GRANT SELECT ON core.norm_status TO <role>` to
 every role that updates `core.ticket` (the groups `ticket_read` and `ticket_read_cols` of "Grants" now include it; the table exists
-before 0010, so the grant can be made first and is harmless to the old function).
+before 0010, so the grant can be made first and is harmless to the old function). A database already at 0010 from an earlier build
+needs the grant now: re-running the upgrade does not make it, so `GRANT SELECT ON core.norm_status TO <role>` for each such role.
 
 1. `core.queue_ticket_rebuild()` is replaced (one transaction, `lock_timeout` 5 s, no table locked). The daily rollup counts a ticket
    in `open_backlog_count` on the days before its first end time only while it is *counted*: its status is open

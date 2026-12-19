@@ -82,7 +82,7 @@ def errors(*codes: int, **descriptions: str) -> dict[int | str, dict[str, Any]]:
         if code == 503:
             out[code]["headers"] = {
                 "Retry-After": {
-                    "description": "Sent with database_unavailable / not_ready; absent on query_timeout.",
+                    "description": "Sent only with database_unavailable / not_ready.",
                     "schema": {"type": "integer", "minimum": 0},
                 }
             }
