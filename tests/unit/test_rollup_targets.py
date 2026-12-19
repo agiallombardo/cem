@@ -422,3 +422,14 @@ def test_a_replan_never_splits_an_oversized_target() -> None:
     p = plan(rows, budget=3, full_budget=False)
     assert p.work == [] and p.continuation is None
     assert p.left == 2 and p.head == 1
+
+
+def test_a_replan_with_the_full_budget_splits_an_oversized_target_behind_a_failed_one() -> None:
+    # R8-1: target 1 failed its first day and built nothing, so the replan (target 1 left out) still has the
+    # whole budget of 3: target 2 (9 days) is split and its continuation moves, not left first for ever
+    rows = [row(2, 2, 1), row(3, 3, 8)]
+    p = plan(rows, budget=3, full_budget=True)
+    assert [(w.identity_id, w.days, w.continue_from) for w in p.work] == [
+        (2, [d(1), d(2), d(3)], d(4))
+    ]
+    assert p.continuation == (2, d(4))

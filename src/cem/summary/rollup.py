@@ -702,7 +702,7 @@ def _is_transient(exc: BaseException) -> bool:
 
 
 def _is_target_failure(exc: BaseException) -> bool:
-    """One target's failure (log it, leave its rows unclaimed, go on) rather than the database being gone."""
+    """One target's failure (log it, keep or leave its rows, go on) rather than the database being gone."""
     return not is_db_unavailable(exc) or _is_transient(exc)
 
 
@@ -811,7 +811,8 @@ async def _run_targets(
 
     Promoted days are built first, then the covered targets the budget does not reach are advanced (their
     claim and continuations in one transaction). A target that fails (a statement error, a timeout, a lock
-    or deadlock) after one retry is logged and left unclaimed, and the rest of the budget is planned again
+    or deadlock) after one retry is logged (its rows stay unclaimed, or are claimed with a continuation
+    when it built some days first), and the rest of the budget is planned again
     without it (at most ``MAX_REPLANS`` times), so one bad target never blocks the others. Only a lost
     database connection aborts the table."""
     assert spec.day_scope and spec.noid_scope  # noqa: S101
@@ -847,6 +848,7 @@ async def _run_targets(
         out.advanced = len(plan.advance)
     advanced_left = sum(1 for a in plan.advance if a.from_day is not None)
     failed: dict[int | None, int] = {}  # identity -> its oldest queue row
+    kept: tuple[int | None, date] | None = None  # a failed target's kept progress: where it resumes
     budget = settings.rollup_max_target_days
     pending: list[int] = []  # finished (and no-day) targets' rows, claimed together
     rounds = 0
@@ -857,7 +859,7 @@ async def _run_targets(
                 built = [0, 0]  # days and rows this target committed, also when it fails late
                 try:
                     await _build_target(engine, spec, work, built)
-                except Exception as exc:  # leave its rows unclaimed; the other targets still run
+                except Exception as exc:  # log it; its rows stay (or move on, see below); the other targets still run
                     out.days += built[0]  # what it built is spent budget all the same
                     out.rows += built[1]
                     budget -= built[0]
@@ -867,12 +869,21 @@ async def _run_targets(
                         "rollup_target_failed",
                         table=spec.name,
                         identity_id=work.identity_id,
+                        days_built=built[0],
+                        resume_from=(
+                            work.days[built[0]].isoformat()
+                            if 0 < built[0] < len(work.days)
+                            else None
+                        ),
                         **error_fields(exc),
                     )
                     out.failures.append(exc)
                     failed[work.identity_id] = work.row_ids[0]
                     if built[0] > 0:  # keep its progress: the next pass resumes at the failing day
-                        out.claimed += await _keep_progress(engine, spec, work, work.days[built[0]])
+                        kept_rows = await _keep_progress(engine, spec, work, work.days[built[0]])
+                        out.claimed += kept_rows
+                        if kept_rows:
+                            kept = (work.identity_id, work.days[built[0]])
                     new_failures = True
                     continue
                 out.rows += built[1]
@@ -915,7 +926,9 @@ async def _run_targets(
                 budget=budget,
                 day_scope=day_scope,
                 noid_scope=noid_scope,
-                full_budget=False,
+                # no target day charged yet (e.g. the failed targets built nothing): an oversized target
+                # is still split, else a target failing at its first day would starve everything behind it
+                full_budget=budget == settings.rollup_max_target_days,
             )
             if not plan.work:
                 break
@@ -938,6 +951,10 @@ async def _run_targets(
     # the oldest row of a target the plan did not reach; a persistently failing target's rows stay out
     # (they are the oldest, so the head would never move while it fails)
     out.head = plan.head
+    if (
+        out.continuation is None
+    ):  # no split moved on: a failed target's kept progress is the line's move
+        out.continuation = kept
     return out
 
 
@@ -1020,6 +1037,8 @@ def _targets_progressed(before: _TargetState | None, r: TableResult) -> bool:
     if before.head is not None and (r.queue_head is None or r.queue_head > before.head):
         return True
     cont, was = r.continuation, before.continuation
+    if cont is not None and was is None:
+        return True  # a target split or resumed (kept progress) where none was before
     return cont is not None and was is not None and cont[0] == was[0] and cont[1] > was[1]
 
 

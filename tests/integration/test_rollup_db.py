@@ -856,8 +856,8 @@ async def test_days_built_before_a_late_failure_are_charged_to_the_budget(
     eng: AsyncEngine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """B6-1 minor: B builds two days of its first four, then fails. Those two are spent: the replan has 2 left,
-    not 4, so the pass builds 4 target days in all (before, tk got the full budget and finished:
-    targets_finished == 1)."""
+    not 4, so the pass builds 2 target days in all and finishes none (before, tk got the full
+    budget and finished: targets_finished == 1)."""
     settings = _settings(rollup_lookback_days=0, rollup_max_target_days=4)
     r = await _failing_identity_pass(eng, monkeypatch, settings, fail_from=date(2026, 12, 7))
     assert len(r.failures) == 1
@@ -870,7 +870,8 @@ async def test_a_target_failing_late_keeps_its_progress_and_the_others_get_their
 ) -> None:
     """P7-1: B (5 days, the 5th..9th, budget 4) builds the 5th..7th and fails on the 8th, the last day of its
     budget, every time. Pass 1 charges the 3 days, claims B's rows and queues one continuation from the 8th. Pass 2
-    starts B at the 8th: it fails at once (0 days charged), so tk gets its whole budget of 4 days and finishes.
+    plans tk first (B's continuation joined the back of the line) and gives it its whole budget of 4 days;
+    B (the 8th on) fails at once, charging none.
     Before, B was unclaimed with no continuation, so every pass rebuilt the 5th..7th and tk got 1 day."""
     from cem.summary import rollup
 
@@ -1004,3 +1005,40 @@ async def test_a_status_only_change_is_queued_from_the_opened_day_only_when_the_
     await _sql(eng, "DELETE FROM summary.day_state WHERE summary_table = 'ticket_daily'")
     await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
     assert await _rows(eng, _TICKETS_ALL) == incremental, case
+
+
+async def test_a_target_failing_its_first_day_does_not_starve_an_oversized_one_behind_it(
+    eng: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R8-1: B (the oldest row) fails its first day every pass and builds nothing, so the whole budget of 3 is
+    still there for the replan: tk (4 days, larger than the budget) is split each pass, its continuation moves
+    on, and its early days are not rebuilt. Before, the replan never split an oversized target, so the pass
+    built nothing and every pass was the same."""
+    from cem.summary import rollup
+
+    settings = _settings(rollup_lookback_days=0, rollup_max_target_days=3)
+    r1 = await _failing_identity_pass(eng, monkeypatch, settings, fail_from=date(2026, 12, 1))
+    assert len(r1.failures) == 1
+    assert r1.target_days_built == 3  # tk's 6th..8th
+    waiting = [(q[1], q[2], q[3]) for q in await _queue_state(eng) if not q[4]]
+    assert ("ACC-tk", "2026-12-09", "rollup_cap_continuation") in waiting
+    assert r1.continuation is not None and r1.continuation[1] == date(2026, 12, 9)
+
+    results, _failed = await rollup._run_pass(eng, settings, "ticket_daily", TODAY)
+    (r2,) = results
+    assert r2.target_days_built >= 1  # tk resumes at the 9th: not the 6th..8th again
+    waiting2 = [(q[1], q[2]) for q in await _queue_state(eng) if not q[4]]
+    assert not any(w[0] == "ACC-tk" and w[1] < "2026-12-09" for w in waiting2)
+
+
+async def test_a_kept_progress_pass_counts_as_progress(
+    eng: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R8-1 minor: B builds 3 days and fails; its kept continuation is reported as the table's, so the pass
+    moves the line (a first continuation where there was none counts) for the loop's pause."""
+    from cem.summary.rollup import _targets_progressed, _TargetState
+
+    settings = _settings(rollup_lookback_days=0, rollup_max_target_days=4)
+    r = await _failing_identity_pass(eng, monkeypatch, settings, fail_from=date(2026, 12, 8))
+    assert r.continuation is not None and r.continuation[1] == date(2026, 12, 8)
+    assert _targets_progressed(_TargetState(r.targets_left, r.queue_head, None), r)
