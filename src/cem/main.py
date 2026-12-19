@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import queue
 import sys
+import threading
 from collections.abc import AsyncIterator
-from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FuturesTimeoutError
 from contextlib import asynccontextmanager
 from typing import Any, NoReturn
 
@@ -79,16 +79,25 @@ def _role_check_work(settings: Settings) -> RoleCheck:
 def _run_role_check(settings: Settings) -> RoleCheck:
     """The startup check on a throwaway sync engine, under ONE overall deadline
     (``ROLE_CHECK_DEADLINE_S``): DNS, connect and both queries run in a worker thread, because libpq
-    bounds none of them as a whole. On timeout the check counts as unreachable (skipped) and the
-    thread is left to finish and dispose its engine on its own."""
-    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cem-role-check")
-    future = pool.submit(_role_check_work, settings)
+    bounds none of them as a whole. On timeout the check counts as unreachable (skipped). The worker
+    is a daemon thread (never joined), so a hung DNS/connect cannot delay interpreter exit; if it
+    ever finishes it still disposes its own engine. An exception in the worker is re-raised here."""
+    results: queue.Queue[RoleCheck | BaseException] = queue.Queue(maxsize=1)
+
+    def worker() -> None:
+        try:
+            results.put(_role_check_work(settings))
+        except BaseException as exc:
+            results.put(exc)
+
+    threading.Thread(target=worker, name="cem-role-check", daemon=True).start()
     try:
-        return future.result(timeout=ROLE_CHECK_DEADLINE_S)
-    except FuturesTimeoutError as exc:
-        return RoleCheck(skipped=True, error=TimeoutError(type(exc).__name__))
-    finally:
-        pool.shutdown(wait=False)
+        outcome = results.get(timeout=ROLE_CHECK_DEADLINE_S)
+    except queue.Empty:
+        return RoleCheck(skipped=True, error=TimeoutError("TimeoutError"))
+    if isinstance(outcome, BaseException):
+        raise outcome
+    return outcome
 
 
 def _handle_role_check(log: Any, check: RoleCheck, enforce: bool) -> None:

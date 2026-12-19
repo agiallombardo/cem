@@ -339,6 +339,28 @@ def test_the_whole_startup_check_has_one_deadline(monkeypatch: pytest.MonkeyPatc
     assert disposed.wait(5)
 
 
+def test_a_timed_out_check_does_not_delay_process_exit() -> None:
+    import subprocess
+    import sys
+    import time
+
+    script = (
+        "import time\n"
+        "import cem.main as main\n"
+        "from cem.config import Settings\n"
+        "main.ROLE_CHECK_DEADLINE_S = 0.3\n"
+        "main._role_check_work = lambda _s: time.sleep(30)\n"
+        "s = Settings(_env_file=None, environment='dev',\n"
+        f"    database_url={OWNER_URL!r}, api_database_url={API_URL!r})\n"
+        "c = main._run_role_check(s)\n"
+        "assert c.skipped and isinstance(c.error, TimeoutError)\n"
+    )
+    started = time.monotonic()
+    done = subprocess.run([sys.executable, "-c", script], timeout=20, capture_output=True)  # noqa: S603
+    assert done.returncode == 0, done.stderr.decode()
+    assert time.monotonic() - started < 5
+
+
 # ---- the first connection after a skipped check ------------------------------------------------
 
 
