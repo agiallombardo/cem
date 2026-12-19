@@ -25,8 +25,18 @@ import structlog
 from cem.ingestion.errors import LoaderConfigError
 from cem.ingestion.extract import http
 from cem.ingestion.extract.feeds import REJECT_COLUMN, SEQ_COLUMN, FeedConfig
-from cem.ingestion.extract.salesforce import salesforce_accounts
-from cem.ingestion.extract.servicenow import servicenow_tickets
+from cem.ingestion.extract.salesforce import (
+    salesforce_accounts,
+    salesforce_opportunities,
+    salesforce_opportunity_lines,
+    salesforce_products,
+)
+from cem.ingestion.extract.servicenow import (
+    servicenow_alerts,
+    servicenow_mss_cases,
+    servicenow_security_incidents,
+    servicenow_tickets,
+)
 from cem.ingestion.extract.stop import ExtractStopped, accepts_stop, check_stop
 from cem.ingestion.extract.transform import to_row
 
@@ -83,7 +93,13 @@ def get_record_source(source_system: str, entity: str) -> RecordSource | None:
 
 
 register_record_source("salesforce", "account", salesforce_accounts)
+register_record_source("salesforce", "opportunity", salesforce_opportunities)
+register_record_source("salesforce", "opportunity_line", salesforce_opportunity_lines)
+register_record_source("salesforce", "product", salesforce_products)
 register_record_source("servicenow", "ticket", servicenow_tickets)
+register_record_source("servicenow", "alert", servicenow_alerts)
+register_record_source("servicenow", "security_incident", servicenow_security_incidents)
+register_record_source("servicenow", "mss_case", servicenow_mss_cases)
 
 
 class StagingConfigError(LoaderConfigError):

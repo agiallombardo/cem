@@ -8,6 +8,9 @@ from pathlib import Path
 
 import yaml
 
+from cem.ingestion.registry import all_loaders, load_sources
+from cem.ingestion.staged import StagedLoader
+
 REPO = Path(__file__).resolve().parents[2]
 EXAMPLE = REPO / ".env.ingest.example"
 
@@ -52,3 +55,28 @@ def test_the_ingest_env_file_is_ignored_by_git_and_the_example_is_not() -> None:
 
     assert ignored(".env.ingest")
     assert not ignored(".env.ingest.example")
+
+
+def test_the_registration_sql_and_commands_cover_every_staged_feed() -> None:
+    load_sources()
+    staged = {
+        (c.source_system, c.entity): c.load_kind
+        for c in all_loaders()
+        if issubclass(c, StagedLoader)
+    }
+    docs = (REPO / "docs" / "ingestion-dlt.md").read_text()
+    sql = docs.split("## Register the source systems and feeds")[1].split("```")[1]
+    values = sql.split("FROM (VALUES")[1]
+    registered = set(re.findall(r"^  \('(\w+)', '(\w+)', '", values, re.M))
+    assert registered == set(staged)
+    running = docs.split("## Running")[1]
+    assert set(re.findall(r"^cem ingest start (\w+) (\w+)$", running, re.M)) == set(staged)
+    for source, entity in staged:
+        assert f"| `{source}` / `{entity}` |" in docs, (source, entity)
+        assert f"CREATE INDEX {source}_{entity}_load_seq " in docs, (source, entity)
+
+
+def test_the_example_names_the_mss_case_settings() -> None:
+    example = EXAMPLE.read_text()
+    for name in ("MSS_CASE_TABLE", "MSS_CASE_QUERY"):
+        assert f"# SOURCES__SERVICENOW__{name}=" in example

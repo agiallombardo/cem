@@ -1,11 +1,20 @@
 # dlt-staged loaders
 
-Two feeds are read with [dlt](https://dlthub.com/docs) (`dlt==1.33.0`):
+Eight feeds are read with [dlt](https://dlthub.com/docs) (`dlt==1.33.0`):
 
-| Feed | Load kind | Lands in |
-|---|---|---|
-| `salesforce` / `account` | `full_compare` (every live account, then deletion detection) | `landing` |
-| `servicenow` / `ticket` | `delta` (changes since the cursor, 5 minutes overlap) | `landing` |
+| Feed | Source object | Load kind | Lands in |
+|---|---|---|---|
+| `salesforce` / `account` | Account | `full_compare` (every live record, then deletion detection) | `landing` |
+| `salesforce` / `opportunity` | Opportunity | `full_compare` | `landing` |
+| `salesforce` / `opportunity_line` | OpportunityLineItem | `full_compare` | `landing` |
+| `salesforce` / `product` | Product2 | `full_compare` | `landing` |
+| `servicenow` / `ticket` | `incident` (setting) | `delta` (changes since the cursor, 5 minutes overlap) | `landing` |
+| `servicenow` / `alert` | `em_alert` | `delta` | `landing` |
+| `servicenow` / `security_incident` | `sn_si_incident` (Security Incident Response) | `delta` | `landing` |
+| `servicenow` / `mss_case` | `sn_customerservice_case` (setting), managed security services cases | `delta` | `landing` |
+
+Only `account` and `ticket` declare a role. The others are landed and left alone: nothing maps them
+into `core` or `summary`.
 
 The first page of a job extracts into the staging destination (dataset `dlt_raw`, one table per
 feed). Every page then reads that one load back. Only allow-listed fields are staged
@@ -35,14 +44,16 @@ podman-compose only 1.6.0 is verified. An older Docker Compose cannot parse the 
 
 The feeds must still be [registered](#register-the-source-systems-and-feeds): paste that SQL into
 `docker compose exec postgres psql -U cem -d cem`. Only the worker has `.env.ingest`, so run a loader
-there: `docker compose --profile app exec worker cem ingest run servicenow ticket`. These local
-settings were checked with a fake record source only; no real Salesforce or ServiceNow run has been
-made.
+there: `docker compose --profile app exec worker cem ingest run servicenow ticket`. No real Salesforce or
+ServiceNow run has been made; the feeds were checked against fake record sources only.
 
 **The destination must be durable and shared by all workers.** A job can resume in another
 process or on another host. A local file destination serves workers on one host only (a resume on
 another host fails with "the staged load is gone"); an in-memory one does not survive the process. Loads older than 7 days are purged after a successful extract, so a job
 paused for longer than that must be cancelled and started again.
+
+On an empty destination, feeds that run at the same time can race to create `dlt_raw`: a job fails
+once with `StagingError` and succeeds when the worker retries it.
 
 ### Index for SQL destinations
 
@@ -53,7 +64,13 @@ logged as `staging_index_failed` and the load goes on. On a SQL destination wher
 
 ```sql
 CREATE INDEX salesforce_account_load_seq ON dlt_raw.salesforce_account (_dlt_load_id, row_seq);
+CREATE INDEX salesforce_opportunity_load_seq ON dlt_raw.salesforce_opportunity (_dlt_load_id, row_seq);
+CREATE INDEX salesforce_opportunity_line_load_seq ON dlt_raw.salesforce_opportunity_line (_dlt_load_id, row_seq);
+CREATE INDEX salesforce_product_load_seq ON dlt_raw.salesforce_product (_dlt_load_id, row_seq);
 CREATE INDEX servicenow_ticket_load_seq ON dlt_raw.servicenow_ticket (_dlt_load_id, row_seq);
+CREATE INDEX servicenow_alert_load_seq ON dlt_raw.servicenow_alert (_dlt_load_id, row_seq);
+CREATE INDEX servicenow_security_incident_load_seq ON dlt_raw.servicenow_security_incident (_dlt_load_id, row_seq);
+CREATE INDEX servicenow_mss_case_load_seq ON dlt_raw.servicenow_mss_case (_dlt_load_id, row_seq);
 ```
 
 Adjust to your dialect; skip it where the destination has no indexes.
@@ -94,11 +111,81 @@ Secrets come only from dlt configuration (never `CEM_` settings, never the repos
 | `SOURCES__SALESFORCE__API_VERSION` | default `v62.0` |
 | `SOURCES__SERVICENOW__BASE_URL` | instance https URL |
 | `SOURCES__SERVICENOW__ACCESS_TOKEN`, or `..__USERNAME` and `..__PASSWORD` | credentials |
-| `SOURCES__SERVICENOW__TABLE` | default `incident` |
+| `SOURCES__SERVICENOW__TABLE` | ticket table, default `incident` |
+| `SOURCES__SERVICENOW__MSS_CASE_TABLE` | MSS case table, default `sn_customerservice_case`; `[a-z0-9_]+` |
+| `SOURCES__SERVICENOW__MSS_CASE_QUERY` | optional encoded query that limits the MSS cases |
+| `SOURCES__SERVICENOW__<ENTITY>_INITIAL_SINCE` | optional start of the first load, see [First load](#first-load-of-a-servicenow-feed) |
 | `SOURCES__SERVICENOW__PAGE_SIZE` | 1 to 10000, default 1000 |
 | `SOURCES__<SOURCE>__MAX_PAGES` | page cap, default 100000 |
 
 The ServiceNow integration user's time zone must be UTC.
+
+### First load of a ServiceNow feed
+
+A ServiceNow feed with no watermark reads its whole table in one job. On a large table (alerts
+especially) that takes hours and temporary disk space, and a failed extract starts over. To bound it,
+set `SOURCES__SERVICENOW__<ENTITY>_INITIAL_SINCE` (`TICKET`, `ALERT`, `SECURITY_INCIDENT` or
+`MSS_CASE`) before the first run:
+
+```
+SOURCES__SERVICENOW__ALERT_INITIAL_SINCE=2026-01-01
+```
+
+- A date (midnight UTC) or a UTC datetime such as `2026-01-01T12:00:00Z`. Anything else, or a time in
+  the future, stops the run.
+- It selects on `sys_updated_on`. Records last updated before it are not loaded unless they change.
+- It applies to every run that has no watermark, so it keeps applying until a run stores one (a run
+  that receives no rows stores none). A stored watermark, or `--from-watermark`, wins.
+
+`max_run_time` in the feed registration (1 hour below) is how long a run may take before the feed
+health view calls it stuck. Raise it if the first load takes longer:
+
+```sql
+BEGIN;
+SET LOCAL TimeZone = 'UTC';
+SET LOCAL DateStyle = 'ISO, MDY';
+SET LOCAL cem.actor = 'operator:first-load';
+UPDATE landing.feed SET max_run_time = interval '12 hours'
+WHERE entity = 'alert'
+  AND source_system_id = (SELECT source_system_id FROM core.source_system WHERE code = 'servicenow');
+COMMIT;
+```
+
+### MSS case table and filter
+
+`servicenow` / `mss_case` reads the Customer Service Management case table. If your managed security
+services cases live elsewhere, set `SOURCES__SERVICENOW__MSS_CASE_TABLE`; if they share a table with
+other cases, set `SOURCES__SERVICENOW__MSS_CASE_QUERY` to an encoded query such as
+`category=security^ORassignment_group.nameSTARTSWITHMSS`. It takes conditions joined by `^` (and) or
+`^OR`, with `=`, `!=`, `>`, `<`, `>=`, `<=`, `IN`, `NOT IN`, `LIKE`, `NOT LIKE`, `STARTSWITH`,
+`ENDSWITH`, `ISEMPTY` or `ISNOTEMPTY`; `^NQ`, sorting, grouping and `javascript:` values stop the
+run, as do more than 2000 characters. The query only limits rows: it cannot add a field.
+
+- ServiceNow by default **drops** a condition on a field it does not know and returns the other
+  rows. Check the first load.
+- Changing the query does not reload old records, and a record that stops matching is not marked
+  deleted.
+
+### Alerts and security records
+
+`alert` takes the number, state, severity, `source` (the monitoring tool's name), the related
+incident and configuration item (sys_ids only), the first event time, the close time and the update
+time. Node, resource, metric and message fields are never read. `security_incident` and `mss_case`
+take the ticket's fields.
+
+ServiceNow leaves a field it does not know out of the answer, so a field your instance lacks arrives
+empty and the record still loads. Check these against your dictionary, and map them with the
+settings below if they differ: `initial_remote_time` (labelled "Initial event time"), `closed_at` (not verified against a stock
+instance) and `incident` on `em_alert`; `severity` and `resolved_at` on the security incident and case
+tables.
+
+### Salesforce objects
+
+The integration user needs read access to each object and to every field listed below: Salesforce
+refuses the whole query (the run fails) when it names a field the user cannot see. No opportunity
+name, amount or owner is read. A `full_compare` feed whose object holds no record fails ("the
+extract returned no records"), so [disable the feed](#unused-feeds) if you do not use the object. All records are listed on every run; size the schedule and
+`CEM_INGEST_FULL_COMPARE_MAX_DELETE_RATIO` to how fast your opportunity lines are removed.
 
 ### Source fields
 
@@ -107,7 +194,13 @@ Each feed reads the source product's standard fields. To fill a CEM name from an
 | Setting | Source field name | CEM names (default field) |
 |---|---|---|
 | `SOURCES__SALESFORCE__ACCOUNT_FIELD_<CEM NAME>` | `[A-Za-z][A-Za-z0-9_]*` | `source_name` (`Name`), `source_parent_key` (`ParentId`) |
+| `SOURCES__SALESFORCE__OPPORTUNITY_FIELD_<CEM NAME>` | same | `source_account_key` (`AccountId`), `source_type` (`Type`), `source_stage` (`StageName`), `is_closed` (`IsClosed`), `is_won` (`IsWon`), `close_date` (`CloseDate`) |
+| `SOURCES__SALESFORCE__OPPORTUNITY_LINE_FIELD_<CEM NAME>` | same | `source_opportunity_key` (`OpportunityId`), `source_product_key` (`Product2Id`), `quantity` (`Quantity`), `service_date` (`ServiceDate`) |
+| `SOURCES__SALESFORCE__PRODUCT_FIELD_<CEM NAME>` | same | `source_name` (`Name`, the catalog name), `source_code` (`ProductCode`), `source_family` (`Family`), `is_active` (`IsActive`) |
 | `SOURCES__SERVICENOW__TICKET_FIELD_<CEM NAME>` | `[a-z0-9_]+` | `source_number` (`number`), `source_class` (`sys_class_name`), `source_status` (`state`), `source_severity` (`severity`), `source_priority` (`priority`), `source_company_key` (`company`), `opened_at` (`opened_at`), `resolved_at` (`resolved_at`), `closed_at` (`closed_at`) |
+| `SOURCES__SERVICENOW__SECURITY_INCIDENT_FIELD_<CEM NAME>` | same | as `TICKET_FIELD_` |
+| `SOURCES__SERVICENOW__MSS_CASE_FIELD_<CEM NAME>` | same | as `TICKET_FIELD_` (for CSM, `source_company_key` may suit `account` better) |
+| `SOURCES__SERVICENOW__ALERT_FIELD_<CEM NAME>` | same | `source_number` (`number`), `source_status` (`state`), `source_severity` (`severity`), `source_tool` (`source`), `source_incident_key` (`incident`), `source_ci_key` (`cmdb_ci`), `first_event_at` (`initial_remote_time`), `closed_at` (`closed_at`) |
 
 For example, `SOURCES__SERVICENOW__TICKET_FIELD_SOURCE_SEVERITY=u_severity`.
 
@@ -116,17 +209,18 @@ contact, caller, assignee, e-mail, phone or address). CEM checks only the form o
 the field holds.
 
 - `source_key` and `source_updated_at` cannot be configured.
-- Any other `account_field_*` / `ticket_field_*` setting (a misspelled or wrongly cased name, a
+- Any other `<entity>_field_*` setting (a misspelled or wrongly cased name, a
   fixed field, a CEM name not in the table) stops the run. An empty one is ignored. Names in
   `.dlt/*.toml` are lower case. Not checked: Docker secret files under `/run/secrets`, and single
   keys held in a dlt vault provider that have not been loaded.
 - A field may fill only one CEM name. A badly formed or repeated name stops the run.
 - `source_parent_key` must still hold a Salesforce ID, and `opened_at`, `resolved_at` and
-  `closed_at` a timestamp; otherwise the row is rejected.
+  `closed_at` a timestamp; otherwise the row is rejected. The same holds for every ID field, for
+  `is_*` (a boolean), `quantity` (a number) and `close_date` / `service_date` (`YYYY-MM-DD`).
 - ServiceNow ignores a field name it does not know, so a misspelled one arrives empty. Check the
   first load after a change.
-- A change applies to records as they are next read. Accounts are all listed on every run; tickets
-  already loaded and unchanged at the source keep their old values.
+- A change applies to records as they are next read. Salesforce feeds list everything on every run;
+  ServiceNow records already loaded and unchanged at the source keep their old values.
 
 **dlt's requests are not under the service's per-source rate limits or concurrency cap.** Limit
 them at the source (API user quota) and through the schedule.
@@ -177,8 +271,23 @@ system and feed in the database as for the shipped ones (below).
 
 ## Register the source systems and feeds
 
-No migration seeds these rows. Run once, as a role that may write `core` and `landing`. Adjust
-names, intervals and `record_url_template` to your installation.
+No migration seeds these rows. Run it as a role that may write `core` and `landing`. Adjust names,
+intervals and `record_url_template` to your installation.
+
+**Upgrading an install that already registered feeds:** first rebuild the image and recreate every
+worker (`docker compose --profile app up -d --build worker` for the local stack), so no old worker
+picks up a new feed. Then run this SQL again. It is safe to repeat: `ON CONFLICT DO NOTHING` adds the
+missing rows and leaves existing ones as they are.
+
+New rows are enabled, so the scheduler queues them all at once. Before running it, delete the `VALUES`
+rows of the feeds you do not use (or see [Unused feeds](#unused-feeds)). A feed's run fails when the
+ServiceNow table it reads is not installed or the integration user cannot read it:
+
+| ServiceNow feed | Needs |
+|---|---|
+| `alert` | Event Management (`em_alert`) |
+| `security_incident` | Security Incident Response (`sn_si_incident`) |
+| `mss_case` | Customer Service Management (`sn_customerservice_case`), or the table in `MSS_CASE_TABLE` |
 
 ```sql
 BEGIN;
@@ -201,7 +310,19 @@ SELECT s.source_system_id, f.entity, f.description, 'landing', f.expected_interv
 FROM (VALUES
   ('salesforce', 'account', 'Salesforce accounts (full compare)',
    interval '1 day', interval '2 days', interval '4 hours'),
+  ('salesforce', 'opportunity', 'Salesforce opportunities (full compare)',
+   interval '1 day', interval '2 days', interval '4 hours'),
+  ('salesforce', 'opportunity_line', 'Salesforce opportunity lines (full compare)',
+   interval '1 day', interval '2 days', interval '4 hours'),
+  ('salesforce', 'product', 'Salesforce products (full compare)',
+   interval '1 day', interval '2 days', interval '4 hours'),
   ('servicenow', 'ticket', 'ServiceNow tickets (changes)',
+   interval '15 minutes', interval '1 hour', interval '1 hour'),
+  ('servicenow', 'alert', 'ServiceNow alerts (changes)',
+   interval '15 minutes', interval '1 hour', interval '1 hour'),
+  ('servicenow', 'security_incident', 'ServiceNow security incidents (changes)',
+   interval '15 minutes', interval '1 hour', interval '1 hour'),
+  ('servicenow', 'mss_case', 'ServiceNow managed security services cases (changes)',
    interval '15 minutes', interval '1 hour', interval '1 hour')
 ) AS f (code, entity, description, expected_interval, late_after, max_run_time)
 JOIN core.source_system s USING (code)
@@ -210,22 +331,54 @@ ON CONFLICT (source_system_id, entity) DO NOTHING;
 COMMIT;
 ```
 
+### Unused feeds
+
+To stop the scheduler queuing a registered feed (here two; list yours):
+
+```sql
+BEGIN;
+SET LOCAL TimeZone = 'UTC';
+SET LOCAL DateStyle = 'ISO, MDY';
+SET LOCAL cem.actor = 'operator:disable-unused-feeds';
+UPDATE landing.feed SET is_enabled = false
+WHERE entity IN ('alert', 'security_incident')
+  AND source_system_id = (SELECT source_system_id FROM core.source_system WHERE code = 'servicenow');
+COMMIT;
+```
+
 ## Running
 
-Both feeds run as jobs, scheduled or started by hand:
+The feeds run as jobs, scheduled or started by hand:
 
 ```
 cem ingest start salesforce account
+cem ingest start salesforce opportunity
+cem ingest start salesforce opportunity_line
+cem ingest start salesforce product
 cem ingest start servicenow ticket
+cem ingest start servicenow alert
+cem ingest start servicenow security_incident
+cem ingest start servicenow mss_case
 ```
 
-`cem ingest run` (a manual job run in-process) works only for the ticket feed: `full_compare` needs a job.
+`cem ingest run` (no job) works only for the ServiceNow feeds: `full_compare` needs a job. A started
+job is run by the worker; the scheduler also queues each registered, enabled feed when it is due.
 
-A run fails without marking anything deleted when the Salesforce extract returns no records, or
+A run writes straight to `landing.source_record` (one row per changed version) and
+`landing.source_record_current`; there is nothing to promote. `dlt_raw` holds only the staged
+extract, and `shadow` jobs write hashes only. To count what landed:
+
+```sql
+SELECT s.code, c.entity, count(*) FROM landing.source_record_current c
+JOIN core.source_system s USING (source_system_id)
+GROUP BY 1, 2 ORDER BY 1, 2;
+```
+
+A run fails without marking anything deleted when a Salesforce extract returns no records, or
 when a staged load is missing or incomplete.
 
-- The `salesforce` / `account` cursor may move backwards (the newest account was deleted). Nothing
-  reads it: every run lists all accounts.
+- A Salesforce feed's cursor may move backwards (the newest record was deleted). Nothing reads it:
+  every run lists everything.
 - Cancelling a job, losing the lease or shutting a worker down stops the extract thread too: the
   loader sets a stop flag, and the extract checks it between pages (the shipped sources) and
   between records (any source), then fails with `ExtractStopped`. It never ends quietly, so a load

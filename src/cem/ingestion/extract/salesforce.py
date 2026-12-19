@@ -1,4 +1,4 @@
-"""Salesforce Account source: SOQL against `queryAll`, paged by `nextRecordsUrl`, via dlt's
+"""Salesforce sources (Account, Opportunity, OpportunityLineItem, Product2): SOQL against `queryAll`, paged by `nextRecordsUrl`, via dlt's
 RESTClient.
 
 Records are emitted with CEM names, only for fields the feed allow-lists. Salesforce IDs and
@@ -14,8 +14,9 @@ and the payload hash absorbs the repeat.
 
 Settings (dlt config / secrets, section `sources.salesforce`): base_url (my-domain https URL),
 api_version (default v62.0), and either access_token or client_id + client_secret (OAuth
-client-credentials flow against <base_url>/services/oauth2/token), and account_field_<CEM name> to
-read a CEM name from another Account field (see ``http.field_map``).
+client-credentials flow against <base_url>/services/oauth2/token), and <entity>_field_<CEM name>
+(entity: account, opportunity, opportunity_line, product) to read a CEM name from another field of
+that object (see ``http.field_map``).
 """
 
 from __future__ import annotations
@@ -42,14 +43,43 @@ ACCOUNT_FIELDS = {
 }
 
 
-def build_soql(fields: list[str], since: datetime | None) -> str:
-    """SOQL for the Account pull: fields are our own constants or pattern-checked settings; `since`
-    is an aware UTC datetime."""
+# Opportunity: no Name (it may hold a person's name), no amount, no owner.
+OPPORTUNITY_FIELDS = {
+    "Id": "source_key",
+    "AccountId": "source_account_key",
+    "Type": "source_type",
+    "StageName": "source_stage",
+    "IsClosed": "is_closed",
+    "IsWon": "is_won",
+    "CloseDate": "close_date",
+    "SystemModstamp": "source_updated_at",
+}
+OPPORTUNITY_LINE_FIELDS = {
+    "Id": "source_key",
+    "OpportunityId": "source_opportunity_key",
+    "Product2Id": "source_product_key",
+    "Quantity": "quantity",
+    "ServiceDate": "service_date",
+    "SystemModstamp": "source_updated_at",
+}
+PRODUCT_FIELDS = {
+    "Id": "source_key",
+    "Name": "source_name",
+    "ProductCode": "source_code",
+    "Family": "source_family",
+    "IsActive": "is_active",
+    "SystemModstamp": "source_updated_at",
+}
+
+
+def build_soql(fields: list[str], since: datetime | None, sobject: str = "Account") -> str:
+    """SOQL for one object's pull: the object is our own constant, fields are our own constants or
+    pattern-checked settings; `since` is an aware UTC datetime."""
     where = ["IsDeleted = false"]
     if since is not None:
         where.append(f"SystemModstamp >= {since.strftime('%Y-%m-%dT%H:%M:%SZ')}")
     return (
-        f"SELECT {', '.join(fields)} FROM Account "  # noqa: S608 - checked names and a datetime
+        f"SELECT {', '.join(fields)} FROM {sobject} "  # noqa: S608 - checked names and a datetime
         f"WHERE {' AND '.join(where)} ORDER BY SystemModstamp ASC"
     )
 
@@ -68,15 +98,16 @@ def _auth(base_url: str) -> Any:
     )
 
 
-def salesforce_accounts(
+def _records(
     cfg: FeedConfig,
     since: datetime | None,
-    *,
-    session: Any = None,
+    sobject: str,
+    defaults: dict[str, str],
+    session: Any,
     stop: threading.Event | None = None,
 ) -> Iterator[dict[str, Any]]:
-    """Account records changed since `since` (all when None), as CEM-named dicts. `session` is a
-    test seam. `stop`, when set, aborts the extract between pages (ExtractStopped).
+    """Records of `sobject` changed since `since` (all when None), as CEM-named dicts. `stop`, when
+    set, aborts the extract between pages (ExtractStopped).
 
     Settings are validated when called (before the first request), not on first iteration.
     """
@@ -90,12 +121,12 @@ def salesforce_accounts(
         http.setting(SECTION, "api_version") or DEFAULT_API_VERSION,
         r"v\d+\.\d",
     )
-    fields = http.field_map(SECTION, "account", ACCOUNT_FIELDS, r"[A-Za-z][A-Za-z0-9_]*")
+    fields = http.field_map(SECTION, cfg.entity, defaults, r"[A-Za-z][A-Za-z0-9_]*")
     wanted = {sf: cem for sf, cem in fields.items() if cem in cfg.allow}
     for needed in ("Id", "SystemModstamp"):
         if needed not in wanted:
-            raise http.SourceConfigError(f"feed allow-list must include {ACCOUNT_FIELDS[needed]!r}")
-    soql = build_soql(list(wanted), http.as_utc(since))
+            raise http.SourceConfigError(f"feed allow-list must include {defaults[needed]!r}")
+    soql = build_soql(list(wanted), http.as_utc(since), sobject)
     client = RESTClient(
         base_url=base_url,
         auth=auth,
@@ -119,3 +150,44 @@ def salesforce_accounts(
                 yield {cem: by_name.get(sf.lower()) for sf, cem in wanted.items()}
 
     return records()
+
+
+def salesforce_accounts(
+    cfg: FeedConfig,
+    since: datetime | None,
+    *,
+    session: Any = None,
+    stop: threading.Event | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Account records. `session` is a test seam (here and below)."""
+    return _records(cfg, since, "Account", ACCOUNT_FIELDS, session, stop)
+
+
+def salesforce_opportunities(
+    cfg: FeedConfig,
+    since: datetime | None,
+    *,
+    session: Any = None,
+    stop: threading.Event | None = None,
+) -> Iterator[dict[str, Any]]:
+    return _records(cfg, since, "Opportunity", OPPORTUNITY_FIELDS, session, stop)
+
+
+def salesforce_opportunity_lines(
+    cfg: FeedConfig,
+    since: datetime | None,
+    *,
+    session: Any = None,
+    stop: threading.Event | None = None,
+) -> Iterator[dict[str, Any]]:
+    return _records(cfg, since, "OpportunityLineItem", OPPORTUNITY_LINE_FIELDS, session, stop)
+
+
+def salesforce_products(
+    cfg: FeedConfig,
+    since: datetime | None,
+    *,
+    session: Any = None,
+    stop: threading.Event | None = None,
+) -> Iterator[dict[str, Any]]:
+    return _records(cfg, since, "Product2", PRODUCT_FIELDS, session, stop)
