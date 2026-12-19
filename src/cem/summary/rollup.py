@@ -294,8 +294,16 @@ class TableResult:
     targets_advanced: int = 0
     # per-target failures of the pass (the table's other targets still ran); empty when none failed
     failures: tuple[Exception, ...] = ()
-    waiting_left: int = 0  # waiting days the room left out of the pass
+    # waiting days the room left out of the pass, and days the day stop left untried
+    waiting_left: int = 0
     stopped: bool = False  # the first two builds of the pass failed: nothing else was built
+    # the pass's day builds ended early (two failed day builds in a row, or the pass stopped); untried days wait
+    days_stopped: bool = False
+    # days built outside the lookback tier this pass (fresh backlog, promoted and waiting days)
+    backlog_built: int = 0
+    # full days that failed this pass (planned fresh, promoted and waiting; they wait); target failures
+    # are not counted. Days left out = gaps_left + waiting_left + days_failed
+    days_failed: int = 0
 
 
 class RollupFailedError(Exception):
@@ -873,8 +881,12 @@ async def rollup_table(
         engine, settings, spec, plan.retry, day_failures, ps
     )
     untried += len(wait_not_built) - (len(day_failures) - failed_before)
-    waiting_left = plan.waiting_left + untried
+    waiting_left = plan.waiting_left + untried + run.untried
     rows += wait_rows
+    # the recent tier of select_days is yesterday plus the last `lookback` days: older built days are backlog
+    recent_cut = today - timedelta(days=max(settings.rollup_lookback_days, 1))
+    # days built outside the lookback tier this pass (fresh backlog, promoted and waiting days)
+    backlog_built = sum(1 for d in built_days if d < recent_cut) + run.promoted + len(wait_built)
     result = TableResult(
         spec.name,
         len(built_days) + len(wait_built) + run.promoted,
@@ -894,6 +906,9 @@ async def rollup_table(
         (*day_failures, *run.day_failures, *run.failures),
         waiting_left,
         ps.stopped,
+        ps.days_stopped,
+        backlog_built,
+        len(day_failures) + len(run.day_failures),
     )
     log.info(
         "rollup_table",
@@ -909,8 +924,10 @@ async def rollup_table(
         capped=result.capped,
         waiting_left=result.waiting_left,
         stopped=result.stopped,
+        days_stopped=result.days_stopped,
+        backlog_built=result.backlog_built,
         target_failures=len(run.failures),
-        day_failures=len(day_failures) + len(run.day_failures),
+        day_failures=result.days_failed,
         duration_ms=result.duration_ms,
     )
     return result
@@ -989,6 +1006,7 @@ class _TargetRun:
     continuation: tuple[int | None, date] | None = None
     failures: list[Exception] = field(default_factory=list)
     day_failures: list[Exception] = field(default_factory=list)  # promoted days that failed
+    untried: int = 0  # promoted days the day stop left untried; they wait
 
 
 async def _queue_continuations(
@@ -1120,11 +1138,13 @@ async def _run_targets(
         crossover=settings.rollup_target_crossover,
         room=room,
     )
-    day_rows, promoted, _not_built = await _build_full_days(
+    failed_before = len(out.day_failures)
+    day_rows, promoted, not_built = await _build_full_days(
         engine, settings, spec, plan.promoted, out.day_failures, ps
     )  # wanted by many targets: one full build each, before the targets; one not built waits
     out.rows += day_rows
     out.promoted = len(promoted)
+    out.untried = len(not_built) - (len(out.day_failures) - failed_before)
     if ps.stopped:
         out.left, out.head = _queue_targets(spec, queue)
         return out
@@ -1363,15 +1383,19 @@ async def rollup_loop(
 ) -> None:
     """Repeat the pass every ``rollup_interval_s`` until ``stop`` is set. After a pass in which a
     cut table made progress (cut: the cap left fresh days out, or the room left waiting days out; progress:
-    its first left-out day moved later or went away, or fewer never-built and waiting days were left out
+    its first left-out day moved later or went away, or fewer days were left out
     than the pass before, or its identity targets moved on, see :func:`_targets_progressed`, or it was not
     cut or had no targets left before) the pause is at most ``CAPPED_PAUSE_S``; a cut table that stands
     still (old queue rows keep re-queuing the same days, nothing built or finished) gets the full interval
     and, from the third such pass, a ``rollup_not_converging`` warning. A table that failed outright (an
     exception: a lost connection) is ignored for the pause; one with failing days or targets counts by
-    what it did. A failing pass is logged and the loop goes on."""
+    what it did. Days left out are the never-built, the waiting (room and untried) and those that failed
+    this pass. A pass that stopped never counts as moved (identity-target progress included); after a day
+    stop (``days_stopped``, unless stopped) the cut counts as moved only on first sight, or when days outside
+    the lookback tier were built (``backlog_built``) and the first left-out day is later or gone or fewer
+    days are left out; identity-target progress still counts. A failing pass is logged and the loop goes on."""
     log.info("rollup_started", interval_s=settings.rollup_interval_s)
-    # per cut table: (first_cut or None, never-built + waiting days left out) last pass
+    # per cut table: (first_cut or None, never-built + waiting + failed days left out) last pass
     last_cut: dict[str, tuple[date | None, int]] = {}
     last_targets: dict[str, _TargetState] = {}  # per table with identity work left
     stalled: dict[str, int] = {}  # per capped table: consecutive capped passes without progress
@@ -1396,15 +1420,21 @@ async def rollup_loop(
                 moved = False
                 if cut:
                     before = last_cut.get(r.table)
-                    left = r.gaps_left + r.waiting_left
+                    # every wanted day the pass did not build
+                    left = r.gaps_left + r.waiting_left + r.days_failed
                     last_cut[r.table] = (r.first_cut, left)
-                    moved = before is None or (
-                        left < before[1]
-                        or (
-                            before[0] is not None
-                            and (r.first_cut is None or r.first_cut > before[0])
-                        )
+                    first_cut_moved = (
+                        before is not None
+                        and before[0] is not None
+                        and (r.first_cut is None or r.first_cut > before[0])
                     )
+                    cut_moved = before is not None and (left < before[1] or first_cut_moved)
+                    if r.days_stopped:
+                        # untried days move first_cut later without building: the cut counts only with
+                        # days built outside the lookback tier
+                        moved = before is None or (r.backlog_built > 0 and cut_moved)
+                    else:
+                        moved = before is None or cut_moved
                 else:
                     last_cut.pop(r.table, None)
                 if r.targets_left > 0:

@@ -440,6 +440,27 @@ async def step(db: FakeDb, p: Params, settings: Settings, where: str) -> TableRe
             assert first is not None and first[:2] == ("full", yesterday), (
                 f"{where}: I2 first build {first}"
             )
+    # a day left waiting without a build attempt (the day stop left it untried, a planned or a promoted one)
+    # is counted in waiting_left, and the pass is capped
+    attempted = {b[1] for b in db.builds if b[0] == "full"}
+    untried = [d for d in db.state if db.is_waiting(d) and d not in waiting0 and d not in attempted]
+    if untried:
+        assert result.capped and result.waiting_left >= len(untried), (
+            f"{where}: {len(untried)} untried days, waiting_left {result.waiting_left}"
+        )
+    # backlog_built counts the days built outside the lookback tier: the planned fresh days built older than
+    # the recent tier (yesterday + lookback), every promoted day built and every waiting day built
+    cutoff = db.today - timedelta(days=max(settings.rollup_lookback_days, 1))
+    ok_full = [b[1] for b in db.builds if b[0] == "full" and b[-1]]
+    old_ok = sum(1 for d in ok_full if d not in waiting0 and d < cutoff)  # fresh or promoted, old
+    wait_ok = sum(1 for d in ok_full if d in waiting0)
+    fresh_old = result.backlog_built - result.crossover_days - wait_ok
+    assert max(0, old_ok - result.crossover_days) <= fresh_old <= old_ok, where
+    if result.crossover_days == 0:
+        assert fresh_old == old_ok, f"{where}: backlog_built {result.backlog_built}"
+    # days_failed counts every failed full-day build of the pass (fresh, promoted, waiting), not targets
+    failed_full = sum(1 for b in db.builds if b[0] == "full" and not b[-1])
+    assert result.days_failed == failed_full, f"{where}: days_failed {result.days_failed}"
     check_nothing_lost(db, where)  # I4
     if snap is not None:  # I1
         for d in waiting0:
@@ -895,3 +916,118 @@ async def test_the_loop_state_of_a_stopped_pass_reports_targets_from_the_queue()
     res = await step(db, p, s, "p1")
     head = min(r.rid for r in db.queue if r.scope in (DAY, NOID))
     assert (res.stopped, res.targets_left, res.queue_head) == (True, 3, head)
+
+
+async def test_p14_promoted_days_the_day_stop_left_untried_count_as_left_out() -> None:
+    """Three identities want every day (crossover 3): the days are promoted to full builds. Two adjacent
+    always-failing promoted days stop the day builds; the later promoted days are left untried (waiting)
+    and the pass is capped and counts them in ``waiting_left``."""
+    p = Params(
+        L=14,
+        lookback=0,
+        max_days=14,
+        max_target_days=100,
+        crossover=3,
+        mode="incr",
+        full_fail=((1, None), (2, None)),
+        id_rows=((1, 0), (2, 0), (3, 0)),
+    )
+    db, _ = make(p)
+    (res,) = await passes(db, p, 1)
+    assert res.days_stopped and not res.stopped
+    assert res.crossover_days == 1  # only day 0 was built
+    assert res.capped
+    assert res.waiting_left == 11  # days 3..13 untried; the two failed days are not counted
+    assert all(db.is_waiting(day_of(i)) for i in range(1, 14))
+
+
+async def test_b15_a_day_stop_after_one_built_backlog_day_reports_it() -> None:
+    """cap 4, lookback 0, D0..D9 complete, the queue re-wants D3.., D3 and D4 always fail: the pass builds
+    yesterday and one older day, then two failed days stop it; the older built day is backlog progress."""
+    p = Params(
+        L=10,
+        lookback=0,
+        max_days=4,
+        max_target_days=100,
+        crossover=100,
+        mode="incr",
+        full_fail=((3, None), (4, None)),
+        all_rows=(3,),
+    )
+    db, _ = make(p)
+    (res,) = await passes(db, p, 1)
+    assert res.days_stopped and not res.stopped
+    assert res.backlog_built == 1
+
+
+async def test_e16_1_waiting_days_built_before_a_day_stop_are_backlog_built() -> None:
+    """Only waiting days are left (nothing cut: first_cut None); cap 8 tries D0..D7 in turn order: D0..D4
+    build, D5 and D6 always fail and stop the day builds, D7 is untried. The five waiting days built are
+    days built outside the lookback tier; the two failed days are counted in ``days_failed``."""
+    p = Params(
+        L=20,
+        lookback=0,
+        max_days=8,
+        max_target_days=100,
+        crossover=100,
+        mode="incr",
+        waiting=frozenset(range(10)),
+        full_fail=((5, None), (6, None)),
+    )
+    db, _ = make(p)
+    (res,) = await passes(db, p, 1)
+    assert res.days_stopped and not res.stopped
+    assert res.first_cut is None and res.capped
+    assert res.backlog_built == 5 == sum(1 for b in db.builds if b[0] == "full" and b[-1])
+    assert res.days_failed == 2
+    assert res.waiting_left == 3  # D8, D9 (no room) and D7 (untried); D5 and D6 are days_failed
+
+
+async def test_p16_1_the_same_failing_waiting_days_every_pass_leave_the_result_unchanged() -> None:
+    """cap 4, lookback 0, D0..D9 complete, D1..D3 always fail and wait, an all_day row from D8 queued before
+    each pass: every pass builds D9 and D8 (one day outside the lookback tier), then two waiting days fail.
+    The result is the same every pass (nothing cut, one waiting day left out, two failed, backlog_built 1):
+    that is what makes the loop stand still despite ``backlog_built``."""
+    p = Params(
+        L=10,
+        lookback=0,
+        max_days=4,
+        max_target_days=100,
+        crossover=100,
+        mode="incr",
+        waiting=frozenset({1, 2, 3}),
+        full_fail=((1, None), (2, None), (3, None)),
+    )
+    db, s = make(p)
+    seen = []
+    for i in range(3):
+        db.inject_all(day_of(8))
+        res = await step(db, p, s, f"pass {i}")
+        assert res.days_stopped and not res.stopped
+        seen.append(
+            (res.first_cut, res.gaps_left, res.waiting_left, res.days_failed, res.backlog_built)
+        )
+    assert seen == [(None, 0, 1, 2, 1)] * 3
+
+
+async def test_e16_3_a_day_stop_inside_the_lookback_window_builds_no_backlog() -> None:
+    """lookback 3, cap 5, an all_day row from D2: the pass keeps D7..D9 (the lookback tier) and D2, D3, and
+    cuts D4..D6. D9 builds, D8 and D7 fail and stop the day builds (D3 and D2 untried, waiting): nothing was
+    built outside the lookback tier."""
+    p = Params(
+        L=10,
+        lookback=3,
+        max_days=5,
+        max_target_days=100,
+        crossover=100,
+        mode="incr",
+        full_fail=((8, None), (7, None)),
+        all_rows=(2,),
+    )
+    db, _ = make(p)
+    (res,) = await passes(db, p, 1)
+    assert res.days_stopped and not res.stopped
+    assert res.first_cut == day_of(4)
+    assert res.waiting_left == 2  # D3, D2 untried
+    assert res.days_failed == 2
+    assert res.backlog_built == 0
