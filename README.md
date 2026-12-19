@@ -561,15 +561,39 @@ days and ended with no continuation; a target with nothing left to build is clai
 moved on by the crossover), `targets_left`, `target_failures`, `rows_written`, `queue_claimed`, `capped`, `day_failures` (full days that failed, promoted ones included), `duration_ms`.
 
 A full day (the last days, a gap, a `*_all_day` row, or a day promoted by the crossover) that fails (a statement timeout, a resource limit,
-a data error; a lock timeout, deadlock or serialization failure is retried once first) is logged as `rollup_day_failed` (`table`, `day`),
-counted in `day_failures`, and recorded in its own small transaction as `summary.day_state` status `building`. It is then a gap like any
-never-built day: it stays inside the table's start (the start is the earliest `day_state` day), Cube does not count it as complete, and the gaps tier
-retries it, one slot per pass. Everything else goes on as if it had been built: the `*_all_day` rows are claimed and the cap continuation queued as
-usual, identity targets and the crossover's advanced targets proceed (the gap rebuild covers every identity), yesterday and the other days are built.
-A failed day is not promoted or rebuilt by a target in the same pass (it is no longer complete). After two failed full days in a row the pass
-stops building full days for that table, marks nothing else, claims nothing and fails the table (`rollup_table_failed`): the rest would fail the
-same way, and the next pass starts over. The table is reported failed like a failing target (exit code as for any failed table); a lost database
-connection, a full disk (53100) or a failure to record the `building` row also aborts the table.
+a data error; a lock timeout, deadlock or serialization failure is retried once first) is logged as `rollup_day_failed` (`table`, `day`, error type),
+counted in `day_failures`, and recorded in `summary.day_state` in its own small transaction: a day never built gets status `building` (a gap: it
+stays inside the table's start, which is the earliest `day_state` day, and Cube does not show it); a day that was complete stays `complete` with
+its earlier rows, so Cube keeps showing its earlier totals, and loses its `completed_at` (`NULL`). Either way the day now waits for a retry: it is
+wanted again like a gap (within `CEM_ROLLUP_MAX_DAYS` like any gap), it is not promoted or rebuilt by a target (its full rebuild covers every
+identity), and each pass builds it only after every other day, the days waiting for a retry in random order. A day that another rollup process
+built after this pass read `day_state` is left as that process wrote it.
+
+Each pass builds its full days in this order: yesterday and the last days first (newest first), the oldest wanted day second (whatever happens
+to it, it gets a `day_state` row, so the start keeps every day the pass does not reach), the other days newest first, then the days waiting for a
+retry. After two failed days in a row (in that order, not by date) the pass tries no more full days of that table: a systemic failure (a too-low
+`CEM_ROLLUP_STATEMENT_TIMEOUT_MS`, a broken view) costs two statement timeouts a pass, not one per day, and each pass may mark at most those two
+days as waiting (a complete one keeps its totals in Cube). What happens next depends on what was left untried:
+
+- only days that were already waiting for a retry, and at least one day was built: the pass goes on as if the failed days had been built: the
+  `*_all_day` rows are claimed and the cap continuation queued as usual, and the crossover and the identity targets run. So days that always fail
+  cost each pass at most two attempts at the end, and never hold up yesterday, the other days, the queue or the targets.
+- days that were not waiting (their work would be claimed without being built), or every day tried failed: the rest of the table's pass is
+  held, logged as `rollup_table_held` (`table`, `days_built`, `days_failed`, `days_not_tried`). Nothing more is claimed or queued (the
+  `*_all_day` rows and the identity targets' rows stay unprocessed and keep their days wanted) and no promoted day or target is built. The
+  next pass plans again with the failed days last: a few days that always fail hold at most the one pass in which they first fail; a pass in
+  which every day tried fails is held every time, until the cause is fixed.
+
+The promoted days are built by the same code (the same failure handling and two-in-a-row stop, and the same hold: if two fail in a row with
+promoted days untried, or every one fails, the crossover's advanced targets are not claimed and no target runs that pass; the next pass
+promotes the untried days again, not the failed ones). A table with failed days still reports its result (for the loop's pause) and then fails
+the pass (`rollup_table_failed`, exit code as for any failed table); a lost database connection, a full disk (53100) or a failure to record a
+failed day also aborts the table.
+
+To see and unblock it: `rollup_day_failed` names the day and the error type, and `summary.day_state` lists the days waiting
+(`SELECT summary_table, day, status FROM summary.day_state WHERE status = 'building' OR completed_at IS NULL ORDER BY 1, 2`). Fix the data of
+that day, or raise `CEM_ROLLUP_STATEMENT_TIMEOUT_MS` for a day that is only slow, or move `CEM_ROLLUP_START_DATE` past days that should not be
+built at all; the next pass builds the waiting days after the others.
 
 `cem summary rollup` owns the queue scopes `ticket_day`, `ticket_noid_day`, `ticket_all_day`, `alert_day`, `alert_noid_day` and
 `alert_all_day`. Any other consumer claims with `summary.claim_rebuild(text[])` and its own scopes; the zero-argument
@@ -614,7 +638,7 @@ days exist, unsetting `CEM_ROLLUP_START_DATE` does not move the start earlier th
 | `CEM_ROLLUP_TARGET_CROSSOVER` | 50 | a day wanted by at least this many identity targets is built in full instead (one statement for every identity), within the room `CEM_ROLLUP_MAX_DAYS` leaves; at least 2 |
 | `CEM_ROLLUP_LOOKBACK_DAYS` | 3 | last days rebuilt every pass (late records the triggers do not queue) |
 | `CEM_ROLLUP_INTERVAL_S` | 3600 | seconds between passes of `--loop` |
-| `CEM_ROLLUP_STATEMENT_TIMEOUT_MS` | unset | `statement_timeout` (milliseconds) of every full-day and target-day build; unset keeps the role or database default. `0` is the same as unset. A timed-out day becomes a `building` gap retried by a later pass; a timed-out target is logged and left for the next pass |
+| `CEM_ROLLUP_STATEMENT_TIMEOUT_MS` | unset | `statement_timeout` (milliseconds) of every full-day and target-day build; unset keeps the role or database default. `0` is the same as unset. At most 2147483647. A timed-out day waits for a retry (see "Daily rollups": a complete one keeps its earlier totals); a timed-out target is logged and left for the next pass |
 | `CEM_ROLLUP_START_DATE` | unset | first day to build (default: the earliest day already built, else first ticket open / alert receipt day, which scans the whole table). Setting it is recommended in production |
 
 Grants of the rollup role (group `rollup`; it must not get `DELETE` on the queue or `UPDATE` beyond `processed_at`):
@@ -1188,6 +1212,26 @@ non-superuser role is checked, the table's owner included (it needs the right to
 named), and so is a group role that holds the `UPDATE`: grant `SELECT` to the role that holds the `UPDATE`, a group role included. Only the built-in
 `pg_*` roles and superusers are not checked. When `PUBLIC` holds `UPDATE` on `core.ticket` and cannot read them, the error says so once
 (instead of listing every role) and the fix is `GRANT SELECT ON core.norm_status TO PUBLIC`.
+
+**Upgraded with the first b0003?** The release first shipped as b0003 ran an older check that skipped `core.ticket`'s owner and every role
+that is a member of the owner (a `NOINHERIT` member included); the check above came later, as an edit to the same revision (catalog reads before any
+DDL, so the schema b0003 leaves is the same). A hub already at b0003 does not run it again: run the same check yourself (any role that can
+read the catalogs) and grant what it lists, `GRANT SELECT ON core.norm_status TO <role>` (or `TO PUBLIC` for the `PUBLIC` line). Until then
+those roles' updates of `core.ticket` fail with `42501`.
+
+```sql
+SELECT r.rolname FROM pg_roles r
+WHERE NOT r.rolsuper AND r.rolname !~ '^pg_'
+  AND has_any_column_privilege(r.oid, 'core.ticket', 'UPDATE')
+  AND NOT (has_column_privilege(r.oid, 'core.norm_status', 'code', 'SELECT')
+           AND has_column_privilege(r.oid, 'core.norm_status', 'is_open', 'SELECT'))
+UNION ALL
+SELECT 'PUBLIC'
+WHERE has_any_column_privilege('public', 'core.ticket', 'UPDATE')
+  AND NOT (has_column_privilege('public', 'core.norm_status', 'code', 'SELECT')
+           AND has_column_privilege('public', 'core.norm_status', 'is_open', 'SELECT'))
+ORDER BY 1;
+```
 
 1. `core.queue_ticket_rebuild()` is replaced (one transaction, `lock_timeout` 5 s, no table locked). The daily rollup counts a ticket
    in `open_backlog_count` on the days before its first end time only while it is *counted*: its status is open

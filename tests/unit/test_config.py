@@ -587,3 +587,13 @@ def test_rollup_statement_timeout_accepts_zero_as_none_and_refuses_negatives() -
     assert Settings(_env_file=None, rollup_statement_timeout_ms=0).rollup_statement_timeout_ms == 0  # type: ignore[call-arg]
     with pytest.raises(ValidationError):
         Settings(_env_file=None, rollup_statement_timeout_ms=-1)  # type: ignore[call-arg]
+
+
+def test_rollup_statement_timeout_is_bounded_by_postgresqls_maximum() -> None:
+    """E12-1: above INT_MAX ms set_config('statement_timeout') fails (22023) for every day; refuse it at startup."""
+    top = 2_147_483_647
+    assert (
+        Settings(_env_file=None, rollup_statement_timeout_ms=top).rollup_statement_timeout_ms == top
+    )  # type: ignore[call-arg]
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, rollup_statement_timeout_ms=top + 1)  # type: ignore[call-arg]

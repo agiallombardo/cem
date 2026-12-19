@@ -88,8 +88,8 @@ def _refuse_writers_without_norm_status_select() -> None:
         )
     if roles:
         raise CommandError(
-            "b0003 refused: these roles can UPDATE core.ticket (a group role included) but cannot SELECT "
-            f"core.norm_status, {_WHY}: {', '.join(roles)}. Run GRANT SELECT ON core.norm_status TO <role> "
+            "b0003 refused: these roles can UPDATE core.ticket (directly or through a group role) but cannot "
+            f"SELECT core.norm_status, {_WHY}: {', '.join(roles)}. Run GRANT SELECT ON core.norm_status TO <role> "
             f"for each, a group role that holds the UPDATE included {_THEN}"
         )
 
