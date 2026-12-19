@@ -472,7 +472,8 @@ def get_settings() -> Settings:
 
 def _identity(url: str) -> tuple[str | None, str, int, str | None]:
     u = make_url(url)
-    return (u.username, str(u.query.get("host") or u.host), u.port or 5432, u.database)
+    host = str(u.query.get("host") or u.host or "")
+    return (u.username, host.lower(), u.port or 5432, u.database)
 
 
 def api_fallback_reason(settings: Settings) -> Literal["unset", "same_role"] | None:

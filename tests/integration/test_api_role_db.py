@@ -751,3 +751,58 @@ def test_the_command_refuses_a_missing_role_and_the_owner(role_env: RoleEnv) -> 
     refused = _cli(role_env.owner_url, "db", "api-role", "grant", owner_name)
     assert refused.returncode == 2
     assert "the owner" in refused.stderr
+
+
+# ---- the startup check: which owner-like right does the connected role hold -------------------
+
+
+async def test_the_startup_check_names_the_owner_like_right_the_role_holds(
+    role_env: RoleEnv, owner: AsyncEngine, as_role: AsyncEngine
+) -> None:
+    from cem.db.roles import owner_like_reason
+
+    suffix = uuid.uuid4().hex[:8]
+    password = uuid.uuid4().hex  # test value, made here
+    cases = {  # role -> (extra CREATE ROLE options, roles granted to it, expected answer)
+        f"cem_it_su_{suffix}": ("SUPERUSER", [], "superuser"),
+        f"cem_it_bypass_{suffix}": ("BYPASSRLS", [], "BYPASSRLS"),
+        f"cem_it_mem_{suffix}": ("", ["{owner}"], "member of the owner role"),
+        f"cem_it_rd_{suffix}": ("", ["pg_read_all_data"], "member of pg_read_all_data"),
+        f"cem_it_wr_{suffix}": ("", ["pg_write_all_data"], "member of pg_write_all_data"),
+    }
+    async with owner.connect() as conn:
+        owner_name = (await conn.execute(text("SELECT current_user"))).scalar_one()
+    admin = create_engine(
+        os.environ["CEM_TEST_DATABASE_URL"],
+        isolation_level="AUTOCOMMIT",
+        connect_args={"prepare_threshold": None},
+    )
+    made: list[str] = []
+    try:
+        try:
+            with admin.connect() as conn:
+                for name, (opts, granted, _) in cases.items():
+                    conn.execute(text(f"CREATE ROLE \"{name}\" LOGIN {opts} PASSWORD '{password}'"))
+                    made.append(name)
+                    for g in granted:
+                        conn.execute(text(f'GRANT {g.format(owner=f'"{owner_name}"')} TO "{name}"'))
+        except DBAPIError as exc:
+            pytest.skip(f"the test server user cannot create roles: {type(exc).__name__}")
+        assert await owner_like_reason(owner) == "owner"
+        assert await owner_like_reason(as_role) is None  # the role `api-role grant` set up
+        for name, (_, _, expected) in cases.items():
+            url = (
+                make_url(role_env.owner_url)
+                .set(username=name, password=password)
+                .render_as_string(hide_password=False)
+            )
+            eng = create_async_engine(url, connect_args={"prepare_threshold": None})
+            try:
+                assert await owner_like_reason(eng) == expected, name
+            finally:
+                await eng.dispose()
+    finally:
+        with admin.connect() as conn:
+            for name in made:
+                conn.execute(text(f'DROP ROLE IF EXISTS "{name}"'))
+        admin.dispose()

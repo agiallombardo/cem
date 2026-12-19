@@ -97,6 +97,103 @@ def test_startup_warns_once_without_a_value_when_the_api_url_is_unset(
     assert cap.named("api_db_url_fallback") == []
 
 
+# ---- startup check of the role the API really connected as -------------------------------------
+
+
+def test_the_host_is_compared_case_insensitively() -> None:
+    a = _settings(
+        database_url=OWNER_URL, api_database_url=OWNER_URL.replace("db.internal", "DB.Internal")
+    )
+    assert api_fallback_reason(a) == "same_role"
+    b = _settings(
+        database_url=OWNER_URL,
+        api_database_url=OWNER_URL.replace("@db.internal:5432/cem", "@/cem?host=DB.INTERNAL"),
+    )
+    assert api_fallback_reason(b) == "same_role"
+
+
+def _startup(monkeypatch: pytest.MonkeyPatch, outcome: str | Exception | None, **kw: Any) -> None:
+    async def fake(_engine: object) -> str | None:
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr("cem.main.owner_like_reason", fake)
+    tls = "" if kw.get("environment", "dev") == "dev" else TLS
+    app = create_app(
+        Settings(  # type: ignore[call-arg]
+            _env_file=None,
+            **{"environment": "dev", **kw},
+            database_url=OWNER_URL + tls,
+            api_database_url=API_URL + tls,
+        ),
+        configure_logs=False,
+    )
+
+    async def run() -> None:
+        async with app.router.lifespan_context(app):
+            pass
+
+    asyncio.run(run())
+
+
+REASONS = [
+    "owner",
+    "member of the owner role",
+    "superuser",
+    "BYPASSRLS",
+    "member of pg_write_all_data",
+    "member of pg_read_all_data",
+]
+
+
+@pytest.mark.parametrize("why", REASONS)
+def test_outside_dev_an_api_role_with_owner_rights_refuses_to_start(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    log_capture: Callable[..., LogCapture],
+    why: str,
+) -> None:
+    cap = log_capture("INFO")
+    with pytest.raises(SystemExit) as stop:
+        _startup(monkeypatch, why, environment="prod")
+    assert stop.value.code == 2
+    err = capsys.readouterr().err
+    assert err.startswith("error: invalid configuration\n") and f"({why})" in err
+    assert "api-pw" not in err + cap.text and "cem_api" not in err + cap.text
+    (event,) = cap.named("startup_failed")
+    assert event["level"] == "critical" and event["reason"] == "owner_rights"
+
+
+def test_in_dev_or_with_fallback_allow_owner_rights_only_warn(
+    monkeypatch: pytest.MonkeyPatch, log_capture: Callable[..., LogCapture]
+) -> None:
+    cap = log_capture("INFO")
+    _startup(monkeypatch, "superuser")
+    (event,) = cap.named("api_db_url_fallback")
+    assert event["level"] == "warning" and event["reason"] == "owner_rights"
+    cap = log_capture("INFO")
+    _startup(monkeypatch, "owner", environment="staging", api_database_url_fallback="allow")
+    assert len(cap.named("api_db_url_fallback")) == 1
+
+
+def test_a_plain_api_role_starts_quietly(
+    monkeypatch: pytest.MonkeyPatch, log_capture: Callable[..., LogCapture]
+) -> None:
+    cap = log_capture("INFO")
+    _startup(monkeypatch, None, environment="prod")
+    assert cap.named("api_db_url_fallback") == [] and cap.named("api_role_check_skipped") == []
+
+
+def test_a_failing_role_check_does_not_block_startup(
+    monkeypatch: pytest.MonkeyPatch, log_capture: Callable[..., LogCapture]
+) -> None:
+    cap = log_capture("INFO")
+    _startup(monkeypatch, ConnectionError("password=api-pw refused"), environment="prod")
+    (event,) = cap.named("api_role_check_skipped")
+    assert event["level"] == "warning" and "api-pw" not in cap.text
+
+
 # ---- engine selection --------------------------------------------------------------------------
 
 
@@ -337,8 +434,10 @@ def test_the_fallback_reason_compares_parsed_identities() -> None:
     assert api_fallback_reason(_settings(database_url=OWNER_URL)) == "unset"
     assert api_fallback_reason(_settings(database_url=OWNER_URL, api_database_url=API_URL)) is None
     same = "postgresql+psycopg://owner:other-pw@DB.internal:5432/cem?application_name=x"
-    # the host is compared as written (DNS names are case-insensitive, but not guessed at)
-    assert api_fallback_reason(_settings(database_url=OWNER_URL, api_database_url=same)) is None
+    # the host is compared case-insensitively (DNS names are)
+    assert (
+        api_fallback_reason(_settings(database_url=OWNER_URL, api_database_url=same)) == "same_role"
+    )
     same = "postgresql+psycopg://owner:other-pw@db.internal/cem?application_name=x"  # default port
     assert (
         api_fallback_reason(_settings(database_url=OWNER_URL, api_database_url=same)) == "same_role"

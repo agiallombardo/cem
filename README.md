@@ -762,7 +762,10 @@ The API must have a role of its own. If `CEM_API_DATABASE_URL` is unset, or name
 `CEM_DATABASE_URL` (compared parsed, not as text), the API would run as the owner: in `CEM_ENVIRONMENT=dev` it then falls
 back to `CEM_DATABASE_URL` and logs one warning at startup, `api_db_url_fallback` (no value in it); **outside `dev` the API
 refuses to start** (exit 2, naming the setting) unless `CEM_API_DATABASE_URL_FALLBACK=allow` is set, which turns the refusal
-into that warning. Every process (API, worker, scheduler, CLI) validates `CEM_API_DATABASE_URL` when it is set, and a bad
+into that warning. At startup the API also asks the database which role it actually connected as: a role that owns the
+schema, is a member of its owner, or is a superuser, has BYPASSRLS or belongs to `pg_write_all_data` / `pg_read_all_data` is
+treated the same way (refusal outside `dev` unless the fallback is `allow`; if the database is unreachable at startup, the
+check is skipped with an `api_role_check_skipped` warning). Every process (API, worker, scheduler, CLI) validates `CEM_API_DATABASE_URL` when it is set, and a bad
 value stops it. The URL follows the same rules as the other (driver, percent-encoding, and outside `dev`
 `sslmode=verify-full` plus `sslrootcert`).
 

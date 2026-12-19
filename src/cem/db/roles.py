@@ -9,7 +9,7 @@ and the audit log of that switch.
 Every statement is derived from the SQL the API process can run (``cem.repositories``,
 ``cem.ingestion.service``, ``JobStore.enqueue`` / ``JobStore.control``, ``ParityStore.create_run``)
 and from the triggers those writes fire (triggers and the functions they call run as the invoking
-role; nothing in the schema is SECURITY DEFINER). ``tests/integration/test_api_role_db.py`` runs every
+role, except ``landing.parity_close_with_job``, which is SECURITY DEFINER). ``tests/integration/test_api_role_db.py`` runs every
 route as the role.
 
 Not granted, on purpose:
@@ -175,6 +175,52 @@ def render_sql(role: str) -> str:
     return "\n".join(out) + "\n"
 
 
+# The owner of ``landing.ingest_job``, read from the catalogs (a ``'landing.ingest_job'::regclass``
+# cast needs USAGE on the schema, which a plain role may not hold).
+_INGEST_JOB_OWNER = (
+    "(SELECT c.relowner FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+    "WHERE n.nspname = 'landing' AND c.relname = 'ingest_job')"
+)
+
+# Owner-like rights of the role in ``pg_roles`` (shared by ``grant`` and the API's startup check).
+_RIGHTS_COLUMNS = (
+    "rolsuper, rolbypassrls, "
+    f"pg_has_role(rolname, {_INGEST_JOB_OWNER}, 'MEMBER') AS owner_member, "
+    f"pg_roles.oid = {_INGEST_JOB_OWNER} AS owns_schema, "
+    "pg_has_role(rolname, 'pg_write_all_data', 'MEMBER') AS write_all, "
+    "pg_has_role(rolname, 'pg_read_all_data', 'MEMBER') AS read_all"
+)
+
+
+async def owner_like_reason(engine: AsyncEngine) -> str | None:
+    """Which owner-like right the role this engine connects as holds, or None for a plain role.
+
+    One value-free query. The answer is one of ``owner``, ``member of the owner role``,
+    ``superuser``, ``BYPASSRLS``, ``member of pg_write_all_data``, ``member of pg_read_all_data``.
+    Raises on a connection failure (the caller decides what that means)."""
+    async with engine.connect() as conn:
+        row = (
+            await conn.execute(
+                text(
+                    f"SELECT {_RIGHTS_COLUMNS} FROM pg_roles WHERE rolname = current_user"  # noqa: S608
+                )
+            )
+        ).first()
+    if row is None:
+        return None
+    for held, why in (
+        (row.owns_schema, "owner"),
+        (row.rolsuper, "superuser"),  # before membership: pg_has_role is true for a superuser
+        (row.owner_member, "member of the owner role"),
+        (row.rolbypassrls, "BYPASSRLS"),
+        (row.write_all, "member of pg_write_all_data"),
+        (row.read_all, "member of pg_read_all_data"),
+    ):
+        if held:
+            return why
+    return None
+
+
 async def grant(engine: AsyncEngine, role: str) -> tuple[int, int]:
     """Grant the API's rights to an EXISTING role in one transaction (idempotent: a ``GRANT`` of a
     privilege already held changes nothing). Returns ``(revokes, grants)``: the number of REVOKE and of GRANT statements applied.
@@ -186,10 +232,9 @@ async def grant(engine: AsyncEngine, role: str) -> tuple[int, int]:
         row = (
             await conn.execute(
                 text(
-                    "SELECT rolname = current_user AS is_owner, rolsuper, rolbypassrls, "
-                    "pg_has_role(rolname, (SELECT relowner FROM pg_class "
-                    "WHERE oid = 'landing.ingest_job'::regclass), 'MEMBER') AS owner_member "
-                    "FROM pg_roles WHERE rolname = :r"
+                    "SELECT rolname = current_user AS is_owner, "  # noqa: S608
+                    + _RIGHTS_COLUMNS
+                    + " FROM pg_roles WHERE rolname = :r"
                 ),
                 {"r": role},
             )
