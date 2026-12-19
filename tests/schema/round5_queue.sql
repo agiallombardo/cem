@@ -189,9 +189,9 @@ SELECT pg_temp.clear();
 UPDATE core.ticket SET time_worked_seconds = 600 WHERE ticket_id = :bt;
 SELECT count(*) = 1 AND min(from_day) = :'today'::date - 30 AS ok_time_worked_queued FROM summary.rebuild_queue WHERE processed_at IS NULL AND scope = 'ticket_day';
 SELECT pg_temp.clear();
-\echo 'EXPECT a status-only change queues from the current UTC day, not from the open day (P3)'
+\echo 'EXPECT an open to open status-only change of a ticket with no resolved or closed time changes no backlog day: it queues today only (P3, b0003; the flips to and from a counted state are in round6_queue)'
 UPDATE core.ticket SET norm_status = 'pending' WHERE ticket_id = :bt;
-SELECT count(*) = 1 AS ok_status_queued, min(from_day) = :'today'::date AS ok_status_from_today FROM summary.rebuild_queue WHERE processed_at IS NULL AND scope = 'ticket_day';
+SELECT count(*) = 1 AS ok_status_queued, min(from_day) = :'today'::date AS ok_open_to_open_status_queues_today_only FROM summary.rebuild_queue WHERE processed_at IS NULL AND scope = 'ticket_day';
 SELECT pg_temp.clear();
 \echo 'EXPECT a resolved or closed time reaches back to the earlier of the old and new day'
 UPDATE core.ticket SET norm_status = 'resolved', resolved_at = :'today'::date - 6 WHERE ticket_id = :bt;

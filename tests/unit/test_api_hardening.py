@@ -236,7 +236,7 @@ def test_the_spec_marks_public_health_retryable_posts_and_live_bare_arrays(
         for method, op in item.items()
         if method == "post"
     ]
-    assert len(posts) == 6
+    assert len(posts) == 7  # six writes and the read-only agent question
     for path, op in posts:
         assert len(op.get("x-idempotent", "")) > 20, path
     assert "job" in paths["/api/v1/ingest/jobs"]["post"]["x-idempotent"].lower()

@@ -285,7 +285,9 @@ def test_the_deploy_guide_code_fences_pair_up() -> None:
     assert not fenced, "a code block is never closed"
     assert len(headings) == 8
     assert any(
-        line.endswith("cem db upgrade   # b0001 the baseline, b0002 the review fixes")
+        line.endswith(
+            "cem db upgrade   # b0001 the baseline, b0002 the review fixes, b0003 the ticket backlog trigger"
+        )
         for line in commands
     )
     assert any("cem db extensions enable" in line for line in commands)

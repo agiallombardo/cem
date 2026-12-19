@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Annotated
 
+import psycopg.errors
 import pytest
 import structlog
 from fastapi import Depends, FastAPI
@@ -16,6 +17,8 @@ from cem.db.transaction import SESSION_SETTINGS_TIMEOUT_SQL
 from tests.conftest import APP_KEY, OTHER_KEY, FakeEngine, LogCapture, auth
 
 LOOKUP = "/api/v1/customers/lookup"
+#: POST routes that only read (the question travels in the body): a read key may call them.
+READ_ONLY_POSTS = {"/api/v1/agent/ask"}
 
 ROW = {
     "customer_id": 7,
@@ -263,6 +266,27 @@ def test_db_unavailable_maps_to_503_without_leaking_sql(client: TestClient, app:
     assert "SELECT" not in r.text and "SECRET-KEY" not in r.text
 
 
+def test_a_cancelled_read_is_a_query_timeout_not_an_outage(
+    client: TestClient, app: FastAPI
+) -> None:
+    from cem.api.deps import get_engine
+
+    boom = OperationalError(
+        "SELECT * FROM core.lookup_by_any_id(%(key)s)",
+        {"key": "SECRET-KEY"},
+        psycopg.errors.QueryCanceled("canceling statement due to statement timeout"),
+    )
+    app.dependency_overrides[get_engine] = lambda: FakeEngine(error=boom)
+    r = client.get(LOOKUP, params={"key": "x"}, headers=auth())
+    assert (
+        r.status_code == 503 and "Retry-After" not in r.headers
+    )  # the same request would time out again
+    assert r.json()["error"]["code"] == "query_timeout"
+    assert (
+        "SELECT" not in r.text and "SECRET-KEY" not in r.text and "statement timeout" not in r.text
+    )
+
+
 def test_other_db_error_maps_to_500_without_leaking_sql(client: TestClient, app: FastAPI) -> None:
     from cem.api.deps import get_engine
 
@@ -386,7 +410,7 @@ def _ops(app: FastAPI) -> dict[tuple[str, str], dict]:
 def test_openapi_declares_the_actor_header_required_on_writes_only(app: FastAPI) -> None:
     for (path, method), op in _ops(app).items():
         actor = [p for p in op.get("parameters", []) if p["name"] == "X-CEM-Actor"]
-        if method == "post":
+        if method == "post" and path not in READ_ONLY_POSTS:
             assert actor and actor[0]["required"] is True, path
         elif actor:
             assert actor[0]["required"] is False, path
@@ -422,7 +446,9 @@ def test_openapi_errors_only_where_they_can_happen(app: FastAPI) -> None:
         codes = set(op["responses"])
         # 403 (forbidden_scope) where the operate scope is needed: every write, and the controls
         # history, which names the people who acted.
-        operate_only = method == "post" or path.endswith("/jobs/{job_id}/controls")
+        operate_only = (method == "post" and path not in READ_ONLY_POSTS) or path.endswith(
+            "/jobs/{job_id}/controls"
+        )
         assert ("403" in codes) == operate_only, path
         if method == "get" and path.endswith(("/status", "/late", "/feeds/health")):
             assert "404" not in codes and "409" not in codes, path

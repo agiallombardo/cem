@@ -560,7 +560,7 @@ def test_the_key_format_file_is_committed_on_its_own_and_a_rerun_finishes() -> N
             )
         command.upgrade(alembic_config(u), "head")
         with connect(u) as conn:
-            assert one(conn, "SELECT version_num FROM alembic_version") == "b0002"
+            assert one(conn, "SELECT version_num FROM alembic_version") == "b0003"
             assert (
                 one(
                     conn,

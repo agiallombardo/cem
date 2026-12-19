@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import json
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -46,6 +47,37 @@ class OpenRouterResponseError(OpenRouterError):
     """A 2xx answer that does not have the documented shape."""
 
 
+@dataclass(frozen=True, slots=True)
+class ToolCall:
+    """One function call the model asked for. ``arguments`` is the JSON text the model wrote."""
+
+    id: str
+    name: str
+    arguments: str
+
+
+@dataclass(frozen=True, slots=True)
+class ChatTurn:
+    """One assistant message: text, tool calls, or both."""
+
+    content: str | None
+    tool_calls: tuple[ToolCall, ...]
+
+    def as_message(self) -> dict[str, Any]:
+        """The message to send back in the next request's history."""
+        message: dict[str, Any] = {"role": "assistant", "content": self.content}
+        if self.tool_calls:
+            message["tool_calls"] = [
+                {
+                    "id": c.id,
+                    "type": "function",
+                    "function": {"name": c.name, "arguments": c.arguments},
+                }
+                for c in self.tool_calls
+            ]
+        return message
+
+
 class OpenRouterClient:
     def __init__(
         self,
@@ -73,6 +105,29 @@ class OpenRouterClient:
         if not isinstance(content, str):
             raise OpenRouterResponseError("OpenRouter's chat answer holds no message text")
         return content
+
+    async def chat_with_tools(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        *,
+        max_tokens: int | None = None,
+    ) -> ChatTurn:
+        """One OpenAI-compatible chat turn with function ``tools`` (``{"type": "function", "function":
+        {name, description, parameters}}``). ``messages`` may hold assistant ``tool_calls`` and
+        ``{"role": "tool", "tool_call_id", "content"}`` replies. Without ``tools`` the model can only
+        answer in text."""
+        model = _required(self._settings.openrouter_chat_model, "CEM_OPENROUTER_CHAT_MODEL")
+        payload: dict[str, Any] = {"model": model, "messages": [dict(m) for m in messages]}
+        if tools:
+            payload["tools"] = [dict(t) for t in tools]
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
+        body = await self._post("/chat/completions", payload)
+        turn = _turn(body)
+        if turn is None:
+            raise OpenRouterResponseError("OpenRouter's chat answer holds no message")
+        return turn
 
     async def embed(self, texts: Sequence[str]) -> list[list[float]]:
         """One vector per text, in the order of ``texts``."""
@@ -134,6 +189,35 @@ def _required(value: str | None, name: str) -> str:
     if not text:
         raise OpenRouterConfigError(f"{name} is not set")
     return text
+
+
+def _turn(body: dict[str, Any]) -> ChatTurn | None:
+    """The first choice's message as a ``ChatTurn``, or None when it has neither text nor calls
+    in the documented shape."""
+    try:
+        message = body["choices"][0]["message"]
+    except (KeyError, IndexError, TypeError):
+        return None
+    if not isinstance(message, dict):
+        return None
+    content = message.get("content")
+    if content is not None and not isinstance(content, str):
+        return None
+    raw_calls = message.get("tool_calls") or []
+    if not isinstance(raw_calls, list):
+        return None
+    calls: list[ToolCall] = []
+    for raw in raw_calls:
+        function = raw.get("function") if isinstance(raw, dict) else None
+        if not isinstance(function, dict):
+            return None
+        call_id, name, arguments = raw.get("id"), function.get("name"), function.get("arguments")
+        if not (isinstance(call_id, str) and isinstance(name, str) and isinstance(arguments, str)):
+            return None
+        calls.append(ToolCall(call_id, name, arguments))
+    if content is None and not calls:
+        return None
+    return ChatTurn(content, tuple(calls))
 
 
 def _vectors(data: object, count: int) -> list[list[float]] | None:

@@ -14,7 +14,7 @@ round5_queue 46
 round6_cutover 31
 round6_feeds 9
 round6_guards 34
-round6_queue 90
+round6_queue 96
 round7_cutover 55
 round7_guards 32
 round7_queue 50

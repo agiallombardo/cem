@@ -319,6 +319,64 @@ async def test_every_route_works_as_the_api_role(
     assert r.json()["status"] == "failed"
 
 
+async def test_the_customer_read_routes_work_as_the_api_role(
+    client: httpx.AsyncClient, owner: AsyncEngine
+) -> None:
+    """The tickets, contracts, offboarding gaps and offboarding due reads (a chained and a merged ticket, an open-ended
+    contract, a family due for offboarding) run with the rights of the role and nothing else."""
+    from tests.integration.test_customer_reads_db import seed_world
+
+    world = await seed_world(owner)
+    async with transaction(
+        owner, "test"
+    ) as conn:  # a chained pair (a migrated ticket): the chain probes run as the role
+        first = (
+            await conn.execute(
+                text(
+                    "SELECT ticket_id, source_system_id, source_identity_id FROM core.ticket "
+                    "WHERE source_key LIKE 'T1-%'"
+                )
+            )
+        ).one()
+        for key, opened, prev in (("CH-2", "2026-07-01", first[0]), ("CH-3", "2026-08-01", None)):
+            prev = (
+                prev
+                or (
+                    await conn.execute(
+                        text("SELECT ticket_id FROM core.ticket WHERE source_key = 'CH-2'")
+                    )
+                ).scalar_one()
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO core.ticket (source_system_id, source_key, source_identity_id, opened_at, "
+                    "norm_status, migrated_from_ticket_id) VALUES (:s, :k, :i, :o, 'in_progress', :p)"
+                ),
+                {"s": first[1], "k": key, "i": first[2], "o": opened, "p": prev},
+            )
+    r = await client.get(f"{API}/customers/{world.child}/tickets", headers=auth())
+    assert r.status_code == 200, r.text
+    keys = {t["source_key"] for t in r.json()["items"]}
+    assert "CH-3" in keys and "CH-2" not in keys  # only the last hop of a chain is shown
+    r = await client.get(
+        f"{API}/customers/{world.child}/tickets", params={"limit": 2}, headers=auth()
+    )
+    assert r.status_code == 200 and r.json()["next_cursor"], r.text
+    r = await client.get(
+        f"{API}/customers/{world.child}/tickets",
+        params={"limit": 2, "cursor": r.json()["next_cursor"]},
+        headers=auth(),
+    )
+    assert r.status_code == 200, r.text
+    r = await client.get(f"{API}/customers/{world.child}/contracts", headers=auth())
+    assert r.status_code == 200 and len(r.json()["items"]) == 1, r.text
+    r = await client.get(f"{API}/customers/{world.parent}/offboarding-gaps", headers=auth())
+    assert r.status_code == 200 and r.json()["gaps"], r.text
+    r = await client.get(f"{API}/offboarding/due", headers=auth())
+    assert r.status_code == 200, r.text
+    assert world.due_family in [row["customer_id"] for row in r.json()["items"]]
+
+
 # ---- what the role cannot do ----------------------------------------------------------------------
 
 

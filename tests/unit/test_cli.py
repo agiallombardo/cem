@@ -1581,6 +1581,39 @@ def test_the_best_effort_stream_still_raises_an_encoding_error() -> None:
         _BestEffortStream(ascii_only).write("é")
 
 
+def _failing_tables(monkeypatch: pytest.MonkeyPatch, errors: dict[str, Exception]) -> None:
+    from cem.summary import rollup
+
+    async def fake(engine: Any, settings: Any, spec: Any, today: Any, starts: Any = None) -> Any:
+        if spec.name in errors:
+            raise errors[spec.name]
+        return rollup.TableResult(spec.name, 0, 0, 0, 0)
+
+    monkeypatch.setattr(rollup, "rollup_table", fake)
+    _use_engine(monkeypatch, _Engine())
+
+
+def test_a_rollup_pass_with_the_database_down_is_exit_3(monkeypatch: pytest.MonkeyPatch) -> None:
+    down = OperationalError("SELECT secret", {"p": "SECRET-PARAM"}, Exception("refused"))
+    _failing_tables(
+        monkeypatch,
+        {"ticket_daily": down, "alert_daily": ConnectionRefusedError("10.0.0.1")},
+    )
+    r = runner.invoke(cli.app, ["summary", "rollup"])
+    assert r.exit_code == 3
+    assert r.stderr.strip() == "error: database_unavailable: OperationalError"
+    assert "SECRET" not in r.output and "10.0.0.1" not in r.output
+
+
+def test_a_rollup_pass_with_any_other_failure_is_exit_1(monkeypatch: pytest.MonkeyPatch) -> None:
+    down = OperationalError("SELECT 1", {}, Exception("refused"))
+    _failing_tables(monkeypatch, {"ticket_daily": down, "alert_daily": ValueError("SECRET")})
+    r = runner.invoke(cli.app, ["summary", "rollup"])
+    assert r.exit_code == 1
+    assert r.stderr.strip() == "error: unexpected_error: RollupFailedError"
+    assert "SECRET" not in r.output
+
+
 def test_ingest_list_needs_no_configuration(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

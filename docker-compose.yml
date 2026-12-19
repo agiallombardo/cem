@@ -16,6 +16,19 @@ x-app: &app
     CEM_OPENROUTER_API_KEY: ${CEM_OPENROUTER_API_KEY:-}
     CEM_OPENROUTER_CHAT_MODEL: ${CEM_OPENROUTER_CHAT_MODEL:-}
     CEM_OPENROUTER_EMBEDDING_MODEL: ${CEM_OPENROUTER_EMBEDDING_MODEL:-}
+    # The rollup settings (README "Daily rollups"): a key with no value passes the shell or .env value through
+    # and leaves the variable unset when there is none (an empty string would not parse as a date or a number).
+    # Recommended in production: CEM_ROLLUP_START_DATE.
+    CEM_ROLLUP_START_DATE:
+    CEM_ROLLUP_MAX_DAYS:
+    CEM_ROLLUP_MAX_TARGET_DAYS:
+    CEM_ROLLUP_TARGET_CROSSOVER:
+    CEM_ROLLUP_LOOKBACK_DAYS:
+    CEM_ROLLUP_INTERVAL_S:
+    CEM_ROLLUP_STATEMENT_TIMEOUT_MS:
+    # No CEM_AGENT_* or CEM_CUBE_* here and no Cube service: the agent is not configured in this stack
+    # (POST /agent/ask answers 503 agent_not_configured). To run it, set them on the api service yourself,
+    # with CEM_AGENT_API_URL=http://api:8000 (inside the stack localhost is the container itself).
   depends_on:
     postgres:
       condition: service_healthy
@@ -94,6 +107,12 @@ services:
   scheduler:
     <<: *app
     command: ["/app/scripts/run/scheduler.sh"]
+    stop_grace_period: 60s
+
+  rollup:
+    <<: *app
+    command: ["/app/scripts/run/rollup.sh"]
+    restart: unless-stopped
     stop_grace_period: 60s
 
 volumes:

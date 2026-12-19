@@ -1,0 +1,48 @@
+{
+  "title": "Tickets opened per week",
+  "question": "How many tickets were opened each week, for all customers or one?",
+  "params": {
+    "from_date": {
+      "type": "date",
+      "description": "First day, YYYY-MM-DD (UTC).",
+      "required": true
+    },
+    "to_date": {
+      "type": "date",
+      "description": "Last day, YYYY-MM-DD (UTC).",
+      "required": true
+    },
+    "customer_id": {
+      "type": "integer",
+      "description": "Only this customer (hub customer id).",
+      "required": false
+    }
+  },
+  "query": {
+    "measures": [
+      "tickets.opened_count"
+    ],
+    "timeDimensions": [
+      {
+        "dimension": "tickets.activity_date",
+        "granularity": "week",
+        "dateRange": [
+          "$from_date",
+          "$to_date"
+        ]
+      }
+    ],
+    "filters": [
+      {
+        "member": "tickets.customer_id",
+        "operator": "equals",
+        "values": [
+          "$customer_id"
+        ]
+      }
+    ],
+    "order": {
+      "tickets.activity_date": "asc"
+    }
+  }
+}

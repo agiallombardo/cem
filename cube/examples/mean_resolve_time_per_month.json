@@ -1,0 +1,50 @@
+{
+  "title": "Resolve time per month",
+  "question": "How long do tickets take to resolve, month by month?",
+  "params": {
+    "from_date": {
+      "type": "date",
+      "description": "First day, YYYY-MM-DD (UTC).",
+      "required": true
+    },
+    "to_date": {
+      "type": "date",
+      "description": "Last day, YYYY-MM-DD (UTC).",
+      "required": true
+    },
+    "customer_id": {
+      "type": "integer",
+      "description": "Only this customer (hub customer id).",
+      "required": false
+    }
+  },
+  "query": {
+    "measures": [
+      "tickets.sum_resolve_seconds",
+      "tickets.resolved_count"
+    ],
+    "timeDimensions": [
+      {
+        "dimension": "tickets.activity_date",
+        "granularity": "month",
+        "dateRange": [
+          "$from_date",
+          "$to_date"
+        ]
+      }
+    ],
+    "filters": [
+      {
+        "member": "tickets.customer_id",
+        "operator": "equals",
+        "values": [
+          "$customer_id"
+        ]
+      }
+    ],
+    "order": {
+      "tickets.activity_date": "asc"
+    }
+  },
+  "note": "The mean is sum_resolve_seconds / resolved_count, computed by the reader; a month with resolved_count 0 has no mean."
+}

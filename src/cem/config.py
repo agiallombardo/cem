@@ -8,6 +8,7 @@ import os
 import re
 import sys
 from dataclasses import dataclass, field
+from datetime import date
 from functools import lru_cache
 from typing import Annotated, Literal
 from urllib.parse import parse_qsl
@@ -245,6 +246,21 @@ class Settings(BaseSettings):
     # loaders are imported after the built-ins (the way to add a source without editing CEM).
     ingest_source_modules: str = ""
 
+    # Daily rollups (cem summary rollup): most days built per table per pass, days re-built behind
+    # yesterday for late records, seconds between passes of --loop, and the first day to build.
+    rollup_max_days: int = Field(100, ge=1)
+    rollup_lookback_days: int = Field(3, ge=0)
+    rollup_max_target_days: int = Field(
+        2000, ge=1
+    )  # identity-scoped days rebuilt per table per pass
+    # A day wanted by at least this many identity targets is built in full instead (one statement for all
+    # identities is cheaper than that many per-identity statements).
+    rollup_target_crossover: int = Field(50, ge=2)
+    rollup_interval_s: float = Field(3600.0, gt=0)
+    # Statement timeout (ms) of every day and target build of the rollup; None keeps the role/database default.
+    rollup_statement_timeout_ms: int | None = Field(None, ge=1)
+    rollup_start_date: date | None = None  # default: the first ticket open / alert receipt day
+
     # Job queue / workers (cem.ingestion.worker, cem.ingestion.scheduler).
     ingest_lease_s: int = Field(120, ge=5)  # a running job's lease; heartbeat renews it
     ingest_heartbeat_s: float = Field(30.0, gt=0)
@@ -312,11 +328,24 @@ class Settings(BaseSettings):
     example_http_url: str | None = None
     example_http_token: SecretStr | None = None  # sent as a Bearer header; never put it in the URL
 
-    # OpenRouter (cem.llm.openrouter; nothing calls it yet). All optional: a call without the key or
+    # OpenRouter (cem.llm.openrouter; only the read-only agent calls it). All optional: a call without the key or
     # its model fails, the app starts without them.
     openrouter_api_key: SecretStr | None = None
     openrouter_chat_model: str | None = None
     openrouter_embedding_model: str | None = None
+
+    # The read-only agent (cem.agent; POST /api/v1/agent/ask, ``cem agent ask``). All optional: the
+    # app starts without them and the agent answers 503 / exits 2 naming what is missing. Records come
+    # from the CEM API with a ``read`` key of its own; totals from Cube with a short-lived token signed
+    # with Cube's API secret. Needs the OpenRouter settings above too.
+    agent_api_url: str | None = None  # base URL of the CEM API, e.g. http://localhost:8000
+    agent_api_key: SecretStr | None = None
+    cube_api_url: str | None = None  # base URL of Cube, e.g. http://localhost:4000
+    cube_api_secret: SecretStr | None = None  # CUBEJS_API_SECRET
+    agent_timeout_s: float = Field(90.0, gt=0)  # the whole ask, model and tool calls together
+    agent_max_tokens: int = Field(1500, ge=1)  # sent as max_tokens on every model call
+    agent_max_tool_calls: int = Field(12, ge=1)  # tool calls per ask; then the model must answer
+    agent_max_concurrency: int = Field(4, ge=1)  # asks running at once per process; more get 503
 
     _api_keys: dict[str, ApiKey] = PrivateAttr(default_factory=dict)
 
@@ -380,6 +409,17 @@ class Settings(BaseSettings):
         if not (url.host or url.query.get("host")):
             raise ValueError(_DB_URL_HOST)
         return SecretStr(text)
+
+    @model_validator(mode="after")
+    def _check_rollup_cap(self) -> Settings:
+        """The cap must leave room beyond the lookback window and yesterday, or gaps and queued
+        rebuilds never get a day."""
+        if self.rollup_max_days <= self.rollup_lookback_days + 1:
+            raise ValueError(
+                "CEM_ROLLUP_MAX_DAYS must be greater than CEM_ROLLUP_LOOKBACK_DAYS + 1 "
+                f"(got {self.rollup_max_days} and {self.rollup_lookback_days})"
+            )
+        return self
 
     @model_validator(mode="after")
     def _check_database_tls(self) -> Settings:

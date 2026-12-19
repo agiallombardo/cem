@@ -52,6 +52,7 @@ from cem.ingestion.errors import IngestError, InvalidJobRequestError, JobBusyErr
 from cem.ingestion.jobs import ControlAction
 from cem.logging import configure_logging, error_fields
 from cem.schemas.pagination import InvalidCursorError
+from cem.summary.rollup import RollupFailedError
 
 EXIT_OK, EXIT_FAILED, EXIT_BAD_INPUT, EXIT_DB_UNAVAILABLE, EXIT_TRANSIENT = 0, 1, 2, 3, 4
 EXIT_TERMINATED = 143  # 128 + SIGTERM
@@ -61,6 +62,7 @@ log = structlog.get_logger(__name__)
 
 #: ``service`` of the log lines: the daemon subcommands are services of their own.
 SERVICE_CLI, SERVICE_WORKER, SERVICE_SCHEDULER = "cem-cli", "cem-worker", "cem-scheduler"
+SERVICE_ROLLUP = "cem-rollup"
 
 
 def _null_fd(stream: Any) -> None:
@@ -210,6 +212,8 @@ def _main(
 
 
 ingest_app = typer.Typer(no_args_is_help=True, help="Source-system loaders and the job queue.")
+summary_app = typer.Typer(no_args_is_help=True, help="Summary tables.")
+agent_app = typer.Typer(no_args_is_help=True, help="The read-only agent.")
 db_app = typer.Typer(
     no_args_is_help=True, help="Database migrations, optional extensions and the API role."
 )
@@ -227,6 +231,8 @@ seed_app = typer.Typer(
 )
 app.add_typer(ingest_app, name="ingest")
 app.add_typer(db_app, name="db")
+app.add_typer(summary_app, name="summary")
+app.add_typer(agent_app, name="agent")
 db_app.add_typer(extensions_app, name="extensions")
 db_app.add_typer(api_role_app, name="api-role")
 db_app.add_typer(seed_app, name="seed")
@@ -483,6 +489,13 @@ def _db_failure(
     return _db_error(exc, daemon)
 
 
+def _is_db_down(exc: BaseException) -> bool:
+    """``_db_failure`` would answer exit 3 for ``exc``."""
+    if isinstance(exc, OSError):
+        return not isinstance(exc, BrokenPipeError) and _is_connect_error(exc)
+    return is_db_unavailable(exc)
+
+
 def _with_engine[T](
     settings: Settings, fn: Callable[[AsyncEngine], Awaitable[T]], *, daemon: str | None = None
 ) -> T:
@@ -515,6 +528,12 @@ def _with_engine[T](
         raise typer.Exit(EXIT_BAD_INPUT) from exc
     except typer.Exit:
         raise
+    except RollupFailedError as exc:
+        # A rollup pass reports its tables' failures together: all of them the database being
+        # unreachable is exit 3 (retry later) as for any other command, else exit 1.
+        if exc.causes and all(_is_db_down(c) for c in exc.causes):
+            raise _db_failure(exc.causes[0], daemon) from exc
+        raise _unexpected(exc, daemon, "cli_failed") from exc
     except (SQLAlchemyError, OSError) as exc:
         # Class name only: the message can carry the connection URL or SQL parameters.
         raise _db_failure(exc, daemon) from exc
@@ -685,6 +704,38 @@ def ingest_scheduler(once: bool = typer.Option(False, help="One tick, then exit.
         await run_scheduler(engine, settings, once=once, stop=_stop_event())
 
     _with_engine(settings, _go, daemon="scheduler")
+
+
+class RollupTable(enum.StrEnum):
+    ticket_daily = "ticket_daily"
+    alert_daily = "alert_daily"
+    alert_step_daily = "alert_step_daily"
+
+
+@summary_app.command("rollup")
+def summary_rollup(
+    table: Annotated[
+        RollupTable | None, typer.Option(help="One table only (default: all).")
+    ] = None,
+    loop: Annotated[
+        bool,
+        typer.Option("--loop", help="Repeat every CEM_ROLLUP_INTERVAL_S until SIGINT/SIGTERM."),
+    ] = False,
+) -> None:
+    """Build the daily summary tables (ticket, alert, alert step) and mark each built day complete."""
+    from cem.summary.rollup import rollup_loop, rollup_pass
+
+    settings = get_settings_or_exit()
+    _configure(settings, SERVICE_ROLLUP if loop else SERVICE_CLI)
+    only = table.value if table else None
+
+    async def _go(engine: AsyncEngine) -> None:
+        if loop:
+            await rollup_loop(engine, settings, _stop_event(), only=only)
+        else:
+            await rollup_pass(engine, settings, only=only)
+
+    _with_engine(settings, _go, daemon="rollup" if loop else None)
 
 
 @ingest_app.command("worker")
@@ -1078,6 +1129,37 @@ def _alembic_ini() -> Path:
     if not path.is_file():
         raise typer.BadParameter("alembic.ini not found next to the cem package (source checkout)")
     return path
+
+
+@agent_app.command("ask")
+def agent_ask(
+    question: Annotated[str, typer.Argument(help="A question in plain words.")],
+) -> None:
+    """Ask the read-only agent; prints {"text", "messages"} (A2UI messages) as JSON."""
+    from cem.agent import service
+    from cem.agent.loop import AgentLoopError
+    from cem.api.v1.agent import AskRequest
+    from cem.llm.openrouter import OpenRouterError
+
+    try:  # the API's rules for the text (1 to 1000 characters, no control characters)
+        asked = AskRequest(question=question).question
+    except ValidationError as exc:
+        _echo_err("error: invalid_input: question")
+        raise typer.Exit(EXIT_BAD_INPUT) from exc
+    settings = get_settings_or_exit()
+    _configure(settings, SERVICE_CLI)
+    try:
+        result = asyncio.run(service.ask(settings, asked))
+    except service.AgentNotConfiguredError as exc:
+        _echo_err("error: agent_not_configured: missing " + ", ".join(exc.missing))
+        raise typer.Exit(EXIT_BAD_INPUT) from exc
+    except (OpenRouterError, AgentLoopError) as exc:
+        # class name only: never the prompt, the key or a response
+        _echo_err(f"error: agent_upstream_error: {type(exc).__name__}")
+        raise typer.Exit(EXIT_FAILED) from exc
+    except Exception as exc:
+        raise _unexpected(exc, None, "cli_failed") from exc
+    _echo_json(result)
 
 
 @db_app.command("upgrade")

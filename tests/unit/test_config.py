@@ -547,6 +547,32 @@ def test_a_long_http_timeout_alone_still_starts(timeout: float) -> None:
     assert s.http_total_timeout_s == max(300, 2 * timeout) > timeout
 
 
+def test_rollup_cap_must_exceed_the_lookback_window_and_yesterday() -> None:
+    Settings(_env_file=None, environment="dev", rollup_max_days=5, rollup_lookback_days=3)  # type: ignore[call-arg]
+    for cap, lookback in ((4, 3), (3, 3), (1, 0)):
+        with pytest.raises(ValidationError, match="CEM_ROLLUP_MAX_DAYS must be greater"):
+            Settings(  # type: ignore[call-arg]
+                _env_file=None,
+                environment="dev",
+                rollup_max_days=cap,
+                rollup_lookback_days=lookback,
+            )
+
+
+def test_rollup_target_crossover_defaults_to_50_and_must_be_at_least_two() -> None:
+    assert Settings(_env_file=None).rollup_target_crossover == 50  # type: ignore[call-arg]
+    assert Settings(_env_file=None, rollup_target_crossover=2).rollup_target_crossover == 2  # type: ignore[call-arg]
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, rollup_target_crossover=1)  # type: ignore[call-arg]
+
+
+def test_rollup_max_target_days_defaults_to_2000_and_must_be_positive() -> None:
+    assert Settings(_env_file=None).rollup_max_target_days == 2000  # type: ignore[call-arg]
+    assert Settings(_env_file=None, rollup_max_target_days=1).rollup_max_target_days == 1  # type: ignore[call-arg]
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, rollup_max_target_days=0)  # type: ignore[call-arg]
+
+
 def test_api_read_statement_timeout_setting(monkeypatch: pytest.MonkeyPatch) -> None:
     assert Settings(_env_file=None).api_read_statement_timeout_ms == 15000  # type: ignore[call-arg]
     monkeypatch.setenv("CEM_API_READ_STATEMENT_TIMEOUT_MS", "0")

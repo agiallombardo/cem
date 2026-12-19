@@ -59,7 +59,12 @@ _DESCRIPTIONS: dict[int, str] = {
     ),
     413: "The request body is larger than 1 MiB (payload_too_large); nothing was done",
     500: "Unexpected server error (internal_error, database_error)",
-    503: "The database is unavailable (database_unavailable); retry after the Retry-After header",
+    502: "An upstream service the call depends on failed (agent_upstream_error)",
+    503: (
+        "The database is unavailable (database_unavailable; retry after the Retry-After header), or a "
+        "GET/HEAD read ran longer than the statement timeout and was cancelled (query_timeout; no "
+        "Retry-After: the same request would be cancelled again)"
+    ),
 }
 
 
@@ -77,7 +82,7 @@ def errors(*codes: int, **descriptions: str) -> dict[int | str, dict[str, Any]]:
         if code == 503:
             out[code]["headers"] = {
                 "Retry-After": {
-                    "description": "Seconds to wait before trying again.",
+                    "description": "Sent only with database_unavailable / not_ready.",
                     "schema": {"type": "integer", "minimum": 0},
                 }
             }

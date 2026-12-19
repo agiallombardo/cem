@@ -68,6 +68,12 @@
    ]
   },
   {
+   "id": "rollup",
+   "type": "backend",
+   "label": "rollup",
+   "sublabel": "cem:local"
+  },
+  {
    "id": "migrate",
    "type": "backend",
    "label": "migrate",
@@ -194,6 +200,12 @@
    "to": "worker",
    "label": "3 read back",
    "variant": "dashed"
+  },
+  {
+   "id": "rollup-pg",
+   "from": "rollup",
+   "to": "pg",
+   "label": "rebuild daily summaries"
   }
  ],
  "cards": [
@@ -201,7 +213,7 @@
    "dot": "cyan",
    "title": "Start order",
    "items": [
-    "api, worker and scheduler wait for a healthy postgres and a finished migrate",
+    "api, worker, scheduler and rollup wait for a healthy postgres and a finished migrate",
     "make db-up starts only postgres"
    ]
   },
@@ -211,7 +223,8 @@
    "items": [
     "Ports listen on loopback; CEM_DB_PORT and CEM_API_PORT move them",
     "The data volume uses the ICU en-US locale, set only when it is created",
-    "The api runs as the owner role here (CEM_ENVIRONMENT=dev); a least-privilege API role is optional"
+    "The api runs as the owner role here (CEM_ENVIRONMENT=dev); a least-privilege API role is optional",
+    "rollup runs scripts/run/rollup.sh (the daily summary loop) beside the worker and scheduler; the agent runs inside the api and is not configured in this stack (POST /agent/ask answers 503)"
    ]
   },
   {

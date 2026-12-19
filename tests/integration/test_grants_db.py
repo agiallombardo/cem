@@ -520,10 +520,33 @@ def test_a_source_cutover_writer_without_queue_is_refused(world: World) -> None:
     assert any(w.name == "source_cutover_tsel_sid" for w in world.ws)
 
 
-def test_the_readme_group_ticket_read_cols_is_the_six_columns() -> None:
-    assert readme_groups()["ticket_read_cols"] == [
-        f"GRANT SELECT ({SIX_COLS}) ON core.ticket TO <role>;"
-    ]
+def test_the_readme_group_ticket_read_cols_is_the_six_columns_and_the_status_lookup() -> None:
+    assert (
+        readme_groups()["ticket_read_cols"]
+        == [
+            f"GRANT SELECT ({SIX_COLS}) ON core.ticket TO <role>;",
+            "GRANT SELECT ON core.norm_status TO <role>;",  # b0003: the update trigger reads the status lookup
+        ]
+    )
+    assert "GRANT SELECT ON core.norm_status TO <role>;" in readme_groups()["ticket_read"]
+
+
+def test_a_documented_ticket_writer_can_update_a_ticket_and_needs_norm_status_for_it(
+    world: World,
+) -> None:
+    """b0003's trigger reads core.norm_status as the updating role, whatever the row (PostgreSQL checks the right at
+    executor start), so even a bookkeeping UPDATE (source_url) needs it. The writer with the README groups queue and
+    ticket_read_cols passes the UPDATEs at head; with SELECT on core.norm_status revoked it is refused with 42501."""
+    w = next(w for w in world.ws if w.name == "ticket_six_cols")
+    role = world.roles[w.name]["full"]
+    updates = [s for s in w.statements if s.sql.startswith("UPDATE core.ticket SET source_url")]
+    assert updates
+    for s in updates:
+        assert _code(run_as(world.url, role, s)) is None
+        refused = run_as(
+            world.url, role, s, revoke=(f'REVOKE SELECT ON core.norm_status FROM "{role}"',)
+        )
+        assert _code(refused) == "42501"
 
 
 def test_each_of_the_six_columns_is_needed(world: World) -> None:

@@ -19,7 +19,9 @@ Not granted, on purpose:
   default privilege would hand every future table to the API role).
 * ``CONNECT`` on the database: ``PUBLIC`` has it unless the operator revoked it.
 * Views run with their owner's rights (none is ``security_invoker``), so ``SELECT`` on a view is
-  enough; the tables under it are not granted.
+  enough; the tables under it are not granted. The one exception is ``core.sold_line_offering_as_of``,
+  an inlined SQL function that runs as the caller: the tables it reads are granted by column, only the
+  columns it names.
 """
 
 from __future__ import annotations
@@ -66,8 +68,10 @@ GRANT_TEMPLATES: tuple[tuple[str, str], ...] = (
         "GRANT SELECT (code, is_live) ON core.norm_identity_status TO {role}",
     ),
     (
-        "GET /customers/lookup",
-        "GRANT SELECT (customer_id, display_name, lifecycle_status) ON core.customer TO {role}",
+        "GET /customers/lookup; the customer reads (/customers/{id}/tickets, /contracts, /offboarding-gaps) "
+        "resolve the id they are given",
+        "GRANT SELECT (customer_id, display_name, lifecycle_status, offboarded_on) "
+        "ON core.customer TO {role}",
     ),
     (
         "GET /customers/lookup: the two views the function reads (a view needs SELECT on the view "
@@ -111,6 +115,55 @@ GRANT_TEMPLATES: tuple[tuple[str, str], ...] = (
         "GRANT INSERT (job_id, left_source_system_id, left_entity, left_shadow_job_id, "
         "right_source_system_id, right_entity, right_shadow_job_id, compare_mode, key_map) "
         "ON landing.parity_run TO {role}",
+    ),
+    (
+        "GET /customers/{id}/tickets: the page query reads these columns of core.ticket itself (the "
+        "chained rows are probed by chain root; the ticket columns of the answer come from the view)",
+        "GRANT SELECT (ticket_id, source_identity_id, chain_root_ticket_id, chain_depth, opened_at, "
+        "source_deleted_at, is_audit_mode) ON core.ticket TO {role}",
+    ),
+    (
+        "GET /customers/{id}/tickets, /contracts, /offboarding-gaps; GET /offboarding/due: the views "
+        "the reads go through (a view needs SELECT on the view only: it reads its tables as its owner)",
+        "GRANT SELECT ON core.v_ticket_live, core.v_ticket_effective, core.v_customer_tree, "
+        "core.v_contract, core.v_offboarding_gap, core.v_offboarding_due TO {role}",
+    ),
+    (
+        "GET /customers/{id}/contracts, GET /offboarding/due: core.v_contract reads the sold lines through "
+        "core.sold_line_offering_as_of, an inlined SQL function that runs as the caller, so each table "
+        "and the view under it is read with the role's own rights, on the columns the function names "
+        "only; the contracts route also reads the deal's own reference columns",
+        "GRANT SELECT (deal_id, source_system_id, source_identity_id, source_key, source_url, close_date, "
+        "source_deleted_at) ON core.deal TO {role}",
+    ),
+    (
+        "GET /customers/{id}/contracts, GET /offboarding/due: the sold-line columns of "
+        "core.sold_line_offering_as_of",
+        "GRANT SELECT (sold_line_id, deal_id, sku_id, quantity, unit_code, start_date, end_date, "
+        "created_at, source_deleted_at) ON core.sold_line TO {role}",
+    ),
+    (
+        "GET /customers/{id}/contracts, GET /offboarding/due: the SKU columns of the same function",
+        "GRANT SELECT (sku_id, is_bundle, is_ignored) ON core.sku TO {role}",
+    ),
+    (
+        "GET /customers/{id}/contracts, GET /offboarding/due: the mapping columns of the same function",
+        "GRANT SELECT (sku_id, offering_id, quantity_rule, quantity_ratio, unit_code, valid_from, "
+        "valid_to) ON core.sku_offering_map TO {role}",
+    ),
+    (
+        "GET /customers/{id}/contracts, GET /offboarding/due: the offering unit of the same function",
+        "GRANT SELECT (offering_id, default_unit_code) ON core.offering TO {role}",
+    ),
+    (
+        "GET /customers/{id}/contracts, GET /offboarding/due: the unit conversion of the same function",
+        "GRANT SELECT (offering_id, from_unit_code, to_unit_code, valid_from, valid_to, factor) "
+        "ON core.unit_conversion TO {role}",
+    ),
+    (
+        "GET /customers/{id}/contracts, GET /offboarding/due: the SKU replacement chain the same function "
+        "joins (a view: its columns are granted, its tables are read as its owner)",
+        "GRANT SELECT (sku_id, hop_sku_id, lvl) ON core.v_sku_chain TO {role}",
     ),
     (
         "POST /feeds/*/pause|resume: trigger feed_audit writes the audit row as the caller "

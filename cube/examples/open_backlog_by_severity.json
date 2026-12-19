@@ -1,0 +1,31 @@
+{
+  "title": "Current open backlog by severity",
+  "question": "How many tickets are open now, by severity?",
+  "params": {
+    "customer_id": {
+      "type": "integer",
+      "description": "Only this customer (hub customer id).",
+      "required": false
+    }
+  },
+  "query": {
+    "measures": [
+      "tickets.current_open_backlog"
+    ],
+    "dimensions": [
+      "tickets.norm_severity"
+    ],
+    "filters": [
+      {
+        "member": "tickets.customer_id",
+        "operator": "equals",
+        "values": [
+          "$customer_id"
+        ]
+      }
+    ],
+    "order": {
+      "tickets.current_open_backlog": "desc"
+    }
+  }
+}

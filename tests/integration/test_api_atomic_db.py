@@ -336,8 +336,8 @@ async def test_read_over_the_statement_timeout_is_cancelled_as_503_and_connectio
         r = await client.get("/api/v1/_test/slow-read", headers=auth())
         assert asyncio.get_running_loop().time() - started < 4
         assert r.status_code == 503
-        assert r.json()["error"]["code"] == "database_unavailable"
-        assert r.headers["Retry-After"]
+        assert r.json()["error"]["code"] == "query_timeout"  # not an outage: the query was too slow
+        assert "Retry-After" not in r.headers  # the same request would be cancelled again
         # The pooled connection comes back healthy and the timeout did not leak to the session.
         async with single.connect() as conn:
             assert (

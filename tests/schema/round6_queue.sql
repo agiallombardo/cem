@@ -257,10 +257,32 @@ INSERT INTO core.ticket (source_system_id, source_key, opened_at, source_identit
   VALUES (:ta, 'P3-T', :'today'::date - 30, :i1, 'in_progress', 'low') RETURNING ticket_id AS p3 \gset
 SELECT pg_temp.clear();
 UPDATE core.ticket SET norm_status = 'pending' WHERE ticket_id = :p3;
-SELECT count(*) = 1 AS ok_status_queues, min(d) = :'today'::date AS ok_status_from_today FROM pg_temp.pend;
+\echo 'EXPECT an open to open status-only change with no times changes no backlog day: it queues today only (b0003)'
+SELECT count(*) = 1 AS ok_status_queues, min(d) = :'today'::date AS ok_open_to_open_status_today_only FROM pg_temp.pend;
 SELECT pg_temp.clear();
 UPDATE core.ticket SET source_status = 'On Hold' WHERE ticket_id = :p3;
-SELECT min(d) = :'today'::date AS ok_source_status_only_from_today FROM pg_temp.pend;
+SELECT min(d) = :'today'::date AS ok_source_status_only_today_only FROM pg_temp.pend;
+SELECT pg_temp.clear();
+\echo 'EXPECT a status-only change that flips whether the ticket counts in the backlog (open, or has a resolved or closed time) queues from the open day (b0003); each is checked against a rebuild from scratch in the integration tests'
+UPDATE core.ticket SET norm_status = 'closed' WHERE ticket_id = :p3;
+SELECT min(d) = :'today'::date - 30 AS ok_close_with_no_time_from_the_open_day FROM pg_temp.pend;
+SELECT pg_temp.clear();
+UPDATE core.ticket SET closed_at = :'today'::date - 3 WHERE ticket_id = :p3;
+SELECT min(d) = :'today'::date - 30 AS ok_end_time_filled_in_of_a_non_open_ticket_from_the_open_day FROM pg_temp.pend;
+SELECT pg_temp.clear();
+UPDATE core.ticket SET closed_at = NULL WHERE ticket_id = :p3;
+SELECT min(d) = :'today'::date - 30 AS ok_only_end_time_cleared_from_the_open_day FROM pg_temp.pend;
+SELECT pg_temp.clear();
+UPDATE core.ticket SET norm_status = 'in_progress' WHERE ticket_id = :p3;
+SELECT min(d) = :'today'::date - 30 AS ok_reopen_from_the_open_day FROM pg_temp.pend;
+SELECT pg_temp.clear();
+UPDATE core.ticket SET closed_at = :'today'::date - 3 WHERE ticket_id = :p3;
+SELECT min(d) = :'today'::date - 3 AS ok_time_on_an_open_ticket_stays_cheap FROM pg_temp.pend;
+SELECT pg_temp.clear();
+UPDATE core.ticket SET norm_status = 'closed', closed_at = NULL WHERE ticket_id = :p3;
+SELECT min(d) = :'today'::date - 30 AS ok_open_with_time_closed_and_time_cleared_from_the_open_day FROM pg_temp.pend;
+SELECT pg_temp.clear();
+UPDATE core.ticket SET norm_status = 'in_progress' WHERE ticket_id = :p3;
 SELECT pg_temp.clear();
 UPDATE core.ticket SET norm_status = 'resolved', resolved_at = :'today'::date - 6 WHERE ticket_id = :p3;
 SELECT min(d) = :'today'::date - 6 AS ok_resolved_day FROM pg_temp.pend;

@@ -97,3 +97,40 @@ def decode_control_cursor(cursor: str) -> int:
         raise InvalidCursorError("cursor is not valid")
     assert isinstance(i, int)  # noqa: S101 - narrowed by _is_id
     return i
+
+
+def encode_ticket_cursor(opened_at: datetime, ticket_id: int) -> str:
+    return encode_cursor({"o": opened_at.isoformat(), "i": ticket_id})
+
+
+def decode_ticket_cursor(cursor: str) -> tuple[datetime, int]:
+    """Position of the last ticket on the previous page: ``(opened_at, ticket_id)``."""
+    p = _decode(cursor)
+    if p.keys() != {"o", "i"}:
+        raise InvalidCursorError("cursor is not valid")
+    o, i = p["o"], p["i"]
+    if not isinstance(o, str) or not _is_id(i):
+        raise InvalidCursorError("cursor is not valid")
+    try:
+        opened_at = datetime.fromisoformat(o)
+    except ValueError as exc:
+        raise InvalidCursorError("cursor is not valid") from exc
+    if opened_at.utcoffset() is None:
+        raise InvalidCursorError("cursor is not valid")
+    return opened_at, int(i)
+
+
+def encode_customer_cursor(customer_id: int) -> str:
+    return encode_cursor({"c": customer_id})
+
+
+def decode_customer_cursor(cursor: str) -> int:
+    """Position of the last customer on the previous page: its ``customer_id``."""
+    p = _decode(cursor)
+    if p.keys() != {"c"}:
+        raise InvalidCursorError("cursor is not valid")
+    c = p["c"]
+    if not _is_id(c):
+        raise InvalidCursorError("cursor is not valid")
+    assert isinstance(c, int)  # noqa: S101 - narrowed by _is_id
+    return c

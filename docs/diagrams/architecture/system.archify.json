@@ -44,7 +44,8 @@
      "line": 151,
      "end_line": 189
     }
-   ]
+   ],
+   "explanation": "The read routes: customer lookup, a customer's tickets, contracts and offboarding gaps, offboarding/due, feed health, jobs and control, and POST /agent/ask. A read caller's key is scoped; a 503 for an unreachable database carries Retry-After, a query_timeout does not."
   },
   {
    "id": "cli",
@@ -179,6 +180,24 @@
      "end_line": 381
     }
    ]
+  },
+  {
+   "id": "rollup",
+   "type": "backend",
+   "label": "Rollup",
+   "sublabel": "cem summary rollup"
+  },
+  {
+   "id": "agent",
+   "type": "backend",
+   "label": "Read-only agent",
+   "sublabel": "POST /agent/ask, cem agent ask"
+  },
+  {
+   "id": "openrouter",
+   "type": "external",
+   "label": "OpenRouter",
+   "sublabel": "LLM with tools"
   }
  ],
  "connections": [
@@ -248,6 +267,46 @@
    "to": "dlt",
    "label": "ingest run",
    "variant": "dashed"
+  },
+  {
+   "id": "rollup-db",
+   "from": "rollup",
+   "to": "db",
+   "label": "rebuild daily rows per identity"
+  },
+  {
+   "id": "agent-or",
+   "from": "agent",
+   "to": "openrouter",
+   "label": "chat with tools"
+  },
+  {
+   "id": "agent-api",
+   "from": "agent",
+   "to": "api",
+   "label": "records read API",
+   "variant": "dashed"
+  },
+  {
+   "id": "agent-cube",
+   "from": "agent",
+   "to": "cube",
+   "label": "totals (REST)",
+   "variant": "dashed"
+  },
+  {
+   "id": "cli-agent",
+   "from": "cli",
+   "to": "agent",
+   "label": "agent ask",
+   "variant": "dashed"
+  },
+  {
+   "id": "api-agent",
+   "from": "api",
+   "to": "agent",
+   "label": "/agent/ask",
+   "variant": "dashed"
   }
  ],
  "cards": [
@@ -255,17 +314,18 @@
    "dot": "cyan",
    "title": "Jobs go through the database",
    "items": [
-    "No process calls the worker: the API, CLI and scheduler queue jobs; cem ingest run runs a loader itself (delta feeds only)",
-    "Workers claim with FOR UPDATE SKIP LOCKED and hold a lease"
+    "No process calls the worker or the rollup: the API, CLI and scheduler queue jobs; cem ingest run runs a loader itself (delta feeds only)",
+    "Workers claim with FOR UPDATE SKIP LOCKED and hold a lease",
+    "The rollup reads core views and summary.rebuild_queue and writes the daily summary tables; a queue row naming an identity rebuilds only that identity, oldest first within a per-pass budget (a day many identities want is built whole); Cube reads only complete days"
    ]
   },
   {
    "dot": "amber",
-   "title": "Not connected yet",
+   "title": "Not yet verified",
    "items": [
-    "An OpenRouter client (cem.llm.openrouter) exists; no route, worker or job calls it",
+    "The agent answers as A2UI components and writes nothing; records come through the read API, totals through Cube REST",
     "The dlt feeds' records reach landing only, so Cube's business cubes (tickets, alerts, contracts, overage) get none of them (feed health does cover them)",
-    "No Cube server has compiled or queried the models"
+    "No Cube server has compiled or queried the models; the agent's Cube calls and the cube/examples queries are untested against a live Cube"
    ]
   },
   {

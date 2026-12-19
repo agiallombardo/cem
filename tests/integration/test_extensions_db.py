@@ -103,7 +103,7 @@ def test_a_migrated_database_has_none_of_the_optional_extensions(bare_url: str) 
     """Stock PostgreSQL is enough: the schema needs only the contrib modules pg_trgm and btree_gist."""
     assert _installed(bare_url) == set()
     with psycopg.connect(_libpq(bare_url)) as conn:
-        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("b0002",)
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("b0003",)
         names = {r[0] for r in conn.execute("SELECT extname FROM pg_extension").fetchall()}
         leftovers = conn.execute(
             "SELECT count(*) FROM pg_namespace WHERE nspname = 'ag_catalog' OR nspname LIKE '\\_timescaledb%'"

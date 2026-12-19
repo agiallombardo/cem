@@ -81,7 +81,7 @@ tried on Azure):
 ```
 cd "$APP_PATH"
 . antenv/bin/activate
-PYTHONPATH=src python -m cem db upgrade   # b0001 the baseline, b0002 the review fixes
+PYTHONPATH=src python -m cem db upgrade   # b0001 the baseline, b0002 the review fixes, b0003 the ticket backlog trigger
 ```
 
 **Optional extensions.** Only if you want `timescaledb`, `vector` and `age` (nothing needs them today). Right before:
