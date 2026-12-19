@@ -159,6 +159,21 @@ async def test_a_capped_table_that_stands_still_gets_the_full_interval_and_a_war
     ]
 
 
+async def test_stopped_passes_are_standing_still_even_when_first_cut_advances(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """L14-1: a stopped pass marks untried days waiting, so first_cut moves later with nothing built."""
+    events: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(rollup.log, "warning", lambda event, **kw: events.append((event, kw)))
+    plan = [_pass(ticket_daily={"cut": c, "stopped": True}) for c in (3, 5, 7, 9)]
+    waits = await _loop_waits(monkeypatch, plan)
+    assert waits[1:] == [3600, 3600, 3600]  # no pass after the first counts as moved
+    assert events == [
+        ("rollup_not_converging", {"table": "ticket_daily", "passes": 3}),
+        ("rollup_not_converging", {"table": "ticket_daily", "passes": 4}),
+    ]
+
+
 async def test_fewer_gaps_left_is_progress_even_when_first_cut_stands_still(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

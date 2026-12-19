@@ -492,7 +492,7 @@ def _contract_status(o: Outcome, now: str) -> Surface:
         ],
     )
     if not s.data["stats"]:
-        _no_complete_days(s, "No contracts")  # live counts, not day rollups
+        _no_complete_days(s, "No contracts.")  # live counts, not day rollups
     return s
 
 
@@ -506,7 +506,7 @@ def _feed_totals(o: Outcome, now: str) -> Surface:
     s = Surface()
     _stats(s, [(_feed_label(key), _num(v)) for key, v in row.items()])
     if not s.data["stats"]:
-        _no_complete_days(s, "No feeds registered")  # live counts, not day rollups
+        _no_complete_days(s, "No feeds registered.")  # live counts, not day rollups
     return s
 
 

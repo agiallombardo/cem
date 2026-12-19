@@ -737,6 +737,26 @@ async def test_b_a_block_of_failing_fresh_days_does_not_hold_the_queue_or_the_ta
     assert all(db.is_waiting(day_of(i)) for i in range(10, 50))
 
 
+async def test_p14_days_the_day_stop_left_untried_count_as_left_out() -> None:
+    """A first build of 60 days, cap 100, with two adjacent always-failing days: the stop leaves the older
+    days untried (waiting); the pass is capped and counts them in ``waiting_left``."""
+    p = Params(
+        L=60,
+        lookback=0,
+        max_days=100,
+        max_target_days=10,
+        crossover=3,
+        mode="first",
+        full_fail=((58, None), (57, None)),
+    )
+    db, _ = make(p)
+    (res,) = await passes(db, p, 1)
+    assert db.is_complete(day_of(59))
+    assert res.capped
+    assert res.waiting_left == 57  # the untried days (0..56); the two failed days are not counted
+    assert all(db.is_waiting(day_of(i)) for i in range(0, 59))
+
+
 async def test_c_two_failing_waiting_days_do_not_hold_back_an_identity_edit() -> None:
     p = Params(
         L=10,

@@ -232,8 +232,8 @@ def test_no_complete_days_is_said_not_drawn_as_zeros(tool: str, data: dict[str, 
 @pytest.mark.parametrize(
     "tool, text",
     [
-        ("contract_status_counts", "No contracts"),
-        ("feed_health_totals", "No feeds registered"),
+        ("contract_status_counts", "No contracts."),
+        ("feed_health_totals", "No feeds registered."),
     ],
 )
 def test_live_counts_with_no_rows_do_not_claim_missing_days(tool: str, text: str) -> None:

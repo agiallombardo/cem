@@ -841,6 +841,8 @@ async def rollup_table(
     )
     # a day not built waits now: not a day the targets may build
     complete.difference_update(not_built)
+    # days the day stop left untried (not built, not failed) wait and are counted as left out
+    untried = len(not_built) - len(day_failures)
     # every day of the claimed rows is built, waiting, or covered by the continuation (the cut days)
     claim_ids = [r.rebuild_id for r in all_rows]
     cont = plan.first_cut if spec.all_day_scope else None
@@ -866,9 +868,12 @@ async def rollup_table(
             )
         rows += run.rows
         claimed += run.claimed
-    wait_rows, wait_built, _ = await _build_full_days(
+    failed_before = len(day_failures)
+    wait_rows, wait_built, wait_not_built = await _build_full_days(
         engine, settings, spec, plan.retry, day_failures, ps
     )
+    untried += len(wait_not_built) - (len(day_failures) - failed_before)
+    waiting_left = plan.waiting_left + untried
     rows += wait_rows
     result = TableResult(
         spec.name,
@@ -876,7 +881,7 @@ async def rollup_table(
         rows,
         claimed,
         round((time.monotonic() - started) * 1000),
-        plan.first_cut is not None or plan.waiting_left > 0,
+        plan.first_cut is not None or waiting_left > 0,
         plan.first_cut,
         plan.gaps_left,
         run.days,
@@ -887,7 +892,7 @@ async def rollup_table(
         run.promoted,
         run.advanced,
         (*day_failures, *run.day_failures, *run.failures),
-        plan.waiting_left,
+        waiting_left,
         ps.stopped,
     )
     log.info(
@@ -949,7 +954,7 @@ class _PassState:
 
     @property
     def stopped(self) -> bool:
-        """The first builds of the pass failed and nothing was built: nothing more is built or claimed."""
+        """The first builds of the pass failed and nothing was built: nothing more is built (the ``*_all_day`` claim and continuation still run)."""
         return not self.built and self.failures >= MAX_FAILED_DAYS_IN_A_ROW
 
     @property
@@ -1419,6 +1424,9 @@ async def rollup_loop(
                     seen = split.get(r.table)
                     repeats = seen[1] + 1 if seen is not None and seen[0] == r.continuation else 1
                     split[r.table] = (r.continuation, repeats)
+                if r.stopped:
+                    # a stopped pass marks untried days waiting, so first_cut moves later with nothing built
+                    moved = False
                 if moved:
                     progressed = True
                     stalled[r.table] = 0
