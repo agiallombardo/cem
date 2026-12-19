@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Annotated
 
+import psycopg.errors
 import pytest
 import structlog
 from fastapi import Depends, FastAPI
@@ -261,6 +262,25 @@ def test_db_unavailable_maps_to_503_without_leaking_sql(client: TestClient, app:
     assert r.status_code == 503
     assert r.json()["error"]["code"] == "database_unavailable"
     assert "SELECT" not in r.text and "SECRET-KEY" not in r.text
+
+
+def test_a_cancelled_read_is_a_query_timeout_not_an_outage(
+    client: TestClient, app: FastAPI
+) -> None:
+    from cem.api.deps import get_engine
+
+    boom = OperationalError(
+        "SELECT * FROM core.lookup_by_any_id(%(key)s)",
+        {"key": "SECRET-KEY"},
+        psycopg.errors.QueryCanceled("canceling statement due to statement timeout"),
+    )
+    app.dependency_overrides[get_engine] = lambda: FakeEngine(error=boom)
+    r = client.get(LOOKUP, params={"key": "x"}, headers=auth())
+    assert r.status_code == 503 and r.headers["Retry-After"]
+    assert r.json()["error"]["code"] == "query_timeout"
+    assert (
+        "SELECT" not in r.text and "SECRET-KEY" not in r.text and "statement timeout" not in r.text
+    )
 
 
 def test_other_db_error_maps_to_500_without_leaking_sql(client: TestClient, app: FastAPI) -> None:

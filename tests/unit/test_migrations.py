@@ -1092,7 +1092,7 @@ def test_0008_follows_0007() -> None:
     assert (mod.revision, mod.down_revision) == ("0008", "0007")
 
 
-def test_0009_runs_one_file_in_the_alembic_transaction_is_forward_only_and_is_the_only_head(
+def test_0009_runs_one_file_in_the_alembic_transaction_and_is_forward_only(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from alembic.config import Config
@@ -1106,7 +1106,7 @@ def test_0009_runs_one_file_in_the_alembic_transaction_is_forward_only_and_is_th
     spec.loader.exec_module(mod)
     assert (mod.revision, mod.down_revision) == ("0009", "0008")
     script = ScriptDirectory.from_config(Config(str(REPO / "alembic.ini")))
-    assert script.get_heads() == ["0009"]
+    assert script.get_heads() == ["0010"]  # 0010 is the head now, on top of 0009
 
     statements: list[str] = []
 
@@ -1134,6 +1134,101 @@ def test_0009_runs_one_file_in_the_alembic_transaction_is_forward_only_and_is_th
     ]
     assert _SESSION_STATE.search(code) is None
     assert not re.search(r"(?im)^\s*(BEGIN|COMMIT|ROLLBACK)\b", code)
+    with pytest.raises(NotImplementedError, match="forward-fix only"):
+        mod.downgrade()
+
+
+def _queue_ticket_rebuild_body(sql: str) -> str:
+    start = sql.index("CREATE OR REPLACE FUNCTION core.queue_ticket_rebuild()")
+    return sql[start : sql.index("END $$;", start)]
+
+
+def test_0010_replaces_the_ticket_trigger_with_0008s_body_but_one_condition() -> None:
+    """The function is 0008's character for character except the first WHEN of the CASE that picks a status-only
+    change's day: with no resolved or closed time at all (old or new) the day is the first day, not today."""
+    old = _queue_ticket_rebuild_body(
+        (REPO / "migrations" / "sql" / "0008_schema_rev10.sql").read_text(encoding="utf-8")
+    )
+    new = _queue_ticket_rebuild_body(
+        (REPO / "migrations" / "sql" / "0010_ticket_backlog_trigger.sql").read_text(
+            encoding="utf-8"
+        )
+    )
+    changed = "CASE WHEN j.status_only\n"
+    assert old.count(changed) == 1
+    assert (
+        old.replace(
+            changed,
+            "CASE WHEN j.status_only AND (j.o_res IS NOT NULL OR j.n_res IS NOT NULL\n"
+            "                                          OR j.o_clo IS NOT NULL OR j.n_clo IS NOT NULL)\n",
+        )
+        == new
+    )
+
+
+def test_0010_runs_the_function_file_then_the_index_in_autocommit_with_no_session_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    spec = importlib.util.spec_from_file_location(
+        "mig0010", REPO / "migrations" / "versions" / "0010_ticket_backlog_and_chain_index.py"
+    )
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert (mod.revision, mod.down_revision) == ("0010", "0009")
+    script = ScriptDirectory.from_config(Config(str(REPO / "alembic.ini")))
+    assert script.get_heads() == ["0010"]
+
+    log: list[str] = []
+
+    class Cursor:
+        def execute(self, sql: str) -> None:
+            log.append("file:" + sql)
+
+        def __enter__(self) -> Cursor:
+            return self
+
+        def __exit__(self, *exc: Any) -> None:
+            return None
+
+    class Result:
+        def first(self) -> tuple[int] | None:
+            return None if "NOT i.indisvalid" in log[-1] else (1,)
+
+    class Bind:
+        connection = SimpleNamespace(driver_connection=SimpleNamespace(cursor=Cursor))
+
+        def execute(self, statement: Any, params: Any = None) -> Result:
+            log.append("query:" + str(statement))
+            return Result()
+
+    @contextmanager
+    def autocommit() -> Iterator[None]:
+        log.append("autocommit:begin")
+        yield
+        log.append("autocommit:end")
+
+    monkeypatch.setattr(
+        mod,
+        "op",
+        SimpleNamespace(
+            get_bind=lambda: Bind(),
+            get_context=lambda: SimpleNamespace(autocommit_block=autocommit),
+            execute=lambda sql: log.append("op:" + sql),
+        ),
+    )
+    mod.upgrade()
+    kinds = [entry.split(":", 1)[0] for entry in log]
+    assert kinds == ["file", "autocommit", "query", "op", "autocommit", "query"]
+    assert "CREATE INDEX CONCURRENTLY IF NOT EXISTS ticket_chain_identity_idx" in log[3]
+    assert "WHERE chain_depth > 0" in log[3]
+    for entry in log[
+        1:
+    ]:  # the autocommit steps (the function file's own SET clauses are not session state)
+        assert _SESSION_STATE.search(re.sub(r"(?m)--.*$", "", entry.split(":", 1)[1])) is None
     with pytest.raises(NotImplementedError, match="forward-fix only"):
         mod.downgrade()
 

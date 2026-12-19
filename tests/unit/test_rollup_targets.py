@@ -115,13 +115,80 @@ def test_budget_split_builds_the_oldest_days_and_continues_from_the_first_left_o
 
 
 def test_targets_after_an_exhausted_budget_are_left_untouched() -> None:
-    p = plan([row(1, 1, 8), row(2, 2, 8), row(3, 3, 8)], budget=3)
-    # target 1 uses 2 days, target 2 gets 1 of its 2 and continues, target 3 is not reached
+    p = plan([row(1, 1, 8), row(2, 2, 8), row(3, 3, 8)], budget=4)
+    # targets 1 and 2 use 2 days each; target 3 is not reached
     assert [(w.identity_id, w.days, w.continue_from) for w in p.work] == [
         (1, [d(8), d(9)], None),
-        (2, [d(8)], d(9)),
+        (2, [d(8), d(9)], None),
     ]
-    assert p.left == 2  # the continued one and the one not reached
+    assert p.left == 1 and p.head == 3 and p.finished == 2
+
+
+def test_a_target_that_does_not_fit_the_rest_of_the_budget_is_not_started() -> None:
+    p = plan([row(1, 1, 8), row(2, 2, 6), row(3, 3, 8)], budget=3)
+    # target 1 uses 2 days; target 2 wants 4 and does not fit the 1 left: first next pass, not split now.
+    # Target 3 (2 days) would fit but waits behind it: the line stays first come first served.
+    assert [(w.identity_id, w.days) for w in p.work] == [(1, [d(8), d(9)])]
+    assert p.left == 2 and p.head == 2 and p.continuation is None and p.finished == 1
+
+
+def test_a_target_that_alone_exceeds_the_budget_is_split_even_when_it_is_not_first_in_line() -> (
+    None
+):
+    p = plan([row(1, 1, 10), row(2, 2, 2)], budget=3)  # target 1 has no day to build
+    assert [(w.identity_id, w.days, w.continue_from) for w in p.work] == [
+        (1, [], None),
+        (2, [d(2), d(3), d(4)], d(5)),
+    ]
+    assert p.continuation == (2, d(5)) and p.head is None and p.left == 1 and p.finished == 1
+
+
+def test_no_day_targets_behind_a_deferred_target_are_still_finished() -> None:
+    p = plan([row(1, 1, 8), row(2, 2, 2), row(3, 3, 10)], budget=3)
+    assert [(w.identity_id, w.days) for w in p.work] == [(1, [d(8), d(9)]), (3, [])]
+    assert p.left == 1 and p.head == 2
+
+
+def test_a_churning_target_larger_than_the_budget_converges() -> None:
+    """One identity spanning more days than the budget, a fresh old row queued every pass. With another
+    target's work in the way it is deferred (first next pass) instead of restarting its first days, and
+    alone it is split: its continuation moves to the front of the line and the days complete."""
+    queue = [row(1, 9, 9), row(2, 1, 1)]  # a small target ahead of a 9-day target at budget 5
+    next_id = 3
+    built: list[tuple[int | None, date]] = []
+    for _ in range(6):
+        p = plan(queue, budget=5)
+        claimed: set[int] = set()
+        for w in p.work:
+            built += [(w.identity_id, day) for day in w.days]
+            claimed.update(w.row_ids)
+            if w.continue_from is not None:
+                queue.append(row(next_id, w.identity_id, w.continue_from.day))
+                next_id += 1
+        queue = [r for r in queue if r.rebuild_id not in claimed]
+        queue.append(row(next_id, 1, 9))  # the churn: a fresh row, but a recent one
+        next_id += 1
+    assert {day for ident, day in built if ident == 1} == {d(n) for n in range(1, 10)}
+
+
+def test_days_are_listed_only_as_far_as_the_budget_needs() -> None:
+    """A target far longer than the budget costs the budget and one more day, not its whole span."""
+    big = [row(1, 1, None), row(2, 2, None)]  # no from_day: the start, years back
+    long_span = {date(2000, 1, 1) + timedelta(days=i) for i in range(10_000)}
+    p = plan_targets(
+        big,
+        start=date(2000, 1, 1),
+        today=date(2027, 6, 1),
+        complete=long_span,
+        full_days=set(),
+        budget=5,
+        day_scope="ticket_day",
+        noid_scope="ticket_noid_day",
+    )
+    assert [(w.identity_id, len(w.days), w.continue_from) for w in p.work] == [
+        (1, 5, date(2000, 1, 6))
+    ]
+    assert p.left == 2 and p.head == 2
 
 
 def test_a_target_with_no_days_after_the_budget_is_still_finished() -> None:
@@ -161,6 +228,58 @@ def test_progress_converges_under_a_steady_stream_of_old_rows() -> None:
         queue.append(row(next_id, 1, 1))  # the churn
         next_id += 1
     assert 2 in done
+
+
+# ---- crossover: days many targets want are built in full -----------------------------------------------
+
+
+def crossover_rows(n: int, day: int) -> list[QueueRow]:
+    return [row(i + 1, 100 + i, day) for i in range(n)]
+
+
+def test_days_wanted_by_enough_targets_are_promoted_and_dropped_from_every_target() -> None:
+    p = plan(crossover_rows(5, 7), crossover=5, room=10)
+    assert p.promoted == [d(7), d(8), d(9)]
+    assert all(w.days == [] for w in p.work) and p.finished == 5 and p.left == 0
+
+
+def test_fewer_targets_than_the_threshold_promote_nothing() -> None:
+    p = plan(crossover_rows(4, 7), crossover=5, room=10)
+    assert p.promoted == []
+    assert [w.days for w in p.work] == [[d(7), d(8), d(9)]] * 4
+
+
+def test_demand_counts_each_day_separately() -> None:
+    # 3 targets from the 3rd, 2 more from the 7th: with a threshold of 4 only the days from the 7th qualify
+    rows = [row(1, 1, 3), row(2, 2, 3), row(3, 3, 3), row(4, 4, 7), row(5, 5, 7)]
+    p = plan(rows, crossover=4, room=10)
+    assert p.promoted == [d(7), d(8), d(9)]
+    assert p.work[0].days == [d(3), d(4), d(5), d(6)]  # the days before the 7th stay per target
+    assert p.work[3].days == []
+
+
+def test_promotion_is_limited_to_the_room_left_and_takes_the_most_wanted_days_first() -> None:
+    rows = [row(1, 1, 3), row(2, 2, 3), row(3, 3, 3), row(4, 4, 7), row(5, 5, 7)]
+    p = plan(rows, crossover=2, room=2)
+    # the 7th, 8th and 9th are wanted by 5 targets, the 3rd to 6th by 3: two of the three most wanted days
+    assert len(p.promoted) == 2 and set(p.promoted) <= {d(7), d(8), d(9)}
+    assert not set(p.promoted) & {day for w in p.work for day in w.days}
+
+
+def test_no_room_means_no_promotion() -> None:
+    assert plan(crossover_rows(5, 7), crossover=5, room=0).promoted == []
+    assert plan(crossover_rows(5, 7)).promoted == []  # no threshold given
+
+
+def test_only_complete_days_outside_the_full_plan_are_promoted() -> None:
+    p = plan(
+        crossover_rows(3, 4), crossover=3, room=10, complete=ALL - {d(6)}, full_days={d(8), d(9)}
+    )
+    assert p.promoted == [
+        d(4),
+        d(5),
+        d(7),
+    ]  # the 6th is a gap, the 8th and 9th are built in full already
 
 
 def test_other_scopes_are_ignored() -> None:

@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from cem.api.auth import Caller
 from cem.api.deps import read_conn
 from cem.config import Settings
-from cem.db.errors import is_db_unavailable
+from cem.db.errors import db_error_details, is_db_unavailable
 from cem.db.transaction import transaction
 
 pytestmark = pytest.mark.integration
@@ -28,6 +28,7 @@ async def test_read_conn_sets_a_transaction_local_statement_timeout(engine: Asyn
     with pytest.raises(DBAPIError) as info:
         await conn.execute(text("SELECT pg_sleep(5)"))
     assert is_db_unavailable(info.value)  # the API answers 503, not 500
+    assert db_error_details(info.value)[0] == "57014"  # and names it query_timeout, not an outage
     await gen.aclose()
     # transaction-local: the pooled connection is back to the server default
     async with transaction(engine, "t") as other:

@@ -257,10 +257,11 @@ INSERT INTO core.ticket (source_system_id, source_key, opened_at, source_identit
   VALUES (:ta, 'P3-T', :'today'::date - 30, :i1, 'in_progress', 'low') RETURNING ticket_id AS p3 \gset
 SELECT pg_temp.clear();
 UPDATE core.ticket SET norm_status = 'pending' WHERE ticket_id = :p3;
-SELECT count(*) = 1 AS ok_status_queues, min(d) = :'today'::date AS ok_status_from_today FROM pg_temp.pend;
+\echo 'EXPECT a status-only change of a ticket with no resolved or closed time queues from its open day (0010): its backlog days all depend on the status'
+SELECT count(*) = 1 AS ok_status_queues, min(d) = :'today'::date - 30 AS ok_status_from_the_open_day FROM pg_temp.pend;
 SELECT pg_temp.clear();
 UPDATE core.ticket SET source_status = 'On Hold' WHERE ticket_id = :p3;
-SELECT min(d) = :'today'::date AS ok_source_status_only_from_today FROM pg_temp.pend;
+SELECT min(d) = :'today'::date - 30 AS ok_source_status_only_from_the_open_day FROM pg_temp.pend;
 SELECT pg_temp.clear();
 UPDATE core.ticket SET norm_status = 'resolved', resolved_at = :'today'::date - 6 WHERE ticket_id = :p3;
 SELECT min(d) = :'today'::date - 6 AS ok_resolved_day FROM pg_temp.pend;

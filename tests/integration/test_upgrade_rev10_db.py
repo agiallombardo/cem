@@ -209,9 +209,9 @@ def test_every_constraint_is_validated_and_every_index_is_valid(upgraded: Upgrad
     assert bad_indexes == []
 
 
-def test_one_upgrade_from_0006_to_head_runs_0007_then_0008_then_0009() -> None:
+def test_one_upgrade_from_0006_to_head_runs_0007_then_0008_then_0009_then_0010() -> None:
     """The combined run the runbooks tell nobody to do, but a bare ``cem db upgrade`` is: 0007's index over
-    duplicate open rejects, then 0008 and 0009, in one call."""
+    duplicate open rejects, then 0008, 0009 and 0010, in one call."""
     with throwaway_database() as url:
         upgrade(url, "0006")
         with connect(url) as conn:
@@ -224,7 +224,7 @@ def test_one_upgrade_from_0006_to_head_runs_0007_then_0008_then_0009() -> None:
                     (system_id,),
                 )
         upgrade(url, "head")
-        assert revision_of(url) == "0009"
+        assert revision_of(url) == "0010"
         with connect(url) as conn:
             index_states = rows(
                 conn,
@@ -288,7 +288,7 @@ def test_a_combined_run_that_fails_in_0008_keeps_0007_and_finishes_on_the_next_r
                 "WHERE source_key = 'T-100'"
             )
         upgrade(url, "head")
-        assert revision_of(url) == "0009"
+        assert revision_of(url) == "0010"
 
 
 def test_existing_rows_are_untouched(upgraded: Upgraded) -> None:
@@ -524,6 +524,9 @@ def no_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _equals_a_clean_head(url: str, clean_head_url: str) -> None:
+    """The database the runbook stopped at (0008, or head already) goes on to head, then has what a clean one has:
+    0009's extensions are not in the snapshot, 0010's function and index are."""
+    upgrade(url, "head")
     assert compare(snapshot(libpq_url(clean_head_url)), snapshot(libpq_url(url))) == []
 
 
@@ -1674,5 +1677,5 @@ def test_a_version_table_changed_during_the_run_is_restored_as_the_readme_says(
         assert revision_of(url) == "0007"
         rerun = _cli(url, "uv run cem db upgrade")
         assert rerun.returncode == 0, rerun.stderr
-        assert revision_of(url) == "0009"  # the README's bare re-run goes on past 0008
+        assert revision_of(url) == "0010"  # the README's bare re-run goes on past 0008
         _equals_a_clean_head(url, clean_head_url)

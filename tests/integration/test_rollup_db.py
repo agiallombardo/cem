@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from datetime import date
+from typing import Any
 
 import pytest
 from alembic import command
@@ -533,3 +534,157 @@ async def test_the_backlog_rule_for_closed_cancelled_and_open_tickets(eng: Async
         ("task", "2026-12-08", 1, 0),
         ("task", "2026-12-09", 1, 0),
     ]
+
+
+async def test_closing_a_ticket_with_no_times_queues_its_open_day_and_the_rebuild_matches_a_rebuild_from_scratch(
+    eng: AsyncEngine,
+) -> None:
+    """R4-2: a ticket with neither resolved_at nor closed_at counts in the backlog on every day while its status
+    is open, so the status change must reach back to the open day (migration 0010), else the built days older
+    than the lookback keep the old answer and a from-scratch rebuild disagrees."""
+    settings = _settings(rollup_lookback_days=0)
+    for stmt in _BACKLOG_TICKETS.split(";\n"):
+        await _sql(eng, stmt)
+    await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
+    await _drain_queue(eng)
+    backlog = (
+        "SELECT activity_date::text, open_backlog_count FROM summary.ticket_daily d "
+        "JOIN core.source_identity i USING (source_identity_id) "
+        "WHERE i.source_key = 'ACC-F8' AND norm_class = 'task' ORDER BY 1"
+    )
+    assert [r[1] for r in await _rows(eng, backlog)] == [1, 1, 1, 1, 1]  # the 5th .. the 9th
+
+    await _sql(eng, "UPDATE core.ticket SET norm_status = 'closed' WHERE source_key = 'F-OPEN'")
+    queued = await _rows(
+        eng,
+        "SELECT from_day::text FROM summary.rebuild_queue q JOIN core.source_identity i "
+        "USING (source_identity_id) WHERE processed_at IS NULL AND i.source_key = 'ACC-F8'",
+    )
+    assert queued == [("2026-12-05",)]  # its open day, not today
+    await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
+    incremental = await _rows(eng, _TICKETS_ALL)
+    assert await _rows(eng, backlog) == [
+        ("2026-12-05", 0)
+    ]  # later days have nothing to show: not written
+
+    await _sql(eng, "DELETE FROM summary.ticket_daily")
+    await _sql(eng, "DELETE FROM summary.day_state WHERE summary_table = 'ticket_daily'")
+    await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
+    assert await _rows(eng, _TICKETS_ALL) == incremental  # a rebuild gives the same answer
+
+
+_TICKETS_ALL = (
+    "SELECT COALESCE(i.source_key, '-'), d.activity_date::text, d.norm_class, d.norm_severity, "
+    "d.opened_count, d.resolved_count, d.closed_count, d.open_backlog_count "
+    "FROM summary.ticket_daily d LEFT JOIN core.source_identity i USING (source_identity_id) "
+    "ORDER BY 1, 2, 3, 4"
+)
+
+
+# ---- crossover, failing targets, batched claims -----------------------------------------------------
+
+
+async def test_days_many_targets_want_are_built_in_full_and_dropped_from_the_targets(
+    eng: AsyncEngine,
+) -> None:
+    settings = _settings(rollup_lookback_days=0, rollup_target_crossover=2)
+    await _seed_second_identity(eng)
+    await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
+    await _drain_queue(eng)
+    await _sql(
+        eng, "UPDATE core.ticket SET norm_severity = 'low' WHERE source_key = 'B1'"
+    )  # the 5th
+    await _sql(
+        eng, "UPDATE core.ticket SET norm_severity = 'low' WHERE source_key = 'T2'"
+    )  # the 6th
+
+    (r,) = await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
+
+    # the 6th .. the 9th are wanted by both identities: four full days; only B's 5th is left to its target
+    assert (r.days_built, r.crossover_days, r.target_days_built, r.targets_left) == (4, 4, 1, 0)
+    assert r.queue_claimed == 2
+    assert all(q[4] for q in await _queue_state(eng))
+    severities = await _rows(
+        eng,
+        "SELECT d.activity_date::text, i.source_key, d.norm_severity FROM summary.ticket_daily d "
+        "JOIN core.source_identity i USING (source_identity_id) "
+        "WHERE i.source_key IN ('ACC-B', 'ACC-tk') AND d.norm_class = 'incident' "
+        "AND d.activity_date IN ('2026-12-05', '2026-12-09') ORDER BY 1, 2, 3",
+    )
+    assert ("2026-12-05", "ACC-B", "low") in severities
+    assert ("2026-12-09", "ACC-tk", "low") in severities
+
+
+async def test_a_failing_target_is_logged_left_unclaimed_and_does_not_block_the_others(
+    eng: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cem.summary import rollup
+    from cem.summary.rollup import RollupFailedError
+
+    settings = _settings(rollup_lookback_days=0)
+    await _seed_second_identity(eng)
+    await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
+    await _drain_queue(eng)
+    await _sql(eng, "UPDATE core.ticket SET norm_severity = 'low' WHERE source_key = 'B1'")
+    await _sql(eng, "UPDATE core.ticket SET norm_severity = 'low' WHERE source_key = 'T2'")
+    bad = (
+        await _rows(
+            eng, "SELECT source_identity_id FROM core.source_identity WHERE source_key = 'ACC-B'"
+        )
+    )[0][0]
+
+    real = rollup._build_target_day
+
+    async def flaky(conn: Any, spec: Any, day: date, identity_id: int | None) -> int:
+        if identity_id == bad:
+            raise ValueError("boom")
+        return await real(conn, spec, day, identity_id)
+
+    events: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(rollup, "_build_target_day", flaky)
+    monkeypatch.setattr(rollup.log, "error", lambda event, **kw: events.append((event, kw)))
+    with pytest.raises(RollupFailedError) as info:
+        await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
+    assert info.value.tables == ["ticket_daily"]
+    failed = [kw for event, kw in events if event == "rollup_target_failed"]
+    assert [(k["table"], k["identity_id"], k["error_type"]) for k in failed] == [
+        ("ticket_daily", bad, "ValueError")
+    ]
+    state = await _queue_state(eng)
+    assert [(q[1], q[4]) for q in state] == [("ACC-B", False), ("ACC-tk", True)]  # B stays queued
+    low = await _rows(
+        eng,
+        "SELECT count(*) FROM summary.ticket_daily d JOIN core.source_identity i USING (source_identity_id) "
+        "WHERE i.source_key = 'ACC-tk' AND d.norm_severity = 'low' AND d.norm_class = 'incident'",
+    )
+    assert low[0][0] == 4  # the other target was built: the 6th .. the 9th
+
+    monkeypatch.setattr(rollup, "_build_target_day", real)  # fixed: the next pass finishes it
+    await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
+    assert all(q[4] for q in await _queue_state(eng))
+
+
+async def test_finished_targets_are_claimed_together_and_a_continuation_with_its_own_claim(
+    eng: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cem.summary import rollup
+
+    settings = _settings(rollup_lookback_days=0)
+    await _seed_second_identity(eng)
+    await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
+    await _drain_queue(eng)
+    await _sql(eng, "UPDATE core.ticket SET norm_severity = 'low' WHERE source_key = 'B1'")
+    await _sql(eng, "UPDATE core.ticket SET norm_severity = 'low' WHERE source_key = 'T2'")
+    await _sql(eng, "UPDATE core.ticket SET norm_severity = 'low' WHERE source_key = 'N1'")
+
+    claims: list[int] = []
+    real = rollup._claim
+
+    async def counting(conn: Any, ids: Any) -> None:
+        claims.append(len(ids))
+        await real(conn, ids)
+
+    monkeypatch.setattr(rollup, "_claim", counting)
+    (r,) = await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
+    assert r.queue_claimed == 3 and r.targets_finished == 3
+    assert claims == [3]  # three finished targets, one UPDATE

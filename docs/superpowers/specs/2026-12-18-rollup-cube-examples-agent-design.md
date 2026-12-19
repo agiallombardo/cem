@@ -38,7 +38,13 @@ no-identity target), insert with the same predicate written into the SQL text (s
 Targets run oldest waiting row first, at most `CEM_ROLLUP_MAX_TARGET_DAYS` (2000) target-days a pass. A target the
 budget runs out in builds its oldest days, is marked processed and queues one `rollup_cap_continuation` row
 (same scope and identity) from the first day left out; it joins the back of the line, so new old rows of a busy
-identity cannot starve another target, and targets not reached keep their rows untouched. Back-dated rows of any
+identity cannot starve another target, and targets not reached keep their rows untouched. Only a target that
+alone exceeds the budget is split; once other target work ran, a target that does not fit the rest is not started
+(first next pass), so a churning large target does not rebuild its first days forever. Crossover: a day wanted by at
+least `CEM_ROLLUP_TARGET_CROSSOVER` (50, at least 2) targets is built in full, within the room `CEM_ROLLUP_MAX_DAYS`
+leaves, and dropped from every target (a bulk change over 2000 identities costs its days, not 2000 times its days).
+Finished targets are claimed in one statement; a target that fails is logged (`rollup_target_failed`), left unclaimed,
+the others run, and the table fails the pass at the end. Back-dated rows of any
 scope still lower the start, so a back-dated record becomes a gap and is built in full.
 
 The start is `CEM_ROLLUP_START_DATE` when set (recommended in production), else the earliest day already in
@@ -60,7 +66,7 @@ and cut-over shadows out), grouped by source system, identity, offering, class a
 |---|---|
 | `opened_count`, `top_level_opened_count` | `effective_opened_at` on the day (top level: `is_top_level`) |
 | `resolved_count`, `closed_count` | `resolved_at` / `closed_at` on the day |
-| `open_backlog_count` | opened before the end of the day and not ended before it. Ended = `resolved_at` or `closed_at` before the day's end, whatever the status (a cancelled ticket with a `closed_at` counts until then). A ticket whose status is not open (`core.norm_status.is_open`) with neither timestamp has no usable end time and is in no day's backlog. `updated_at` is not an end time (it moves on every re-pull). Computed from timestamps, so a rebuild gives the same answer unless the records changed |
+| `open_backlog_count` | opened before the end of the day and not ended before it. Ended = `resolved_at` or `closed_at` before the day's end, whatever the status (a cancelled ticket with a `closed_at` counts until then). A ticket whose status is not open (`core.norm_status.is_open`) with neither timestamp has no usable end time and is in no day's backlog. `updated_at` is not an end time (it moves on every re-pull). Computed from timestamps, so a rebuild gives the same answer unless the records changed (a status change of a ticket with no resolved or closed time queues its rebuild from the open day, migration 0010) |
 | `sum_ack_seconds`, `sum_first_response_seconds` | on the day of the acknowledgement / first response, from `effective_opened_at`, never negative |
 | `sum_resolve_seconds`, `sum_time_worked_seconds` | on the resolve day; time worked is `chain_time_worked_seconds` |
 | `audit_mode_opened_count` | `core.v_ticket_audit_mode` opened on the day; in no other count |
@@ -82,7 +88,9 @@ other tables still run (one `rollup_pass_failed` event per pass); the loop carri
 one-shot run exits 3 when every failure is the database being unavailable, else 1. After a capped pass in which
 a capped table made progress (its first left-out day moved later, or fewer never-built days were left out) the loop waits at most 60 s instead of the full
 interval; a capped table that stands still gets the full interval and a `rollup_not_converging` warning from
-the third pass (fewer identity targets left than the pass before also counts as progress). `CEM_ROLLUP_MAX_DAYS` must exceed `CEM_ROLLUP_LOOKBACK_DAYS` + 1.
+the third pass. Identity targets count as progress when a target finished, fewer are left, or days were built and the
+line moved (the oldest waiting queue row is later or gone, or the split target's continuation starts later): the count of
+targets alone cannot tell, since one oversized target, or five of them taking turns, keep it flat while every pass builds a full budget. `CEM_ROLLUP_MAX_DAYS` must exceed `CEM_ROLLUP_LOOKBACK_DAYS` + 1.
 
 **Known limits.** A disposition that lands more than the lookback after receipt is not reflected until that
 day is rebuilt. Full ticket days read the whole effective view (about 2 s at 2 million tickets), so a 100-day
@@ -110,7 +118,7 @@ New read endpoints the record tools need, over views that exist (no schema chang
 
 | Endpoint | Reads |
 |---|---|
-| `GET /api/v1/customers/{customer_id}/tickets` (keyset paged) | `core.v_ticket_effective` for the customer's identities |
+| `GET /api/v1/customers/{customer_id}/tickets` (keyset paged) | `core.v_ticket_effective` for the customer's identities, per identity: unchained tickets by `ticket_identity_opened_idx`, chained ones by `ticket_chain_identity_idx` (0010), each skipping rows the view hides by cheap tests before the view is probed |
 | `GET /api/v1/customers/{customer_id}/contracts` | `core.v_contract` |
 | `GET /api/v1/customers/{customer_id}/offboarding-gaps` | `core.v_offboarding_gap` |
 | `GET /api/v1/offboarding/due` | `core.v_offboarding_due` |

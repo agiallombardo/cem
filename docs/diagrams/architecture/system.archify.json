@@ -9,7 +9,7 @@
   "repository": {
    "url": "https://github.com/agiallombardo/cem.git",
    "provider": "github",
-   "revision": "202c8fcae6b7845cda1379f016b25b77f22cac0c"
+   "revision": "780eba676d7db528bb40f5264984b6a86b7f120c"
   },
   "feedback_links": false
  },
@@ -173,8 +173,13 @@
    "sources": [
     {
      "path": "src/cem/summary/rollup.py",
-     "line": 428,
-     "end_line": 470
+     "line": 279,
+     "end_line": 333
+    },
+    {
+     "path": "src/cem/summary/rollup.py",
+     "line": 603,
+     "end_line": 678
     },
     {
      "path": "scripts/run/rollup.sh",
@@ -331,7 +336,7 @@
    "items": [
     "No process calls the worker or the rollup: the API, CLI and scheduler queue jobs; cem ingest run runs a loader itself (delta feeds only)",
     "Workers claim with FOR UPDATE SKIP LOCKED and hold a lease",
-    "The rollup reads core views and summary.rebuild_queue and writes the daily summary tables; a queue row naming an identity rebuilds only that identity, oldest first within a per-pass budget; Cube reads only complete days"
+    "The rollup reads core views and summary.rebuild_queue and writes the daily summary tables; a queue row naming an identity rebuilds only that identity, oldest first within a per-pass budget (a day many identities want is built whole); Cube reads only complete days"
    ]
   },
   {

@@ -995,7 +995,7 @@ No new tables are needed unless the source brings a new *kind* of thing.
 | Lines sold under a SKU | `sold_line_sku_idx` |
 | Mapping in force for a SKU on a date | `sku_offering_map` exclusion index (leads with `sku_id`) |
 | Unmapped product text | `product_map_unmapped_idx` |
-| A customer's tickets, newest first (paged) | `ticket_identity_opened_idx (source_identity_id, opened_at DESC, ticket_id DESC)`, on `core.ticket` |
+| A customer's tickets, newest first (paged) | `ticket_identity_opened_idx (source_identity_id, opened_at DESC, ticket_id DESC)`, on `core.ticket`; the migrated (chained) ones through `ticket_chain_identity_idx`, the same columns `WHERE chain_depth > 0` |
 | Open tickets by severity | `ticket_status_idx (norm_status, norm_severity, opened_at)` |
 | Find a ticket by the number people quote | `ticket_number_idx (lower(source_number))` |
 | Children of a ticket | `ticket_parent_idx` |

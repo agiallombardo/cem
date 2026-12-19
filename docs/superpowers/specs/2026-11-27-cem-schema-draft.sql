@@ -1382,6 +1382,8 @@ CREATE INDEX ticket_audit_mode_idx ON core.ticket (opened_at) WHERE is_audit_mod
 -- The later members of a migration chain, found by the root. The root itself has depth 0 and is read by its
 -- primary key, so the index holds only the migrated tickets (about one row in ten).
 CREATE INDEX ticket_chain_idx ON core.ticket (chain_root_ticket_id) WHERE chain_depth > 0;
+-- One identity's chained tickets in opened order (the customer ticket page; migration 0010).
+CREATE INDEX ticket_chain_identity_idx ON core.ticket (source_identity_id, opened_at DESC, ticket_id DESC) WHERE chain_depth > 0;
 CREATE TRIGGER ticket_updated BEFORE UPDATE ON core.ticket
   FOR EACH ROW EXECUTE FUNCTION core.set_updated_at();
 -- Keeps chain_root_ticket_id and chain_depth: taken from the legacy ticket on insert and whenever
@@ -2531,7 +2533,9 @@ CREATE TRIGGER customer_rebuild AFTER UPDATE ON core.customer
 --
 -- EXCEPTION, so that hourly status churn stays cheap: when the only columns that changed outside that list are
 -- norm_status, source_status, resolved_at and closed_at, the day is the current UTC day or the old or new resolved or
--- closed day, whichever is earliest, with no chain start.
+-- closed day, whichever is earliest, with no chain start. When old and new resolved_at and closed_at are ALL NULL
+-- the ticket has no end time, its current status alone decides whether it counts in the open backlog on every day
+-- since it opened, so the change queues from the first day like any other (migration 0010).
 CREATE FUNCTION core.queue_ticket_rebuild() RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
@@ -2599,7 +2603,8 @@ BEGIN
       WHERE %1$s
     ), r AS (
       SELECT j.*,
-             CASE WHEN j.status_only
+             CASE WHEN j.status_only AND (j.o_res IS NOT NULL OR j.n_res IS NOT NULL
+                                          OR j.o_clo IS NOT NULL OR j.n_clo IS NOT NULL)
                   THEN LEAST($1, (LEAST(j.o_res, j.n_res, j.o_clo, j.n_clo) AT TIME ZONE 'UTC')::date)
                   ELSE (LEAST(j.o_opened, j.n_opened, j.o_res, j.n_res, j.o_clo, j.n_clo,
                               CASE WHEN j.nchained THEN core.ticket_chain_start(j.nroot) END,

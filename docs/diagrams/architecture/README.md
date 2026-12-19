@@ -1,7 +1,7 @@
 # Architecture diagrams
 
 How CEM is put together and the two ways to run it. Drawn with
-[Archify](https://github.com/tt-a1i/archify) from the code at commit `202c8fc`. They were drawn from
+[Archify](https://github.com/tt-a1i/archify) from the code at commit `780eba6`. They were drawn from
 reading the code and configuration; the Azure one has **not** been checked against a live deployment.
 
 Arrows in these architecture diagrams point from the initiator of a call or connection, except the
@@ -27,7 +27,7 @@ node <archify>/bin/export-svg.mjs <file>.html <new-file>.svg light
 - Steps 1 to 4 are the dlt feeds' path: extract, stage, read back, land.
 - The API, CLI and scheduler queue jobs; `cem ingest run` runs a loader itself, delta feeds only (dashed CLI arrows; the dashed Cube arrow means not yet run).
 - The dlt feeds' records reach `landing` only, so Cube's business cubes (tickets, alerts, contracts, overage) get none of them (feed health does cover them).
-- The rollup (`cem summary rollup`, the compose `rollup` service) reads core views and `summary.rebuild_queue` and writes the daily `summary` tables; a queue row naming an identity rebuilds only that identity, oldest first within a per-pass budget, and Cube reads only complete days.
+- The rollup (`cem summary rollup`, the compose `rollup` service) reads core views and `summary.rebuild_queue` and writes the daily `summary` tables; a queue row naming an identity rebuilds only that identity, oldest first within a per-pass budget (a day many identities want is built whole), and Cube reads only complete days.
 - The read-only agent (`POST /api/v1/agent/ask`, `cem agent ask`) calls OpenRouter with two tools: the records read API for records and Cube REST for totals. It answers as A2UI components and writes nothing.
 - No Cube server has compiled or queried the models, so the agent's Cube calls and `cube/examples` are untested against a live Cube.
 

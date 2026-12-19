@@ -451,3 +451,213 @@ async def test_tickets_of_a_customer_with_many_identities_page_like_one_sorted_q
     for limit in (4, 7, 200):
         items = await _ticket_pages(client, customer, limit=limit)
         assert [i["ticket_id"] for i in items] == expected
+
+
+# ---- a migrated customer: the legacy identity's tickets are all superseded -------------------------
+
+_MIGRATED = 2500  # legacy tickets, each with a successor hop on the other identity (chain_depth 1)
+
+
+@dataclass(frozen=True)
+class Migrated:
+    customer: int
+    legacy_identity: int
+    successor_identity: int
+    other_customers: int
+
+
+async def _build_migrated(engine: AsyncEngine) -> Migrated:
+    """One customer with a legacy identity and a successor identity after a cut-over: every legacy ticket has
+    a live successor hop (hidden), 100 more legacy tickets are deleted or audit-mode (hidden), 50 are plain
+    and visible; the hub also holds other customers' chained tickets (the index must not read them)."""
+    tag = uuid.uuid4().hex[:8]
+    async with transaction(engine, "test") as conn:
+        legacy_sys = await _one(
+            conn,
+            "INSERT INTO core.source_system (code, name, domain) VALUES (:c, :c, 'ticketing') "
+            "RETURNING source_system_id",
+            c=f"it_old_{tag}",
+        )
+        succ_sys = await _one(
+            conn,
+            "INSERT INTO core.source_system (code, name, domain) VALUES (:c, :c, 'ticketing') "
+            "RETURNING source_system_id",
+            c=f"it_new_{tag}",
+        )
+        customer = await _one(
+            conn,
+            "INSERT INTO core.customer (display_name) VALUES (:n) RETURNING customer_id",
+            n=f"Migrated {tag}",
+        )
+
+        async def identity(system: int, key: str, cust: int) -> int:
+            ident = await _one(
+                conn,
+                "INSERT INTO core.source_identity (source_system_id, source_key, source_name, norm_status) "
+                "VALUES (:s, :k, :k, 'active') RETURNING source_identity_id",
+                s=system,
+                k=f"{key}-{tag}",
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, "
+                    "confidence, link_status, decided_by) VALUES (:i, :c, 'manual', 1, 'confirmed', 't')"
+                ),
+                {"i": ident, "c": cust},
+            )
+            return ident
+
+        legacy_identity = await identity(legacy_sys, "old", customer)
+        successor_identity = await identity(succ_sys, "new", customer)
+        await conn.execute(
+            text(
+                "INSERT INTO core.ticket (source_system_id, source_key, source_identity_id, opened_at, "
+                "norm_status) SELECT :s, 'L' || g || '-' || :tag, :i, "
+                "timestamptz '2024-01-01 00:00+00' + g * interval '3 hours', 'closed' "
+                "FROM generate_series(1, :n) g"
+            ),
+            {"s": legacy_sys, "tag": tag, "i": legacy_identity, "n": _MIGRATED},
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO core.ticket (source_system_id, source_key, source_identity_id, opened_at, "
+                "norm_status, migrated_from_ticket_id) "
+                "SELECT :s, 'S' || l.source_key, :i, l.opened_at + interval '1 hour', 'in_progress', l.ticket_id "
+                "FROM core.ticket l WHERE l.source_identity_id = :li"
+            ),
+            {"s": succ_sys, "i": successor_identity, "li": legacy_identity},
+        )
+        await conn.execute(  # hidden: deleted in the source, or audit mode
+            text(
+                "INSERT INTO core.ticket (source_system_id, source_key, source_identity_id, opened_at, "
+                "norm_status, source_deleted_at, is_audit_mode) SELECT :s, 'H' || g || '-' || :tag, :i, "
+                "timestamptz '2024-06-01 00:00+00' + g * interval '1 hour', 'closed', "
+                "CASE WHEN g % 2 = 0 THEN now() END, g % 2 = 1 FROM generate_series(1, 100) g"
+            ),
+            {"s": legacy_sys, "tag": tag, "i": legacy_identity},
+        )
+        await conn.execute(  # plain and visible
+            text(
+                "INSERT INTO core.ticket (source_system_id, source_key, source_identity_id, opened_at, "
+                "norm_status) SELECT :s, 'V' || g || '-' || :tag, :i, "
+                "timestamptz '2023-01-01 00:00+00' + g * interval '7 hours', 'closed' "
+                "FROM generate_series(1, 50) g"
+            ),
+            {"s": legacy_sys, "tag": tag, "i": legacy_identity},
+        )
+        others = 0
+        for n in range(3):  # other customers' chains, in the hub next to ours
+            other = await _one(
+                conn,
+                "INSERT INTO core.customer (display_name) VALUES (:n) RETURNING customer_id",
+                n=f"Other {n} {tag}",
+            )
+            o_old = await identity(legacy_sys, f"o{n}old", other)
+            o_new = await identity(succ_sys, f"o{n}new", other)
+            await conn.execute(
+                text(
+                    "INSERT INTO core.ticket (source_system_id, source_key, source_identity_id, opened_at, "
+                    "norm_status) SELECT :s, 'OL' || :n || '-' || g || '-' || :tag, :i, "
+                    "timestamptz '2025-01-01 00:00+00' + g * interval '1 hour', 'closed' "
+                    "FROM generate_series(1, 400) g"
+                ),
+                {"s": legacy_sys, "tag": tag, "i": o_old, "n": n},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO core.ticket (source_system_id, source_key, source_identity_id, opened_at, "
+                    "norm_status, migrated_from_ticket_id) SELECT :s, 'OS' || l.source_key, :i, "
+                    "l.opened_at + interval '1 hour', 'closed', l.ticket_id FROM core.ticket l "
+                    "WHERE l.source_identity_id = :li"
+                ),
+                {"s": succ_sys, "i": o_new, "li": o_old},
+            )
+            others += 1
+    async with transaction(engine, "test") as conn:
+        await conn.execute(text("ANALYZE core.ticket"))
+    return Migrated(customer, legacy_identity, successor_identity, others)
+
+
+@pytest.fixture
+async def migrated(engine: AsyncEngine) -> Migrated:
+    return await _build_migrated(engine)
+
+
+async def test_a_migrated_customers_tickets_page_like_one_sorted_query(
+    engine: AsyncEngine, client: httpx.AsyncClient, migrated: Migrated
+) -> None:
+    async with transaction(engine, "test") as conn:
+        expected = [
+            r[0] for r in (await conn.execute(text(_OLD_ORDER), {"c": migrated.customer})).all()
+        ]
+    assert (
+        len(expected) == _MIGRATED + 50
+    )  # the successor hops count, the superseded and hidden ones do not
+    for limit in (200, 150):
+        items = await _ticket_pages(client, migrated.customer, limit=limit)
+        assert [i["ticket_id"] for i in items] == expected
+
+
+def _plan_text(rows: list[Any]) -> str:
+    return "\n".join(r[0] for r in rows)
+
+
+async def _explain(engine: AsyncEngine, migrated: Migrated, *, limit: int, cursor: bool) -> str:
+    from cem.repositories.customers import tickets_sql
+
+    params: dict[str, object] = {"customer_id": migrated.customer, "limit": limit + 1}
+    if cursor:
+        async with transaction(engine, "test") as conn:  # the keyset of a page in the middle
+            row = (
+                await conn.execute(
+                    text(
+                        "SELECT effective_opened_at, ticket_id FROM core.v_ticket_effective "
+                        "WHERE source_identity_id = :i ORDER BY effective_opened_at DESC, ticket_id DESC "
+                        "OFFSET 1500 LIMIT 1"
+                    ),
+                    {"i": migrated.successor_identity},
+                )
+            ).one()
+        params["after_at"], params["after_id"] = row[0], row[1]
+    async with transaction(engine, "test") as conn:
+        plan = (
+            await conn.execute(
+                text("EXPLAIN (ANALYZE, BUFFERS) " + tickets_sql(keyset=cursor)), params
+            )
+        ).all()
+    return _plan_text(plan)
+
+
+async def test_plans_of_a_migrated_customer_page_read_about_a_page_of_the_view_not_the_history(
+    engine: AsyncEngine, migrated: Migrated
+) -> None:
+    """The plan of page 1 and of a deep page: both parts walk their index, and the view (the per-ticket probe
+    by primary key) runs about limit + 1 times per part and identity, not once per ticket of the history."""
+    import re
+
+    limit = 50
+    for cursor in (False, True):
+        plan = await _explain(engine, migrated, limit=limit, cursor=cursor)
+        assert "using ticket_identity_opened_idx" in plan  # the plain part
+        assert (
+            "using ticket_chain_identity_idx" in plan
+        )  # the chain part: one identity's chained tickets
+        assert "Seq Scan on ticket" not in plan
+        # view probes: the view's own alias of core.ticket (t, t_1, ...) read by primary key, once per candidate
+        probes = [
+            float(m.group(1))
+            for m in re.finditer(
+                r"Index Scan using ticket_pkey on ticket t(?:_\d+)? .*?loops=(\d+)", plan
+            )
+        ]
+        assert probes and max(probes) <= 2 * (limit + 1), (cursor, probes)
+        print("\n==== plan", "deep page" if cursor else "first page")  # kept for the review
+        print(
+            "\n".join(
+                line.strip()
+                for line in plan.splitlines()
+                if "Execution Time" in line
+                or "using ticket_identity_opened_idx" in line
+                or "using ticket_chain_identity_idx" in line
+            )
+        )

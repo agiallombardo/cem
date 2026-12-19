@@ -1,0 +1,117 @@
+-- 0010: two fixes found by the round-4 review. Nothing else changes.
+--
+-- 1. core.queue_ticket_rebuild(): a status-only change queued LEAST(today, resolved/closed day), which is today
+--    when the ticket has no resolved_at and no closed_at (old or new). The daily rollup counts such a ticket
+--    in open_backlog_count on every day since it opened while its current status is open (summary.ticket_daily,
+--    src/cem/summary/rollup.py), so opening, closing or reopening it with no times at all changes every one of
+--    those days, and a rebuild queued from today left all of them but the lookback wrong (a from-scratch
+--    rebuild then gave a different answer). When old and new resolved_at and closed_at are ALL NULL, a
+--    status-only change now queues from the ticket's first day, as any other change does (its opened day, or the
+--    start of its chain). A status change that has a resolved or closed time is unchanged: the earlier of today
+--    and those days. The function body is 0008's, character for character, except for the condition of the
+--    first WHEN of the CASE that picks the day (status_only AND (...)).
+--
+-- 2. ticket_chain_identity_idx (core.ticket (source_identity_id, opened_at DESC, ticket_id DESC) WHERE
+--    chain_depth > 0), built by the wrapper in autocommit (CREATE INDEX CONCURRENTLY, 0010_ticket_chain_identity_idx.sql):
+--    the customer ticket page (src/cem/repositories/customers.py) reads one identity's chained tickets
+--    without reading the whole hub's chained tickets (ticket_chain_idx is keyed by chain root).
+--
+-- Runs in one transaction. Locks: CREATE OR REPLACE FUNCTION takes a lock on the function only; no table is
+-- locked. The lock timeout is the transaction's, so a blocked catalog update fails fast instead of queueing.
+SET LOCAL lock_timeout = '5s';
+
+CREATE OR REPLACE FUNCTION core.queue_ticket_rebuild() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+  v_ignore text[] := ARRAY['updated_at', 'created_at', 'source_updated_at', 'source_url', 'source_number',
+                           'source_product', 'source_class', 'source_severity', 'source_priority', 'norm_priority',
+                           'assignee_id', 'team_id', 'on_hold_seconds', 'reassignment_count', 'source_metrics',
+                           'opened_at_is_estimated'];
+  v_status text[] := ARRAY['norm_status', 'source_status', 'resolved_at', 'closed_at'];
+  v_today date := core.utc_today();
+  v_ids bigint[]; v_days date[]; v_changed text; v_rest text;
+BEGIN
+  -- a statement that touched no row (its transition tables are empty) has nothing to queue
+  IF TG_OP = 'DELETE' THEN
+    IF NOT EXISTS (SELECT 1 FROM old_rows) THEN RETURN NULL; END IF;
+  ELSIF NOT EXISTS (SELECT 1 FROM new_rows) THEN RETURN NULL;     -- an update has old rows exactly when it has new ones
+  END IF;
+  IF TG_OP = 'INSERT' THEN
+    WITH r AS (
+      SELECT n.source_identity_id AS i, n.chain_root_ticket_id AS root, n.chain_depth > 0 AS chained,
+             (LEAST(n.opened_at, n.resolved_at, n.closed_at,
+                    CASE WHEN n.chain_depth > 0 THEN core.ticket_chain_start(n.chain_root_ticket_id) END)
+              AT TIME ZONE 'UTC')::date AS d
+      FROM new_rows n
+    ), c AS (
+      SELECT r.i, r.d FROM r
+      UNION ALL
+      SELECT ci.i, r.d FROM r CROSS JOIN LATERAL core.ticket_chain_identities(r.root) AS ci(i) WHERE r.chained
+    )
+    SELECT array_agg(x.i), array_agg(x.d) INTO v_ids, v_days
+    FROM (SELECT c.i, min(c.d) AS d FROM c GROUP BY c.i) x;
+  ELSIF TG_OP = 'DELETE' THEN
+    -- The chain start is read from the rows that remain (core.ticket_chain_start) AND from the deleted rows of the same
+    -- chain themselves: when a whole chain goes in one statement nothing remains to read, and each deleted hop's
+    -- identity still has to be queued from the start of the chain, because the day its rows were counted on was the
+    -- chain's start, not its own opened day.
+    WITH r AS (
+      SELECT o.source_identity_id AS i, o.chain_root_ticket_id AS root, o.chain_depth > 0 AS chained,
+             (LEAST(o.opened_at, o.resolved_at, o.closed_at,
+                    min(o.opened_at) OVER (PARTITION BY o.chain_root_ticket_id),
+                    CASE WHEN o.chain_depth > 0 THEN core.ticket_chain_start(o.chain_root_ticket_id) END)
+              AT TIME ZONE 'UTC')::date AS d
+      FROM old_rows o
+    ), c AS (
+      SELECT r.i, r.d FROM r
+      UNION ALL
+      SELECT ci.i, r.d FROM r CROSS JOIN LATERAL core.ticket_chain_identities(r.root) AS ci(i) WHERE r.chained
+    )
+    SELECT array_agg(x.i), array_agg(x.d) INTO v_ids, v_days
+    FROM (SELECT c.i, min(c.d) AS d FROM c GROUP BY c.i) x;
+  ELSE
+    v_changed := core.row_compare_sql('core.ticket'::regclass, v_ignore, false);
+    v_rest := core.row_compare_sql('core.ticket'::regclass, v_ignore || v_status, true);
+    EXECUTE format($q$
+    WITH j AS MATERIALIZED (            -- the rows that changed outside the housekeeping list
+      SELECT n.source_identity_id AS ni, o.source_identity_id AS oi,
+             n.chain_root_ticket_id AS nroot, o.chain_root_ticket_id AS oroot,
+             n.opened_at AS n_opened, o.opened_at AS o_opened,
+             n.resolved_at AS n_res, o.resolved_at AS o_res, n.closed_at AS n_clo, o.closed_at AS o_clo,
+             (%2$s) AS status_only,        -- nothing changed but status, resolved and closed (and housekeeping)
+             n.chain_depth > 0 OR EXISTS (SELECT 1 FROM core.ticket s WHERE s.migrated_from_ticket_id = n.ticket_id) AS nchained
+      FROM new_rows n
+      JOIN old_rows o ON o.ticket_id = n.ticket_id
+      WHERE %1$s
+    ), r AS (
+      SELECT j.*,
+             CASE WHEN j.status_only AND (j.o_res IS NOT NULL OR j.n_res IS NOT NULL
+                                          OR j.o_clo IS NOT NULL OR j.n_clo IS NOT NULL)
+                  THEN LEAST($1, (LEAST(j.o_res, j.n_res, j.o_clo, j.n_clo) AT TIME ZONE 'UTC')::date)
+                  ELSE (LEAST(j.o_opened, j.n_opened, j.o_res, j.n_res, j.o_clo, j.n_clo,
+                              CASE WHEN j.nchained THEN core.ticket_chain_start(j.nroot) END,
+                              CASE WHEN j.oroot IS DISTINCT FROM j.nroot THEN core.ticket_chain_start(j.oroot) END)
+                        AT TIME ZONE 'UTC')::date END AS d
+      FROM j
+    ), c AS (
+      SELECT r.ni AS i, r.d FROM r
+      UNION ALL
+      SELECT r.oi, r.d FROM r WHERE r.oi IS DISTINCT FROM r.ni
+      UNION ALL
+      SELECT ci.i, r.d FROM r CROSS JOIN LATERAL core.ticket_chain_identities(r.nroot) AS ci(i)
+      WHERE NOT r.status_only AND r.nchained
+      UNION ALL
+      SELECT ci.i, r.d FROM r CROSS JOIN LATERAL core.ticket_chain_identities(r.oroot) AS ci(i)
+      WHERE NOT r.status_only AND r.oroot IS DISTINCT FROM r.nroot
+    )
+    SELECT array_agg(x.i), array_agg(x.d)
+    FROM (SELECT c.i, min(c.d) AS d FROM c GROUP BY c.i) x$q$, v_changed, v_rest)
+    INTO v_ids, v_days USING v_today;
+  END IF;
+  IF v_ids IS NOT NULL THEN
+    PERFORM core.queue_identity_days('ticket', v_ids, v_days, 'ticket ' || lower(TG_OP));
+  END IF;
+  RETURN NULL;
+END $$;

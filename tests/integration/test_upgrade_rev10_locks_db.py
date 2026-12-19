@@ -23,8 +23,8 @@ from alembic.util import CommandError
 from sqlalchemy import make_url
 
 from tests.integration.conftest import REPO_ROOT, alembic_config, throwaway_database
-from tests.integration.rev10_catalog import compare, libpq_url, snapshot
 from tests.integration.test_upgrade_rev10_db import (
+    _equals_a_clean_head,
     connect,
     one,
     revision_of,
@@ -462,7 +462,7 @@ def test_readers_polling_the_views_during_the_upgrade_get_no_deadlock_and_the_up
         assert errors == []
         assert polls["n"] > 20
         assert revision_of(url) == "0008"
-        assert compare(snapshot(libpq_url(clean_head_url)), snapshot(libpq_url(url))) == []
+        _equals_a_clean_head(url, clean_head_url)
 
 
 # ---- overlapping upgrades and the final check -----------------------------------------------------
@@ -519,7 +519,7 @@ def test_two_upgrades_started_at_once_never_leave_a_stamped_database_without_its
             upgrade(url)  # a re-run repairs whatever the failed one left
             assert revision_of(url) == "0008"
         assert indexes_complete(url) == []
-        assert compare(snapshot(libpq_url(clean_head_url)), snapshot(libpq_url(url))) == []
+        _equals_a_clean_head(url, clean_head_url)
 
 
 def _call_build_index(url: str, name: str) -> None:
@@ -670,7 +670,7 @@ def test_a_database_default_search_path_neither_rebuilds_an_index_nor_fails_the_
             assert (
                 one(conn, "SELECT 'core.source_identity_sfkey_idx'::regclass::oid::int") == before
             )
-        assert compare(snapshot(libpq_url(clean_head_url)), snapshot(libpq_url(url))) == []
+        _equals_a_clean_head(url, clean_head_url)
 
 
 def test_a_same_named_index_with_another_definition_is_replaced(clean_head_url: str) -> None:
@@ -687,7 +687,7 @@ def test_a_same_named_index_with_another_definition_is_replaced(clean_head_url: 
         upgrade(url)
         assert revision_of(url) == "0008"
         assert indexes_complete(url) == []
-        assert compare(snapshot(libpq_url(clean_head_url)), snapshot(libpq_url(url))) == []
+        _equals_a_clean_head(url, clean_head_url)
 
 
 @pytest.fixture
@@ -768,7 +768,7 @@ def test_the_final_check_keeps_the_version_at_0007_and_a_rerun_repairs(
         upgrade(url)
         assert revision_of(url) == "0008"
         assert indexes_complete(url) == []
-        assert compare(snapshot(libpq_url(clean_head_url)), snapshot(libpq_url(url))) == []
+        _equals_a_clean_head(url, clean_head_url)
 
 
 # ---- a second upgrade that overlaps the first (the version row lock) --------------------------------------------
@@ -871,7 +871,7 @@ def test_a_second_upgrade_that_wakes_up_after_the_first_stamped_0008_changes_not
         assert str(errors["B"]) == B_STOPPED
         assert revision_of(url) == "0008"
         assert indexes_complete(url) == []  # no unvalidated check at a stamped version
-        assert compare(snapshot(libpq_url(clean_head_url)), snapshot(libpq_url(url))) == []
+        _equals_a_clean_head(url, clean_head_url)
 
 
 def test_a_second_upgrade_whose_file_committed_before_the_final_check_makes_the_first_one_raise(
@@ -910,7 +910,7 @@ def test_a_second_upgrade_whose_file_committed_before_the_final_check_makes_the_
         upgrade(url)
         assert revision_of(url) == "0008"
         assert indexes_complete(url) == []
-        assert compare(snapshot(libpq_url(clean_head_url)), snapshot(libpq_url(url))) == []
+        _equals_a_clean_head(url, clean_head_url)
 
 
 @pytest.mark.parametrize("default_isolation", ["read committed", "repeatable read", "serializable"])

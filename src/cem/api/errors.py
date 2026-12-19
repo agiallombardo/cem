@@ -19,7 +19,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from cem.api.body_limit import CODE as PAYLOAD_TOO_LARGE
 from cem.api.middleware import request_log
-from cem.db.errors import is_db_unavailable
+from cem.db.errors import db_error_details, is_db_unavailable
 from cem.ingestion.errors import IngestError
 from cem.logging import error_fields
 
@@ -166,14 +166,37 @@ async def _validation_error(request: Request, exc: Exception) -> JSONResponse:
     return error_response(request, 422, "validation_error", message, fields=fields)
 
 
+#: SQLSTATE of a cancelled statement (``statement_timeout``, ``CEM_API_STATEMENT_TIMEOUT_MS`` on reads).
+QUERY_CANCELED = "57014"
+
+
 async def _database_error(request: Request, exc: Exception) -> JSONResponse:
     unavailable = is_db_unavailable(exc)
+    # A statement cancelled by the timeout is not an outage: the database answered, the query was too slow
+    # (a client that retries the same request will hit it again), so it has its own code and log field.
+    # Reads only: they are the routes that run under the timeout; a write keeps its outage answer.
+    timed_out = (
+        unavailable
+        and request.method in ("GET", "HEAD")
+        and db_error_details(exc)[0] == QUERY_CANCELED
+    )
     # Types, SQLSTATE and frames only: str(exc) would carry the statement and its parameters.
-    code = "database_unavailable" if unavailable else "database_error"
+    code = (
+        "query_timeout"
+        if timed_out
+        else "database_unavailable"
+        if unavailable
+        else "database_error"
+    )
     fields = request_log(request)
     fields.update(error_fields(exc))
     fields["dependency_error_code"] = fields["error_code"]  # SQLSTATE when the driver gave one
-    fields["db_unavailable"] = unavailable
+    fields["db_unavailable"] = unavailable and not timed_out
+    if timed_out:
+        fields["query_timeout"] = True
+        return error_response(
+            request, 503, code, "The query took too long and was cancelled", retry_after_header()
+        )
     if unavailable:
         return error_response(
             request, 503, code, "The database is unavailable", retry_after_header()

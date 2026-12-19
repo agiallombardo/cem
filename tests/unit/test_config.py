@@ -559,6 +559,13 @@ def test_rollup_cap_must_exceed_the_lookback_window_and_yesterday() -> None:
             )
 
 
+def test_rollup_target_crossover_defaults_to_50_and_must_be_at_least_two() -> None:
+    assert Settings(_env_file=None).rollup_target_crossover == 50  # type: ignore[call-arg]
+    assert Settings(_env_file=None, rollup_target_crossover=2).rollup_target_crossover == 2  # type: ignore[call-arg]
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, rollup_target_crossover=1)  # type: ignore[call-arg]
+
+
 def test_rollup_max_target_days_defaults_to_2000_and_must_be_positive() -> None:
     assert Settings(_env_file=None).rollup_max_target_days == 2000  # type: ignore[call-arg]
     assert Settings(_env_file=None, rollup_max_target_days=1).rollup_max_target_days == 1  # type: ignore[call-arg]

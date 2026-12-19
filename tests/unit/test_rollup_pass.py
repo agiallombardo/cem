@@ -18,10 +18,26 @@ def _settings(**kw: Any) -> Settings:
 
 
 def _result(
-    name: str, cut: int | None = None, gaps_left: int = 0, targets_left: int = 0
+    name: str,
+    cut: int | None = None,
+    gaps_left: int = 0,
+    targets_left: int = 0,
+    **kw: Any,
 ) -> TableResult:
     first_cut = date(2026, 12, cut) if cut else None
-    return TableResult(name, 1, 1, 0, 1, cut is not None, first_cut, gaps_left, 0, targets_left)
+    return TableResult(
+        name,
+        1,
+        1,
+        0,
+        1,
+        cut is not None,
+        first_cut,
+        gaps_left,
+        kw.pop("built", 0),
+        targets_left,
+        **kw,
+    )
 
 
 async def test_one_failing_table_does_not_skip_the_others_and_is_reported(
@@ -92,6 +108,8 @@ async def _loop_waits(
                 stop.set()
         if isinstance(outcome, Exception):
             raise outcome
+        if isinstance(outcome, dict):  # keyword arguments of _result (identity-target traces)
+            return _result(spec.name, **outcome)
         if isinstance(outcome, tuple):  # (first_cut day, gaps_left[, targets_left])
             return _result(spec.name, *outcome)
         return _result(spec.name, outcome)
@@ -170,12 +188,86 @@ async def test_targets_left_falling_is_progress_and_a_new_backlog_counts_as_news
     assert events == []
 
 
-async def test_targets_left_that_stands_still_is_stalled_and_warned(
+async def test_targets_left_standing_still_with_nothing_built_or_finished_is_stalled_and_warned(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     events: list[tuple[str, dict[str, Any]]] = []
     monkeypatch.setattr(rollup.log, "warning", lambda event, **kw: events.append((event, kw)))
     waits = await _loop_waits(monkeypatch, [_pass(ticket_daily=(None, 0, 2))] * 4)
+    assert waits == [rollup.CAPPED_PAUSE_S, 3600, 3600, 3600]
+    assert events == [("rollup_not_converging", {"table": "ticket_daily", "passes": 3})]
+
+
+def _targets(**kw: Any) -> dict[str, Any]:
+    """One pass of identity-target work on ticket_daily: _result keyword arguments."""
+    kw.setdefault("targets_left", 1)
+    return _pass(ticket_daily=kw)
+
+
+async def test_one_target_larger_than_the_budget_is_progress_while_its_continuation_moves_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Trace (a): one target needs 3 passes; targets_left stays 1 but every pass builds a full budget and the
+    continuation starts later."""
+    events: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(rollup.log, "warning", lambda event, **kw: events.append((event, kw)))
+    plan = [_targets(built=2000, continuation=(7, date(2026, 12, d))) for d in (3, 6, 9, 12)] + [
+        _pass()
+    ]
+    waits = await _loop_waits(monkeypatch, plan)
+    assert waits == [rollup.CAPPED_PAUSE_S] * 4 + [3600]
+    assert events == []
+
+
+async def test_five_oversized_targets_in_turn_are_progress_while_the_queue_head_moves_later(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Trace (b): budget 2000, 5 identities of 2500 days: passes 1-4 each build 2000 days of a different one,
+    targets_left is 5 each time; the oldest waiting row moves 2, 3, 4, 5."""
+    events: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(rollup.log, "warning", lambda event, **kw: events.append((event, kw)))
+    plan = [
+        _targets(
+            targets_left=5, built=2000, queue_head=head, continuation=(head - 1, date(2026, 12, 2))
+        )
+        for head in (2, 3, 4, 5)
+    ] + [_pass()]
+    waits = await _loop_waits(monkeypatch, plan)
+    assert waits == [rollup.CAPPED_PAUSE_S] * 4 + [3600]
+    assert events == []
+
+
+async def test_steady_arrivals_while_the_queue_serves_its_head_are_progress(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Trace (c): new targets arrive as fast as the head is served (targets_left flat), no target finishes
+    in one pass, and the oldest waiting row moves later every pass."""
+    events: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(rollup.log, "warning", lambda event, **kw: events.append((event, kw)))
+    plan = [_targets(targets_left=4, built=500, queue_head=h) for h in (10, 11, 12, 13)] + [_pass()]
+    waits = await _loop_waits(monkeypatch, plan)
+    assert waits == [rollup.CAPPED_PAUSE_S] * 4 + [3600]
+    assert events == []
+
+
+async def test_a_finished_target_is_progress_even_when_targets_left_does_not_fall(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    waits = await _loop_waits(
+        monkeypatch, [_targets(targets_left=3, targets_finished=1)] * 3 + [_pass()]
+    )
+    assert waits == [rollup.CAPPED_PAUSE_S] * 3 + [3600]
+
+
+async def test_a_churning_target_whose_continuation_goes_back_every_pass_is_stalled_and_warned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Days are built each pass but the same ones again: the continuation does not move later, no target
+    finishes and the queue head stands still, so it is not converging."""
+    events: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(rollup.log, "warning", lambda event, **kw: events.append((event, kw)))
+    still = _targets(built=2000, continuation=(7, date(2026, 12, 3)))
+    waits = await _loop_waits(monkeypatch, [still] * 4)
     assert waits == [rollup.CAPPED_PAUSE_S, 3600, 3600, 3600]
     assert events == [("rollup_not_converging", {"table": "ticket_daily", "passes": 3})]
 

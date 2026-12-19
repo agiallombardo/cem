@@ -205,6 +205,9 @@ class Settings(BaseSettings):
     rollup_max_target_days: int = Field(
         2000, ge=1
     )  # identity-scoped days rebuilt per table per pass
+    # A day wanted by at least this many identity targets is built in full instead (one statement for all
+    # identities is cheaper than that many per-identity statements).
+    rollup_target_crossover: int = Field(50, ge=2)
     rollup_interval_s: float = Field(3600.0, gt=0)
     rollup_start_date: date | None = None  # default: the first ticket open / alert receipt day
 

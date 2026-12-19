@@ -536,6 +536,24 @@ def test_database_error_is_one_event_without_sql(
     assert "SECRET" not in cap.text
 
 
+def test_a_query_timeout_is_logged_apart_from_an_outage(
+    app: FastAPI, client: TestClient, log_capture: Capture
+) -> None:
+    import psycopg.errors
+
+    cap = log_capture("INFO")
+    boom = OperationalError(
+        "SELECT 1 /*SECRET*/", {"k": "SECRET"}, psycopg.errors.QueryCanceled("too slow")
+    )
+    app.dependency_overrides[get_engine] = lambda: FakeEngine(error=boom)
+    r = client.get("/api/v1/customers/lookup", params={"key": "x"}, headers=auth())
+    assert r.status_code == 503 and r.json()["error"]["code"] == "query_timeout"
+    e = _completed(cap)
+    assert e["error_code"] == "query_timeout" and e["query_timeout"] is True
+    assert e["db_unavailable"] is False and e["dependency_error_code"] == "57014"
+    assert "SECRET" not in cap.text
+
+
 def test_client_disconnect_is_cancelled_not_500(log_capture: Capture) -> None:
     cap = log_capture("INFO")
 

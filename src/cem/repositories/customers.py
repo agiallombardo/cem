@@ -66,21 +66,37 @@ async def resolve_customer(conn: AsyncConnection, customer_id: int) -> ResolvedC
 # Effective tickets of the customer's identities. v_identity_last_customer already follows merges
 # and keeps an identity whose link was ended (offboarding), so past tickets stay with the customer.
 #
-# One page costs about identities x limit rows, not the customer's history. core.v_ticket_effective cannot
-# be read in order through an index (its chained branch opens at LEAST(first hop, own time)), so per
+# One page costs about identities x limit view probes, not the customer's history. core.v_ticket_effective
+# cannot be read in order through an index (its chained branch opens at LEAST(first hop, own time)), so per
 # identity (CROSS JOIN LATERAL) the candidates are two parts, merged and deduplicated by UNION:
-#   1. the plain part: core.ticket walked in ticket_identity_opened_idx order (source_identity_id,
-#      opened_at DESC, ticket_id DESC) under the keyset, each row probed in the view by ticket_id
-#      (OFFSET 0 keeps the probe a per-row lookup, so the scan stops after limit + 1 matches). A row the
-#      view hides, or whose effective time is not its own opened_at, fails the join here;
-#   2. the chain part: the identity's chained tickets (chain_depth > 0, the only rows whose effective time
-#      differs), through the view, ordered and keyset-limited by their effective time. Small per identity.
-# Together they hold every effective ticket of the identity that can fall in the page, in the same order
-# as one sort over all of them.
+#   1. the plain part: the identity's unchained tickets (chain_depth = 0, whose effective time is their own
+#      opened_at) walked in ticket_identity_opened_idx order (source_identity_id, opened_at DESC, ticket_id
+#      DESC) under the keyset. A row the view must hide is skipped by cheap tests before the view is probed
+#      (``_VISIBLE``), then probed in the view by ticket_id (OFFSET 0 keeps the probe a per-row lookup), so
+#      the scan stops after limit + 1 visible rows. A legacy identity whose tickets were all superseded costs
+#      one cheap test per ticket, not a view probe;
+#   2. the chain part: every chained ticket of the identity (chain_depth > 0), read through
+#      ticket_chain_identity_idx (source_identity_id, opened_at DESC, ticket_id DESC WHERE chain_depth > 0:
+#      one identity's chained rows, not the hub's). Their effective time is not indexable, so it is computed
+#      cheaply for each (``_EOT``: the view's own formula, from the chain root and the earlier hops), the
+#      rows are sorted by it, and the view is probed in that order until limit + 1 rows survive.
+# Together they hold every effective ticket of the identity that can fall in the page, in the same order as
+# one sort over all of them.
 _COLS = (
     "e.ticket_id, e.source_system_id, e.source_number, e.source_key, e.norm_class, e.norm_status, "
     "e.source_status, e.norm_severity, e.source_severity, e.origin, e.effective_opened_at, e.is_open, "
     "e.is_audit_mode, e.chain_time_worked_seconds, e.source_url "
+)
+# What core.v_ticket_live / v_ticket_effective hide for sure, on the row itself: deleted in the source,
+# audit mode, and a live later hop of its chain (the view's own test, probed by chain root). A cut-over
+# window that excludes a row is left to the view probe. The test is written as the view writes it (chain_depth
+# > 0 lets ticket_chain_idx serve it) and OFFSET 0 keeps it a per-row index probe: without it the planner joins
+# the whole ticket table once per identity.
+_VISIBLE = (
+    "{a}.source_deleted_at IS NULL AND NOT {a}.is_audit_mode AND NOT EXISTS ("
+    "SELECT 1 FROM (SELECT s.ticket_id FROM core.v_ticket_live s "
+    "WHERE s.chain_root_ticket_id = {a}.chain_root_ticket_id AND s.chain_depth > 0 "
+    "AND s.chain_depth > {a}.chain_depth AND s.is_live OFFSET 0) z) "
 )
 _TICKETS_HEAD = (
     "WITH ids AS MATERIALIZED (SELECT lc.source_identity_id AS id FROM core.v_identity_last_customer lc "
@@ -91,24 +107,47 @@ _TICKETS_HEAD = (
     "t.chain_time_worked_seconds AS time_worked_seconds, t.source_url "
     "FROM ids i CROSS JOIN LATERAL ("
 )
+# The view's effective_opened_at of a chained ticket, without the view: the earliest of its own open time,
+# the root's and the earlier hops' (core.v_ticket_effective, second branch).
+_EOT = (
+    "LEAST(h.opened_at, (SELECT min(x.opened_at) FROM ("
+    "SELECT r.opened_at FROM core.ticket r WHERE r.ticket_id = h.chain_root_ticket_id "
+    "UNION ALL SELECT m.opened_at FROM core.ticket m WHERE m.chain_root_ticket_id = h.chain_root_ticket_id "
+    "AND m.chain_depth > 0 AND m.chain_depth < h.chain_depth) x))"
+)
 _PART_PLAIN = (
     "(SELECT " + _COLS + "FROM core.ticket p CROSS JOIN LATERAL "  # noqa: S608
     "(SELECT x.* FROM core.v_ticket_effective x WHERE x.ticket_id = p.ticket_id OFFSET 0) e "
-    "WHERE p.source_identity_id = i.id AND e.effective_opened_at = p.opened_at {keyset_p}"
+    "WHERE p.source_identity_id = i.id AND p.chain_depth = 0 AND "
+    + _VISIBLE.replace("{a}", "p")
+    + "{keyset_p}"
     "ORDER BY p.opened_at DESC, p.ticket_id DESC LIMIT :limit) "
 )
 _PART_CHAIN = (
-    "UNION (SELECT " + _COLS + "FROM core.ticket h CROSS JOIN LATERAL "  # noqa: S608
-    "(SELECT x.* FROM core.v_ticket_effective x WHERE x.ticket_id = h.ticket_id OFFSET 0) e "
-    "WHERE h.source_identity_id = i.id AND h.chain_depth > 0 {keyset_e}"
-    "ORDER BY e.effective_opened_at DESC, e.ticket_id DESC LIMIT :limit)"
+    "UNION (SELECT " + _COLS + "FROM (SELECT cc.ticket_id, cc.eot FROM ("  # noqa: S608
+    "SELECT h.ticket_id, " + _EOT + " AS eot FROM core.ticket h "
+    "WHERE h.source_identity_id = i.id AND h.chain_depth > 0 AND "
+    + _VISIBLE.replace("{a}", "h")
+    + ") cc {keyset_c}ORDER BY cc.eot DESC, cc.ticket_id DESC OFFSET 0) c CROSS JOIN LATERAL "
+    "(SELECT x.* FROM core.v_ticket_effective x WHERE x.ticket_id = c.ticket_id OFFSET 0) e "
+    "ORDER BY c.eot DESC, c.ticket_id DESC LIMIT :limit)"
 )
 _TICKETS_TAIL = (
     ") t JOIN core.source_system ss ON ss.source_system_id = t.source_system_id "
     "ORDER BY t.effective_opened_at DESC, t.ticket_id DESC LIMIT :limit"
 )
 _KEYSET_P = "AND (p.opened_at, p.ticket_id) < (:after_at, :after_id) "
-_KEYSET_E = "AND (e.effective_opened_at, e.ticket_id) < (:after_at, :after_id) "
+_KEYSET_C = "WHERE (cc.eot, cc.ticket_id) < (:after_at, :after_id) "
+
+
+def tickets_sql(*, keyset: bool) -> str:
+    """The page query, with the keyset predicates when a cursor is given."""
+    return (
+        _TICKETS_HEAD
+        + _PART_PLAIN.replace("{keyset_p}", _KEYSET_P if keyset else "")
+        + _PART_CHAIN.replace("{keyset_c}", _KEYSET_C if keyset else "")
+        + _TICKETS_TAIL
+    )
 
 
 async def list_customer_tickets(
@@ -117,16 +156,9 @@ async def list_customer_tickets(
     """Newest first, keyset-paged on ``(opened_at DESC, ticket_id DESC)``. ``customer_id`` is the
     resolved customer. A bad ``cursor`` raises ``InvalidCursorError``."""
     params: dict[str, object] = {"customer_id": customer_id, "limit": limit + 1}
-    keyset_p = keyset_e = ""
     if cursor is not None:
         params["after_at"], params["after_id"] = decode_ticket_cursor(cursor)
-        keyset_p, keyset_e = _KEYSET_P, _KEYSET_E
-    sql = (
-        _TICKETS_HEAD
-        + _PART_PLAIN.replace("{keyset_p}", keyset_p)
-        + _PART_CHAIN.replace("{keyset_e}", keyset_e)
-        + _TICKETS_TAIL
-    )
+    sql = tickets_sql(keyset=cursor is not None)
     rows = (await conn.execute(text(sql), params)).mappings().all()
     items = [CustomerTicketRow.model_validate(dict(r)) for r in rows]
     more = len(items) > limit
