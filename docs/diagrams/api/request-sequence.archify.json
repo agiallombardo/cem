@@ -1,0 +1,524 @@
+{
+ "schema_version": 1,
+ "diagram_type": "sequence",
+ "meta": {
+  "title": "One CEM API call: a read, a control call, the failures",
+  "output": "request-sequence.html",
+  "quality_profile": "showcase",
+  "locale": "en",
+  "repository": {
+   "url": "https://github.com/agiallombardo/cem.git",
+   "provider": "github",
+   "revision": "fd6a2b4b8614f0bc571aeeeac04b8ca878905fa6"
+  },
+  "feedback_links": false,
+  "column_fit": "spread",
+  "legend": {
+   "entries": {
+    "security": {
+     "label": "failure path"
+    }
+   }
+  }
+ },
+ "participants": [
+  {
+   "id": "client",
+   "type": "external",
+   "label": "Client app",
+   "sublabel": "UI calling the API",
+   "sources": [
+    {
+     "path": "src/cem/api/auth.py",
+     "line": 1,
+     "end_line": 17
+    }
+   ]
+  },
+  {
+   "id": "ctx",
+   "type": "backend",
+   "label": "Request context",
+   "sublabel": "id + wide log event",
+   "sources": [
+    {
+     "path": "src/cem/api/middleware.py",
+     "line": 81,
+     "end_line": 211
+    },
+    {
+     "path": "src/cem/main.py",
+     "line": 43,
+     "end_line": 60
+    },
+    {
+     "path": "src/cem/main.py",
+     "line": 239,
+     "end_line": 239
+    }
+   ]
+  },
+  {
+   "id": "body",
+   "type": "security",
+   "label": "Body limit",
+   "sublabel": "1 MiB cap",
+   "sources": [
+    {
+     "path": "src/cem/api/body_limit.py",
+     "line": 22,
+     "end_line": 48
+    },
+    {
+     "path": "src/cem/api/body_limit.py",
+     "line": 51,
+     "end_line": 88
+    }
+   ]
+  },
+  {
+   "id": "auth",
+   "type": "security",
+   "label": "Auth",
+   "sublabel": "key, scope, actor",
+   "sources": [
+    {
+     "path": "src/cem/api/auth.py",
+     "line": 61,
+     "end_line": 153
+    },
+    {
+     "path": "src/cem/api/auth.py",
+     "line": 190,
+     "end_line": 199
+    },
+    {
+     "path": "src/cem/audit_actor.py",
+     "line": 24,
+     "end_line": 46
+    }
+   ]
+  },
+  {
+   "id": "route",
+   "type": "backend",
+   "label": "Route handler",
+   "sublabel": "deps, errors",
+   "sources": [
+    {
+     "path": "src/cem/api/deps.py",
+     "line": 26,
+     "end_line": 42
+    },
+    {
+     "path": "src/cem/api/v1/ingest.py",
+     "line": 139,
+     "end_line": 193
+    },
+    {
+     "path": "src/cem/api/errors.py",
+     "line": 140,
+     "end_line": 201
+    }
+   ]
+  },
+  {
+   "id": "data",
+   "type": "backend",
+   "label": "Repo / service",
+   "sublabel": "SQL access",
+   "sources": [
+    {
+     "path": "src/cem/repositories/customers.py",
+     "line": 1,
+     "end_line": 18
+    },
+    {
+     "path": "src/cem/ingestion/service.py",
+     "line": 256,
+     "end_line": 396
+    },
+    {
+     "path": "src/cem/ingestion/jobs.py",
+     "line": 508,
+     "end_line": 612
+    }
+   ]
+  },
+  {
+   "id": "db",
+   "type": "database",
+   "label": "Postgres",
+   "sublabel": "UTC, actor per tx",
+   "sources": [
+    {
+     "path": "src/cem/db/transaction.py",
+     "line": 23,
+     "end_line": 58
+    },
+    {
+     "path": "src/cem/ingestion/jobs.py",
+     "line": 77,
+     "end_line": 80
+    },
+    {
+     "path": "src/cem/ingestion/jobs.py",
+     "line": 342,
+     "end_line": 347
+    }
+   ]
+  },
+  {
+   "id": "worker",
+   "type": "backend",
+   "label": "Worker",
+   "sublabel": "claims jobs",
+   "sources": [
+    {
+     "path": "src/cem/ingestion/jobs.py",
+     "line": 140,
+     "end_line": 154
+    },
+    {
+     "path": "src/cem/ingestion/jobs.py",
+     "line": 649,
+     "end_line": 665
+    },
+    {
+     "path": "src/cem/ingestion/worker.py",
+     "line": 438,
+     "end_line": 446
+    }
+   ]
+  }
+ ],
+ "segments": [
+  {
+   "from": 150,
+   "to": 832,
+   "label": "Read: customer lookup"
+  },
+  {
+   "from": 852,
+   "to": 1773,
+   "label": "Control: start a job"
+  },
+  {
+   "from": 1796,
+   "to": 2519,
+   "label": "Failures: one error envelope"
+  }
+ ],
+ "messages": [
+  {
+   "id": "r1",
+   "from": "client",
+   "to": "ctx",
+   "y": 185,
+   "label": "GET /customers/lookup",
+   "variant": "emphasis"
+  },
+  {
+   "id": "r2",
+   "from": "ctx",
+   "to": "body",
+   "y": 230,
+   "label": "forward",
+   "variant": "default",
+   "note": "Keeps a safe X-Request-ID or makes one; the wide log event starts"
+  },
+  {
+   "id": "r3",
+   "from": "body",
+   "to": "auth",
+   "y": 312,
+   "label": "body within 1 MiB",
+   "variant": "default"
+  },
+  {
+   "id": "r4",
+   "from": "auth",
+   "to": "route",
+   "y": 357,
+   "label": "Caller: app, scope, actor",
+   "variant": "default",
+   "note": "Bearer key matched in constant time; X-CEM-Actor optional on reads"
+  },
+  {
+   "id": "r5",
+   "from": "route",
+   "to": "db",
+   "y": 439,
+   "label": "BEGIN, set UTC, ISO, actor",
+   "variant": "emphasis",
+   "note": "read_conn: actor is the app when no person; statement timeout"
+  },
+  {
+   "id": "r6",
+   "from": "route",
+   "to": "data",
+   "y": 521,
+   "label": "lookup_by_any_id(key)",
+   "variant": "default"
+  },
+  {
+   "id": "r7",
+   "from": "data",
+   "to": "db",
+   "y": 566,
+   "label": "SELECT core.lookup_by_any_id",
+   "variant": "default"
+  },
+  {
+   "id": "r8",
+   "from": "db",
+   "to": "data",
+   "y": 611,
+   "label": "rows",
+   "variant": "return"
+  },
+  {
+   "id": "r9",
+   "from": "data",
+   "to": "route",
+   "y": 656,
+   "label": "typed rows",
+   "variant": "return"
+  },
+  {
+   "id": "r10",
+   "from": "route",
+   "to": "ctx",
+   "y": 701,
+   "label": "200 JSON",
+   "variant": "return",
+   "note": "Transaction commits before the body is sent"
+  },
+  {
+   "id": "r11",
+   "from": "ctx",
+   "to": "client",
+   "y": 772,
+   "label": "200 + X-Request-ID",
+   "variant": "return",
+   "note": "One request_completed event, outcome success"
+  },
+  {
+   "id": "c1",
+   "from": "client",
+   "to": "ctx",
+   "y": 887,
+   "label": "POST /ingest/jobs + X-CEM-Actor",
+   "variant": "emphasis"
+  },
+  {
+   "id": "c2",
+   "from": "ctx",
+   "to": "body",
+   "y": 932,
+   "label": "forward",
+   "variant": "default"
+  },
+  {
+   "id": "c3",
+   "from": "body",
+   "to": "auth",
+   "y": 977,
+   "label": "body within 1 MiB",
+   "variant": "default"
+  },
+  {
+   "id": "c4",
+   "from": "auth",
+   "to": "route",
+   "y": 1022,
+   "label": "Caller: operate scope + person",
+   "variant": "default",
+   "note": "Read key refused; X-CEM-Actor required, UTF-8, app/person up to 200 chars"
+  },
+  {
+   "id": "c5",
+   "from": "route",
+   "to": "data",
+   "y": 1116,
+   "label": "start_job(actor, JobCreate)",
+   "variant": "default",
+   "note": "Body already validated against JobCreate"
+  },
+  {
+   "id": "c6",
+   "from": "data",
+   "to": "db",
+   "y": 1186,
+   "label": "BEGIN, set UTC, ISO, actor",
+   "variant": "emphasis"
+  },
+  {
+   "id": "c7",
+   "from": "data",
+   "to": "db",
+   "y": 1231,
+   "label": "find feed, probe lane",
+   "variant": "default"
+  },
+  {
+   "id": "c8",
+   "from": "data",
+   "to": "db",
+   "y": 1276,
+   "label": "no active job: INSERT ingest_job",
+   "variant": "emphasis",
+   "note": "Status queued; a plain create writes no control row"
+  },
+  {
+   "id": "c9",
+   "from": "data",
+   "to": "db",
+   "y": 1346,
+   "label": "equivalent queued job: merge",
+   "variant": "default",
+   "note": "UPDATE job and INSERT ingest_job_control (merge, actor, field names), same transaction, only if a field changed"
+  },
+  {
+   "id": "c10",
+   "from": "db",
+   "to": "data",
+   "y": 1462,
+   "label": "job id",
+   "variant": "return"
+  },
+  {
+   "id": "c11",
+   "from": "data",
+   "to": "route",
+   "y": 1507,
+   "label": "StartResult",
+   "variant": "return",
+   "note": "Job read in the same transaction, then commit"
+  },
+  {
+   "id": "c12",
+   "from": "route",
+   "to": "ctx",
+   "y": 1578,
+   "label": "201 + Location",
+   "variant": "return",
+   "note": "200 when coalesced into an active job"
+  },
+  {
+   "id": "c13",
+   "from": "ctx",
+   "to": "client",
+   "y": 1648,
+   "label": "201 or 200 + X-Request-ID",
+   "variant": "return"
+  },
+  {
+   "id": "c14",
+   "from": "worker",
+   "to": "db",
+   "y": 1693,
+   "label": "claim due job, lease",
+   "variant": "dashed",
+   "note": "Later, async; SKIP LOCKED. Running jobs honour pause and cancel at page boundaries"
+  },
+  {
+   "id": "f1",
+   "from": "body",
+   "to": "ctx",
+   "y": 1831,
+   "label": "413 payload_too_large",
+   "variant": "security",
+   "note": "Content-Length over 1 MiB, or the byte count crosses it"
+  },
+  {
+   "id": "f2",
+   "from": "auth",
+   "to": "ctx",
+   "y": 1913,
+   "label": "401 unauthorized",
+   "variant": "security",
+   "note": "Missing or invalid key; auth_denied audit event; WWW-Authenticate: Bearer"
+  },
+  {
+   "id": "f3",
+   "from": "auth",
+   "to": "ctx",
+   "y": 2006,
+   "label": "403 forbidden_scope",
+   "variant": "security",
+   "note": "Read key on a write route; audited. Bad actor header: 400 invalid_actor or actor_required"
+  },
+  {
+   "id": "f4",
+   "from": "route",
+   "to": "ctx",
+   "y": 2111,
+   "label": "422 validation_error",
+   "variant": "security",
+   "note": "Field paths and rule names only, never the input"
+  },
+  {
+   "id": "f5",
+   "from": "data",
+   "to": "ctx",
+   "y": 2182,
+   "label": "404 feed_not_registered",
+   "variant": "security",
+   "note": "Job reads and controls: 404 job_not_found"
+  },
+  {
+   "id": "f6",
+   "from": "data",
+   "to": "ctx",
+   "y": 2252,
+   "label": "409 conflicting_active_job",
+   "variant": "security",
+   "note": "Also job_busy (Retry-After), invalid_job_state, feed_disabled; body names active_job_id"
+  },
+  {
+   "id": "f7",
+   "from": "db",
+   "to": "ctx",
+   "y": 2357,
+   "label": "503 database_unavailable",
+   "variant": "security",
+   "note": "Retry-After 5; any other database error is 500 database_error"
+  },
+  {
+   "id": "f8",
+   "from": "ctx",
+   "to": "client",
+   "y": 2439,
+   "label": "error envelope + X-Request-ID",
+   "variant": "return",
+   "note": "{error:{code, message, request_id}}; outcome denied, client_error or failure"
+  }
+ ],
+ "cards": [
+  {
+   "dot": "emerald",
+   "title": "Every call",
+   "items": [
+    "Request context is outermost: X-Request-ID and one request_completed event, even on a 413 or a crash",
+    "Each transaction first sets UTC, ISO dates and the audit actor app/person"
+   ]
+  },
+  {
+   "dot": "amber",
+   "title": "Control calls",
+   "items": [
+    "Start inserts a queued job (201) or merges into an equivalent active one (200)",
+    "The control log gets a row on merge, pause, resume and cancel; the worker claims later"
+   ]
+  },
+  {
+   "dot": "rose",
+   "title": "Failures",
+   "items": [
+    "Auth denials are audit log events (auth_denied), not database rows",
+    "Health routes need no key; every other route needs a Bearer key"
+   ]
+  }
+ ]
+}

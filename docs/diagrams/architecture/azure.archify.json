@@ -9,7 +9,7 @@
   "repository": {
    "url": "https://github.com/agiallombardo/cem.git",
    "provider": "github",
-   "revision": "98931c6c857d00640cb552a4072f97526e023b9c"
+   "revision": "fd6a2b4b8614f0bc571aeeeac04b8ca878905fa6"
   },
   "feedback_links": false
  },
@@ -36,7 +36,12 @@
     },
     {
      "path": "docs/deploy-azure-app-service.md",
-     "line": 59,
+     "line": 39,
+     "end_line": 39
+    },
+    {
+     "path": "docs/deploy-azure-app-service.md",
+     "line": 60,
      "end_line": 66
     }
    ]
@@ -85,12 +90,12 @@
    "sources": [
     {
      "path": "docs/deploy-azure-app-service.md",
-     "line": 14,
-     "end_line": 30
+     "line": 9,
+     "end_line": 12
     },
     {
      "path": "docs/deploy-azure-app-service.md",
-     "line": 38,
+     "line": 37,
      "end_line": 44
     }
    ]
@@ -109,8 +114,8 @@
    "sources": [
     {
      "path": "src/cem/ingestion/extract/staging.py",
-     "line": 172,
-     "end_line": 227
+     "line": 258,
+     "end_line": 319
     }
    ]
   },
@@ -122,8 +127,8 @@
    "sources": [
     {
      "path": "docs/ingestion-dlt.md",
-     "line": 17,
-     "end_line": 33
+     "line": 19,
+     "end_line": 34
     }
    ]
   }
@@ -140,7 +145,7 @@
    "id": "api-pg",
    "from": "api",
    "to": "pg",
-   "label": "read, queue, control"
+   "label": "read, queue, control (API role)"
   },
   {
    "id": "sched-pg",
@@ -191,9 +196,17 @@
    "title": "Deploy",
    "items": [
     "Built-in Python 3.12, no container: zip deploy or az webapp up",
-    "Migrations are a manual step, never run at app start",
-    "Allow-list pg_trgm and btree_gist before the first migration (0001 needs them)",
-    "Only for the optional extensions: preload timescaledb and age and restart before cem db extensions enable"
+    "Migrations (cem db upgrade) are a manual step, never run at app start",
+    "Allow-list pg_trgm and btree_gist before the first migration (the baseline needs them)",
+    "Only for the optional extensions: preload timescaledb (and age, if wanted) and restart before cem db extensions enable"
+   ]
+  },
+  {
+   "dot": "emerald",
+   "title": "Database roles",
+   "items": [
+    "The API uses CEM_API_DATABASE_URL, a least-privilege role set up with cem db api-role grant after the migrations; the migrations and both WebJobs use the owner's CEM_DATABASE_URL",
+    "Outside dev the API will not start without it (unless CEM_API_DATABASE_URL_FALLBACK=allow), nor with an owner-like role"
    ]
   },
   {

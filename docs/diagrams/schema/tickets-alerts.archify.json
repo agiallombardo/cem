@@ -1,0 +1,892 @@
+{
+  "schema_version": 1,
+  "diagram_type": "erd",
+  "meta": {
+    "title": "CEM core: tickets and alerts",
+    "locale": "en",
+    "output": "docs/diagrams/schema/tickets-alerts.html",
+    "quality_profile": "standard",
+    "feedback_links": false,
+    "repository": {
+      "url": "https://github.com/agiallombardo/cem.git",
+      "provider": "github",
+      "revision": "fd6a2b4b8614f0bc571aeeeac04b8ca878905fa6"
+    }
+  },
+  "layout": {
+    "mode": "grid"
+  },
+  "entities": [
+    {
+      "id": "ticket",
+      "label": "ticket",
+      "sublabel": "one row per source ticket; unique on source system and key",
+      "tag": "tickets",
+      "row": 0,
+      "col": 0,
+      "attributes": [
+        {
+          "name": "ticket_id",
+          "type": "bigint",
+          "key": "pk"
+        },
+        {
+          "name": "source_system_id",
+          "type": "smallint",
+          "key": "uk"
+        },
+        {
+          "name": "source_key",
+          "type": "text",
+          "key": "uk"
+        },
+        {
+          "name": "source_number",
+          "type": "text"
+        },
+        {
+          "name": "source_url",
+          "type": "text"
+        },
+        {
+          "name": "source_identity_id",
+          "type": "bigint"
+        },
+        {
+          "name": "offering_id",
+          "type": "integer"
+        },
+        {
+          "name": "source_product",
+          "type": "text"
+        },
+        {
+          "name": "origin",
+          "type": "text"
+        },
+        {
+          "name": "is_audit_mode",
+          "type": "boolean"
+        },
+        {
+          "name": "source_class",
+          "type": "text"
+        },
+        {
+          "name": "norm_class",
+          "type": "text"
+        },
+        {
+          "name": "source_status",
+          "type": "text"
+        },
+        {
+          "name": "norm_status",
+          "type": "text"
+        },
+        {
+          "name": "source_severity",
+          "type": "text"
+        },
+        {
+          "name": "norm_severity",
+          "type": "text"
+        },
+        {
+          "name": "source_priority",
+          "type": "text"
+        },
+        {
+          "name": "norm_priority",
+          "type": "text"
+        },
+        {
+          "name": "assignee_id",
+          "type": "bigint",
+          "key": "fk",
+          "references": "assignee.assignee_id"
+        },
+        {
+          "name": "team_id",
+          "type": "integer",
+          "key": "fk",
+          "references": "team.team_id"
+        },
+        {
+          "name": "parent_ticket_id",
+          "type": "bigint",
+          "key": "fk",
+          "references": "ticket.ticket_id"
+        },
+        {
+          "name": "migrated_from_ticket_id",
+          "type": "bigint",
+          "key": "fk",
+          "references": "ticket.ticket_id"
+        },
+        {
+          "name": "chain_root_ticket_id",
+          "type": "bigint"
+        },
+        {
+          "name": "chain_depth",
+          "type": "smallint"
+        },
+        {
+          "name": "opened_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "opened_at_is_estimated",
+          "type": "boolean"
+        },
+        {
+          "name": "acknowledged_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "first_response_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "resolved_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "closed_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "time_worked_seconds",
+          "type": "bigint"
+        },
+        {
+          "name": "on_hold_seconds",
+          "type": "bigint"
+        },
+        {
+          "name": "reopen_count",
+          "type": "integer"
+        },
+        {
+          "name": "reassignment_count",
+          "type": "integer"
+        },
+        {
+          "name": "source_metrics",
+          "type": "jsonb"
+        },
+        {
+          "name": "source_deleted_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "source_updated_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "created_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamptz"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 3887,
+          "end_line": 3937
+        }
+      ]
+    },
+    {
+      "id": "team_function",
+      "label": "team_function",
+      "sublabel": "lookup of team work kinds",
+      "tag": "teams and SLA",
+      "row": 0,
+      "col": 1,
+      "attributes": [
+        {
+          "name": "code",
+          "type": "text",
+          "key": "pk"
+        },
+        {
+          "name": "name",
+          "type": "text"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 3859,
+          "end_line": 3862
+        }
+      ]
+    },
+    {
+      "id": "team",
+      "label": "team",
+      "sublabel": "our own staff teams",
+      "tag": "teams and SLA",
+      "row": 1,
+      "col": 1,
+      "attributes": [
+        {
+          "name": "team_id",
+          "type": "integer",
+          "key": "pk"
+        },
+        {
+          "name": "code",
+          "type": "text",
+          "key": "uk"
+        },
+        {
+          "name": "name",
+          "type": "text"
+        },
+        {
+          "name": "tier",
+          "type": "smallint"
+        },
+        {
+          "name": "function",
+          "type": "text",
+          "key": "fk",
+          "references": "team_function.code"
+        },
+        {
+          "name": "is_active",
+          "type": "boolean"
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamptz"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 3864,
+          "end_line": 3873
+        }
+      ]
+    },
+    {
+      "id": "assignee",
+      "label": "assignee",
+      "sublabel": "staff and groups tickets go to",
+      "tag": "teams and SLA",
+      "row": 2,
+      "col": 1,
+      "attributes": [
+        {
+          "name": "assignee_id",
+          "type": "bigint",
+          "key": "pk"
+        },
+        {
+          "name": "source_system_id",
+          "type": "smallint",
+          "key": "uk"
+        },
+        {
+          "name": "source_key",
+          "type": "text",
+          "key": "uk"
+        },
+        {
+          "name": "username",
+          "type": "text"
+        },
+        {
+          "name": "display_name",
+          "type": "text"
+        },
+        {
+          "name": "email",
+          "type": "text"
+        },
+        {
+          "name": "kind",
+          "type": "text"
+        },
+        {
+          "name": "team_id",
+          "type": "integer",
+          "key": "fk",
+          "references": "team.team_id"
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamptz"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 2902,
+          "end_line": 2913
+        }
+      ]
+    },
+    {
+      "id": "sla_policy",
+      "label": "sla_policy",
+      "sublabel": "service-time targets per source system",
+      "tag": "teams and SLA",
+      "row": 3,
+      "col": 1,
+      "attributes": [
+        {
+          "name": "sla_policy_id",
+          "type": "integer",
+          "key": "pk"
+        },
+        {
+          "name": "source_system_id",
+          "type": "smallint",
+          "key": "uk"
+        },
+        {
+          "name": "name",
+          "type": "text"
+        },
+        {
+          "name": "metric",
+          "type": "text",
+          "key": "uk"
+        },
+        {
+          "name": "norm_priority",
+          "type": "text",
+          "key": "uk"
+        },
+        {
+          "name": "norm_severity",
+          "type": "text",
+          "key": "uk"
+        },
+        {
+          "name": "norm_class",
+          "type": "text",
+          "key": "uk"
+        },
+        {
+          "name": "customer_id",
+          "type": "bigint",
+          "key": "uk"
+        },
+        {
+          "name": "precedence",
+          "type": "smallint",
+          "key": "uk"
+        },
+        {
+          "name": "target_seconds",
+          "type": "integer"
+        },
+        {
+          "name": "business_hours_only",
+          "type": "boolean"
+        },
+        {
+          "name": "valid_from",
+          "type": "date",
+          "key": "uk"
+        },
+        {
+          "name": "valid_to",
+          "type": "date"
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamptz"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 3687,
+          "end_line": 3705
+        }
+      ]
+    },
+    {
+      "id": "ticket_sla_result",
+      "label": "ticket_sla_result",
+      "sublabel": "one verdict per ticket and policy",
+      "tag": "teams and SLA",
+      "row": 4,
+      "col": 1,
+      "attributes": [
+        {
+          "name": "ticket_id",
+          "type": "bigint",
+          "key": [
+            "pk",
+            "fk"
+          ],
+          "references": "ticket.ticket_id"
+        },
+        {
+          "name": "sla_policy_id",
+          "type": "integer",
+          "key": [
+            "pk",
+            "fk"
+          ],
+          "references": "sla_policy.sla_policy_id"
+        },
+        {
+          "name": "elapsed_seconds",
+          "type": "integer"
+        },
+        {
+          "name": "met",
+          "type": "boolean"
+        },
+        {
+          "name": "source_reported",
+          "type": "boolean"
+        },
+        {
+          "name": "evaluated_at",
+          "type": "timestamptz"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 3939,
+          "end_line": 3947
+        }
+      ]
+    },
+    {
+      "id": "alert",
+      "label": "alert",
+      "sublabel": "partitioned by year on received_at",
+      "tag": "alerts",
+      "row": 0,
+      "col": 2,
+      "attributes": [
+        {
+          "name": "alert_id",
+          "type": "bigint",
+          "key": "pk"
+        },
+        {
+          "name": "received_at",
+          "type": "timestamptz",
+          "key": [
+            "pk",
+            "uk"
+          ]
+        },
+        {
+          "name": "source_system_id",
+          "type": "smallint",
+          "key": "uk"
+        },
+        {
+          "name": "source_key",
+          "type": "text",
+          "key": "uk"
+        },
+        {
+          "name": "source_url",
+          "type": "text"
+        },
+        {
+          "name": "source_identity_id",
+          "type": "bigint"
+        },
+        {
+          "name": "offering_id",
+          "type": "integer"
+        },
+        {
+          "name": "source_product",
+          "type": "text"
+        },
+        {
+          "name": "alert_type",
+          "type": "text"
+        },
+        {
+          "name": "source_severity",
+          "type": "text"
+        },
+        {
+          "name": "norm_severity",
+          "type": "text"
+        },
+        {
+          "name": "source_status",
+          "type": "text"
+        },
+        {
+          "name": "norm_status",
+          "type": "text"
+        },
+        {
+          "name": "disposition",
+          "type": "text"
+        },
+        {
+          "name": "disposition_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "disposition_rule_id",
+          "type": "bigint",
+          "key": "fk",
+          "references": "automation_rule.automation_rule_id"
+        },
+        {
+          "name": "ticket_id",
+          "type": "bigint",
+          "key": "fk",
+          "references": "ticket.ticket_id"
+        },
+        {
+          "name": "closed_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "source_metrics",
+          "type": "jsonb"
+        },
+        {
+          "name": "source_updated_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamptz"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 2650,
+          "end_line": 2677
+        }
+      ]
+    },
+    {
+      "id": "alert_step",
+      "label": "alert_step",
+      "sublabel": "partitioned by year on alert_received_at",
+      "tag": "alerts",
+      "row": 1,
+      "col": 2,
+      "attributes": [
+        {
+          "name": "alert_step_id",
+          "type": "bigint",
+          "key": "pk"
+        },
+        {
+          "name": "alert_id",
+          "type": "bigint",
+          "key": "uk"
+        },
+        {
+          "name": "alert_received_at",
+          "type": "timestamptz",
+          "key": [
+            "pk",
+            "uk"
+          ]
+        },
+        {
+          "name": "step_seq",
+          "type": "smallint",
+          "key": "uk"
+        },
+        {
+          "name": "step_kind",
+          "type": "text"
+        },
+        {
+          "name": "automation_job_id",
+          "type": "integer",
+          "key": "fk",
+          "references": "automation_job.automation_job_id"
+        },
+        {
+          "name": "automation_rule_id",
+          "type": "bigint",
+          "key": "fk",
+          "references": "automation_rule.automation_rule_id"
+        },
+        {
+          "name": "outcome",
+          "type": "text"
+        },
+        {
+          "name": "started_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "ended_at",
+          "type": "timestamptz"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 2801,
+          "end_line": 2818
+        }
+      ]
+    },
+    {
+      "id": "automation_job",
+      "label": "automation_job",
+      "sublabel": "automation steps that run on alerts",
+      "tag": "automation",
+      "row": 0,
+      "col": 3,
+      "attributes": [
+        {
+          "name": "automation_job_id",
+          "type": "integer",
+          "key": "pk"
+        },
+        {
+          "name": "source_system_id",
+          "type": "smallint",
+          "key": "uk"
+        },
+        {
+          "name": "source_key",
+          "type": "text",
+          "key": "uk"
+        },
+        {
+          "name": "name",
+          "type": "text"
+        },
+        {
+          "name": "step_kind",
+          "type": "text"
+        },
+        {
+          "name": "is_active",
+          "type": "boolean"
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamptz"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 2952,
+          "end_line": 2961
+        }
+      ]
+    },
+    {
+      "id": "automation_rule",
+      "label": "automation_rule",
+      "sublabel": "rule metadata only; logic stays in the platform",
+      "tag": "automation",
+      "row": 1,
+      "col": 3,
+      "attributes": [
+        {
+          "name": "automation_rule_id",
+          "type": "bigint",
+          "key": "pk"
+        },
+        {
+          "name": "source_system_id",
+          "type": "smallint",
+          "key": "uk"
+        },
+        {
+          "name": "source_key",
+          "type": "text",
+          "key": "uk"
+        },
+        {
+          "name": "source_version",
+          "type": "text"
+        },
+        {
+          "name": "name",
+          "type": "text"
+        },
+        {
+          "name": "rule_kind",
+          "type": "text"
+        },
+        {
+          "name": "scope",
+          "type": "text"
+        },
+        {
+          "name": "source_identity_id",
+          "type": "bigint"
+        },
+        {
+          "name": "migrated_from_rule_id",
+          "type": "bigint",
+          "key": "fk",
+          "references": "automation_rule.automation_rule_id"
+        },
+        {
+          "name": "is_active",
+          "type": "boolean"
+        },
+        {
+          "name": "source_url",
+          "type": "text"
+        },
+        {
+          "name": "source_updated_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamptz"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 2973,
+          "end_line": 2992
+        }
+      ]
+    }
+  ],
+  "relationships": [
+    {
+      "id": "ticket_assignee",
+      "from": "ticket",
+      "to": "assignee",
+      "label": "assigned to",
+      "fromCardinality": "many",
+      "toCardinality": "one",
+      "toOptional": true
+    },
+    {
+      "id": "ticket_team",
+      "from": "ticket",
+      "to": "team",
+      "label": "owned by",
+      "fromCardinality": "many",
+      "toCardinality": "one",
+      "toOptional": true
+    },
+    {
+      "id": "assignee_team",
+      "from": "assignee",
+      "to": "team",
+      "label": "member of",
+      "fromCardinality": "many",
+      "toCardinality": "one",
+      "toOptional": true
+    },
+    {
+      "id": "team_function",
+      "from": "team",
+      "to": "team_function",
+      "label": "function",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "sla_result_ticket",
+      "from": "ticket_sla_result",
+      "to": "ticket",
+      "label": "result for",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "sla_result_policy",
+      "from": "ticket_sla_result",
+      "to": "sla_policy",
+      "label": "judged by",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "alert_ticket",
+      "from": "alert",
+      "to": "ticket",
+      "label": "folds into",
+      "fromCardinality": "many",
+      "toCardinality": "one",
+      "toOptional": true
+    },
+    {
+      "id": "alert_rule",
+      "from": "alert",
+      "to": "automation_rule",
+      "label": "decided by",
+      "fromCardinality": "many",
+      "toCardinality": "one",
+      "toOptional": true
+    },
+    {
+      "id": "step_alert",
+      "from": "alert_step",
+      "to": "alert",
+      "label": "step of",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "step_job",
+      "from": "alert_step",
+      "to": "automation_job",
+      "label": "run by",
+      "fromCardinality": "many",
+      "toCardinality": "one",
+      "toOptional": true
+    },
+    {
+      "id": "step_rule",
+      "from": "alert_step",
+      "to": "automation_rule",
+      "label": "evaluated by",
+      "fromCardinality": "many",
+      "toCardinality": "one",
+      "toOptional": true
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "Not drawn",
+      "items": [
+        "Foreign keys to core.source_system, source_identity, offering, customer and the norm_* lookups point outside this view and are not marked fk here.",
+        "source_system_id: ticket, assignee, sla_policy, alert, automation_job, automation_rule. source_identity_id: ticket, alert, automation_rule. offering_id: ticket, alert.",
+        "customer_id: sla_policy. norm_class, norm_status, norm_severity, norm_priority: ticket; norm_* on sla_policy and alert follow the same pattern.",
+        "alert and alert_step are range-partitioned parents; the yearly partitions 2025-2028 are not drawn."
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Keys",
+      "items": [
+        "alert and alert_step primary keys include the partition column.",
+        "alert_step references alert on (alert_id, alert_received_at).",
+        "A source system plus source key is unique on ticket, assignee, automation_job and automation_rule.",
+        "Self references are not drawn: ticket.parent_ticket_id, ticket.migrated_from_ticket_id (unique), automation_rule.migrated_from_rule_id."
+      ]
+    }
+  ]
+}

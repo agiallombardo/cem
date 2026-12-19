@@ -9,7 +9,7 @@
   "repository": {
    "url": "https://github.com/agiallombardo/cem.git",
    "provider": "github",
-   "revision": "98931c6c857d00640cb552a4072f97526e023b9c"
+   "revision": "fd6a2b4b8614f0bc571aeeeac04b8ca878905fa6"
   },
   "feedback_links": false,
   "column_fit": "spread",
@@ -54,7 +54,7 @@
     {
      "path": "src/cem/ingestion/runner.py",
      "line": 1077,
-     "end_line": 1127
+     "end_line": 1181
     }
    ]
   },
@@ -66,8 +66,13 @@
    "sources": [
     {
      "path": "src/cem/ingestion/staged.py",
-     "line": 74,
-     "end_line": 124
+     "line": 88,
+     "end_line": 138
+    },
+    {
+     "path": "src/cem/ingestion/staged.py",
+     "line": 140,
+     "end_line": 166
     }
    ]
   },
@@ -79,8 +84,13 @@
    "sources": [
     {
      "path": "src/cem/ingestion/extract/staging.py",
-     "line": 172,
-     "end_line": 289
+     "line": 258,
+     "end_line": 319
+    },
+    {
+     "path": "src/cem/ingestion/extract/staging.py",
+     "line": 358,
+     "end_line": 381
     }
    ]
   },
@@ -92,13 +102,13 @@
    "sources": [
     {
      "path": "src/cem/ingestion/extract/salesforce.py",
-     "line": 100,
-     "end_line": 105
+     "line": 101,
+     "end_line": 153
     },
     {
      "path": "src/cem/ingestion/extract/servicenow.py",
-     "line": 137,
-     "end_line": 155
+     "line": 194,
+     "end_line": 308
     }
    ]
   }
@@ -106,17 +116,17 @@
  "segments": [
   {
    "from": 150,
-   "to": 660,
+   "to": 730,
    "label": "First page: extract, then read"
   },
   {
-   "from": 680,
-   "to": 1000,
+   "from": 750,
+   "to": 1070,
    "label": "Resume from checkpoint"
   },
   {
-   "from": 1010,
-   "to": 1150,
+   "from": 1080,
+   "to": 1220,
    "label": "Finish: records stay in landing"
   }
  ],
@@ -162,10 +172,19 @@
    "variant": "return"
   },
   {
+   "id": "m4a",
+   "from": "loader",
+   "to": "run",
+   "y": 390,
+   "label": "else over time limit: stop, fail",
+   "variant": "security",
+   "note": "Stop flag aborts the extract; no retry of its own"
+  },
+  {
    "id": "m5",
    "from": "dlt",
    "to": "loader",
-   "y": 390,
+   "y": 460,
    "label": "load id, row count",
    "variant": "return",
    "note": "Purge old loads, add index"
@@ -174,7 +193,7 @@
    "id": "m6",
    "from": "loader",
    "to": "dlt",
-   "y": 460,
+   "y": 530,
    "label": "read page + 1 rows",
    "variant": "default"
   },
@@ -182,7 +201,7 @@
    "id": "m7",
    "from": "dlt",
    "to": "loader",
-   "y": 500,
+   "y": 570,
    "label": "rows by row_seq",
    "variant": "return"
   },
@@ -190,7 +209,7 @@
    "id": "m8",
    "from": "loader",
    "to": "run",
-   "y": 540,
+   "y": 610,
    "label": "records + token",
    "variant": "return",
    "note": "Token: load id, start, seq, count"
@@ -199,7 +218,7 @@
    "id": "m9",
    "from": "run",
    "to": "db",
-   "y": 610,
+   "y": 680,
    "label": "commit page",
    "variant": "emphasis",
    "note": "Rows and checkpoint, one transaction"
@@ -208,7 +227,7 @@
    "id": "m10",
    "from": "db",
    "to": "run",
-   "y": 730,
+   "y": 800,
    "label": "saved page token",
    "variant": "return",
    "note": "New process after a stop"
@@ -217,7 +236,7 @@
    "id": "m11",
    "from": "run",
    "to": "loader",
-   "y": 800,
+   "y": 870,
    "label": "fetch_page(token)",
    "variant": "default"
   },
@@ -225,7 +244,7 @@
    "id": "m12",
    "from": "loader",
    "to": "dlt",
-   "y": 840,
+   "y": 910,
    "label": "read same load",
    "variant": "emphasis",
    "note": "No new extract"
@@ -234,7 +253,7 @@
    "id": "m13",
    "from": "dlt",
    "to": "loader",
-   "y": 910,
+   "y": 980,
    "label": "next rows",
    "variant": "return"
   },
@@ -242,7 +261,7 @@
    "id": "m14",
    "from": "loader",
    "to": "run",
-   "y": 950,
+   "y": 1020,
    "label": "else gone or partial: fail",
    "variant": "security",
    "note": "Every page, first too; no sweep, no retry"
@@ -251,7 +270,7 @@
    "id": "m15",
    "from": "run",
    "to": "db",
-   "y": 1050,
+   "y": 1120,
    "label": "commit page",
    "variant": "emphasis"
   },
@@ -259,7 +278,7 @@
    "id": "m16",
    "from": "run",
    "to": "db",
-   "y": 1110,
+   "y": 1180,
    "label": "finish job",
    "variant": "default",
    "note": "full_compare: sweep first"
@@ -280,6 +299,7 @@
    "title": "Refusals",
    "items": [
     "Staged load gone, gap or early end, on any page including the first: the run fails, never read as the last page",
+    "Extract past its time limit (when set), or a cancel, pause, lost lease or shutdown while it runs: the stop flag aborts it at the next page; it is never read as a load",
     "Empty extract: a full_compare run fails, a delta run ends with an empty page",
     "Backfill jobs are refused",
     "A new column the staged schema lacks, or most 3xx/4xx answers: no retry"

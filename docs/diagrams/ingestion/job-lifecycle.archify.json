@@ -1,0 +1,277 @@
+{
+  "schema_version": 3,
+  "diagram_type": "lifecycle",
+  "meta": {
+    "title": "Ingest job lifecycle (landing.ingest_job)",
+    "output": "job-lifecycle.html",
+    "quality_profile": "showcase",
+    "locale": "en",
+    "feedback_links": false,
+    "repository": {
+      "url": "https://github.com/agiallombardo/cem.git",
+      "provider": "github",
+      "revision": "fd6a2b4b8614f0bc571aeeeac04b8ca878905fa6"
+    }
+  },
+  "mainPath": [
+    "queued",
+    "running",
+    "succeeded"
+  ],
+  "states": [
+    {
+      "id": "queued",
+      "type": "start",
+      "label": "Queued",
+      "sublabel": "waits for a worker",
+      "tag": "not_before",
+      "sources": [
+        {
+          "path": "src/cem/ingestion/jobs.py",
+          "line": 76,
+          "end_line": 83,
+          "label": "insert as queued"
+        },
+        {
+          "path": "src/cem/ingestion/jobs.py",
+          "line": 137,
+          "end_line": 154,
+          "label": "claim"
+        },
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 5768,
+          "label": "status CHECK"
+        }
+      ]
+    },
+    {
+      "id": "running",
+      "type": "active",
+      "label": "Running",
+      "sublabel": "worker holds a lease",
+      "tag": "lease",
+      "sources": [
+        {
+          "path": "src/cem/ingestion/runner.py",
+          "line": 519,
+          "end_line": 540,
+          "label": "page gate verdict"
+        },
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 5757,
+          "label": "lease CHECK"
+        }
+      ]
+    },
+    {
+      "id": "succeeded",
+      "type": "success",
+      "label": "Succeeded",
+      "sublabel": "all pages loaded",
+      "tag": "terminal",
+      "sources": [
+        {
+          "path": "src/cem/ingestion/runner.py",
+          "line": 1076,
+          "end_line": 1127,
+          "label": "end_job succeeded"
+        },
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 2108,
+          "end_line": 2115,
+          "label": "only running succeeds"
+        }
+      ]
+    },
+    {
+      "id": "paused",
+      "type": "waiting",
+      "label": "Paused",
+      "sublabel": "resume requeues it",
+      "tag": "operator",
+      "sources": [
+        {
+          "path": "src/cem/ingestion/jobs.py",
+          "line": 392,
+          "end_line": 430,
+          "label": "control_plan"
+        },
+        {
+          "path": "src/cem/ingestion/jobs.py",
+          "line": 795,
+          "end_line": 811,
+          "label": "control UPDATEs"
+        }
+      ]
+    },
+    {
+      "id": "failed",
+      "type": "failure",
+      "label": "Failed",
+      "sublabel": "attempt record kept",
+      "tag": "terminal",
+      "sources": [
+        {
+          "path": "src/cem/ingestion/jobs.py",
+          "line": 302,
+          "end_line": 308,
+          "label": "_FAIL"
+        },
+        {
+          "path": "migrations/sql/0002_review_fixes.sql",
+          "line": 197,
+          "end_line": 212,
+          "label": "attempt-edit trigger"
+        }
+      ]
+    },
+    {
+      "id": "cancelled",
+      "type": "neutral",
+      "label": "Cancelled",
+      "sublabel": "ended by an operator",
+      "tag": "terminal",
+      "sources": [
+        {
+          "path": "src/cem/ingestion/jobs.py",
+          "line": 803,
+          "end_line": 805,
+          "label": "cancel_now"
+        },
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 2094,
+          "end_line": 2104,
+          "label": "no reopen"
+        }
+      ]
+    }
+  ],
+  "transitions": [
+    {
+      "id": "claim",
+      "from": "queued",
+      "to": "running",
+      "label": "claimed"
+    },
+    {
+      "id": "finish",
+      "from": "running",
+      "to": "succeeded",
+      "label": "last page done"
+    },
+    {
+      "id": "retry",
+      "from": "running",
+      "to": "queued",
+      "label": "retry +1",
+      "variant": "dashed"
+    },
+    {
+      "id": "reclaim",
+      "from": "running",
+      "to": "queued",
+      "label": "lease lapsed +1",
+      "variant": "dashed"
+    },
+    {
+      "id": "release",
+      "from": "running",
+      "to": "queued",
+      "label": "deferred or released",
+      "variant": "dashed"
+    },
+    {
+      "id": "fail",
+      "from": "running",
+      "to": "failed",
+      "label": "fails +1",
+      "variant": "security"
+    },
+    {
+      "id": "reclaim-fail",
+      "from": "running",
+      "to": "failed",
+      "label": "lapsed, none left +1",
+      "variant": "security"
+    },
+    {
+      "id": "pause-req",
+      "from": "running",
+      "to": "paused",
+      "label": "pause request"
+    },
+    {
+      "id": "cancel-req",
+      "from": "running",
+      "to": "cancelled",
+      "label": "cancel request"
+    },
+    {
+      "id": "pause-now",
+      "from": "queued",
+      "to": "paused",
+      "label": "pause"
+    },
+    {
+      "id": "resume",
+      "from": "paused",
+      "to": "queued"
+    },
+    {
+      "id": "cancel-queued",
+      "from": "queued",
+      "to": "cancelled",
+      "label": "cancel now",
+      "variant": "security"
+    },
+    {
+      "id": "cancel-paused",
+      "from": "paused",
+      "to": "cancelled",
+      "label": "cancel now",
+      "variant": "security"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "Attempts",
+      "items": [
+        "Cost one: a failed run (retry or fail) and a reclaimed lease",
+        "Cost none: claim, pause, resume, cancel, deferral, release, success",
+        "A finished job keeps attempts and last_error (trigger refuses edits)"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Pause and cancel requests",
+      "items": [
+        "On a running job they only set control_request; the runner honours it between pages",
+        "A retry, reclaim, deferral or release that ends the run applies a pending request instead of requeueing (retry and reclaim still cost one)",
+        "If the run succeeds or fails first, the request is logged as dropped; a parity job cannot be paused"
+      ]
+    },
+    {
+      "dot": "violet",
+      "title": "Duplicate starts",
+      "items": [
+        "One active job per feed and lane (queued, running or paused)",
+        "A matching start merges into the queued job and its status stays queued",
+        "Against a running or paused job it returns that job; a different request conflicts"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "Database guards",
+      "items": [
+        "A finished job cannot be reopened; only a running job can become succeeded",
+        "A lease is held exactly while the job is running",
+        "Deferral and release come from shutdown, a switched-off feed, or a shadow purge lock"
+      ]
+    }
+  ]
+}
