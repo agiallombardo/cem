@@ -30,6 +30,8 @@ CLI   ->  cem.cli                      ->  service / ingestion     ->  SQL
   - `worker`: claims bundles of jobs and runs them, refilling a place as soon as a job of the bundle ends.
   - `parity` / `parity_store`: compares two sides and records the differences.
   - `service`: operator actions shared by the API and the CLI.
+  - `staged` and `extract`: the base loader and the dlt extraction of the Salesforce and ServiceNow feeds, staged in
+    `dlt_raw` and then written to `landing` only ([docs/ingestion-dlt.md](docs/ingestion-dlt.md)).
 
 **SQL first.** The schema lives in `migrations/sql/*.sql` (applied in order by Alembic revisions in
 `migrations/versions`). There are no ORM models and no autogenerate. Change the database by adding a new
@@ -223,8 +225,8 @@ be a new version (`/api/v2`) served beside this one.
 
 Set up once (`cem serve` listens on 127.0.0.1:8000 here; use TLS in a real deployment, and put a real
 `CEM_API_KEYS` secret in `KEY`). Reads need only the `Authorization` header; writes also need `X-CEM-Actor`.
-The start, pause and resume calls need a loader that is registered (the only one in this repository is the
-template `example_http` / `items`) and a `landing.feed` row for it (no migration adds one), and `42` and `7`
+The start, pause and resume calls need a registered loader (the examples use the template `example_http` /
+`items`; the [dlt feeds](docs/ingestion-dlt.md) are the others) and a `landing.feed` row for it (no migration adds one), and `42` and `7`
 below stand for a job id and a parity run id from your own system. The examples change state: they start,
 pause, resume and cancel things.
 

@@ -276,3 +276,8 @@ def test_to_row_rejects_a_string_no_destination_can_store(field, bad):
 def test_to_row_drops_an_unstorable_key_without_id_conversion(bad):
     cfg = make_cfg()
     assert to_row({"Id": bad}, cfg) == {"Id": None, REJECT_COLUMN: REJECT_REASON}
+
+
+def test_reject_reason_names_every_checked_kind() -> None:
+    for kind in ("id", "timestamp", "date", "boolean", "number", "nested"):
+        assert kind in REJECT_REASON

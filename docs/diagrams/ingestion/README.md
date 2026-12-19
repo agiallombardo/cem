@@ -1,11 +1,17 @@
 # dlt ingestion diagrams
 
-How the two dlt feeds run: `salesforce` / `account` and `servicenow` / `ticket`
-(configuration in [docs/ingestion-dlt.md](../../ingestion-dlt.md)). Drawn with
-[Archify](https://github.com/tt-a1i/archify) from the code at commit `98931c6`, mainly
-`src/cem/ingestion/staged.py`, `extract/staging.py` and `runner.py`.
+How the eight dlt feeds run (configuration in [docs/ingestion-dlt.md](../../ingestion-dlt.md)):
 
-**Both feeds land in `landing` only, so no [Cube](../../../cube/README.md) business cube shows their records yet.**
+| Source | Feeds (source object) | Load kind |
+|---|---|---|
+| Salesforce | `account`, `opportunity`, `opportunity_line` (OpportunityLineItem), `product` (Product2) | `full_compare` |
+| ServiceNow | `ticket` (`incident`, configurable), `alert` (`em_alert`), `security_incident` (`sn_si_incident`), `mss_case` (`sn_customerservice_case`, configurable) | `delta` |
+
+Drawn with [Archify](https://github.com/tt-a1i/archify) from the code, mainly
+`src/cem/ingestion/staged.py`, `extract/` and `runner.py` (data flow at commit `382e1e0`, run sequence
+at `98931c6`).
+
+**All eight land in `landing` only, so no [Cube](../../../cube/README.md) business cube shows their records yet.**
 Only its feed health cubes report on their runs.
 
 The diagrams were drawn from reading the code; they were not checked against a live destination or
@@ -24,7 +30,7 @@ node <archify>/bin/export-svg.mjs <file>.html <new-file>.svg light
 
 [![Data flow](dataflow.svg)](dataflow.svg)
 
-- Both feeds stop in `landing`; nothing promotes them into `core` or `summary`.
+- Every feed stops in `landing`; nothing promotes them into `core` or `summary`.
 - History gets only the keys that changed; bad rows go to `rejected_row`.
 - After a `full_compare` pass, missing keys are marked deleted within a safety ratio; an empty, missing or incomplete load fails before any sweep.
 

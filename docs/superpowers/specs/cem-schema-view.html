@@ -304,7 +304,7 @@ ol.rules li::marker, ol.open li::marker { color: var(--muted); font-variant-nume
         <g>
           <rect class="lg-src" x="16" y="48" width="184" height="40"/><text class="lg-src-t" x="26" y="65">Salesforce</text><text class="lg-src-s" x="26" y="80">accounts, deals, SKUs</text>
           <rect class="lg-src" x="16" y="100" width="184" height="40"/><text class="lg-src-t" x="26" y="117">New ticketing</text><text class="lg-src-s" x="26" y="132">tickets, audit mode</text>
-          <rect class="lg-src" x="16" y="152" width="184" height="40"/><text class="lg-src-t" x="26" y="169">ServiceNow</text><text class="lg-src-s" x="26" y="184">tickets</text>
+          <rect class="lg-src" x="16" y="152" width="184" height="40"/><text class="lg-src-t" x="26" y="169">ServiceNow</text><text class="lg-src-s" x="26" y="184">tickets, alerts, SIR, MSS</text>
           <rect class="lg-src" x="16" y="204" width="184" height="40"/><text class="lg-src-t" x="26" y="221">Old ticketing</text><text class="lg-src-s" x="26" y="236">tickets</text>
           <rect class="lg-src" x="16" y="256" width="184" height="40"/><text class="lg-src-t" x="26" y="273">Health analytics</text><text class="lg-src-s" x="26" y="288">findings, daily measures</text>
           <rect class="lg-src" x="16" y="308" width="184" height="40"/><text class="lg-src-t" x="26" y="325">New alert automation</text><text class="lg-src-s" x="26" y="340">alerts, steps, rules</text>
@@ -393,7 +393,7 @@ ol.rules li::marker, ol.open li::marker { color: var(--muted); font-variant-nume
   <section class="sec" id="sec-ingest">
     <h2>Data ingestion</h2>
     <div class="sec-body">
-      <p>The ingestion service pulls one entity of one source system at a time into the landing schema. A scheduler queues a job for every feed that is due, a worker claims it and loads it page by page, and each page commits with a checkpoint, so a crashed job resumes where it stopped. Two feeds are first staged by dlt (Figure 1a). The service ends at landing; a feed with <code>lands_in = 'core'</code> writes core through its loader instead.</p>
+      <p>The ingestion service pulls one entity of one source system at a time into the landing schema. A scheduler queues a job for every feed that is due, a worker claims it and loads it page by page, and each page commits with a checkpoint, so a crashed job resumes where it stopped. The Salesforce and ServiceNow feeds are first staged by dlt (Figure 1a). The service ends at landing; a feed with <code>lands_in = 'core'</code> writes core through its loader instead.</p>
       <figure class="fig">
 <div class="scroll">
 <svg viewBox="0 0 1000 740" width="1000" height="740" role="img" aria-label="How a record gets from a source to the hub" aria-describedby="f1-d">
@@ -543,8 +543,8 @@ ol.rules li::marker, ol.open li::marker { color: var(--muted); font-variant-nume
     <text class="lg-d" font-weight="700" x="618" y="26">Stage 2: CEM loader</text>
     <rect class="lg-src" x="16" y="48" width="150" height="104"/>
     <text class="lg-src-t" x="26" y="76">Source API</text>
-    <text class="lg-lbl" x="26" y="98">Salesforce accounts</text>
-    <text class="lg-lbl" x="26" y="114">ServiceNow tickets</text>
+    <text class="lg-lbl" x="26" y="98">Salesforce (4 feeds)</text>
+    <text class="lg-lbl" x="26" y="114">ServiceNow (4 feeds)</text>
     <path class="lg-line" d="M166 100 H226" marker-end="url(#f1sa)"/>
     <rect class="lg-src" x="228" y="48" width="150" height="104"/>
     <text class="lg-src-t" x="238" y="76">dlt extract</text>
@@ -570,7 +570,7 @@ ol.rules li::marker, ol.open li::marker { color: var(--muted); font-variant-nume
     <text class="lg-lbl" x="818" y="130">(as in Figure 1)</text>
 </svg>
 </div>
-        <figcaption><b>Figure 1a.</b> For <code>salesforce</code>/<code>account</code> and <code>servicenow</code>/<code>ticket</code>, the <code>fetch_page</code> step of Figure 1 has two stages: dlt extracts the source into <code>dlt_raw</code>, then the loader reads that load back and writes <code>landing</code>. dlt never writes <code>landing</code> itself.</figcaption>
+        <figcaption><b>Figure 1a.</b> For the Salesforce feeds (<code>account</code>, <code>opportunity</code>, <code>opportunity_line</code>, <code>product</code>) and the ServiceNow feeds (<code>ticket</code>, <code>alert</code>, <code>security_incident</code>, <code>mss_case</code>), the <code>fetch_page</code> step of Figure 1 has two stages: dlt extracts the source into <code>dlt_raw</code>, then the loader reads that load back and writes <code>landing</code>. dlt never writes <code>landing</code> itself.</figcaption>
       </figure>
       <figure class="fig">
 <div class="scroll">

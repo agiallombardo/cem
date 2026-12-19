@@ -9,7 +9,7 @@
   "repository": {
    "url": "https://github.com/agiallombardo/cem.git",
    "provider": "github",
-   "revision": "98931c6c857d00640cb552a4072f97526e023b9c"
+   "revision": "382e1e0f5f0eef9d13df37342e75e6cb4019f490"
   },
   "feedback_links": false
  },
@@ -35,14 +35,14 @@
    "id": "sf",
    "type": "external",
    "label": "Salesforce",
-   "sublabel": "all accounts",
+   "sublabel": "4 objects, in full",
    "stage": 0,
    "row": 0,
    "sources": [
     {
      "path": "src/cem/ingestion/extract/salesforce.py",
-     "line": 67,
-     "end_line": 105
+     "line": 99,
+     "end_line": 168
     }
    ]
   },
@@ -50,14 +50,14 @@
    "id": "sn",
    "type": "external",
    "label": "ServiceNow",
-   "sublabel": "changed tickets",
+   "sublabel": "4 tables, changes",
    "stage": 0,
    "row": 2,
    "sources": [
     {
      "path": "src/cem/ingestion/extract/servicenow.py",
-     "line": 108,
-     "end_line": 135
+     "line": 192,
+     "end_line": 340
     }
    ]
   },
@@ -71,13 +71,13 @@
    "sources": [
     {
      "path": "src/cem/ingestion/extract/staging.py",
-     "line": 172,
-     "end_line": 227
+     "line": 188,
+     "end_line": 243
     },
     {
      "path": "src/cem/ingestion/extract/transform.py",
-     "line": 92,
-     "end_line": 137
+     "line": 109,
+     "end_line": 157
     }
    ]
   },
@@ -85,19 +85,19 @@
    "id": "raw",
    "type": "database",
    "label": "dlt_raw",
-   "sublabel": "staged loads",
+   "sublabel": "one table per feed",
    "stage": 2,
    "row": 1,
    "sources": [
     {
      "path": "src/cem/ingestion/extract/staging.py",
-     "line": 35,
-     "end_line": 37
+     "line": 45,
+     "end_line": 47
     },
     {
      "path": "src/cem/ingestion/extract/staging.py",
-     "line": 266,
-     "end_line": 289
+     "line": 282,
+     "end_line": 305
     }
    ]
   },
@@ -112,7 +112,7 @@
     {
      "path": "src/cem/ingestion/staged.py",
      "line": 74,
-     "end_line": 124
+     "end_line": 156
     },
     {
      "path": "src/cem/ingestion/runner.py",
@@ -146,7 +146,7 @@
    "sources": [
     {
      "path": "src/cem/ingestion/store.py",
-     "line": 691,
+     "line": 696,
      "end_line": 713
     }
    ]
@@ -177,13 +177,13 @@
    "id": "f-sf",
    "from": "sf",
    "to": "extract",
-   "label": "accounts"
+   "label": "full lists"
   },
   {
    "id": "f-sn",
    "from": "sn",
    "to": "extract",
-   "label": "tickets"
+   "label": "changes"
   },
   {
    "id": "f-stage",
@@ -232,7 +232,7 @@
    "dot": "amber",
    "title": "Business cubes get none of these records",
    "items": [
-    "Both feeds are registered with lands_in = landing",
+    "All eight feeds are registered with lands_in = landing",
     "Nothing promotes them into core or summary",
     "Only feed_health and late_feed report on their runs"
    ]
@@ -241,8 +241,9 @@
    "dot": "cyan",
    "title": "What is read",
    "items": [
-    "salesforce/account: full_compare, every run lists all accounts",
-    "servicenow/ticket: delta, since the watermark minus 5 minutes",
+    "salesforce: account, opportunity, opportunity_line, product (full_compare: every run lists all live records)",
+    "servicenow: ticket, alert (em_alert), security_incident (sn_si_incident), mss_case (table and filter configurable)",
+    "ServiceNow feeds are delta: since the watermark minus 5 minutes; a first load can start at <entity>_initial_since",
     "Only allow-listed fields are staged; a bad row is staged as a reject",
     "ServiceNow reading fewer rows than its first count fails the extract",
     "A value the destination cannot store rejects its row"

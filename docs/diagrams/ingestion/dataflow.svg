@@ -978,8 +978,8 @@ opened. The complete license is preserved in
         <text x="960" y="68" class="t-dim" font-size="9" font-weight="600" text-anchor="middle">05 / Landing, not in Cube</text>
 
         <!-- Flow paths -->
-        <path data-edge-from="sf" data-edge-to="extract" data-edge-label="accounts" data-edge-key="0" data-edge-id="f-sf" data-composition-points="156,157;207.5,157;207.5,262;259,262" d="M 156 157 L 207.5 157 L 207.5 262 L 259 262" class="a-default" data-animate="edge" style="--step: 0;" stroke-width="1.4" marker-end="url(#arrowhead)"/>
-        <path data-edge-from="sn" data-edge-to="extract" data-edge-label="tickets" data-edge-key="1" data-edge-id="f-sn" data-composition-points="156,385;207.5,385;207.5,280;259,280" d="M 156 385 L 207.5 385 L 207.5 280 L 259 280" class="a-default" data-animate="edge" style="--step: 1;" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+        <path data-edge-from="sf" data-edge-to="extract" data-edge-label="full lists" data-edge-key="0" data-edge-id="f-sf" data-composition-points="156,157;207.5,157;207.5,262;259,262" d="M 156 157 L 207.5 157 L 207.5 262 L 259 262" class="a-default" data-animate="edge" style="--step: 0;" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+        <path data-edge-from="sn" data-edge-to="extract" data-edge-label="changes" data-edge-key="1" data-edge-id="f-sn" data-composition-points="156,385;207.5,385;207.5,280;259,280" d="M 156 385 L 207.5 385 L 207.5 280 L 259 280" class="a-default" data-animate="edge" style="--step: 1;" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <path data-edge-from="extract" data-edge-to="raw" data-edge-label="rows" data-edge-key="2" data-edge-id="f-stage" data-composition-points="371,271;474,271" d="M 371 271 L 474 271" class="a-emphasis" data-animate="edge" style="--step: 2;" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
         <path data-edge-from="raw" data-edge-to="load" data-edge-label="one load" data-edge-key="3" data-edge-id="f-read" data-composition-points="586,271;689,271" d="M 586 271 L 689 271" class="a-emphasis" data-animate="edge" style="--step: 3;" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
         <path data-edge-from="load" data-edge-to="current" data-edge-label="upsert" data-edge-key="4" data-edge-id="f-cur" data-composition-points="801,271;822,271;822,157;904,157" d="M 801 271 L 822 271 L 822 157 L 904 157" class="a-emphasis" data-animate="edge" style="--step: 4;" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
@@ -987,8 +987,8 @@ opened. The complete license is preserved in
         <path data-edge-from="load" data-edge-to="rejects" data-edge-label="rejects" data-edge-key="6" data-edge-id="f-rej" data-composition-points="801,271;822,271;822,385;904,385" d="M 801 271 L 822 271 L 822 385 L 904 385" class="a-default" data-animate="edge" style="--step: 6;" stroke-width="1.4" marker-end="url(#arrowhead)"/>
 
         <!-- Nodes -->
-        <g id="node-sf" data-node-id="sf" data-node-label="Salesforce" tabindex="0" role="button" aria-label="Focus Salesforce, all accounts, 01 / Source" aria-pressed="false" data-node-kind="external" data-node-sublabel="all accounts" data-node-context="01 / Source">
-          <title>Salesforce · all accounts · 01 / Source</title>
+        <g id="node-sf" data-node-id="sf" data-node-label="Salesforce" tabindex="0" role="button" aria-label="Focus Salesforce, 4 objects, in full, 01 / Source" aria-pressed="false" data-node-kind="external" data-node-sublabel="4 objects, in full" data-node-context="01 / Source">
+          <title>Salesforce · 4 objects, in full · 01 / Source</title>
           <rect x="44" y="128" width="112" height="58" rx="6" class="c-mask"/>
           <rect x="44" y="128" width="112" height="58" rx="6" class="c-external" data-animate="node" style="--step: 0; --flow-node-name: archify-relay-node-0;" stroke-width="1.5"/>
           <g aria-hidden="true" data-semantic-sigil="external" class="semantic-sigil s-external" transform="translate(50 134) scale(0.6875)">
@@ -996,11 +996,11 @@ opened. The complete license is preserved in
             <path d="M8 2.5h5.5V8M13.5 2.5 7.5 8.5"/>
           </g>
           <text data-node-label="" x="100" y="161" class="t-primary" font-size="10" font-weight="600" text-anchor="middle">Salesforce</text>
-          <text x="100" y="174.4" class="t-muted" font-size="7" text-anchor="middle">all accounts</text>
+          <text x="100" y="174.4" class="t-muted" font-size="7" text-anchor="middle">4 objects, in full</text>
         </g>
 
-        <g id="node-sn" data-node-id="sn" data-node-label="ServiceNow" tabindex="0" role="button" aria-label="Focus ServiceNow, changed tickets, 01 / Source" aria-pressed="false" data-node-kind="external" data-node-sublabel="changed tickets" data-node-context="01 / Source">
-          <title>ServiceNow · changed tickets · 01 / Source</title>
+        <g id="node-sn" data-node-id="sn" data-node-label="ServiceNow" tabindex="0" role="button" aria-label="Focus ServiceNow, 4 tables, changes, 01 / Source" aria-pressed="false" data-node-kind="external" data-node-sublabel="4 tables, changes" data-node-context="01 / Source">
+          <title>ServiceNow · 4 tables, changes · 01 / Source</title>
           <rect x="44" y="356" width="112" height="58" rx="6" class="c-mask"/>
           <rect x="44" y="356" width="112" height="58" rx="6" class="c-external" data-animate="node" style="--step: 1; --flow-node-name: archify-relay-node-1;" stroke-width="1.5"/>
           <g aria-hidden="true" data-semantic-sigil="external" class="semantic-sigil s-external" transform="translate(50 362) scale(0.6875)">
@@ -1008,7 +1008,7 @@ opened. The complete license is preserved in
             <path d="M8 2.5h5.5V8M13.5 2.5 7.5 8.5"/>
           </g>
           <text data-node-label="" x="100" y="389" class="t-primary" font-size="10" font-weight="600" text-anchor="middle">ServiceNow</text>
-          <text x="100" y="402.4" class="t-muted" font-size="7" text-anchor="middle">changed tickets</text>
+          <text x="100" y="402.4" class="t-muted" font-size="7" text-anchor="middle">4 tables, changes</text>
         </g>
 
         <g id="node-extract" data-node-id="extract" data-node-label="dlt extract" tabindex="0" role="button" aria-label="Focus dlt extract, allow-list strip, 02 / Extract" aria-pressed="false" data-node-kind="backend" data-node-sublabel="allow-list strip" data-node-context="02 / Extract">
@@ -1022,8 +1022,8 @@ opened. The complete license is preserved in
           <text x="315" y="288.4" class="t-muted" font-size="7" text-anchor="middle">allow-list strip</text>
         </g>
 
-        <g id="node-raw" data-node-id="raw" data-node-label="dlt_raw" tabindex="0" role="button" aria-label="Focus dlt_raw, staged loads, 03 / Stage" aria-pressed="false" data-node-kind="database" data-node-sublabel="staged loads" data-node-context="03 / Stage">
-          <title>dlt_raw · staged loads · 03 / Stage</title>
+        <g id="node-raw" data-node-id="raw" data-node-label="dlt_raw" tabindex="0" role="button" aria-label="Focus dlt_raw, one table per feed, 03 / Stage" aria-pressed="false" data-node-kind="database" data-node-sublabel="one table per feed" data-node-context="03 / Stage">
+          <title>dlt_raw · one table per feed · 03 / Stage</title>
           <rect x="474" y="242" width="112" height="58" rx="6" class="c-mask"/>
           <rect x="474" y="242" width="112" height="58" rx="6" class="c-database" data-animate="node" style="--step: 3; --flow-node-name: archify-relay-node-3;" stroke-width="1.5"/>
           <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(480 248) scale(0.6875)">
@@ -1031,7 +1031,7 @@ opened. The complete license is preserved in
             <path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>
           </g>
           <text data-node-label="" x="523" y="263" class="t-primary" font-size="10" font-weight="600" text-anchor="middle">dlt_raw</text>
-          <text x="530" y="279" class="t-muted" font-size="7" text-anchor="middle">staged loads</text>
+          <text x="530" y="279" class="t-muted" font-size="7" text-anchor="middle">one table per feed</text>
         </g>
 
         <g id="node-load" data-node-id="load" data-node-label="Loader+runner" tabindex="0" role="button" aria-label="Focus Loader+runner, one load, paged, 04 / Load" aria-pressed="false" data-node-kind="backend" data-node-sublabel="one load, paged" data-node-context="04 / Load">
@@ -1082,13 +1082,13 @@ opened. The complete license is preserved in
         </g>
 
         <!-- Flow labels -->
-        <g data-edge-from="sf" data-edge-to="extract" data-edge-label="accounts" data-edge-key="0" data-edge-id="f-sf">
-          <rect x="181.9" y="188.5" width="51.2" height="16" rx="4" class="c-mask"/>
-          <text x="207.5" y="199.5" class="t-edge-default" font-size="8" text-anchor="middle">accounts</text>
+        <g data-edge-from="sf" data-edge-to="extract" data-edge-label="full lists" data-edge-key="0" data-edge-id="f-sf">
+          <rect x="177" y="188.5" width="61" height="16" rx="4" class="c-mask"/>
+          <text x="207.5" y="199.5" class="t-edge-default" font-size="8" text-anchor="middle">full lists</text>
         </g>
-        <g data-edge-from="sn" data-edge-to="extract" data-edge-label="tickets" data-edge-key="1" data-edge-id="f-sn">
+        <g data-edge-from="sn" data-edge-to="extract" data-edge-label="changes" data-edge-key="1" data-edge-id="f-sn">
           <rect x="184.35" y="311.5" width="46.3" height="16" rx="4" class="c-mask"/>
-          <text x="207.5" y="322.5" class="t-edge-default" font-size="8" text-anchor="middle">tickets</text>
+          <text x="207.5" y="322.5" class="t-edge-default" font-size="8" text-anchor="middle">changes</text>
         </g>
         <g data-edge-from="extract" data-edge-to="raw" data-edge-label="rows" data-edge-key="2" data-edge-id="f-stage">
           <rect x="405.5" y="250" width="34" height="16" rx="4" class="c-mask"/>
