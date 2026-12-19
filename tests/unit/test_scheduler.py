@@ -59,6 +59,23 @@ def db(monkeypatch: pytest.MonkeyPatch) -> FakeJobDB:
         for e in ("account", "deal", "paused", "off", "fresh", "busy", "retired")
     ]
     monkeypatch.setattr(scheduler, "all_loaders", lambda: loaders)
+
+    async def fake_late(conn: Any) -> list[Any]:
+        if d.late_error is not None:  # type: ignore[attr-defined]
+            raise d.late_error  # type: ignore[attr-defined]
+        return list(d.late_rows)  # type: ignore[attr-defined]
+
+    async def fake_health(conn: Any) -> list[Any]:
+        if d.health_error is not None:  # type: ignore[attr-defined]
+            raise d.health_error  # type: ignore[attr-defined]
+        return [
+            SimpleNamespace(source_system="sf", entity=e, health=h)
+            for e, h in d.health.items()  # type: ignore[attr-defined]
+        ]
+
+    d.late_rows, d.late_error, d.health, d.health_error = [], None, {}, None  # type: ignore[attr-defined]
+    monkeypatch.setattr(scheduler, "list_late_feeds", fake_late)
+    monkeypatch.setattr(scheduler, "list_feed_health", fake_health)
     return d
 
 
@@ -1072,3 +1089,234 @@ async def test_one_busy_feed_does_not_stop_the_others_in_the_tick(db: FakeJobDB)
 def test_the_tick_bound_is_a_lease_but_at_least_a_minute() -> None:
     assert scheduler._tick_bound_s(cfg(ingest_lease_s=5, ingest_heartbeat_s=1)) == 60
     assert scheduler._tick_bound_s(cfg(ingest_lease_s=300)) == 300
+
+
+# ---- late feeds -----------------------------------------------------------------------------
+
+
+def late_row(entity: str, health: str = "late", overdue: timedelta | None = HOUR) -> Any:
+    return SimpleNamespace(source_system="sf", entity=entity, health=health, overdue_by=overdue)
+
+
+def _events(logs: list[dict[str, Any]], *names: str) -> list[dict[str, Any]]:
+    return [e for e in logs if e["event"] in names]
+
+
+_TRANSITIONS = ("feed_late", "feed_recovered", "feed_left_late")
+
+
+async def _report(late: dict[tuple[str, str], str]) -> None:
+    await scheduler.report_late_feeds(None, late)  # type: ignore[arg-type]
+
+
+async def test_a_feed_entering_the_late_set_is_logged_once_at_error(db: FakeJobDB) -> None:
+    late: dict[tuple[str, str], str] = {}
+    db.late_rows = [late_row("account", "late", 2 * HOUR), late_row("deal", "never_loaded", None)]  # type: ignore[attr-defined]
+    with capture_logs() as logs:
+        await _report(late)
+        await _report(late)
+    events = _events(logs, *_TRANSITIONS)
+    assert [
+        (e["event"], e["log_level"], e["entity"], e["state"], e["overdue_s"]) for e in events
+    ] == [
+        ("feed_late", "error", "account", "late", 7200),
+        ("feed_late", "error", "deal", "never_loaded", None),
+    ]
+    assert all(e["source_system"] == "sf" and e["error_code"] == "feed_late" for e in events)
+
+
+async def test_a_genuinely_recovered_feed_is_logged_once_at_info(db: FakeJobDB) -> None:
+    late: dict[tuple[str, str], str] = {("sf", "account"): "failing"}
+    db.health = {"account": "healthy"}  # type: ignore[attr-defined]
+    with capture_logs() as logs:
+        await _report(late)
+        await _report(late)
+    [event] = _events(logs, *_TRANSITIONS)
+    assert (event["event"], event["log_level"], event["entity"], event["last_state"]) == (
+        "feed_recovered", "info", "account", "failing",
+    )  # fmt: skip
+    assert late == {}
+
+
+@pytest.mark.parametrize("state", ["paused", "retired"])
+async def test_a_feed_paused_or_retired_while_late_is_not_recovered(
+    db: FakeJobDB, state: str
+) -> None:
+    late: dict[tuple[str, str], str] = {("sf", "account"): "late"}
+    db.health = {"account": state}  # type: ignore[attr-defined]
+    with capture_logs() as logs:
+        await _report(late)
+    [event] = _events(logs, *_TRANSITIONS)
+    assert (event["event"], event["log_level"], event["state"], event["last_state"]) == (
+        "feed_left_late", "info", state, "late",
+    )  # fmt: skip
+
+
+async def test_an_unreadable_state_is_reported_unknown_not_recovered(db: FakeJobDB) -> None:
+    late: dict[tuple[str, str], str] = {("sf", "account"): "late"}
+    db.health_error = RuntimeError("secret-value")  # type: ignore[attr-defined]
+    with capture_logs() as logs:
+        await _report(late)
+    [event] = _events(logs, *_TRANSITIONS)
+    assert event["event"] == "feed_left_late" and event["state"] == "unknown"
+    assert "secret-value" not in str(logs) and late == {}
+
+
+async def test_a_state_change_inside_the_late_set_is_not_a_transition(db: FakeJobDB) -> None:
+    late: dict[tuple[str, str], str] = {}
+    db.late_rows = [late_row("account", "late")]  # type: ignore[attr-defined]
+    await _report(late)
+    db.late_rows = [late_row("account", "failing")]  # type: ignore[attr-defined]
+    with capture_logs() as logs:
+        await _report(late)
+    assert _events(logs, *_TRANSITIONS) == []
+    assert late == {("sf", "account"): "failing"}
+
+
+async def test_a_failed_late_read_is_logged_and_does_not_break_the_tick(db: FakeJobDB) -> None:
+    db.feeds = [feed("account")]
+    late: dict[tuple[str, str], str] = {("sf", "deal"): "late"}
+    db.late_error = RuntimeError("secret-value")  # type: ignore[attr-defined]
+    with capture_logs() as logs:
+        await _report(late)
+        n = await scheduler._bounded_tick(None, cfg(), NOW, set())  # type: ignore[arg-type]
+    assert n == 1  # the feed was still enqueued
+    [event] = _events(logs, "feed_late_check_failed")
+    assert event["log_level"] == "warning" and event["error_code"] == "feed_late_check_failed"
+    assert "secret-value" not in str(logs)
+    assert late == {("sf", "deal"): "late"}  # unchanged: no false recovery
+    assert _events(logs, "feed_recovered", "feed_left_late") == []
+
+
+async def test_a_hanging_late_read_times_out_and_does_not_fail_a_tick(
+    db: FakeJobDB, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def hang(conn: Any) -> list[Any]:
+        await asyncio.sleep(60)
+        return []
+
+    monkeypatch.setattr(scheduler, "list_late_feeds", hang)
+    monkeypatch.setattr(scheduler, "LATE_CHECK_TIMEOUT_S", 0.05)
+    db.feeds = [feed("account")]
+    late: dict[tuple[str, str], str] = {}
+    with capture_logs() as logs:
+        assert await scheduler._bounded_tick(None, cfg(), NOW, set()) == 1  # type: ignore[arg-type]
+        await _report(late)
+    assert _events(logs, "scheduler_tick_failed") == []
+    [event] = _events(logs, "feed_late_check_failed")
+    assert event["error_type"] == "TimeoutError"
+
+
+async def test_the_late_check_runs_first_at_start_then_once_per_interval(db: FakeJobDB) -> None:
+    watch = scheduler.LateWatch()
+    settings = cfg(ingest_late_check_interval_s=300)
+    reads = 0
+    real = scheduler.report_late_feeds
+
+    async def counting(engine: Any, late: Any) -> None:
+        nonlocal reads
+        reads += 1
+        await real(engine, late)
+
+    scheduler.report_late_feeds, saved = counting, scheduler.report_late_feeds  # type: ignore[assignment]
+    try:
+        for seconds in (0, 30, 299, 300, 301, 599, 600):
+            await scheduler.maybe_report_late_feeds(
+                None,
+                settings,
+                watch,
+                float(seconds),
+            )
+    finally:
+        scheduler.report_late_feeds = saved  # type: ignore[assignment]
+    assert reads == 3  # at 0, 300 and 600
+
+
+async def test_an_interval_of_zero_disables_the_late_check(db: FakeJobDB) -> None:
+    db.late_rows = [late_row("account")]  # type: ignore[attr-defined]
+    watch = scheduler.LateWatch()
+    with capture_logs() as logs:
+        await scheduler.maybe_report_late_feeds(
+            None,
+            cfg(ingest_late_check_interval_s=0),
+            watch,
+            NOW,  # type: ignore[arg-type]
+        )
+    assert _events(logs, *_TRANSITIONS, "feed_late_check_failed") == [] and watch.last_run is None
+
+
+async def test_the_loop_runs_the_late_check_once_in_once_mode(
+    db: FakeJobDB, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def no_maintenance(engine: Any, settings: Any) -> None:
+        return None
+
+    monkeypatch.setattr(scheduler, "run_maintenance", no_maintenance)
+    db.late_rows = [late_row("account")]  # type: ignore[attr-defined]
+    with capture_logs() as logs:
+        await scheduler.run_scheduler(None, cfg(), once=True)  # type: ignore[arg-type]
+    assert len(_events(logs, "feed_late")) == 1
+
+
+async def test_the_loop_keeps_one_late_memory_across_ticks(db: FakeJobDB) -> None:
+    db.late_rows = [late_row("account")]  # type: ignore[attr-defined]
+    stop = asyncio.Event()
+    with capture_logs() as logs:
+        task = asyncio.ensure_future(scheduler.run_scheduler(None, cfg(), stop=stop))  # type: ignore[arg-type]
+        await asyncio.sleep(0.05)
+        stop.set()
+        await task
+    assert len(_events(logs, "feed_late")) == 1
+
+
+async def test_a_late_check_that_fails_outside_the_read_does_not_stop_the_loop(
+    db: FakeJobDB, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the read succeeds; the logging after it blows up (overdue_by is not a timedelta)
+    db.late_rows = [late_row("account", overdue="not-a-timedelta")]  # type: ignore[attr-defined,arg-type]
+    stop = asyncio.Event()
+    ticks = 0
+    real = scheduler.tick
+
+    async def counting(*a: Any, **kw: Any) -> int:
+        nonlocal ticks
+        ticks += 1
+        return await real(*a, **kw)
+
+    monkeypatch.setattr(scheduler, "tick", counting)
+    with capture_logs() as logs:
+        await scheduler.run_scheduler(  # type: ignore[arg-type]
+            None,
+            Settings(_env_file=None, ingest_scheduler_tick_s=0.01),  # type: ignore[call-arg]
+            once=False,
+            stop=_stop_after(stop, 0.1),
+        )
+    assert ticks >= 2
+    assert _events(logs, "feed_late_check_failed")
+    assert _events(logs, "scheduler_stopped")[0]["reason"] == "stop"
+
+
+def _stop_after(stop: asyncio.Event, seconds: float) -> asyncio.Event:
+    asyncio.get_running_loop().call_later(seconds, stop.set)
+    return stop
+
+
+async def test_a_backwards_wall_clock_does_not_silence_the_check(db: FakeJobDB) -> None:
+    # cadence is monotonic seconds, passed by the loop from time.monotonic(): a step of the wall
+    # clock never reaches it; two calls a full interval apart on that clock both run
+    watch = scheduler.LateWatch()
+    settings = cfg(ingest_late_check_interval_s=10)
+    await scheduler.maybe_report_late_feeds(None, settings, watch, 100.0)  # type: ignore[arg-type]
+    await scheduler.maybe_report_late_feeds(None, settings, watch, 110.0)  # type: ignore[arg-type]
+    assert watch.last_run == 110.0
+
+
+async def test_a_failed_health_reread_is_logged_besides_the_unknown_states(db: FakeJobDB) -> None:
+    late: dict[tuple[str, str], str] = {("sf", "account"): "late", ("sf", "deal"): "late"}
+    db.health_error = RuntimeError("secret-value")  # type: ignore[attr-defined]
+    with capture_logs() as logs:
+        await _report(late)
+    [failed] = _events(logs, "feed_late_check_failed")
+    assert failed["log_level"] == "warning" and failed["check"] == "health_reread"
+    assert [e["state"] for e in _events(logs, "feed_left_late")] == ["unknown", "unknown"]
+    assert "secret-value" not in str(logs)

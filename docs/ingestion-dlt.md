@@ -225,6 +225,50 @@ the field holds.
 **dlt's requests are not under the service's per-source rate limits or concurrency cap.** Limit
 them at the source (API user quota) and through the schedule.
 
+## Adding your own source
+
+An adopter adds a source without editing CEM, in a package of their own on the Python path:
+
+1. Set `CEM_INGEST_SOURCE_MODULES` to comma-separated dotted module or package names (a package's
+   direct submodules are imported too). They are imported at startup, after the built-ins; an import
+   failure stops startup naming the module, and a feed registered twice names both registrants.
+2. In that module, define a `FeedConfig`, a record source and a loader, and register both:
+
+```python
+from typing import ClassVar
+
+from cem.ingestion.extract import FeedConfig, register_record_source
+from cem.ingestion.registry import register
+from cem.ingestion.staged import StagedLoader
+
+ACME_WIDGET = FeedConfig(
+    source="acme", entity="widget", key_field="source_key", updated_at_field="source_updated_at",
+    allow=("source_key", "source_updated_at"),
+    column_types={"source_key": "text", "source_updated_at": "timestamp"},
+    sf_id_fields=(), local_time_fields={"source_updated_at": "UTC"},
+)
+
+
+def widgets(cfg, since, stop=None):  # `stop` is optional: take it to stop between pages
+    for page in fetch_pages(since):  # your paging; call check_stop(stop) before each request
+        yield from page  # dicts named after cfg.allow
+
+
+register_record_source("acme", "widget", widgets)  # (source_system, entity, factory)
+
+
+@register
+class AcmeWidgetLoader(StagedLoader):
+    source_system: ClassVar[str] = "acme"
+    entity: ClassVar[str] = "widget"
+    load_kind: ClassVar[str] = "delta"
+    feed: ClassVar[FeedConfig] = ACME_WIDGET
+```
+
+`check_stop` and `ExtractStopped` are in `cem.ingestion.extract.stop`. A feed with no registered
+record source is refused before dlt runs ("no record source is registered"). Register the source
+system and feed in the database as for the shipped ones (below).
+
 ## Register the source systems and feeds
 
 No migration seeds these rows. Run it as a role that may write `core` and `landing`. Adjust names,
@@ -251,9 +295,12 @@ SET LOCAL TimeZone = 'UTC';
 SET LOCAL DateStyle = 'ISO, MDY';
 SET LOCAL cem.actor = 'operator:register-dlt-feeds';
 
-INSERT INTO core.source_system (code, name, domain) VALUES
-  ('salesforce', 'Salesforce', 'crm'),
-  ('servicenow', 'ServiceNow', 'ticketing')
+-- key_format says how the keys of a system are compared when an id is looked up across systems: 'plain'
+-- (case-insensitively, the default) or 'sf_id' (Salesforce-style ids, matched by their 15- and 18-character
+-- forms). It is a property of the system, not of its code: set it on every system whose keys are such ids.
+INSERT INTO core.source_system (code, name, domain, key_format) VALUES
+  ('salesforce', 'Salesforce', 'crm', 'sf_id'),
+  ('servicenow', 'ServiceNow', 'ticketing', 'plain')
 ON CONFLICT (code) DO NOTHING;
 
 INSERT INTO landing.feed
@@ -332,6 +379,30 @@ when a staged load is missing or incomplete.
 
 - A Salesforce feed's cursor may move backwards (the newest record was deleted). Nothing reads it:
   every run lists everything.
-- Cancelling a job or shutting a worker down does not stop an extract thread that is already
-  running. It finishes in the background, and a second worker may meanwhile start another listing
-  of the same source.
+- Cancelling a job, losing the lease or shutting a worker down stops the extract thread too: the
+  loader sets a stop flag, and the extract checks it between pages (the shipped sources) and
+  between records (any source), then fails with `ExtractStopped`. It never ends quietly, so a load
+  that was cut short is not recorded and cannot be read back as complete; a page already in flight
+  at the source is still waited for (bounded by the HTTP timeouts). To bound a whole extract set
+  `CEM_INGEST_STAGED_EXTRACT_TIMEOUT_S` (default unset: no limit; it is separate from
+  `CEM_INGEST_HTTP_TOTAL_TIMEOUT_S`, which bounds one HTTP exchange). When it passes, the extract
+  is stopped and the run fails at once, without a retry of its own. A scheduled feed is enqueued
+  again after the scheduler's retry hold-off (`CEM_INGEST_RETRY_BASE_S` growing to
+  `CEM_INGEST_RETRY_MAX_S`), so a source that never meets the deadline is still listed again, with
+  backoff: raise the setting. dlt's normalize and load steps do not
+  observe the flag, so a stop that arrives after the source is drained lets the thread finish
+  writing an orphan load that is never read (no page token names it) and is purged after 7 days.
+
+## Late feeds
+
+The scheduler reads `landing.v_late_feed` (health `late`, `stuck`, `failing` or `never_loaded`) when
+it starts and then every `CEM_INGEST_LATE_CHECK_INTERVAL_S` seconds (default 300; 0 turns it off;
+`--once` checks once). The read has its own 30 second timeout and can never fail a tick. A feed that
+enters the view is logged once as `feed_late` (ERROR; fields `source_system`, `entity`, `state`,
+`overdue_s`, `error_code=feed_late`). One that leaves it has its current health read: `feed_recovered`
+(INFO) only when it is `healthy`, otherwise `feed_left_late` (INFO, with the new `state`, or
+`unknown` when it cannot be read), for example when the feed was paused, switched off or retired
+while late. This is remembered in memory per scheduler process, so a restart reports the feeds that
+are still late again, and a change of state inside the view is not logged. No text from the source
+is logged. A failed or timed-out read is logged as `feed_late_check_failed` (WARNING) and the
+scheduler goes on.

@@ -146,7 +146,7 @@ async def test_views_and_lookup_are_queryable(engine: AsyncEngine) -> None:
 # ---- search paths (cold review round 1, R1; the check of tests/schema/round5_paths.sql S1) -----
 
 # SQL functions that stay unpinned on purpose: a SET clause stops inlining. Each qualifies the
-# objects it uses. The core ones are the baseline's (round5_paths.sql); the landing one is 0004's.
+# objects it uses. The core ones are the baseline's (round5_paths.sql); the landing one belongs to the ingest service.
 _INLINED_SQL_FUNCTIONS = frozenset(
     {
         "core.utc_today", "core.sf_id18", "core.deal_quantity", "core.sold_line_offering_as_of",
@@ -190,9 +190,8 @@ async def test_every_function_pins_its_search_path_except_known_exceptions(
 async def test_not_valid_checks_were_validated_after_their_migration_committed(
     engine: AsyncEngine,
 ) -> None:
-    """R2: 0003, 0005 and 0008 add their CHECKs NOT VALID and VALIDATE them in an autocommit step after
-    the migration's own transaction committed; the end state is a validated constraint (0008's URL
-    checks on a partitioned table are validated on every partition too)."""
+    """R2: the end state of a migrated database is a validated constraint (the URL checks on a partitioned
+    table are validated on every partition too)."""
     async with transaction(engine, "test") as conn:
         rows = dict(
             (
@@ -392,8 +391,7 @@ async def test_the_batched_scratch_functions_force_custom_plans(
 async def test_the_last_success_index_was_built_concurrently_and_is_valid(
     engine: AsyncEngine,
 ) -> None:
-    """0003 builds load_batch_last_success_idx in the wrapper's autocommit step (CONCURRENTLY, after
-    the migration's transaction committed): it exists and is valid after upgrade."""
+    """load_batch_last_success_idx exists and is valid after upgrade."""
     async with transaction(engine, "test") as conn:
         valid = (
             await conn.execute(
@@ -415,7 +413,7 @@ _LOAD_BATCH_INDEXES = (
 
 
 async def test_the_v_feed_health_indexes_exist_valid_and_partial(engine: AsyncEngine) -> None:
-    """Finding G3: 0003's wrapper builds the running and failed partial indexes too."""
+    """Finding G3: the running and failed partial indexes exist too."""
     async with transaction(engine, "test") as conn:
         rows = (
             await conn.execute(
@@ -469,8 +467,8 @@ async def test_v_feed_health_laterals_use_an_index_on_load_batch(engine: AsyncEn
 async def test_load_batch_checks_have_the_names_postgres_gives_the_draft_and_are_validated(
     engine: AsyncEngine,
 ) -> None:
-    """Finding G8: 0003 adds main's draft CHECKs as load_batch_check / load_batch_check1 (the names
-    Postgres generates for the draft's table), NOT VALID in the file and VALIDATEd by the wrapper."""
+    """Finding G8: the draft's CHECKs on load_batch are load_batch_check / load_batch_check1 (the names
+    Postgres generates for the draft's table) and are validated."""
     async with transaction(engine, "test") as conn:
         rows = (
             await conn.execute(

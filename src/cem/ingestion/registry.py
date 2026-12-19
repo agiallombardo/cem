@@ -5,7 +5,7 @@ from __future__ import annotations
 import importlib
 import pkgutil
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 from cem.derive.roles import ROLE_FIELDS, ROLES
 from cem.ingestion.base import LOAD_KINDS, Loader
@@ -33,7 +33,11 @@ def register[L: type[Loader]](cls: L) -> L:
                 f"{cls.__name__}.feed has fields outside role {cls.role!r}: {', '.join(unknown)}"
             )
     if key in _REGISTRY:
-        raise ValueError(f"loader already registered for {key}: {_REGISTRY[key].__name__}")
+        existing = _REGISTRY[key]
+        raise ValueError(
+            f"loader already registered for {key}: existing "
+            f"{existing.__module__}.{existing.__qualname__}, new {cls.__module__}.{cls.__qualname__}"
+        )
     _REGISTRY[key] = cls
     return cls
 
@@ -75,8 +79,48 @@ def _forget_vanished_sources(prefix: str) -> None:
             del _REGISTRY[key]
 
 
-def load_sources(on_error: Callable[[str, Exception], None] | None = None) -> None:
-    """Import every module in ``cem.ingestion.sources`` so its ``@register`` decorators run.
+class SourceModuleError(RuntimeError):
+    """A module named in ``CEM_INGEST_SOURCE_MODULES`` could not be imported."""
+
+
+def _import_extra(name: str) -> None:
+    """Import one adopter module, and, when it is a package, each of its direct submodules (like
+    the built-in ``cem.ingestion.sources``). A failure leaves no registration behind."""
+    from cem.ingestion.extract import staging
+
+    before = set(_REGISTRY)
+    sources_before = staging.snapshot_record_sources()
+    try:
+        module = importlib.import_module(name)
+        path = getattr(module, "__path__", None)
+        if path is not None:
+            for sub in pkgutil.iter_modules(path, prefix=f"{name}."):
+                importlib.import_module(sub.name)
+    except BaseException as exc:
+        _forget_failed_registrations(before)
+        _forget_vanished_sources(f"{name}.")
+        staging.forget_failed_record_sources(
+            sources_before
+        )  # a retry must meet the real error again
+        if not isinstance(exc, Exception):
+            raise
+        raise SourceModuleError(
+            f"cannot import source module {name!r} (CEM_INGEST_SOURCE_MODULES): "
+            f"{type(exc).__name__}; see the chained error"
+        ) from exc
+    _forget_vanished_sources(f"{name}.")
+
+
+def load_sources(
+    on_error: Callable[[str, Exception], None] | None = None,
+    modules: Sequence[str] | None = None,
+) -> None:
+    """Import every module in ``cem.ingestion.sources``, then the adopter modules, so their
+    ``@register`` decorators run.
+
+    ``modules`` defaults to ``Settings.ingest_source_modules`` (``CEM_INGEST_SOURCE_MODULES``): dotted
+    module or package names outside this package. An import failure raises
+    :class:`SourceModuleError` naming the module (or goes to ``on_error`` with the module name).
 
     A module that fails leaves no registration behind, so a later call raises (or reports) the
     same error again instead of a duplicate-registration one.
@@ -97,3 +141,14 @@ def load_sources(on_error: Callable[[str, Exception], None] | None = None) -> No
             on_error(module.name, exc)
         else:
             _forget_vanished_sources(prefix)
+    if modules is None:
+        from cem.config import get_settings
+
+        modules = get_settings().source_modules()
+    for name in modules:
+        try:
+            _import_extra(name)
+        except SourceModuleError as exc:
+            if on_error is None:
+                raise
+            on_error(name, exc.__cause__ if isinstance(exc.__cause__, Exception) else exc)

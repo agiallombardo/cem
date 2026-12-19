@@ -1,7 +1,8 @@
 """Integration fixtures: a uniquely named throwaway database per test session.
 
-``CEM_TEST_DATABASE_URL`` points at a PostgreSQL 18 server with timescaledb, vector and age (any
-existing database on it, normally ``postgres``). The session fixture creates ``cem_it_<random>_test`` there, applies every migration
+``CEM_TEST_DATABASE_URL`` points at a PostgreSQL 18 server (any existing database on it, normally ``postgres``;
+stock PostgreSQL is enough: the tests of the optional timescaledb, vector and age extensions skip when the server
+lacks them). The session fixture creates ``cem_it_<random>_test`` there, applies every migration
 through Alembic and drops the database at the end. Nothing in the named database is touched.
 """
 
@@ -52,6 +53,17 @@ def throwaway_database() -> Iterator[str]:
         with admin.connect() as conn:
             conn.execute(text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
         admin.dispose()
+
+
+def load_example_seeds(conn: Any) -> None:
+    """Apply the example seed pack (seeds/example/*.sql) on a psycopg connection, inside its transaction.
+
+    The baseline seeds only what fits any installation; a test that needs a unit such as ``endpoint``, a cost
+    category or a team function loads the pack explicitly (the connection's session must be UTC / ISO). The wrapper-free
+    ``pack_body`` is used: ``pack_sql``'s COMMIT would end the caller's transaction and its settings."""
+    from cem.db import seeds
+
+    conn.execute(seeds.pack_body())  # no BEGIN/COMMIT: the caller's transaction stays open
 
 
 @pytest.fixture(scope="session")
@@ -108,6 +120,20 @@ async def register_feed(
             {"s": ssid, "e": entity, "l": lands_in},
         )
     return Feed(code, entity, int(ssid), lands_in)
+
+
+async def mark_running(conn: Any, job_id: int) -> None:
+    """A claim as a test needs one: a queued or paused job becomes running with a lease. The schema allows
+    ``succeeded`` only from ``running`` and a lease only while running, so a test that wants a finished job
+    passes through here and then clears the lease in the same UPDATE that finishes it."""
+    await conn.execute(
+        text(
+            "UPDATE landing.ingest_job SET status = 'running', lease_owner = 'test', "
+            "lease_until = now() + interval '1 hour', started_at = COALESCE(started_at, now()) "
+            "WHERE job_id = :j AND status IN ('queued', 'paused')"
+        ),
+        {"j": job_id},
+    )
 
 
 @pytest.fixture

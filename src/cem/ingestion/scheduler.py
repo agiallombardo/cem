@@ -37,11 +37,14 @@ from cem.ingestion.scheduling import (
 from cem.ingestion.service import PRIORITY
 from cem.ingestion.store import sqlstate_of
 from cem.logging import error_fields
+from cem.repositories.feeds import list_feed_health, list_late_feeds
 
 log = structlog.get_logger(__name__)
 
 ERR_TICK_FAILED = "scheduler_tick_failed"
 ERR_MAINTENANCE_FAILED = "scheduler_maintenance_failed"
+ERR_FEED_LATE = "feed_late"
+ERR_LATE_CHECK_FAILED = "feed_late_check_failed"
 
 #: Rows per call of the key-batched purges (full_compare seen keys, parity scratch pairs). The shadow
 #: purge drops a partition and has no batch.
@@ -207,6 +210,108 @@ async def purge_parity_pairs(engine: AsyncEngine, batch: int, actor: str = "sche
         parity_id, after_key = (got_run, last_key) if last_key is not None else (None, None)
     log.info("parity_pairs_purge", rows_purged=total)
     return total
+
+
+LATE_CHECK_TIMEOUT_S = (
+    30.0  # the whole late-feed read; a timeout is a failed check, not a failed tick
+)
+
+
+class LateWatch:
+    """The scheduler process's memory of the late-feed check: the feeds in ``landing.v_late_feed``
+    at the last successful read (``known``: key -> health state) and when a check last started."""
+
+    def __init__(self) -> None:
+        self.known: dict[tuple[str, str], str] = {}
+        self.last_run: float | None = None  # monotonic seconds: a clock step cannot silence it
+
+
+async def _health_of(engine: AsyncEngine) -> dict[tuple[str, str], str]:
+    async with transaction(engine, "scheduler") as conn:
+        return {(r.source_system, r.entity): r.health for r in await list_feed_health(conn)}
+
+
+async def report_late_feeds(engine: AsyncEngine, late: dict[tuple[str, str], str]) -> None:
+    """Log the feeds that entered or left ``landing.v_late_feed`` since the previous call.
+
+    ``late`` maps ``(source_system, entity)`` to its health state and is the caller's memory (one
+    per scheduler process): a feed that is in the view and not in ``late`` is logged once as
+    ``feed_late`` (ERROR; also for feeds already late when the process started). One that is in
+    ``late`` and no longer in the view has its current health read: ``feed_recovered`` (INFO) only
+    when it is ``healthy``, otherwise ``feed_left_late`` (INFO) with the new ``state`` (``unknown``
+    when it cannot be read: a paused, disabled or retired feed is not recovered). A change of state
+    inside the view is not a transition. Only codes and durations are logged, nothing from the
+    source. The whole read has its own timeout; a failure or timeout is logged and leaves ``late``
+    as it was: it never raises (except a cancel)."""
+    try:
+        async with asyncio.timeout(LATE_CHECK_TIMEOUT_S):
+            async with transaction(engine, "scheduler") as conn:
+                rows = await list_late_feeds(conn)
+            now_late = {(r.source_system, r.entity): r for r in rows}
+            left = [key for key in late if key not in now_late]
+            health: dict[tuple[str, str], str] | None = None
+            if left:
+                try:
+                    health = await _health_of(engine)
+                except Exception as exc:
+                    health = None  # the departed feeds are reported with state unknown
+                    log.warning(
+                        "feed_late_check_failed",
+                        check="health_reread",
+                        **error_fields(exc, error_code=ERR_LATE_CHECK_FAILED),
+                    )
+    except Exception as exc:
+        log.warning("feed_late_check_failed", **error_fields(exc, error_code=ERR_LATE_CHECK_FAILED))
+        return
+    for key, row in now_late.items():
+        if key not in late:
+            log.error(
+                "feed_late",
+                source_system=row.source_system,
+                entity=row.entity,
+                state=row.health,
+                overdue_s=round(row.overdue_by.total_seconds()) if row.overdue_by else None,
+                error_code=ERR_FEED_LATE,
+            )
+    for source_system, entity in left:
+        state = health.get((source_system, entity)) if health is not None else None
+        if state == "healthy":
+            log.info(
+                "feed_recovered",
+                source_system=source_system,
+                entity=entity,
+                last_state=late[(source_system, entity)],
+            )
+        else:
+            log.info(
+                "feed_left_late",
+                source_system=source_system,
+                entity=entity,
+                state=state or "unknown",
+                last_state=late[(source_system, entity)],
+            )
+    late.clear()
+    late.update({key: row.health for key, row in now_late.items()})
+
+
+async def maybe_report_late_feeds(
+    engine: AsyncEngine, settings: Settings, watch: LateWatch, now: float
+) -> None:
+    """Run :func:`report_late_feeds` when ``ingest_late_check_interval_s`` has passed since the last
+    check (always at the first call; 0 disables it). ``now`` is monotonic seconds. The clock starts
+    when a check starts, so a failed one waits a full interval too. Any error, in the read or after
+    it, is logged as ``feed_late_check_failed`` and swallowed (a cancel still propagates): a
+    monitoring check never stops the scheduler."""
+    interval = settings.ingest_late_check_interval_s
+    if interval <= 0:
+        return
+    if watch.last_run is not None and now - watch.last_run < interval:
+        return
+    watch.last_run = now
+    try:
+        await report_late_feeds(engine, watch.known)
+    except Exception as exc:
+        log.warning("feed_late_check_failed", **error_fields(exc, error_code=ERR_LATE_CHECK_FAILED))
 
 
 async def tick(
@@ -409,6 +514,7 @@ async def _scheduler_loop(
     last_maintenance: datetime | None = None
     maintenance_started = clock()  # when the run in flight began (recorded only if it succeeds)
     held: set[tuple[str, str]] = set()  # feeds in the retry hold-off as of the last tick
+    watch = LateWatch()  # the late-feed check's memory and cadence
     maintenance: asyncio.Task[Exception | None] | None = None
     try:
         while not stop.is_set():
@@ -436,6 +542,17 @@ async def _scheduler_loop(
                     exc_info=exc,
                 )
                 error = exc
+            if not stop.is_set():
+                # on its own cadence and timeout, outside the tick's: it can never fail a tick
+                report, stopped = await _run_until_stop(
+                    maybe_report_late_feeds(engine, settings, watch, time.monotonic()),
+                    stop,
+                    0.0,
+                    settings.ingest_lease_s,
+                )
+                if stopped:
+                    return
+                report.result()  # a stray cancel propagates
             if maintenance is not None and maintenance.done():
                 failed = maintenance.result()  # run_maintenance returns its error, never raises
                 maintenance = None

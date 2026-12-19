@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from cem.api.auth import Caller, ReadCaller, WriteCaller
-from cem.db.transaction import SESSION_SETTINGS_SQL
+from cem.db.transaction import SESSION_SETTINGS_TIMEOUT_SQL
 from tests.conftest import APP_KEY, OTHER_KEY, FakeEngine, LogCapture, auth
 
 LOOKUP = "/api/v1/customers/lookup"
@@ -105,8 +105,8 @@ def test_good_key_reads_and_defaults_actor_to_app_name(
     assert r.json() == [ROW]
     # first statement of the transaction is the UTC / ISO / actor line, actor = app name
     sql, params = fake_engine.conn.calls[0]
-    assert sql == str(SESSION_SETTINGS_SQL)
-    assert params == {"actor": "dashboards"}  # no X-CEM-Actor: the app name
+    assert sql == str(SESSION_SETTINGS_TIMEOUT_SQL)  # reads carry the API read timeout
+    assert params == {"actor": "dashboards", "timeout_ms": "15000"}  # no header: the app name
     assert "core.lookup_by_any_id" in fake_engine.conn.calls[1][0]
     assert fake_engine.conn.calls[1][1] == {"key": "0015000000ABCDEFAA"}
 
@@ -114,12 +114,15 @@ def test_good_key_reads_and_defaults_actor_to_app_name(
 def test_second_key_resolves_to_its_own_app(client: TestClient, fake_engine: FakeEngine) -> None:
     r = client.get(LOOKUP, params={"key": "x"}, headers=auth(OTHER_KEY))
     assert r.status_code == 200
-    assert fake_engine.conn.calls[0][1] == {"actor": "cost-form"}
+    assert fake_engine.conn.calls[0][1] == {"actor": "cost-form", "timeout_ms": "15000"}
 
 
 def test_read_actor_header_overrides_default(client: TestClient, fake_engine: FakeEngine) -> None:
     client.get(LOOKUP, params={"key": "x"}, headers=auth(actor="jane@msp.example"))
-    assert fake_engine.conn.calls[0][1] == {"actor": "dashboards/jane@msp.example"}
+    assert fake_engine.conn.calls[0][1] == {
+        "actor": "dashboards/jane@msp.example",
+        "timeout_ms": "15000",
+    }
 
 
 def test_lookup_no_match_is_empty_list(client: TestClient, fake_engine: FakeEngine) -> None:
@@ -214,12 +217,15 @@ def test_empty_api_keys_log_a_startup_warning(log_capture: Callable[..., LogCapt
     from cem.config import Settings
     from cem.main import create_app
 
+    api_url = "postgresql+psycopg://api:pw@127.0.0.1:1/db"  # set: no api_db_url_fallback warning
     cap = log_capture("INFO")
-    create_app(Settings(_env_file=None, api_keys=""), configure_logs=False)  # type: ignore[call-arg]
+    create_app(  # type: ignore[call-arg]
+        Settings(_env_file=None, api_keys="", api_database_url=api_url), configure_logs=False
+    )
     assert [e["message"] for e in cap.events] == ["no_api_keys_configured"]
     cap = log_capture("INFO")
     create_app(  # a configured key: no warning
-        Settings(_env_file=None, api_keys=f"a:read:{'z' * 20}"),
+        Settings(_env_file=None, api_keys=f"a:read:{'z' * 20}", api_database_url=api_url),
         configure_logs=False,  # type: ignore[call-arg]
     )
     assert cap.events == []
@@ -292,7 +298,7 @@ def test_actor_is_app_slash_person_in_the_audit_session(
     client: TestClient, fake_engine: FakeEngine
 ) -> None:
     client.get(LOOKUP, params={"key": "x"}, headers=auth(OTHER_KEY, actor="alice"))
-    assert fake_engine.conn.calls[0][1] == {"actor": "cost-form/alice"}
+    assert fake_engine.conn.calls[0][1] == {"actor": "cost-form/alice", "timeout_ms": "15000"}
 
 
 def test_actor_header_is_decoded_as_utf8(app: FastAPI, client: TestClient) -> None:
@@ -469,6 +475,7 @@ def test_docs_are_disabled_outside_dev() -> None:
         database_url=(
             "postgresql+psycopg://cem:pw@db.example.com/cem?sslmode=verify-full&sslrootcert=system"
         ),
+        api_database_url_fallback="allow",  # outside dev the API otherwise needs its own role
     )
     with TestClient(create_app(s, configure_logs=False)) as c:
         for path in ("/docs", "/redoc", "/openapi.json"):
@@ -536,7 +543,11 @@ def test_legacy_key_entries_are_logged_as_a_deprecation(
     from cem.main import create_app
 
     cap = log_capture("INFO")
-    s = Settings(_env_file=None, api_keys=f"old:{'q' * 20}")  # type: ignore[call-arg]
+    s = Settings(  # type: ignore[call-arg]
+        _env_file=None,
+        api_keys=f"old:{'q' * 20}",
+        api_database_url="postgresql+psycopg://api:pw@127.0.0.1:1/db",
+    )
     create_app(s, configure_logs=False)
     events = cap.events
     assert events[0]["message"] == "api_key_without_scope_is_read_only"
@@ -608,7 +619,7 @@ def test_a_startup_failure_is_logged_without_the_exception_message(
     def boom(_settings: object) -> None:
         raise ValueError(f"invalid literal for int() with base 10: '{canary}@host:5432'")
 
-    monkeypatch.setattr("cem.main.create_engine", boom)
+    monkeypatch.setattr("cem.main.create_api_engine", boom)
     client = TestClient(app)
     with structlog.testing.capture_logs() as events, pytest.raises(RuntimeError) as info:
         client.__enter__()

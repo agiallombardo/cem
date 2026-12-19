@@ -15,9 +15,9 @@ import pytest
 from fastapi import FastAPI
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
-from cem.api.deps import get_engine
+from cem.api.deps import ReadConn, get_engine
 from cem.api.v1 import feeds as feed_routes
 from cem.api.v1 import ingest as ingest_routes
 from cem.config import Settings
@@ -303,3 +303,63 @@ async def test_readiness_answers_at_its_bound_when_the_database_goes_silent(
     finally:
         server.close()
         await eng.dispose()
+
+
+READ_PATH = "/api/v1/ingest/jobs"
+
+
+async def test_read_over_the_statement_timeout_is_cancelled_as_503_and_connection_stays_healthy(
+    engine: AsyncEngine,
+) -> None:
+    app: FastAPI = create_app(
+        Settings(  # type: ignore[call-arg]
+            _env_file=None,
+            api_keys=f"dashboards:operate:{APP_KEY}",
+            api_read_statement_timeout_ms=200,
+        ),
+        configure_logs=False,
+    )
+    # One pooled connection, so the check below must reuse the connection the cancelled read used.
+    single = create_async_engine(
+        engine.url, pool_size=1, max_overflow=0, connect_args={"prepare_threshold": None}
+    )
+    app.dependency_overrides[get_engine] = lambda: single
+
+    @app.get("/api/v1/_test/slow-read")
+    async def slow_read(conn: ReadConn) -> dict[str, int]:
+        await conn.execute(text("SELECT pg_sleep(5)"))
+        return {}
+
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        started = asyncio.get_running_loop().time()
+        r = await client.get("/api/v1/_test/slow-read", headers=auth())
+        assert asyncio.get_running_loop().time() - started < 4
+        assert r.status_code == 503
+        assert r.json()["error"]["code"] == "database_unavailable"
+        assert r.headers["Retry-After"]
+        # The pooled connection comes back healthy and the timeout did not leak to the session.
+        async with single.connect() as conn:
+            assert (
+                await conn.execute(text("SELECT current_setting('statement_timeout')"))
+            ).scalar_one() in (
+                "0",
+                "0ms",
+            )
+        ok = await client.get(READ_PATH, headers=auth())
+        assert ok.status_code == 200
+    await single.dispose()
+
+
+async def test_write_transaction_is_not_bounded_by_the_read_timeout(engine: AsyncEngine) -> None:
+    async with transaction(engine, "test") as conn:
+        await conn.execute(text("SELECT pg_sleep(0.4)"))
+        assert (
+            await conn.execute(text("SELECT current_setting('statement_timeout')"))
+        ).scalar_one() in (
+            "0",
+            "0ms",
+        )
+    async with transaction(engine, "test", statement_timeout_ms=100) as conn:
+        with pytest.raises(OperationalError):
+            await conn.execute(text("SELECT pg_sleep(1)"))

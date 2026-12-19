@@ -22,6 +22,14 @@ connecting role needs `CREATE DATABASE` and `CREATE EXTENSION`. It runs under ba
 non-zero when any script fails and prints `ALL PASSED` only when every script passed. The scripts are fed with
 `psql -f -`, so psql's own messages carry a `psql:<stdin>:<line>:` prefix.
 
+## Example seed data
+
+The baseline and the draft seed only the lookup rows that fit any installation (CEM is a framework). A script that uses
+rows of the example seed pack, `seeds/example/*.sql` (units and their conversions, cost categories, team functions), says
+so in its first line, `-- needs: example-seeds`; `run_all.sh` then applies the whole pack to that script's test database
+(from the draft or from the migrated template), as `cem db seed example` does, before the script runs. The others run on
+the bare baseline. A script that relies on a default (`core.offering.default_unit_code` is `each`) says so.
+
 ## Run against a migrated database
 
 The same scripts also run against a database built by the Alembic migrations (0001 to head), to show that the
@@ -42,8 +50,7 @@ are the same: a migrated database has to pass every script unchanged. `make test
 
 A migrated database differs from the draft in a few deliberate places, all listed in section 5.1 of the design: the
 ingest tables and their functions, the `load_batch` indexes of 0003, the `COALESCE` form of `v_feed_health`,
-`v_partition_horizon`'s RANGE filter, the last position of `summary.rebuild_queue.queued_xid` and the 2 `core.audit_log`
-rows that the draft's seeds leave (a migrated database has none). The scripts allow for the ones that matter:
+`v_partition_horizon`'s RANGE filter, the last position of `summary.rebuild_queue.queued_xid`. The scripts allow for the ones that matter:
 `round4_regression.sql` expects `core.analyze_partitioned_parents()` to return 5 plus `landing.shadow_record` when that
 table exists, and `round5_paths.sql` lists `landing.empty_payload_hash` (inlined on purpose by 0004) among the
 unpinned SQL functions. `smoke4.sql` needs no allowance: `v_partition_horizon` lists the five RANGE tables in both.
@@ -81,6 +88,9 @@ collides with the first. Order is free because every script gets its own databas
    header's field count (so a newline inside a cell cannot end the set early and hide the rows after it), and the
    number of rows it read must equal N. A script must therefore not run `\pset footer off`.
 5. At least one such result set exists.
+6. The number of such result sets equals the count recorded for the script in `expected_sets.txt`.
+7. Nothing on psql's standard error (kept in its own file, apart from the output of rules 2 to 4) is an error, a
+   failed check or a psql message.
 
 Expected failures (a guard refusing a statement) are asserted too: the script runs the statement through
 `pg_temp.err()` and an `ok_*` column compares the result to the expected refusal (SQLSTATE and message prefix; never
@@ -108,7 +118,7 @@ named like these is picked up without a change to the runner). There are 19 scri
 | `round5_paths.sql` | S1 pinned function search paths and the planted-function attack, the queue key by transaction id, alert triggers on partitions | yes |
 | `round5_queue.sql` | E2, E3, B3, P3, R5, B10, P4: the summary rebuild queue and its claim | yes |
 | `round6_cutover.sql` | N3 first cut-over row race in both orders, P8 no wait on another open transaction and one refresh per transaction, P7 day rebuild queued per changed identity, P9 windows for every identity of a covered customer, S8 a direct write to the window table as a non-superuser role (the script creates and drops the role) and the drift view | yes |
-| `round6_feeds.sql` | the two rules of migration 0003: a `stopped` run is neither a success nor a failure (and needs a finish time), a backfill is never the feed's last success; a success needs a finish time; audit of measure definitions and manual references | no |
+| `round6_feeds.sql` | the two rules of the stopped status: a `stopped` run is neither a success nor a failure (and needs a finish time), a backfill is never the feed's last success; a success needs a finish time; audit of measure definitions and manual references | no |
 | `round6_guards.sql` | S1b inlined functions free of implicit casts, S6b audit on insert, S7 merge mark against a pending link, S10 lock classes and timeouts, N4 merge with an open proposal on the survivor, E16 TRUNCATE, share check isolation level, `finished_at`, merged customers in the issue view | yes |
 | `round6_queue.sql` | N1, N2, N5, N6, N7, S9, P10 purge, the status-only exception (P3), a new column covered by default, old and new identity, direct partition writes and partition-moving updates, the claim and the monitor | yes |
 | `round7_cutover.sql` | F1 what a transaction touched is recorded and only those families are refreshed at commit (lock classes, no lock timeout on the commit path, 180-transaction randomized equivalence with a full recompute, concurrent committers), F3 a per-customer row that changes the set of system pairs queues the whole entity, F5 request rows never updated, F7 a chain with a changed identity is queued whole | yes |
@@ -133,15 +143,18 @@ decide a status (`smoke3.sql` T7, the `round5_paths.sql` and `round5_queue.sql` 
 
 ## Known limitations of the test runner and of the tests (documented, not fixed)
 
-- **The runner can leave a result set uncounted (W5).** `run_all.sh` merges psql's standard error into its standard output
-  (`2>&1`). An interleaved `psql:` fragment can be glued to the header line of a result set (seen once in 8 runs of
-  `round7_guards.sql`: `psql:ok_reparent_refused_after_the_mark`); the header is then not recognised and the whole set is
-  silently not counted, so a false cell in it would not fail the run. Seen: totals of 963 instead of 964 twice, and 278
-  instead of 280 for `round8_fixes.sql` in one run; on a plain single run 279 for `round8_fixes.sql` and 31 for `round7_guards.sql`. `ALL PASSED` therefore does not prove that every result set was counted.
-  The fix would be to keep stderr in a separate file, scan both files and assert an expected set count per script.
-- **A timing assertion with little headroom (W3).** `ok_v4_a_10000_row_date_move_after_twenty_small_updates_takes_under_1500_ms`
-  in `round8_fixes.sql` is a wall-clock limit (measured 325 to 395 ms on an idle server, about 1.3 times headroom on a busy
-  one); re-run it alone if it fails under load. The fix would be 2,500 ms or the best of two runs.
+- **The runner could leave a result set uncounted (W5), fixed.** `run_all.sh` used to merge psql's standard error into its
+  standard output, so an interleaved `psql:` fragment could be glued to a result header and the whole set was silently
+  not counted (totals of 963 instead of 964, 278 to 279 instead of 280 for `round8_fixes.sql`). Now standard output and
+  standard error go to separate files (stderr is scanned for errors, failed checks and psql messages) and the number of
+  `ok_*` result sets of each script must equal the count in `expected_sets.txt`; a script without a recorded count fails
+  too. When a script gains or loses an `ok_*` result set, re-record on a verified-good tree:
+  `CEM_RECORD_SETS=1 tests/schema/run_all.sh <psql command>` (it rewrites the file only when every script passed; review the
+  diff). The counts are the same for the draft and for a migrated database. Remaining limit: the count proves that
+  no set vanished, not that a set which should not exist is absent from a script that lost one and gained another.
+- **A timing assertion (W3), loosened.** `ok_v4_a_10000_row_date_move_after_twenty_small_updates_takes_under_2500_ms`
+  in `round8_fixes.sql` is a wall-clock limit (measured 325 to 395 ms on an idle server; it was 1,500 ms, about 1.3 times
+  headroom on a busy one, and is now 2,500 ms for shared CI runners). Still a timing check: re-run it alone if it fails under load.
 - **A load-dependent assertion (W4).** `ok_v2_limit2_s1_holds_cem2_exclusive` waits 1 s (the default of `pg_temp.q`) for a
   full refresh and failed in 4 of 16 parallel runs. The fix would be an explicit long wait.
 - **Deadlock cases (W1).** Only the row lock and `CEM2` examples of the rule are tested; the rule and its other examples are

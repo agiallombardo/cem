@@ -1,7 +1,7 @@
 """Two-connection races from the 2026-11-28 database-architect review (I-C1, I-C2, I-C3), against PG17.
 
 Each test holds one transaction open while a second connection acts, so the interleaving is
-deterministic. They fail on the pre-0005 code and pass on 0005 plus the matching Python.
+deterministic. They fail on code that does not match the schema's locking and pass on the matching Python.
 """
 
 from __future__ import annotations

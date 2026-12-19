@@ -1,3 +1,4 @@
+-- needs: example-seeds
 -- Round 5 function search paths, the queue's transaction key and the alert triggers on partitions
 -- (cold-review item S1, the queue de-duplication key, and alert rebuild triggers on every partition):
 -- run against a fresh database loaded with the schema, session in UTC. It builds its own data.
@@ -66,7 +67,7 @@ WHERE n.nspname IN ('core', 'fin', 'landing', 'summary') AND l.lanname = 'sql' A
   AND (n.nspname || '.' || p.proname) NOT IN ('core.utc_today', 'core.sf_id18', 'core.deal_quantity',
                                               'core.sold_line_offering_as_of', 'core.sold_quantity_as_of',
                                               'core.lookup_by_any_id',
-                                              -- migration 0004 inlines it on purpose (empty-payload hash constant)
+                                              -- the baseline inlines it on purpose (empty-payload hash constant)
                                               'landing.empty_payload_hash');
 \echo 'EXPECT the inlined functions really inline (no SET clause on them; the scalar ones fold into the query, the set-returning ones expand to table scans)'
 SELECT count(*) = 0 AS ok_inlined_functions_carry_no_set_clause

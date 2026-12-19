@@ -17,7 +17,7 @@ from sqlglot import exp
 ROOT = Path(__file__).resolve().parents[2]
 CUBE_DIR = ROOT / "cube"
 MODEL_DIR = CUBE_DIR / "model" / "cubes"
-MIGRATIONS = sorted((ROOT / "migrations/sql").glob("000[1-8]_*.sql"))
+MIGRATIONS = [ROOT / "migrations/sql/0001_baseline.sql"]
 ALIAS = "c"
 
 
@@ -38,13 +38,13 @@ def members(cube: dict, kind: str) -> dict[str, dict]:
 
 
 # --- DDL catalog --------------------------------------------------------------------------------
-# The migrations applied in order, read as text: the last CREATE [OR REPLACE] of a name wins, a
-# later DROP removes it, and a later ADD COLUMN extends a table.
+# The baseline migration, read as text: the last CREATE [OR REPLACE] of a name wins, a later DROP
+# removes it, and a later ADD COLUMN extends a table (the baseline has one CREATE of each).
 
 
 @cache
 def ddl() -> str:
-    assert len(MIGRATIONS) == 8, f"expected migrations 0001..0008, found {MIGRATIONS}"
+    assert all(path.is_file() for path in MIGRATIONS), MIGRATIONS
     return "\n".join(path.read_text() for path in MIGRATIONS)
 
 
@@ -202,8 +202,8 @@ def _function_body(name: str) -> str | None:
     found = _definition("FUNCTION", name)
     if found is None:
         return None
-    body = re.compile(r"AS \$\$(.*?)\$\$", re.S).search(ddl(), found.end())
-    return _uncommented(body.group(1)) if body else None
+    body = re.compile(r"AS (\$\w*\$)(.*?)\1", re.S).search(ddl(), found.end())
+    return _uncommented(body.group(2)) if body else None
 
 
 def _reads(sql: str) -> set[str]:

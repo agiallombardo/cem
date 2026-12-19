@@ -1595,9 +1595,8 @@ UPDATE core.source_cutover SET cutover_at = cutover_at + interval '1 day';
 SELECT EXTRACT(epoch FROM (clock_timestamp() - :'t0'::timestamptz)) * 1000 AS v4_ms \gset
 ROLLBACK;
 SELECT round(:v4_ms) AS ms_for_a_10000_row_date_move_after_20_small_updates;
--- Known test limitation (W3): a wall-clock limit; the reviewer measured 325 to 395 ms and put the headroom at about 1.3 times on a
--- busy server. The fix would be 2,500 ms or the best of two runs. Not made (documented only).
-SELECT :v4_ms < 1500 AS ok_v4_a_10000_row_date_move_after_twenty_small_updates_takes_under_1500_ms;
+-- Wall-clock limit (W3): measured 325 to 395 ms on an idle server; 2,500 ms leaves room for a shared CI runner.
+SELECT :v4_ms < 2500 AS ok_v4_a_10000_row_date_move_after_twenty_small_updates_takes_under_2500_ms;
 DELETE FROM core.source_cutover;
 SELECT core.refresh_cutover_windows() >= 0 AS _v4_cleanup;
 SELECT pg_temp.clear();

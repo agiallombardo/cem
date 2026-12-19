@@ -21,6 +21,7 @@ that object (see ``http.field_map``).
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Iterator
 from datetime import datetime
 from typing import Any
@@ -28,6 +29,7 @@ from urllib.parse import urlparse
 
 from cem.ingestion.extract import http
 from cem.ingestion.extract.feeds import FeedConfig
+from cem.ingestion.extract.stop import check_stop
 
 SECTION = "salesforce"
 DEFAULT_API_VERSION = "v62.0"
@@ -102,8 +104,10 @@ def _records(
     sobject: str,
     defaults: dict[str, str],
     session: Any,
+    stop: threading.Event | None = None,
 ) -> Iterator[dict[str, Any]]:
-    """Records of `sobject` changed since `since` (all when None), as CEM-named dicts.
+    """Records of `sobject` changed since `since` (all when None), as CEM-named dicts. `stop`, when
+    set, aborts the extract between pages (ExtractStopped).
 
     Settings are validated when called (before the first request), not on first iteration.
     """
@@ -134,7 +138,12 @@ def _records(
     )
 
     def records() -> Iterator[dict[str, Any]]:
-        for page in client.paginate(f"/services/data/{version}/queryAll", params={"q": soql}):
+        pages = iter(client.paginate(f"/services/data/{version}/queryAll", params={"q": soql}))
+        while True:
+            check_stop(stop)  # before every request: the next page is requested by ``next``
+            page = next(pages, None)
+            if page is None:
+                return
             for rec in page:
                 # SOQL ignores case, but the response spells each key as the org defines it
                 by_name = {key.lower(): value for key, value in rec.items()}
@@ -144,25 +153,41 @@ def _records(
 
 
 def salesforce_accounts(
-    cfg: FeedConfig, since: datetime | None, *, session: Any = None
+    cfg: FeedConfig,
+    since: datetime | None,
+    *,
+    session: Any = None,
+    stop: threading.Event | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Account records. `session` is a test seam (here and below)."""
-    return _records(cfg, since, "Account", ACCOUNT_FIELDS, session)
+    return _records(cfg, since, "Account", ACCOUNT_FIELDS, session, stop)
 
 
 def salesforce_opportunities(
-    cfg: FeedConfig, since: datetime | None, *, session: Any = None
+    cfg: FeedConfig,
+    since: datetime | None,
+    *,
+    session: Any = None,
+    stop: threading.Event | None = None,
 ) -> Iterator[dict[str, Any]]:
-    return _records(cfg, since, "Opportunity", OPPORTUNITY_FIELDS, session)
+    return _records(cfg, since, "Opportunity", OPPORTUNITY_FIELDS, session, stop)
 
 
 def salesforce_opportunity_lines(
-    cfg: FeedConfig, since: datetime | None, *, session: Any = None
+    cfg: FeedConfig,
+    since: datetime | None,
+    *,
+    session: Any = None,
+    stop: threading.Event | None = None,
 ) -> Iterator[dict[str, Any]]:
-    return _records(cfg, since, "OpportunityLineItem", OPPORTUNITY_LINE_FIELDS, session)
+    return _records(cfg, since, "OpportunityLineItem", OPPORTUNITY_LINE_FIELDS, session, stop)
 
 
 def salesforce_products(
-    cfg: FeedConfig, since: datetime | None, *, session: Any = None
+    cfg: FeedConfig,
+    since: datetime | None,
+    *,
+    session: Any = None,
+    stop: threading.Event | None = None,
 ) -> Iterator[dict[str, Any]]:
-    return _records(cfg, since, "Product2", PRODUCT_FIELDS, session)
+    return _records(cfg, since, "Product2", PRODUCT_FIELDS, session, stop)

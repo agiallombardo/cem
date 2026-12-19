@@ -26,9 +26,13 @@ def get_engine(request: Request) -> AsyncEngine:
 async def read_conn(
     caller: Annotated[Caller, Depends(read_caller)],
     engine: Annotated[AsyncEngine, Depends(get_engine)],
+    settings: Annotated[Settings, Depends(get_settings)],
 ) -> AsyncIterator[AsyncConnection]:
-    """A transaction with UTC/ISO and the audit actor applied. Reads: actor defaults to the app."""
-    async with transaction(engine, caller.actor) as conn:
+    """A transaction with UTC/ISO and the audit actor applied. Reads: actor defaults to the app.
+    Bounded by ``CEM_API_READ_STATEMENT_TIMEOUT_MS`` (0 = unbounded); a cancelled statement is a
+    503 ``database_unavailable`` (psycopg ``QueryCanceled`` is an OperationalError)."""
+    timeout_ms = settings.api_read_statement_timeout_ms or None
+    async with transaction(engine, caller.actor, statement_timeout_ms=timeout_ms) as conn:
         yield conn
 
 

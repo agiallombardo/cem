@@ -1,0 +1,2 @@
+migrations/** text eol=lf
+tests/schema/expected_sets.txt text eol=lf

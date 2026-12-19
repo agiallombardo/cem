@@ -46,12 +46,14 @@ no watermark, which otherwise reads the whole table. A watermark, stored or give
 from __future__ import annotations
 
 import re
+import threading
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any
 
 from cem.ingestion.extract import http
 from cem.ingestion.extract.feeds import FeedConfig
+from cem.ingestion.extract.stop import check_stop
 
 SECTION = "servicenow"
 DEFAULT_TABLE = "incident"
@@ -196,10 +198,12 @@ def _records(
     defaults: dict[str, str],
     session: Any,
     where: str | None = None,
+    stop: threading.Event | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Rows of `table` matching `where` updated since `since`, as CEM-named dicts; when `since` is
     None, since `<entity>_initial_since`, or all without that setting. Settings are validated when
-    called, not on first iteration."""
+    called, not on first iteration. `stop`, when set, aborts the extract before the next request
+    (ExtractStopped)."""
     from dlt.sources.helpers.rest_client.client import RESTClient
     from dlt.sources.helpers.rest_client.paginators import SinglePagePaginator
 
@@ -250,6 +254,7 @@ def _records(
         seen: set[bytes | str] = set()
         expected = 0  # rows matching when the extract started
         for request in range(page_cap):
+            check_stop(stop)
             if group_ts is None or last is None:
                 query = build_query(lower, inclusive, where)
             else:
@@ -304,29 +309,45 @@ def _records(
 
 
 def servicenow_tickets(
-    cfg: FeedConfig, since: datetime | None, *, session: Any = None
+    cfg: FeedConfig,
+    since: datetime | None,
+    *,
+    session: Any = None,
+    stop: threading.Event | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Tickets from the `table` setting. `session` is a test seam (here and below)."""
     table = http.require_pattern(
         SECTION, "table", http.setting(SECTION, "table") or DEFAULT_TABLE, _TABLE
     )
-    return _records(cfg, since, table, TICKET_FIELDS, session)
+    return _records(cfg, since, table, TICKET_FIELDS, session, stop=stop)
 
 
 def servicenow_alerts(
-    cfg: FeedConfig, since: datetime | None, *, session: Any = None
+    cfg: FeedConfig,
+    since: datetime | None,
+    *,
+    session: Any = None,
+    stop: threading.Event | None = None,
 ) -> Iterator[dict[str, Any]]:
-    return _records(cfg, since, ALERT_TABLE, ALERT_FIELDS, session)
+    return _records(cfg, since, ALERT_TABLE, ALERT_FIELDS, session, stop=stop)
 
 
 def servicenow_security_incidents(
-    cfg: FeedConfig, since: datetime | None, *, session: Any = None
+    cfg: FeedConfig,
+    since: datetime | None,
+    *,
+    session: Any = None,
+    stop: threading.Event | None = None,
 ) -> Iterator[dict[str, Any]]:
-    return _records(cfg, since, SECURITY_INCIDENT_TABLE, TICKET_FIELDS, session)
+    return _records(cfg, since, SECURITY_INCIDENT_TABLE, TICKET_FIELDS, session, stop=stop)
 
 
 def servicenow_mss_cases(
-    cfg: FeedConfig, since: datetime | None, *, session: Any = None
+    cfg: FeedConfig,
+    since: datetime | None,
+    *,
+    session: Any = None,
+    stop: threading.Event | None = None,
 ) -> Iterator[dict[str, Any]]:
     table = http.require_pattern(
         SECTION,
@@ -337,4 +358,4 @@ def servicenow_mss_cases(
     where = http.setting(SECTION, "mss_case_query")
     if where is not None:
         where = check_filter("mss_case_query", where)
-    return _records(cfg, since, table, TICKET_FIELDS, session, where)
+    return _records(cfg, since, table, TICKET_FIELDS, session, where, stop)

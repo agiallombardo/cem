@@ -1,4 +1,4 @@
-"""Shadow-record retention (partition drop, migrations 0002 and 0005) and the keep-forever guards against PostgreSQL 17."""
+"""Shadow-record retention (partition drop) and the keep-forever guards against PostgreSQL 17."""
 
 from __future__ import annotations
 
@@ -13,7 +13,12 @@ from cem.db.transaction import transaction
 from cem.ingestion.jobs import JobStore
 from cem.ingestion.scheduler import purge_shadow
 from cem.ingestion.store import is_systemic_write_error
-from tests.integration.conftest import Feed, ensure_shadow_partition, register_feed
+from tests.integration.conftest import (
+    Feed,
+    ensure_shadow_partition,
+    mark_running,
+    register_feed,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -37,9 +42,10 @@ async def _shadow_job(engine: AsyncEngine, feed: Feed, *, age_days: int, keys: i
             ),
             {"j": job_id, "n": keys},
         )
+        await mark_running(conn, job_id)
         await conn.execute(
             text(
-                "UPDATE landing.ingest_job SET status = 'succeeded', "
+                "UPDATE landing.ingest_job SET status = 'succeeded', lease_owner = NULL, lease_until = NULL, "
                 "finished_at = now() - make_interval(days => :d) WHERE job_id = :j"
             ),
             {"d": age_days, "j": job_id},
@@ -471,9 +477,11 @@ async def test_ensure_refuses_a_job_that_is_not_a_running_shadow_job(engine: Asy
         await _ensure(engine, delta)
     finished = await _new_shadow_job(engine, await register_feed(engine))
     async with transaction(engine, "test") as conn:
+        await mark_running(conn, finished)
         await conn.execute(
             text(
-                "UPDATE landing.ingest_job SET status = 'succeeded', finished_at = now() WHERE job_id = :j"
+                "UPDATE landing.ingest_job SET status = 'succeeded', lease_owner = NULL, lease_until = NULL, "
+                "finished_at = now() WHERE job_id = :j"
             ),
             {"j": finished},
         )

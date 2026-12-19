@@ -268,12 +268,22 @@ async def test_ingest_job_batch_segments_are_numbered_per_job(engine: AsyncEngin
 async def test_cursor_moves_only_when_a_delta_job_succeeds(engine: AsyncEngine) -> None:
     feed = await register_feed(engine)
     info = await _feed_info(engine, feed)
-    now = datetime.now(UTC)
     async with sql_unit_of_work(engine)("test") as store:
         assert await store.get_watermark(info) is None
-        await store.save_cursor(info, "wm-1", now)
-        await store.save_cursor(info, "wm-2", now)
+        await store.save_cursor(info, "wm-1")
+        await store.save_cursor(info, "wm-2")
         assert await store.get_watermark(info) == "wm-2"
+        # last_success_at is the DATABASE clock (the transaction's now()), not the app's
+        stamped = (
+            await store.conn.execute(
+                text(
+                    "SELECT last_success_at = now() FROM landing.source_cursor "
+                    "WHERE source_system_id = :s AND entity = :e"
+                ),
+                {"s": info.source_system_id, "e": info.entity},
+            )
+        ).scalar_one()
+        assert stamped is True
 
     # a direct delta run that succeeds moves it
     ok = scripted_loader(feed, lambda ctx: Page([SourceRecord("a", {"v": 1})], watermark="wm-3"))

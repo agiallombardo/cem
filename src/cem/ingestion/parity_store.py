@@ -350,8 +350,13 @@ class ParityStore:
         status: str,
         counts: Counts | None = None,
         error: str | None = None,
+        strict: bool = True,
     ) -> None:
-        await self.conn.execute(
+        """Close the run. It matches only a run that is still 'running'. With ``strict`` (the default) a run
+        that was not running (closed by someone else, e.g. a forged UPDATE) raises ``ParityFailure`` with a
+        fixed message, so the job fails instead of ending 'succeeded' over a result it did not write; the
+        failure and cancel paths pass ``strict=False``: they close what is open and leave a closed run alone."""
+        result = await self.conn.execute(
             _FINISH_RUN,
             {
                 "parity_id": parity_id,
@@ -363,6 +368,10 @@ class ParityStore:
                 "error": error,
             },
         )
+        if strict and result.rowcount != 1:
+            raise ParityFailure(
+                "the parity run was not running when it finished; its result was not written"
+            )
 
     async def totals(self, parity_id: int) -> Counts:
         """The run's totals: sums over its committed slices (each counted in its own snapshot)."""
@@ -736,7 +745,7 @@ async def _gate(
         return "lost"
     # The operator's cancel request is applied now: log it (actor = who asked) before it is cleared.
     await record_control(ps.conn, job.job_id, "cancel", "honoured", requester or "unknown")
-    await ps.finish_run(parity_id, status="failed", error="cancelled by operator")
+    await ps.finish_run(parity_id, status="failed", error="cancelled by operator", strict=False)
     await store.end_job(job.job_id, owner, "cancelled", None)
     return "cancelled"
 
@@ -1071,7 +1080,9 @@ async def run_parity(
                     if isinstance(exc, ParityDiffCapError)
                     else None
                 )
-                await ps.finish_run(failed_run.parity_id, status="failed", counts=kept, error=error)
+                await ps.finish_run(
+                    failed_run.parity_id, status="failed", counts=kept, error=error, strict=False
+                )
             # JobStore.fail, not end_job: the run failed, so it costs an attempt (like every failed
             # run), and a pending pause / cancel request is logged as 'dropped'.
             ended = await JobStore(store.conn).fail(job.job_id, owner, error)
