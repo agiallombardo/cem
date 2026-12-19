@@ -184,7 +184,7 @@ def catalogs() -> tuple[Catalog, Catalog]:
             conn.execute("SELECT core.ensure_year_partitions('core.alert', 2029, 1)")  # type: ignore[arg-type]
             conn.commit()
             old = Catalog.read(conn)
-        upgrade(url)
+        upgrade(url, "head")
         with connect(url) as conn:
             head = Catalog.read(conn)
     return old, head
@@ -400,7 +400,7 @@ def world() -> Iterator[World]:
                     elif kind != "bare":
                         grant_groups(url7, role, w.before, step2=w.step2)
             with clone_of(url7) as urlh:
-                upgrade(urlh)
+                upgrade(urlh, "head")
                 for w in ws:
                     grant_groups(urlh, roles[w.name]["full"], w.after)
                 yield World(url7, urlh, ws, roles)
@@ -527,9 +527,39 @@ def test_at_head_a_source_cutover_writer_without_queue_is_refused(world: World) 
 
 
 def test_the_readme_group_ticket_read_cols_is_the_six_columns() -> None:
-    assert readme_groups()["ticket_read_cols"] == [
-        f"GRANT SELECT ({SIX_COLS}) ON core.ticket TO <role>;"
-    ]
+    assert (
+        readme_groups()["ticket_read_cols"]
+        == [
+            f"GRANT SELECT ({SIX_COLS}) ON core.ticket TO <role>;",
+            "GRANT SELECT ON core.norm_status TO <role>;",  # 0010: the update trigger reads the status lookup
+        ]
+    )
+    assert "GRANT SELECT ON core.norm_status TO <role>;" in readme_groups()["ticket_read"]
+
+
+def test_at_head_a_documented_ticket_writer_can_update_a_ticket_and_needs_norm_status_for_it(
+    world: World,
+) -> None:
+    """S6-1: 0010's trigger reads core.norm_status as the updating role, whatever the row (PostgreSQL checks the right at
+    executor start), so even a bookkeeping UPDATE (source_url) needs it. The writer with the README groups queue and
+    ticket_read_cols passes the UPDATEs at head; with SELECT on core.norm_status revoked it is refused with 42501."""
+    w = next(w for w in world.ws if w.name == "ticket_six_cols")
+    role = world.roles[w.name]["pre"]
+    updates = [s for s in w.statements if s.sql.startswith("UPDATE core.ticket SET source_url")]
+    assert updates
+    for s in updates:
+        assert _code(run_as(world.urlh, role, s)) is None
+        assert (
+            _code(
+                run_as(
+                    world.urlh,
+                    role,
+                    s,
+                    revoke=(f'REVOKE SELECT ON core.norm_status FROM "{role}"',),
+                )
+            )
+            == "42501"
+        )
 
 
 def test_at_head_each_of_the_six_columns_is_needed(world: World) -> None:

@@ -19,6 +19,13 @@ STEP2 = "GRANT UPDATE (created_at) ON core.customer TO <role>;"
 SIX_COLS = "ticket_id, migrated_from_ticket_id, chain_root_ticket_id, chain_depth, opened_at, source_identity_id"
 
 
+# the group ticket_read(_cols) carries SELECT on core.norm_status for the writers that UPDATE tickets (0010's trigger reads it);
+# a writer that only inserts or deletes holds it through the same group and does not need it
+NORM_STATUS_KEEP = {
+    "SELECT ON core.norm_status": "0010 reads core.norm_status in the update trigger only; this writer does not update"
+}
+
+
 @dataclass(frozen=True)
 class Stmt:
     sql: str
@@ -510,8 +517,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
                 Stmt(f"DELETE FROM core.ticket WHERE ticket_id = {i['tdel']}"),
                 Stmt(
                     f"UPDATE core.ticket SET source_url = 'https://new.example/g' WHERE ticket_id = {i['t300']}",
-                    new=False,
-                ),
+                ),  # new since 0010: the update trigger reads core.norm_status (group ticket_read)
             ],
             [CORE, f"{ALL4} ON core.ticket"],
             ["queue", "ticket_read"],
@@ -912,6 +918,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
                 Q,
             ],
             ["queue", "ticket_read"],
+            keep=NORM_STATUS_KEEP,
         ),
         Writer(  # a chained insert in audit mode: the 0006 trigger skipped audit-mode rows, the head trigger does not
             "ticket_col_ins_audit",
@@ -931,6 +938,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
             ],
             ["queue", "ticket_read"],
             short=["queue"],
+            keep=NORM_STATUS_KEEP,
         ),
         Writer(  # deletes with DELETE and the key column to find the row: a chained leaf, a whole chain, an unchained row
             "ticket_col_del",
@@ -943,6 +951,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
             [CORE, "DELETE ON core.ticket", "SELECT (ticket_id) ON core.ticket"],
             ["queue", "ticket_read"],
             short=["queue"],
+            keep=NORM_STATUS_KEEP,
         ),
         Writer(  # DELETE and no SELECT: the shape that reads nothing at 0007
             "ticket_del_only",
@@ -956,6 +965,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
             [CORE, "DELETE ON core.ticket"],
             ["queue", "ticket_read"],
             short=["queue"],
+            keep=NORM_STATUS_KEEP,
         ),
         # The README's group ticket_read_cols (the six columns the triggers read, instead of ticket_read): one role for every
         # shape, chained or not: updates, inserts (audit mode too) and deletes. It holds the queue and the columns that 0006 reads.

@@ -793,14 +793,74 @@ async def test_a_failing_oversized_first_target_does_not_take_the_budget_from_th
     assert (r.target_days_built, r.targets_finished, r.targets_left) == (4, 1, 1)
     state = await _queue_state(eng)
     assert [(q[1], q[4]) for q in state] == [("ACC-B", False), ("ACC-tk", True)]  # B waits, tk done
-    assert (
-        r.queue_head
-        == (
-            await _rows(
-                eng, "SELECT min(rebuild_id) FROM summary.rebuild_queue WHERE processed_at IS NULL"
-            )
-        )[0][0]
-    )
+    # B (failed) is the only waiting target, and it was planned: no unreached target, so no queue head
+    assert r.queue_head is None
+
+
+async def _failing_identity_pass(
+    eng: AsyncEngine, monkeypatch: pytest.MonkeyPatch, settings: Settings, *, fail_from: date
+) -> Any:
+    """B's days from ``fail_from`` on time out (retried once, then B is given up); one ticket_daily pass."""
+    import psycopg
+    from sqlalchemy.exc import OperationalError
+
+    from cem.summary import rollup
+
+    await _seed_second_identity(eng)
+    for stmt in _THIRD_IDENTITY.split(";\n"):
+        await _sql(eng, stmt)
+    await rollup_pass(eng, _settings(rollup_lookback_days=0), only="ticket_daily", today=TODAY)
+    await _drain_queue(eng)
+    for key in ("B1", "T2", "C-1"):  # queue order: B, tk, C
+        await _sql(eng, f"UPDATE core.ticket SET norm_severity = 'low' WHERE source_key = '{key}'")  # noqa: S608
+    bad = (
+        await _rows(
+            eng, "SELECT source_identity_id FROM core.source_identity WHERE source_key = 'ACC-B'"
+        )
+    )[0][0]
+    real = rollup._build_target_day
+
+    async def timing_out(conn: Any, spec: Any, day: date, identity_id: int | None) -> int:
+        if identity_id == bad and day >= fail_from:
+            inner = psycopg.OperationalError("canceling statement due to statement timeout")
+            inner.sqlstate = "57014"  # type: ignore[attr-defined]
+            raise OperationalError("stmt", {}, inner)
+        return await real(conn, spec, day, identity_id)
+
+    monkeypatch.setattr(rollup, "_build_target_day", timing_out)
+    monkeypatch.setattr(rollup.log, "error", lambda event, **kw: None)
+    results, _failed = await rollup._run_pass(eng, settings, "ticket_daily", TODAY)
+    (r,) = results
+    return r
+
+
+async def test_a_persistently_failing_target_does_not_pin_the_queue_head(
+    eng: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B6-1: B (the oldest queue row) fails its first day every pass. The queue head is the oldest row of a
+    target the pass did not reach (C), not B's, so it can move while B keeps failing."""
+    settings = _settings(rollup_lookback_days=0, rollup_max_target_days=4)
+    r = await _failing_identity_pass(eng, monkeypatch, settings, fail_from=date(2026, 12, 1))
+    assert len(r.failures) == 1
+    c_row = (
+        await _rows(
+            eng,
+            "SELECT min(rebuild_id) FROM summary.rebuild_queue q JOIN core.source_identity i "
+            "USING (source_identity_id) WHERE processed_at IS NULL AND i.source_key = 'ACC-C'",
+        )
+    )[0][0]
+    assert r.queue_head == c_row
+
+
+async def test_days_built_before_a_late_failure_are_charged_to_the_budget(
+    eng: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B6-1 minor: B builds two days of its first four, then fails. Those two are spent: the replan has 2 left,
+    not 4, so the pass builds 4 target days in all (before: 6)."""
+    settings = _settings(rollup_lookback_days=0, rollup_max_target_days=4)
+    r = await _failing_identity_pass(eng, monkeypatch, settings, fail_from=date(2026, 12, 7))
+    assert len(r.failures) == 1
+    assert (r.target_days_built, r.targets_finished) == (4, 0)
 
 
 async def test_a_lost_connection_still_aborts_the_table(

@@ -534,8 +534,8 @@ days), and is dropped from every target. The promoted days are the oldest block 
 so the targets that start inside it advance. A promoted build touches no queue row, so a target the pass does not reach whose leading days
 were built that way (or in the full plan) has its rows marked processed and gets one `rollup_crossover_continuation` row (same scope and
 identity) from its first day nothing built, in the targets' queue order, in the same transaction: the next pass does not promote the same
-days again, and a bulk change of 2,000 identities over a year converges in a few passes (4 passes, 362 full days and 5,691 target-days
-instead of 400 passes and 724,000 target-days without crossover; the plan is checked by `tests/unit/test_rollup_targets.py`). The threshold counts
+days again, and a bulk change of 2,000 identities over a year converges in a few passes (measured with `tests/unit/test_rollup_targets.py`: 4 passes, 362 full days and 5,691 target-days
+instead of 400 passes and 724,000 target-days without crossover; the test bounds it: at most 6 passes and fewer than 10,000 target-days). The threshold counts
 targets, not cost: on a large hub (many identities per day) raise `CEM_ROLLUP_TARGET_CROSSOVER` with the hub, since one full day costs
 about as much as that many identity days. Finished targets are marked
 processed together in one statement; a continuation is written in the transaction that marks its target. A target that fails (a
@@ -1241,10 +1241,12 @@ Notes for roles with column-level rights.
 -- group queue: the rebuild queue (before 0008; a writer that held INSERT and USAGE at 0007 only gains SELECT)
 GRANT USAGE ON SCHEMA summary TO <role>;
 GRANT SELECT, INSERT ON summary.rebuild_queue TO <role>;
--- group ticket_read: every role that writes core.ticket (insert, update, delete), any column: the triggers read the table of a chained ticket, the update trigger always (before 0008)
+-- group ticket_read: every role that writes core.ticket (insert, update, delete), any column: the triggers read the table of a chained ticket, the update trigger always; since 0010 the update trigger also reads core.norm_status (before 0008 and before 0010)
 GRANT SELECT ON core.ticket TO <role>;
--- group ticket_read_cols: the least-privilege form of ticket_read: the columns of core.ticket that the triggers read (before 0008)
+GRANT SELECT ON core.norm_status TO <role>;
+-- group ticket_read_cols: the least-privilege form of ticket_read: the columns of core.ticket that the triggers read, and core.norm_status (before 0008 and before 0010)
 GRANT SELECT (ticket_id, migrated_from_ticket_id, chain_root_ticket_id, chain_depth, opened_at, source_identity_id) ON core.ticket TO <role>;
+GRANT SELECT ON core.norm_status TO <role>;
 -- group merge_cols: a role with column-level UPDATE on core.customer that calls core.merge_customer(): the function now writes this column (before 0008)
 GRANT UPDATE (parent_override_origin) ON core.customer TO <role>;
 -- group sla_result: what the SLA-result trigger reads, in addition (before 0008)
@@ -1283,8 +1285,8 @@ nobody sees), **and never `UPDATE` or `DELETE` on `core.audit_log` or `fin.audit
 
 - `queue`: can read every queued identity and customer and add rebuild rows (extra work for the rebuild job, nothing hidden).
 - `queue_xid`: reads the transaction id of each queue row, nothing else.
-- `ticket_read`, `sla_result`: read every column of every ticket (both are `SELECT` on `core.ticket`; grant to roles that already write tickets or SLA results).
-- `ticket_read_cols`: reads six columns of every ticket (key, migration link, chain root and depth, open time, identity), nothing else.
+- `ticket_read`, `sla_result`: read every column of every ticket (both are `SELECT` on `core.ticket`; grant to roles that already write tickets or SLA results). `ticket_read` also reads `core.norm_status`, the status lookup (not sensitive).
+- `ticket_read_cols`: reads six columns of every ticket (key, migration link, chain root and depth, open time, identity) and the status lookup `core.norm_status`, nothing else.
 - `merge_cols`: can set the override origin (`steward` or `merge`) of any customer. A holder who sets `merge` on a steward's parent
   override makes it give way: at the next Salesforce parent change of that customer the override is dropped and the parent
   becomes Salesforce's again. A holder who sets `steward` on a merge-origin override makes it stay: later Salesforce parent
@@ -1353,6 +1355,13 @@ preloaded`. Retrying does not help: fix the setting.
 in the chain, so a database at 0008 reaches it only through 0009). It is `uv run cem db upgrade 0010` (or a bare
 `cem db upgrade`, which is head).
 
+**Grant first, then upgrade.** The new function reads `core.norm_status` as the updating role (it is not `SECURITY DEFINER`), and
+PostgreSQL checks that right when the statement starts, whatever rows it touches. So from 0010 on **every `UPDATE` of
+`core.ticket`, even of `source_url` alone, needs `SELECT` on `core.norm_status`**, and a writer without it is refused with
+`42501 permission denied for table norm_status`. Before running the upgrade, `GRANT SELECT ON core.norm_status TO <role>` to
+every role that updates `core.ticket` (the groups `ticket_read` and `ticket_read_cols` of "Grants" now include it; the table exists
+before 0010, so the grant can be made first and is harmless to the old function).
+
 1. `core.queue_ticket_rebuild()` is replaced (one transaction, `lock_timeout` 5 s, no table locked). The daily rollup counts a ticket
    in `open_backlog_count` on the days before its first end time only while it is *counted*: its status is open
    (`core.norm_status.is_open`) or it has a `resolved_at` or `closed_at`. A status-only change (nothing but `norm_status`,
@@ -1371,7 +1380,7 @@ in the chain, so a database at 0008 reaches it only through 0009). It is `uv run
    an invalid leftover is dropped and rebuilt, and the version is stamped only when the index exists and is valid.
 
 **Run one upgrader at a time.** A second `cem db upgrade` that starts while the first is building the index finds the first's
-invalid, in-progress index and drops it; the first then fails its final check (below). Run the command again (it builds the
+invalid, in-progress index and drops it; the outcome is not deterministic: either upgrader may fail its final check (below), or the index is built twice. Run the command again (it builds the
 index once more); do not start two.
 
 **0009 first, or stamp it.** 0010 sits after 0009 in the chain. Until the planned squash of 0001-0009, a hub whose server does not
@@ -1391,7 +1400,7 @@ page also computes the effective time of the rows above its cursor (cheap, no vi
 `limit + 1` visible rows, but a *fully superseded legacy identity* (every ticket has a live successor, so none shows) and a successor
 identity's chained rows (no index covers `chain_depth = 0`) are still walked end to end on every page, in cheap steps: measured on
 PostgreSQL 18 with an identity of N legacy tickets all superseded and N successor tickets, a page takes about 31 ms at N = 10,000,
-44 ms at 20,000 and 67 ms at 40,000 (page 1 and a page at offset N/2 alike), i.e. about 19 ms fixed plus 12 ms per 10,000 tickets of
+44 ms at 20,000 and 67 ms at 40,000 (page 1 and a page halfway through alike), i.e. about 19 ms fixed plus 12 ms per 10,000 tickets of
 history (per identity pair), so the 15 s read timeout is reached only at about 12 million.
 
 Run the background processes in separate shells: `uv run cem ingest scheduler` and `uv run cem ingest worker`.

@@ -737,14 +737,20 @@ async def _queue_continuations(
     )
 
 
-async def _build_target(engine: AsyncEngine, spec: RollupTable, work: TargetWork) -> int:
-    """The target's days, each in its own transaction; a transient failure of a day is retried once."""
-    rows = 0
+async def _build_target(
+    engine: AsyncEngine, spec: RollupTable, work: TargetWork, built: list[int]
+) -> None:
+    """The target's days, each in its own transaction; a transient failure of a day is retried once.
+
+    ``built`` is ``[days, rows]``, updated after every committed day, so a target that fails late still
+    reports what it built (the caller charges those days to the budget)."""
     for day in work.days:
         for attempt in (1, 2):
             try:
                 async with transaction(engine, ACTOR) as conn:
-                    rows += await _build_target_day(conn, spec, day, work.identity_id)
+                    rows = await _build_target_day(conn, spec, day, work.identity_id)
+                built[0] += 1
+                built[1] += rows
                 break
             except Exception as exc:
                 if attempt == 2 or not _is_transient(exc):
@@ -755,7 +761,6 @@ async def _build_target(engine: AsyncEngine, spec: RollupTable, work: TargetWork
                     identity_id=work.identity_id,
                     **error_fields(exc),
                 )
-    return rows
 
 
 async def _run_targets(
@@ -816,9 +821,13 @@ async def _run_targets(
         while True:
             new_failures = False
             for work in plan.work:
+                built = [0, 0]  # days and rows this target committed, also when it fails late
                 try:
-                    out.rows += await _build_target(engine, spec, work)
+                    await _build_target(engine, spec, work, built)
                 except Exception as exc:  # leave its rows unclaimed; the other targets still run
+                    out.days += built[0]  # what it built is spent budget all the same
+                    out.rows += built[1]
+                    budget -= built[0]
                     if not _is_target_failure(exc):
                         raise
                     log.error(
@@ -831,8 +840,9 @@ async def _run_targets(
                     failed[work.identity_id] = work.row_ids[0]
                     new_failures = True
                     continue
-                out.days += len(work.days)
-                budget -= len(work.days)
+                out.rows += built[1]
+                out.days += built[0]
+                budget -= built[0]
                 handled.update(work.row_ids)
                 if work.continue_from is None:
                     pending.extend(work.row_ids)
@@ -889,8 +899,9 @@ async def _run_targets(
         plan.continuation is not None and plan.continuation[0] in failed
     )  # counted in plan.left
     out.left = plan.left + len(failed) - int(split_failed) + (advanced_left if rounds else 0)
-    heads = [h for h in (plan.head, *failed.values()) if h is not None]
-    out.head = min(heads) if heads else None
+    # the oldest row of a target the plan did not reach; a persistently failing target's rows stay out
+    # (they are the oldest, so the head would never move while it fails)
+    out.head = plan.head
     return out
 
 

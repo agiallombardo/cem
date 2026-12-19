@@ -1,7 +1,7 @@
 # Architecture diagrams
 
 How CEM is put together and the two ways to run it. Drawn with
-[Archify](https://github.com/tt-a1i/archify) from the code at commit `add89a5` (the Azure one is stamped `780eba6`; the files it points at did not change between the two). They were drawn from
+[Archify](https://github.com/tt-a1i/archify) from the code at commit `add89a5` (the Azure one is stamped `98931c6` and was not re-checked since; `docs/ingestion-dlt.md` changed after it). They were drawn from
 reading the code and configuration; the Azure one has **not** been checked against a live deployment.
 
 Arrows in these architecture diagrams point from the initiator of a call or connection, except the

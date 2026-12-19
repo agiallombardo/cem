@@ -237,6 +237,29 @@ async def test_five_oversized_targets_in_turn_are_progress_while_the_queue_head_
     assert events == []
 
 
+async def test_a_persistently_failing_oldest_target_does_not_hide_the_others_progress(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B6-1 trace: budget 2000, F (the oldest queue row) fails its first day every pass, B..E need 2500 days
+    each. Each pass builds a full budget of a different identity; the head F never counts (the table result
+    carries the oldest row of an unreached target), so it moves 3, 4, 5, 6 and the passes are progress."""
+    events: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(rollup.log, "warning", lambda event, **kw: events.append((event, kw)))
+    plan = [
+        _targets(
+            targets_left=5,
+            built=2000,
+            queue_head=head,
+            continuation=(head - 1, date(2026, 12, 2)),
+            failures=(OSError("F"),),
+        )
+        for head in (3, 4, 5, 6)
+    ] + [_pass()]
+    waits = await _loop_waits(monkeypatch, plan)
+    assert waits == [rollup.CAPPED_PAUSE_S] * 4 + [3600]
+    assert events == []
+
+
 async def test_steady_arrivals_while_the_queue_serves_its_head_are_progress(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
