@@ -1056,11 +1056,11 @@ opened. The complete license is preserved in
         </g>
         <g data-graph-role="automatic-crossover" style="--step:1">
           <path data-graph-role="automatic-crossover-underlay" d="M 332 558 L 332 516" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="api" data-edge-to="db" data-edge-label="read, queue, control" data-edge-key="1" data-edge-id="api-db" data-composition-points="332,558;332,516" data-composition-crossover="halo" data-composition-independent="true" d="M 332 558 L 332 516" class="a-default" data-animate="edge" style="--step: 1;" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+          <path data-edge-from="api" data-edge-to="db" data-edge-label="read, queue, control (API role)" data-edge-key="1" data-edge-id="api-db" data-composition-points="332,558;332,516" data-composition-crossover="halo" data-composition-independent="true" d="M 332 558 L 332 516" class="a-default" data-animate="edge" style="--step: 1;" stroke-width="1.5" marker-end="url(#arrowhead)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:2">
           <path data-graph-role="automatic-crossover-underlay" d="M 176 398 L 268 398 Q 276 398 276 406 L 276 456" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="cli" data-edge-to="db" data-edge-label="queue, write, migrate" data-edge-key="2" data-edge-id="cli-db" data-composition-points="176,398;276,398;276,456" data-composition-crossover="halo" data-composition-independent="true" d="M 176 398 L 268 398 Q 276 398 276 406 L 276 456" class="a-default" data-animate="edge" style="--step: 2;" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+          <path data-edge-from="cli" data-edge-to="db" data-edge-label="queue, write, migrate, grant" data-edge-key="2" data-edge-id="cli-db" data-composition-points="176,398;276,398;276,456" data-composition-crossover="halo" data-composition-independent="true" d="M 176 398 L 268 398 Q 276 398 276 406 L 276 456" class="a-default" data-animate="edge" style="--step: 2;" stroke-width="1.5" marker-end="url(#arrowhead)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:3">
           <path data-graph-role="automatic-crossover-underlay" d="M 484 558 L 484 508 Q 484 500 476 500 L 404 500" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
@@ -1211,13 +1211,13 @@ opened. The complete license is preserved in
           <rect x="288" y="632" width="30" height="14" rx="3" class="c-mask"/>
           <text x="303" y="642" class="t-edge-emphasis" font-size="10" font-weight="500" text-anchor="middle">HTTP</text>
         </g>
-        <g data-edge-from="api" data-edge-to="db" data-edge-label="read, queue, control" data-edge-key="1" data-edge-id="api-db">
-          <rect x="220" y="530" width="106" height="14" rx="3" class="c-mask"/>
-          <text x="273" y="540" class="t-edge-default" font-size="10" font-weight="500" textLength="102" lengthAdjust="spacingAndGlyphs" text-anchor="middle">read, queue, control</text>
+        <g data-edge-from="api" data-edge-to="db" data-edge-label="read, queue, control (API role)" data-edge-key="1" data-edge-id="api-db">
+          <rect x="171.39867549668847" y="530" width="158.79999999999998" height="14" rx="3" class="c-mask"/>
+          <text x="250.79867549668847" y="540" class="t-edge-default" font-size="10" font-weight="500" textLength="154.79999999999998" lengthAdjust="spacingAndGlyphs" text-anchor="middle">read, queue, control (API role)</text>
         </g>
-        <g data-edge-from="cli" data-edge-to="db" data-edge-label="queue, write, migrate" data-edge-key="2" data-edge-id="cli-db">
-          <rect x="199.6" y="383.1851851851858" width="110.8" height="14" rx="3" class="c-mask"/>
-          <text x="255" y="393.1851851851858" class="t-edge-default" font-size="10" font-weight="500" textLength="106.8" lengthAdjust="spacingAndGlyphs" text-anchor="middle">queue, write, migrate</text>
+        <g data-edge-from="cli" data-edge-to="db" data-edge-label="queue, write, migrate, grant" data-edge-key="2" data-edge-id="cli-db">
+          <rect x="184.40754716981164" y="383.1851851851858" width="144.4" height="14" rx="3" class="c-mask"/>
+          <text x="256.60754716981165" y="393.1851851851858" class="t-edge-default" font-size="10" font-weight="500" textLength="140.4" lengthAdjust="spacingAndGlyphs" text-anchor="middle">queue, write, migrate, grant</text>
         </g>
         <g data-edge-from="sched" data-edge-to="db" data-edge-label="enqueue, purge" data-edge-key="3" data-edge-id="sched-db">
           <rect x="405.4" y="480" width="77.2" height="14" rx="3" class="c-mask"/>

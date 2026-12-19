@@ -1,0 +1,842 @@
+{
+  "schema_version": 1,
+  "diagram_type": "erd",
+  "meta": {
+    "title": "CEM core schema: customers and identity",
+    "locale": "en",
+    "output": "customers.html",
+    "quality_profile": "standard",
+    "feedback_links": false,
+    "repository": {
+      "url": "https://github.com/agiallombardo/cem.git",
+      "provider": "github",
+      "revision": "fd6a2b4b8614f0bc571aeeeac04b8ca878905fa6"
+    }
+  },
+  "layout": {
+    "mode": "grid"
+  },
+  "entities": [
+    {
+      "id": "customer",
+      "label": "core.customer",
+      "tag": "customer",
+      "row": 0,
+      "col": 0,
+      "attributes": [
+        {
+          "name": "customer_id",
+          "type": "bigint",
+          "key": "pk"
+        },
+        {
+          "name": "public_id",
+          "type": "uuid",
+          "key": "uk"
+        },
+        {
+          "name": "display_name",
+          "type": "text"
+        },
+        {
+          "name": "lifecycle_status",
+          "type": "text"
+        },
+        {
+          "name": "source_parent_customer_id",
+          "type": "bigint",
+          "key": "fk",
+          "references": "customer.customer_id"
+        },
+        {
+          "name": "parent_is_overridden",
+          "type": "boolean"
+        },
+        {
+          "name": "override_parent_customer_id",
+          "type": "bigint",
+          "key": "fk",
+          "references": "customer.customer_id"
+        },
+        {
+          "name": "parent_override_origin",
+          "type": "text"
+        },
+        {
+          "name": "parent_customer_id",
+          "type": "bigint",
+          "key": "fk",
+          "references": "customer.customer_id"
+        },
+        {
+          "name": "merged_into_customer_id",
+          "type": "bigint",
+          "key": "fk",
+          "references": "customer.customer_id"
+        },
+        {
+          "name": "onboarded_on",
+          "type": "date"
+        },
+        {
+          "name": "offboarded_on",
+          "type": "date"
+        },
+        {
+          "name": "version",
+          "type": "integer"
+        },
+        {
+          "name": "created_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamptz"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 3039,
+          "end_line": 3064
+        }
+      ]
+    },
+    {
+      "id": "source_identity",
+      "label": "core.source_identity",
+      "tag": "identity",
+      "row": 0,
+      "col": 1,
+      "attributes": [
+        {
+          "name": "source_identity_id",
+          "type": "bigint",
+          "key": "pk"
+        },
+        {
+          "name": "source_system_id",
+          "type": "smallint",
+          "key": [
+            "uk",
+            "fk"
+          ],
+          "references": "source_system.source_system_id"
+        },
+        {
+          "name": "entity_kind",
+          "type": "text",
+          "key": "uk"
+        },
+        {
+          "name": "source_key",
+          "type": "text",
+          "key": "uk"
+        },
+        {
+          "name": "source_name",
+          "type": "text"
+        },
+        {
+          "name": "source_status",
+          "type": "text"
+        },
+        {
+          "name": "norm_status",
+          "type": "text"
+        },
+        {
+          "name": "source_parent_key",
+          "type": "text"
+        },
+        {
+          "name": "source_url",
+          "type": "text"
+        },
+        {
+          "name": "attributes",
+          "type": "jsonb"
+        },
+        {
+          "name": "first_seen_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "last_seen_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "source_deleted_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "source_updated_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamptz"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 3789,
+          "end_line": 3807
+        }
+      ]
+    },
+    {
+      "id": "identity_link",
+      "label": "core.identity_link",
+      "tag": "identity",
+      "row": 1,
+      "col": 1,
+      "attributes": [
+        {
+          "name": "identity_link_id",
+          "type": "bigint",
+          "key": "pk"
+        },
+        {
+          "name": "source_identity_id",
+          "type": "bigint",
+          "key": "fk",
+          "references": "source_identity.source_identity_id"
+        },
+        {
+          "name": "customer_id",
+          "type": "bigint",
+          "key": "fk",
+          "references": "customer.customer_id"
+        },
+        {
+          "name": "match_method",
+          "type": "text"
+        },
+        {
+          "name": "confidence",
+          "type": "numeric(4,3)"
+        },
+        {
+          "name": "link_status",
+          "type": "text"
+        },
+        {
+          "name": "valid_from",
+          "type": "timestamptz"
+        },
+        {
+          "name": "valid_to",
+          "type": "timestamptz"
+        },
+        {
+          "name": "decided_by",
+          "type": "text"
+        },
+        {
+          "name": "decided_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "note",
+          "type": "text"
+        },
+        {
+          "name": "created_at",
+          "type": "timestamptz"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 3270,
+          "end_line": 3288
+        }
+      ]
+    },
+    {
+      "id": "identity_allocation",
+      "label": "core.identity_allocation",
+      "tag": "identity",
+      "row": 2,
+      "col": 1,
+      "attributes": [
+        {
+          "name": "identity_allocation_id",
+          "type": "bigint",
+          "key": "pk"
+        },
+        {
+          "name": "source_identity_id",
+          "type": "bigint",
+          "key": "fk",
+          "references": "source_identity.source_identity_id"
+        },
+        {
+          "name": "customer_id",
+          "type": "bigint",
+          "key": "fk",
+          "references": "customer.customer_id"
+        },
+        {
+          "name": "share",
+          "type": "numeric(7,6)"
+        },
+        {
+          "name": "valid_from",
+          "type": "date"
+        },
+        {
+          "name": "valid_to",
+          "type": "date"
+        },
+        {
+          "name": "note",
+          "type": "text"
+        },
+        {
+          "name": "decided_by",
+          "type": "text"
+        },
+        {
+          "name": "created_at",
+          "type": "timestamptz"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 3241,
+          "end_line": 3253
+        }
+      ]
+    },
+    {
+      "id": "identity_xref",
+      "label": "core.identity_xref",
+      "tag": "identity",
+      "row": 3,
+      "col": 1,
+      "attributes": [
+        {
+          "name": "identity_xref_id",
+          "type": "bigint",
+          "key": "pk"
+        },
+        {
+          "name": "source_identity_id",
+          "type": "bigint",
+          "key": [
+            "uk",
+            "fk"
+          ],
+          "references": "source_identity.source_identity_id"
+        },
+        {
+          "name": "ref_source_system_id",
+          "type": "smallint",
+          "key": [
+            "uk",
+            "fk"
+          ],
+          "references": "source_system.source_system_id"
+        },
+        {
+          "name": "ref_source_key",
+          "type": "text",
+          "key": "uk"
+        },
+        {
+          "name": "ref_identity_id",
+          "type": "bigint",
+          "key": "fk",
+          "references": "source_identity.source_identity_id"
+        },
+        {
+          "name": "evidence",
+          "type": "text"
+        },
+        {
+          "name": "first_seen_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "last_seen_at",
+          "type": "timestamptz"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 3301,
+          "end_line": 3312
+        }
+      ]
+    },
+    {
+      "id": "source_domain",
+      "label": "core.source_domain",
+      "tag": "source systems",
+      "row": 0,
+      "col": 2,
+      "attributes": [
+        {
+          "name": "code",
+          "type": "text",
+          "key": "pk"
+        },
+        {
+          "name": "name",
+          "type": "text"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 3823,
+          "end_line": 3826
+        }
+      ]
+    },
+    {
+      "id": "source_system",
+      "label": "core.source_system",
+      "tag": "source systems",
+      "row": 1,
+      "col": 2,
+      "attributes": [
+        {
+          "name": "source_system_id",
+          "type": "smallint",
+          "key": "pk"
+        },
+        {
+          "name": "code",
+          "type": "text",
+          "key": "uk"
+        },
+        {
+          "name": "name",
+          "type": "text"
+        },
+        {
+          "name": "domain",
+          "type": "text",
+          "key": "fk",
+          "references": "source_domain.code"
+        },
+        {
+          "name": "lifecycle",
+          "type": "text"
+        },
+        {
+          "name": "successor_source_system_id",
+          "type": "smallint",
+          "key": "fk",
+          "references": "source_system.source_system_id"
+        },
+        {
+          "name": "record_url_template",
+          "type": "text"
+        },
+        {
+          "name": "created_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "key_format",
+          "type": "text"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 3828,
+          "end_line": 3843
+        },
+        {
+          "path": "migrations/sql/0002_review_fixes_key_format.sql",
+          "line": 28,
+          "end_line": 28,
+          "label": "key_format added"
+        }
+      ]
+    },
+    {
+      "id": "shared_key_rule",
+      "label": "core.shared_key_rule",
+      "tag": "source systems",
+      "row": 2,
+      "col": 2,
+      "attributes": [
+        {
+          "name": "source_system_a",
+          "type": "smallint",
+          "key": [
+            "pk",
+            "fk"
+          ],
+          "references": "source_system.source_system_id"
+        },
+        {
+          "name": "source_system_b",
+          "type": "smallint",
+          "key": [
+            "pk",
+            "fk"
+          ],
+          "references": "source_system.source_system_id"
+        },
+        {
+          "name": "note",
+          "type": "text"
+        },
+        {
+          "name": "key_is_salesforce_id",
+          "type": "boolean"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 3616,
+          "end_line": 3622
+        }
+      ]
+    },
+    {
+      "id": "source_cutover",
+      "label": "core.source_cutover",
+      "tag": "cut-over",
+      "row": 0,
+      "col": 3,
+      "attributes": [
+        {
+          "name": "source_cutover_id",
+          "type": "bigint",
+          "key": "pk"
+        },
+        {
+          "name": "legacy_source_system_id",
+          "type": "smallint",
+          "key": [
+            "uk",
+            "fk"
+          ],
+          "references": "source_system.source_system_id"
+        },
+        {
+          "name": "successor_source_system_id",
+          "type": "smallint",
+          "key": [
+            "uk",
+            "fk"
+          ],
+          "references": "source_system.source_system_id"
+        },
+        {
+          "name": "entity",
+          "type": "text",
+          "key": "uk"
+        },
+        {
+          "name": "customer_id",
+          "type": "bigint",
+          "key": [
+            "uk",
+            "fk"
+          ],
+          "references": "customer.customer_id"
+        },
+        {
+          "name": "cutover_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "note",
+          "type": "text"
+        },
+        {
+          "name": "decided_by",
+          "type": "text"
+        },
+        {
+          "name": "created_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamptz"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 3763,
+          "end_line": 3776
+        }
+      ]
+    },
+    {
+      "id": "cutover_identity_window",
+      "label": "core.cutover_identity_window",
+      "tag": "cut-over",
+      "row": 1,
+      "col": 3,
+      "attributes": [
+        {
+          "name": "entity",
+          "type": "text",
+          "key": "pk"
+        },
+        {
+          "name": "source_identity_id",
+          "type": "bigint",
+          "key": [
+            "pk",
+            "fk"
+          ],
+          "references": "source_identity.source_identity_id"
+        },
+        {
+          "name": "legacy_source_system_id",
+          "type": "smallint",
+          "key": [
+            "pk",
+            "fk"
+          ],
+          "references": "source_system.source_system_id"
+        },
+        {
+          "name": "successor_source_system_id",
+          "type": "smallint",
+          "key": [
+            "pk",
+            "fk"
+          ],
+          "references": "source_system.source_system_id"
+        },
+        {
+          "name": "cutover_at",
+          "type": "timestamptz"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 3101,
+          "end_line": 3108
+        }
+      ]
+    },
+    {
+      "id": "cutover_refresh_request",
+      "label": "core.cutover_refresh_request",
+      "tag": "cut-over",
+      "row": 2,
+      "col": 3,
+      "attributes": [
+        {
+          "name": "queued_xid",
+          "type": "xid8",
+          "key": "uk"
+        },
+        {
+          "name": "customer_id",
+          "type": "bigint",
+          "key": "uk"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 3125,
+          "end_line": 3128
+        }
+      ]
+    },
+    {
+      "id": "cutover_refresh_xact",
+      "label": "core.cutover_refresh_xact",
+      "tag": "cut-over",
+      "row": 3,
+      "col": 3,
+      "attributes": [
+        {
+          "name": "queued_xid",
+          "type": "xid8",
+          "key": "pk"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 3132,
+          "end_line": 3134
+        }
+      ]
+    }
+  ],
+  "relationships": [
+    {
+      "id": "identity_link_source_identity_of_identity",
+      "from": "identity_link",
+      "to": "source_identity",
+      "label": "of identity",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "identity_link_customer_to_customer",
+      "from": "identity_link",
+      "to": "customer",
+      "label": "to customer",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "identity_allocation_source_identity_splits_identity",
+      "from": "identity_allocation",
+      "to": "source_identity",
+      "label": "splits identity",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "identity_allocation_customer_to_customer",
+      "from": "identity_allocation",
+      "to": "customer",
+      "label": "to customer",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "identity_xref_source_identity_carried_by",
+      "from": "identity_xref",
+      "to": "source_identity",
+      "label": "carried by",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "identity_xref_source_identity_refers_to",
+      "from": "identity_xref",
+      "to": "source_identity",
+      "label": "refers to",
+      "fromCardinality": "many",
+      "toCardinality": "one",
+      "toOptional": true,
+      "identifying": false
+    },
+    {
+      "id": "source_identity_source_system_from_system",
+      "from": "source_identity",
+      "to": "source_system",
+      "label": "from system",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "source_system_source_domain_kind",
+      "from": "source_system",
+      "to": "source_domain",
+      "label": "kind",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "shared_key_rule_source_system_system_a",
+      "from": "shared_key_rule",
+      "to": "source_system",
+      "label": "system a",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "shared_key_rule_source_system_system_b",
+      "from": "shared_key_rule",
+      "to": "source_system",
+      "label": "system b",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "identity_xref_source_system_ref_system",
+      "from": "identity_xref",
+      "to": "source_system",
+      "label": "ref system",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "source_cutover_source_system_legacy",
+      "from": "source_cutover",
+      "to": "source_system",
+      "label": "legacy",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "source_cutover_source_system_successor",
+      "from": "source_cutover",
+      "to": "source_system",
+      "label": "successor",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "source_cutover_customer_per_customer",
+      "from": "source_cutover",
+      "to": "customer",
+      "label": "per customer",
+      "fromCardinality": "many",
+      "toCardinality": "one",
+      "toOptional": true,
+      "identifying": false
+    },
+    {
+      "id": "cutover_identity_window_source_identity_for_identity",
+      "from": "cutover_identity_window",
+      "to": "source_identity",
+      "label": "for identity",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "cutover_identity_window_source_system_legacy_successor",
+      "from": "cutover_identity_window",
+      "to": "source_system",
+      "label": "legacy / successor",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "cutover_refresh_request_cutover_refresh_xact_per_xact",
+      "from": "cutover_refresh_request",
+      "to": "cutover_refresh_xact",
+      "label": "per xact",
+      "fromCardinality": "many",
+      "toCardinality": "one",
+      "toOptional": true,
+      "identifying": false
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "Reading notes",
+      "items": [
+        "Self-references on customer and source_system (parent, merge, successor) are shown as fk columns, not arrows.",
+        "norm_status is an fk to core.norm_identity_status (code), outside this domain and not drawn.",
+        "cutover_refresh_request.queued_xid has no declared FK; it pairs with cutover_refresh_xact by transaction.",
+        "uk marks columns of a composite unique key; identity_link and identity_allocation add exclusion constraints on validity ranges."
+      ]
+    }
+  ]
+}

@@ -1,0 +1,794 @@
+{
+  "schema_version": 1,
+  "diagram_type": "erd",
+  "meta": {
+    "title": "Products and deals",
+    "locale": "en",
+    "output": "docs/diagrams/schema/products.html",
+    "quality_profile": "standard",
+    "feedback_links": false,
+    "repository": {
+      "url": "https://github.com/agiallombardo/cem.git",
+      "provider": "github",
+      "revision": "fd6a2b4b8614f0bc571aeeeac04b8ca878905fa6"
+    }
+  },
+  "layout": {
+    "mode": "grid"
+  },
+  "entities": [
+    {
+      "id": "product_family",
+      "label": "core.product_family",
+      "tag": "catalog",
+      "row": 0,
+      "col": 0,
+      "attributes": [
+        {
+          "name": "product_family_id",
+          "type": "integer",
+          "key": "pk"
+        },
+        {
+          "name": "code",
+          "type": "text",
+          "key": "uk"
+        },
+        {
+          "name": "name",
+          "type": "text"
+        },
+        {
+          "name": "is_active",
+          "type": "boolean"
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamptz"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 3561,
+          "end_line": 3567
+        }
+      ]
+    },
+    {
+      "id": "offering",
+      "label": "core.offering",
+      "tag": "catalog",
+      "row": 1,
+      "col": 0,
+      "attributes": [
+        {
+          "name": "offering_id",
+          "type": "integer",
+          "key": "pk"
+        },
+        {
+          "name": "product_family_id",
+          "type": "integer",
+          "key": "fk",
+          "references": "product_family.product_family_id"
+        },
+        {
+          "name": "code",
+          "type": "text",
+          "key": "uk"
+        },
+        {
+          "name": "name",
+          "type": "text"
+        },
+        {
+          "name": "default_unit_code",
+          "type": "text",
+          "key": "fk",
+          "references": "unit.unit_code"
+        },
+        {
+          "name": "is_active",
+          "type": "boolean"
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamptz"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 3542,
+          "end_line": 3550
+        }
+      ]
+    },
+    {
+      "id": "sku",
+      "label": "core.sku",
+      "tag": "mapping",
+      "row": 0,
+      "col": 1,
+      "attributes": [
+        {
+          "name": "sku_id",
+          "type": "bigint",
+          "key": "pk"
+        },
+        {
+          "name": "source_system_id",
+          "type": "smallint",
+          "key": "uk"
+        },
+        {
+          "name": "sku_code",
+          "type": "text",
+          "key": "uk"
+        },
+        {
+          "name": "name",
+          "type": "text"
+        },
+        {
+          "name": "source_status",
+          "type": "text"
+        },
+        {
+          "name": "is_active",
+          "type": "boolean"
+        },
+        {
+          "name": "is_bundle",
+          "type": "boolean"
+        },
+        {
+          "name": "is_ignored",
+          "type": "boolean"
+        },
+        {
+          "name": "replaced_by_sku_id",
+          "type": "bigint",
+          "key": "fk",
+          "references": "sku.sku_id"
+        },
+        {
+          "name": "first_seen_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "source_updated_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamptz"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 3627,
+          "end_line": 3641
+        }
+      ]
+    },
+    {
+      "id": "sku_offering_map",
+      "label": "core.sku_offering_map",
+      "tag": "mapping",
+      "row": 1,
+      "col": 1,
+      "attributes": [
+        {
+          "name": "sku_offering_map_id",
+          "type": "bigint",
+          "key": "pk"
+        },
+        {
+          "name": "sku_id",
+          "type": "bigint",
+          "key": "fk",
+          "references": "sku.sku_id"
+        },
+        {
+          "name": "offering_id",
+          "type": "integer",
+          "key": "fk",
+          "references": "offering.offering_id"
+        },
+        {
+          "name": "quantity_rule",
+          "type": "text"
+        },
+        {
+          "name": "quantity_ratio",
+          "type": "numeric(12,4)"
+        },
+        {
+          "name": "unit_code",
+          "type": "text",
+          "key": "fk",
+          "references": "unit.unit_code"
+        },
+        {
+          "name": "valid_from",
+          "type": "date"
+        },
+        {
+          "name": "valid_to",
+          "type": "date"
+        },
+        {
+          "name": "decided_by",
+          "type": "text"
+        },
+        {
+          "name": "note",
+          "type": "text"
+        },
+        {
+          "name": "created_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamptz"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 3646,
+          "end_line": 3663
+        }
+      ]
+    },
+    {
+      "id": "product_map",
+      "label": "core.product_map",
+      "tag": "mapping",
+      "row": 2,
+      "col": 1,
+      "attributes": [
+        {
+          "name": "source_system_id",
+          "type": "smallint",
+          "key": "pk"
+        },
+        {
+          "name": "source_product",
+          "type": "text",
+          "key": "pk"
+        },
+        {
+          "name": "offering_id",
+          "type": "integer",
+          "key": "fk",
+          "references": "offering.offering_id"
+        },
+        {
+          "name": "map_status",
+          "type": "text"
+        },
+        {
+          "name": "decided_by",
+          "type": "text"
+        },
+        {
+          "name": "first_seen_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamptz"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 3579,
+          "end_line": 3589
+        }
+      ]
+    },
+    {
+      "id": "unit",
+      "label": "core.unit",
+      "tag": "units",
+      "row": 0,
+      "col": 2,
+      "attributes": [
+        {
+          "name": "unit_code",
+          "type": "text",
+          "key": "pk"
+        },
+        {
+          "name": "description",
+          "type": "text"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 3961,
+          "end_line": 3964
+        }
+      ]
+    },
+    {
+      "id": "unit_conversion",
+      "label": "core.unit_conversion",
+      "tag": "units",
+      "row": 1,
+      "col": 2,
+      "attributes": [
+        {
+          "name": "unit_conversion_id",
+          "type": "integer",
+          "key": "pk"
+        },
+        {
+          "name": "offering_id",
+          "type": "integer",
+          "key": "fk",
+          "references": "offering.offering_id"
+        },
+        {
+          "name": "from_unit_code",
+          "type": "text",
+          "key": "fk",
+          "references": "unit.unit_code"
+        },
+        {
+          "name": "to_unit_code",
+          "type": "text",
+          "key": "fk",
+          "references": "unit.unit_code"
+        },
+        {
+          "name": "factor",
+          "type": "numeric(18,6)"
+        },
+        {
+          "name": "valid_from",
+          "type": "date"
+        },
+        {
+          "name": "valid_to",
+          "type": "date"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 3967,
+          "end_line": 3978
+        }
+      ]
+    },
+    {
+      "id": "deal",
+      "label": "core.deal",
+      "tag": "deals",
+      "row": 1,
+      "col": 3,
+      "attributes": [
+        {
+          "name": "deal_id",
+          "type": "bigint",
+          "key": "pk"
+        },
+        {
+          "name": "source_system_id",
+          "type": "smallint",
+          "key": "uk"
+        },
+        {
+          "name": "source_key",
+          "type": "text",
+          "key": "uk"
+        },
+        {
+          "name": "source_identity_id",
+          "type": "bigint"
+        },
+        {
+          "name": "deal_type",
+          "type": "text"
+        },
+        {
+          "name": "source_stage",
+          "type": "text"
+        },
+        {
+          "name": "norm_stage",
+          "type": "text"
+        },
+        {
+          "name": "close_date",
+          "type": "date"
+        },
+        {
+          "name": "renews_deal_id",
+          "type": "bigint",
+          "key": "fk",
+          "references": "deal.deal_id"
+        },
+        {
+          "name": "parent_deal_id",
+          "type": "bigint",
+          "key": "fk",
+          "references": "deal.deal_id"
+        },
+        {
+          "name": "source_url",
+          "type": "text"
+        },
+        {
+          "name": "source_deleted_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "source_updated_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "created_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamptz"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 3144,
+          "end_line": 3164
+        }
+      ]
+    },
+    {
+      "id": "deal_offering_override",
+      "label": "core.deal_offering_override",
+      "tag": "deals",
+      "row": 0,
+      "col": 3,
+      "attributes": [
+        {
+          "name": "deal_id",
+          "type": "bigint",
+          "key": [
+            "pk",
+            "fk"
+          ],
+          "references": "deal.deal_id"
+        },
+        {
+          "name": "offering_id",
+          "type": "integer",
+          "key": [
+            "pk",
+            "fk"
+          ],
+          "references": "offering.offering_id"
+        },
+        {
+          "name": "mode",
+          "type": "text"
+        },
+        {
+          "name": "fixed_quantity",
+          "type": "numeric(18,4)"
+        },
+        {
+          "name": "decided_by",
+          "type": "text"
+        },
+        {
+          "name": "note",
+          "type": "text"
+        },
+        {
+          "name": "decided_at",
+          "type": "timestamptz"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 3186,
+          "end_line": 3196
+        }
+      ]
+    },
+    {
+      "id": "sold_line",
+      "label": "core.sold_line",
+      "tag": "deals",
+      "row": 2,
+      "col": 3,
+      "attributes": [
+        {
+          "name": "sold_line_id",
+          "type": "bigint",
+          "key": "pk"
+        },
+        {
+          "name": "deal_id",
+          "type": "bigint",
+          "key": "fk",
+          "references": "deal.deal_id"
+        },
+        {
+          "name": "source_system_id",
+          "type": "smallint",
+          "key": "uk"
+        },
+        {
+          "name": "source_key",
+          "type": "text",
+          "key": "uk"
+        },
+        {
+          "name": "sku_id",
+          "type": "bigint",
+          "key": "fk",
+          "references": "sku.sku_id"
+        },
+        {
+          "name": "quantity",
+          "type": "numeric(18,4)"
+        },
+        {
+          "name": "unit_code",
+          "type": "text",
+          "key": "fk",
+          "references": "unit.unit_code"
+        },
+        {
+          "name": "start_date",
+          "type": "date"
+        },
+        {
+          "name": "end_date",
+          "type": "date"
+        },
+        {
+          "name": "source_status",
+          "type": "text"
+        },
+        {
+          "name": "source_url",
+          "type": "text"
+        },
+        {
+          "name": "source_deleted_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "source_updated_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "created_at",
+          "type": "timestamptz"
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamptz"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 3720,
+          "end_line": 3738
+        }
+      ]
+    },
+    {
+      "id": "sold_line_price",
+      "label": "fin.sold_line_price",
+      "tag": "deals",
+      "row": 3,
+      "col": 3,
+      "attributes": [
+        {
+          "name": "sold_line_id",
+          "type": "bigint",
+          "key": [
+            "pk",
+            "fk"
+          ],
+          "references": "sold_line.sold_line_id"
+        },
+        {
+          "name": "currency",
+          "type": "character(3)"
+        },
+        {
+          "name": "unit_price",
+          "type": "numeric(18,4)"
+        },
+        {
+          "name": "discount_amount",
+          "type": "numeric(18,2)"
+        },
+        {
+          "name": "total_amount",
+          "type": "numeric(18,2)"
+        },
+        {
+          "name": "amount_basis",
+          "type": "text"
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamptz"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/sql/0001_baseline.sql",
+          "line": 5607,
+          "end_line": 5617
+        }
+      ]
+    }
+  ],
+  "relationships": [
+    {
+      "id": "offering_product_family_family",
+      "from": "offering",
+      "to": "product_family",
+      "fromCardinality": "many",
+      "toCardinality": "one",
+      "label": "family"
+    },
+    {
+      "id": "offering_unit_default_unit",
+      "from": "offering",
+      "to": "unit",
+      "fromCardinality": "many",
+      "toCardinality": "one",
+      "label": "default unit"
+    },
+    {
+      "id": "sku_offering_map_sku",
+      "from": "sku_offering_map",
+      "to": "sku",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "sku_offering_map_offering",
+      "from": "sku_offering_map",
+      "to": "offering",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "sku_offering_map_unit_unit",
+      "from": "sku_offering_map",
+      "to": "unit",
+      "fromCardinality": "many",
+      "toCardinality": "one",
+      "label": "unit",
+      "toOptional": true
+    },
+    {
+      "id": "product_map_offering_maps_to",
+      "from": "product_map",
+      "to": "offering",
+      "fromCardinality": "many",
+      "toCardinality": "one",
+      "label": "maps to",
+      "toOptional": true
+    },
+    {
+      "id": "unit_conversion_unit_from",
+      "from": "unit_conversion",
+      "to": "unit",
+      "fromCardinality": "many",
+      "toCardinality": "one",
+      "label": "from"
+    },
+    {
+      "id": "unit_conversion_unit_to",
+      "from": "unit_conversion",
+      "to": "unit",
+      "fromCardinality": "many",
+      "toCardinality": "one",
+      "label": "to"
+    },
+    {
+      "id": "unit_conversion_offering_offering",
+      "from": "unit_conversion",
+      "to": "offering",
+      "fromCardinality": "many",
+      "toCardinality": "one",
+      "label": "offering",
+      "toOptional": true
+    },
+    {
+      "id": "deal_offering_override_deal",
+      "from": "deal_offering_override",
+      "to": "deal",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "deal_offering_override_offering",
+      "from": "deal_offering_override",
+      "to": "offering",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "sold_line_deal",
+      "from": "sold_line",
+      "to": "deal",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "sold_line_sku",
+      "from": "sold_line",
+      "to": "sku",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "sold_line_unit_unit",
+      "from": "sold_line",
+      "to": "unit",
+      "fromCardinality": "many",
+      "toCardinality": "one",
+      "label": "unit",
+      "toOptional": true
+    },
+    {
+      "id": "sold_line_price_sold_line_price_of",
+      "from": "sold_line_price",
+      "to": "sold_line",
+      "fromCardinality": "one",
+      "toCardinality": "one",
+      "label": "price of"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "Catalog and mapping",
+      "items": [
+        "An offering belongs to one product family and has a default unit.",
+        "A SKU delivers offerings through sku_offering_map; a bundle has several rows.",
+        "product_map ties source product text to an offering; unmapped values wait for a steward."
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Deals",
+      "items": [
+        "A deal holds sold lines; each line points at one SKU and may carry a unit.",
+        "Prices live apart, in fin.sold_line_price, one row per line.",
+        "deal_offering_override records how a steward combines bundle and offering quantities."
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "Outside this view",
+      "items": [
+        "source_system_id points at core.source_system; it appears on sku, product_map, deal and sold_line.",
+        "deal.source_identity_id points at core.source_identity; deal.norm_stage at core.norm_deal_stage.code.",
+        "Self-links: sku.replaced_by_sku_id to sku; deal.renews_deal_id and parent_deal_id to deal.",
+        "Date-range overlap rules on sku_offering_map and unit_conversion are exclusion constraints, not drawn."
+      ]
+    }
+  ]
+}

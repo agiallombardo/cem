@@ -9,7 +9,7 @@
   "repository": {
    "url": "https://github.com/agiallombardo/cem.git",
    "provider": "github",
-   "revision": "98931c6c857d00640cb552a4072f97526e023b9c"
+   "revision": "fd6a2b4b8614f0bc571aeeeac04b8ca878905fa6"
   },
   "feedback_links": false
  },
@@ -36,8 +36,13 @@
     },
     {
      "path": "src/cem/api/deps.py",
-     "line": 27,
-     "end_line": 39
+     "line": 26,
+     "end_line": 36
+    },
+    {
+     "path": "src/cem/main.py",
+     "line": 151,
+     "end_line": 189
     }
    ]
   },
@@ -49,13 +54,18 @@
    "sources": [
     {
      "path": "src/cem/cli.py",
-     "line": 556,
-     "end_line": 591
+     "line": 600,
+     "end_line": 674
     },
     {
      "path": "src/cem/cli.py",
-     "line": 631,
-     "end_line": 662
+     "line": 714,
+     "end_line": 743
+    },
+    {
+     "path": "src/cem/cli.py",
+     "line": 1083,
+     "end_line": 1219
     }
    ]
   },
@@ -81,7 +91,7 @@
     {
      "path": "migrations/sql/0001_baseline.sql",
      "line": 1,
-     "end_line": 10
+     "end_line": 25
     },
     {
      "path": "docker/postgres/Dockerfile",
@@ -103,8 +113,8 @@
     },
     {
      "path": "cube/README.md",
-     "line": 45,
-     "end_line": 45
+     "line": 46,
+     "end_line": 46
     }
    ]
   },
@@ -129,13 +139,13 @@
    "sources": [
     {
      "path": "src/cem/ingestion/extract/salesforce.py",
-     "line": 100,
-     "end_line": 105
+     "line": 140,
+     "end_line": 150
     },
     {
      "path": "src/cem/ingestion/extract/servicenow.py",
-     "line": 137,
-     "end_line": 155
+     "line": 230,
+     "end_line": 248
     }
    ]
   },
@@ -147,8 +157,8 @@
    "sources": [
     {
      "path": "src/cem/ingestion/extract/staging.py",
-     "line": 172,
-     "end_line": 227
+     "line": 258,
+     "end_line": 319
     }
    ]
   },
@@ -160,8 +170,13 @@
    "sources": [
     {
      "path": "src/cem/ingestion/extract/staging.py",
-     "line": 35,
-     "end_line": 37
+     "line": 48,
+     "end_line": 50
+    },
+    {
+     "path": "src/cem/ingestion/extract/staging.py",
+     "line": 358,
+     "end_line": 381
     }
    ]
   }
@@ -178,13 +193,13 @@
    "id": "api-db",
    "from": "api",
    "to": "db",
-   "label": "read, queue, control"
+   "label": "read, queue, control (API role)"
   },
   {
    "id": "cli-db",
    "from": "cli",
    "to": "db",
-   "label": "queue, write, migrate"
+   "label": "queue, write, migrate, grant"
   },
   {
    "id": "sched-db",
@@ -258,6 +273,7 @@
    "title": "Database",
    "items": [
     "timescaledb, vector and age are optional (cem db extensions enable); nothing uses them yet",
+    "The API connects as its own role (CEM_API_DATABASE_URL): no DDL, and it writes only the job queue, its control log and the feed switch. The CLI, scheduler and worker use the owner role (CEM_DATABASE_URL). Outside dev the API will not start without its own role, nor with an owner-like one",
     "The dlt destination (dataset dlt_raw) is configured separately"
    ]
   }

@@ -1,7 +1,7 @@
 # Architecture diagrams
 
 How CEM is put together and the two ways to run it. Drawn with
-[Archify](https://github.com/tt-a1i/archify) from the code at commit `98931c6` (the local stack: `0bbd7a1`). They were drawn from
+[Archify](https://github.com/tt-a1i/archify) from the code at commit `fd6a2b4`. They were drawn from
 reading the code and configuration; the Azure one has **not** been checked against a live deployment.
 
 Arrows in these architecture diagrams point from the initiator of a call or connection, except the
@@ -25,7 +25,7 @@ node <archify>/bin/export-svg.mjs <file>.html <new-file>.svg light
 [![System overview](system.svg)](system.svg)
 
 - Steps 1 to 4 are the dlt feeds' path: extract, stage, read back, land.
-- The API, CLI and scheduler queue jobs; `cem ingest run` runs a loader itself, delta feeds only (dashed CLI arrows; the dashed Cube arrow means not yet run).
+- The API connects as its own least-privilege database role; the CLI, scheduler and worker use the owner role. The API, CLI and scheduler queue jobs; `cem ingest run` runs a loader itself, delta feeds only (dashed CLI arrows; the dashed Cube arrow means not yet run).
 - The dlt feeds' records reach `landing` only, so Cube's business cubes (tickets, alerts, contracts, overage) get none of them (feed health does cover them).
 - No Cube server has compiled or queried the models, and nothing calls the OpenRouter client.
 
@@ -38,7 +38,8 @@ The deployment. Steps: [deploy guide](../../deploy-azure-app-service.md).
 [![Azure App Service](azure.svg)](azure.svg)
 
 - Not run on a live subscription; the riskiest point is whether a WebJob sees the built app, its packages and settings.
-- Allow-list `pg_trgm` and `btree_gist` before the first migration; `timescaledb`, `vector` and `age` are optional: allow-list them, preload `timescaledb` (and `age`) and restart only right before `cem db extensions enable`.
+- Allow-list `pg_trgm` and `btree_gist` before the first migration; `timescaledb`, `vector` and `age` are optional: allow-list them, preload `timescaledb` (and `age`, if wanted) and restart only right before `cem db extensions enable`.
+- After the migrations, `cem db api-role grant` sets up the API's role (`CEM_API_DATABASE_URL`); the WebJobs and migrations keep the owner's `CEM_DATABASE_URL`. Outside dev the API will not start without it.
 - The build installs only `uv.lock`: pick a dlt destination whose driver is already installed (e.g. `sqlalchemy` over `psycopg`, unverified). Destination and source settings come from app settings (not verified on Azure).
 
 [Interactive HTML](azure.html) · [Source](azure.archify.json)
@@ -52,5 +53,6 @@ The deployment. Steps: [deploy guide](../../deploy-azure-app-service.md).
 - The dlt feeds need `.env.ingest` (optional, read by the worker only; copy `.env.ingest.example`) and [registered feeds](../../ingestion-dlt.md#register-the-source-systems-and-feeds); without the file they fail.
 - Dashed arrows are optional: they work only when that file is filled in.
 - Ports listen on loopback only.
+- The api runs as the owner role here (dev); a least-privilege API role is optional.
 
 [Interactive HTML](local.html) · [Source](local.archify.json)

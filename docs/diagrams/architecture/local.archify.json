@@ -9,7 +9,7 @@
   "repository": {
    "url": "https://github.com/agiallombardo/cem.git",
    "provider": "github",
-   "revision": "0bbd7a14ba0baa79f212f911b724b71036107f07"
+   "revision": "fd6a2b4b8614f0bc571aeeeac04b8ca878905fa6"
   },
   "feedback_links": false
  },
@@ -31,8 +31,13 @@
    "sources": [
     {
      "path": "docker-compose.yml",
-     "line": 64,
-     "end_line": 78
+     "line": 68,
+     "end_line": 82
+    },
+    {
+     "path": "docker-compose.yml",
+     "line": 10,
+     "end_line": 13
     }
    ]
   },
@@ -44,8 +49,8 @@
    "sources": [
     {
      "path": "docker-compose.yml",
-     "line": 90,
-     "end_line": 93
+     "line": 94,
+     "end_line": 97
     }
    ]
   },
@@ -57,8 +62,8 @@
    "sources": [
     {
      "path": "docker-compose.yml",
-     "line": 80,
-     "end_line": 88
+     "line": 84,
+     "end_line": 92
     }
    ]
   },
@@ -70,8 +75,8 @@
    "sources": [
     {
      "path": "docker-compose.yml",
-     "line": 57,
-     "end_line": 62
+     "line": 61,
+     "end_line": 66
     }
    ]
   },
@@ -83,8 +88,8 @@
    "sources": [
     {
      "path": "docker-compose.yml",
-     "line": 22,
-     "end_line": 55
+     "line": 26,
+     "end_line": 59
     },
     {
      "path": "docker/postgres/010_age.sh",
@@ -101,13 +106,13 @@
    "sources": [
     {
      "path": "docker-compose.yml",
-     "line": 83,
-     "end_line": 86
+     "line": 87,
+     "end_line": 90
     },
     {
      "path": ".env.ingest.example",
-     "line": 1,
-     "end_line": 25
+     "line": 9,
+     "end_line": 34
     }
    ]
   },
@@ -125,13 +130,13 @@
    "sources": [
     {
      "path": "docker-compose.yml",
-     "line": 83,
-     "end_line": 86
+     "line": 87,
+     "end_line": 90
     },
     {
      "path": ".env.ingest.example",
-     "line": 1,
-     "end_line": 25
+     "line": 5,
+     "end_line": 7
     }
    ]
   }
@@ -148,7 +153,7 @@
    "id": "api-pg",
    "from": "api",
    "to": "pg",
-   "label": "SQL"
+   "label": "SQL (as owner)"
   },
   {
    "id": "sched-pg",
@@ -205,7 +210,8 @@
    "title": "Local only",
    "items": [
     "Ports listen on loopback; CEM_DB_PORT and CEM_API_PORT move them",
-    "The data volume uses the ICU en-US locale, set only when it is created"
+    "The data volume uses the ICU en-US locale, set only when it is created",
+    "The api runs as the owner role here (CEM_ENVIRONMENT=dev); a least-privilege API role is optional"
    ]
   },
   {
