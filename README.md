@@ -520,7 +520,8 @@ first, then never-built days, then queue-driven rebuilds oldest first. It marks 
 `rows_written`, `queue_claimed`, `capped`, `duration_ms`). A failing table is logged (`rollup_table_failed`) and the others
 still run, and one `rollup_pass_failed` event names them; the loop keeps going (compose restarts it if it dies). A one-shot run
 exits 3 when every failed table failed because the database is unavailable (see the exit codes), else 1. After a capped pass
-in which a capped table moved on (its first left-out day is later than the last pass's, or it was not capped before) the loop
+in which a capped table moved on (its first left-out day is later than the last pass's, fewer never-built days were left out, or it was not capped
+before) the loop
 waits at most 60 s, not the full interval; a capped table that stands still gets the full interval and, from the third such
 pass, a `rollup_not_converging` warning. Without `CEM_ROLLUP_START_DATE` the start is the earliest day already built, lowered
 by queued rebuilds (never below the first real record; a queue row with no `from_day` means the first real record); once
