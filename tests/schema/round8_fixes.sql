@@ -1528,8 +1528,8 @@ SELECT core.refresh_cutover_windows() >= 0 AS _v2_cleanup;
 SELECT pg_temp.clear();
 
 \echo ######## V2 two examples of the deadlock rule of design item 55 (documented, not fixed): a row lock taken before an edit, and CEM2 taken before CEM4, can deadlock with another edit; the deadlock is detected (40P01) and the loser can retry
--- Known test limitation (W4): ok_v2_limit2_s1_holds_cem2_exclusive runs a full refresh through pg_temp.q() with its default wait
--- of 1 s, which is load-dependent (it failed in 4 of 16 parallel runs); the fix would be an explicit long wait. Not made (documented only).
+-- W4: limit 2's first two steps (a full refresh on s1, then s2's edit) get an explicit 60 s wait. With the default 1 s they
+-- failed under load (4 of 16 parallel runs; a slow CI runner), and a 'busy' s1 then made the deadlock check fail too.
 SELECT pg_temp.m_fixture('ticket');
 SELECT dblink_connect('s1', :'conn'), dblink_connect('s2', :'conn');
 SELECT dblink_exec('s1', 'SET timezone = ''UTC'''), dblink_exec('s2', 'SET timezone = ''UTC''');
@@ -1544,8 +1544,8 @@ SELECT (:'v2_l1_s1' LIKE '%deadlock detected%') <> (:'v2_l1_s2' LIKE '%deadlock 
 SELECT dblink_exec('s1', 'ROLLBACK'), dblink_exec('s2', 'ROLLBACK');
 \echo 'limit 2: s1 calls core.refresh_cutover_windows() (global lock CEM2 exclusive) before its edit; s2 edited first and commits (its commit-time refresh wants CEM2)'
 SELECT dblink_exec('s1', 'BEGIN'), dblink_exec('s2', 'BEGIN');
-SELECT pg_temp.q('s1', 'SELECT core.refresh_cutover_windows()') = 'OK' AS ok_v2_limit2_s1_holds_cem2_exclusive;
-SELECT pg_temp.q('s2', format('UPDATE core.source_cutover SET cutover_at = now() - interval ''12 days'' WHERE customer_id = %s AND entity = ''ticket''', :mb)) = 'OK' AS ok_v2_limit2_s2_edits_first_and_holds_the_edit_lock;
+SELECT pg_temp.q('s1', 'SELECT core.refresh_cutover_windows()', 60) = 'OK' AS ok_v2_limit2_s1_holds_cem2_exclusive;
+SELECT pg_temp.q('s2', format('UPDATE core.source_cutover SET cutover_at = now() - interval ''12 days'' WHERE customer_id = %s AND entity = ''ticket''', :mb), 60) = 'OK' AS ok_v2_limit2_s2_edits_first_and_holds_the_edit_lock;
 SELECT dblink_send_query('s2', 'COMMIT');
 SELECT pg_sleep(0.3);
 SELECT dblink_send_query('s1', format('UPDATE core.source_cutover SET cutover_at = now() - interval ''13 days'' WHERE customer_id = %s AND entity = ''ticket''', :ma));
