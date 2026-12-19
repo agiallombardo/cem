@@ -448,6 +448,15 @@ async def step(db: FakeDb, p: Params, settings: Settings, where: str) -> TableRe
         assert result.capped and result.waiting_left >= len(untried), (
             f"{where}: {len(untried)} untried days, waiting_left {result.waiting_left}"
         )
+    # backlog_built counts the planned fresh days that built older than the recent tier (yesterday + lookback);
+    # promoted and waiting days built in the pass are not planned fresh days
+    cutoff = db.today - timedelta(days=max(settings.rollup_lookback_days, 1))
+    old_ok = sum(
+        1 for b in db.builds if b[0] == "full" and b[-1] and b[1] not in waiting0 and b[1] < cutoff
+    )
+    assert max(0, old_ok - result.crossover_days) <= result.backlog_built <= old_ok, where
+    if result.crossover_days == 0:
+        assert result.backlog_built == old_ok, f"{where}: backlog_built {result.backlog_built}"
     check_nothing_lost(db, where)  # I4
     if snap is not None:  # I1
         for d in waiting0:
@@ -926,3 +935,22 @@ async def test_p14_promoted_days_the_day_stop_left_untried_count_as_left_out() -
     assert res.capped
     assert res.waiting_left == 11  # days 3..13 untried; the two failed days are not counted
     assert all(db.is_waiting(day_of(i)) for i in range(1, 14))
+
+
+async def test_b15_a_day_stop_after_one_built_backlog_day_reports_it() -> None:
+    """cap 4, lookback 0, D0..D9 complete, the queue re-wants D3.., D3 and D4 always fail: the pass builds
+    yesterday and one older day, then two failed days stop it; the older built day is backlog progress."""
+    p = Params(
+        L=10,
+        lookback=0,
+        max_days=4,
+        max_target_days=100,
+        crossover=100,
+        mode="incr",
+        full_fail=((3, None), (4, None)),
+        all_rows=(3,),
+    )
+    db, _ = make(p)
+    (res,) = await passes(db, p, 1)
+    assert res.days_stopped and not res.stopped
+    assert res.backlog_built == 1
