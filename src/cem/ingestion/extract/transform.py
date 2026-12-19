@@ -13,7 +13,9 @@ from zoneinfo import ZoneInfo
 from cem.ingestion.extract.feeds import REJECT_COLUMN, FeedConfig
 from cem.ingestion.store import is_utf8_encodable
 
-REJECT_REASON = "row could not be normalised (invalid id, timestamp or nested value)"
+REJECT_REASON = (
+    "row could not be normalised (invalid id, timestamp, date, boolean, number or nested value)"
+)
 MISSING_KEY_REASON = "row has no source key"
 
 _CHECKSUM_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"

@@ -114,10 +114,40 @@ Secrets come only from dlt configuration (never `CEM_` settings, never the repos
 | `SOURCES__SERVICENOW__TABLE` | ticket table, default `incident` |
 | `SOURCES__SERVICENOW__MSS_CASE_TABLE` | MSS case table, default `sn_customerservice_case`; `[a-z0-9_]+` |
 | `SOURCES__SERVICENOW__MSS_CASE_QUERY` | optional encoded query that limits the MSS cases |
+| `SOURCES__SERVICENOW__<ENTITY>_INITIAL_SINCE` | optional start of the first load, see [First load](#first-load-of-a-servicenow-feed) |
 | `SOURCES__SERVICENOW__PAGE_SIZE` | 1 to 10000, default 1000 |
 | `SOURCES__<SOURCE>__MAX_PAGES` | page cap, default 100000 |
 
 The ServiceNow integration user's time zone must be UTC.
+
+### First load of a ServiceNow feed
+
+A ServiceNow feed with no watermark reads its whole table in one job. On a large table (alerts
+especially) that takes hours and temporary disk space, and a failed extract starts over. To bound it,
+set `SOURCES__SERVICENOW__<ENTITY>_INITIAL_SINCE` (`TICKET`, `ALERT`, `SECURITY_INCIDENT` or
+`MSS_CASE`) before the first run:
+
+```
+SOURCES__SERVICENOW__ALERT_INITIAL_SINCE=2026-01-01
+```
+
+- A date (midnight UTC) or a UTC datetime such as `2026-01-01T12:00:00Z`. Anything else, or a time in
+  the future, stops the run.
+- It selects on `sys_updated_on`. Records last updated before it are not loaded unless they change.
+- It applies to every run that has no watermark, so it keeps applying until a run stores one (a run
+  that receives no rows stores none). A stored watermark, or `--from-watermark`, wins.
+
+`max_run_time` in the feed registration (1 hour below) is how long a run may take before the feed
+health view calls it stuck. Raise it if the first load takes longer:
+
+```sql
+BEGIN;
+SET LOCAL cem.actor = 'operator:first-load';
+UPDATE landing.feed SET max_run_time = interval '12 hours'
+WHERE entity = 'alert'
+  AND source_system_id = (SELECT source_system_id FROM core.source_system WHERE code = 'servicenow');
+COMMIT;
+```
 
 ### MSS case table and filter
 
@@ -143,16 +173,16 @@ take the ticket's fields.
 
 ServiceNow leaves a field it does not know out of the answer, so a field your instance lacks arrives
 empty and the record still loads. Check these against your dictionary, and map them with the
-settings below if they differ: `initial_event_time`, `closed_at` and `incident` on `em_alert`;
-`severity` and `resolved_at` on the security incident and case tables.
+settings below if they differ: `initial_remote_time` (labelled "Initial event time"), `closed_at` (not verified against a stock
+instance) and `incident` on `em_alert`; `severity` and `resolved_at` on the security incident and case
+tables.
 
 ### Salesforce objects
 
 The integration user needs read access to each object and to every field listed below: Salesforce
 refuses the whole query (the run fails) when it names a field the user cannot see. No opportunity
 name, amount or owner is read. A `full_compare` feed whose object holds no record fails ("the
-extract returned no records"), so leave a feed disabled (`landing.feed.is_enabled`) if you do not
-use the object. All records are listed on every run; size the schedule and
+extract returned no records"), so [disable the feed](#unused-feeds) if you do not use the object. All records are listed on every run; size the schedule and
 `CEM_INGEST_FULL_COMPARE_MAX_DELETE_RATIO` to how fast your opportunity lines are removed.
 
 ### Source fields
@@ -168,7 +198,7 @@ Each feed reads the source product's standard fields. To fill a CEM name from an
 | `SOURCES__SERVICENOW__TICKET_FIELD_<CEM NAME>` | `[a-z0-9_]+` | `source_number` (`number`), `source_class` (`sys_class_name`), `source_status` (`state`), `source_severity` (`severity`), `source_priority` (`priority`), `source_company_key` (`company`), `opened_at` (`opened_at`), `resolved_at` (`resolved_at`), `closed_at` (`closed_at`) |
 | `SOURCES__SERVICENOW__SECURITY_INCIDENT_FIELD_<CEM NAME>` | same | as `TICKET_FIELD_` |
 | `SOURCES__SERVICENOW__MSS_CASE_FIELD_<CEM NAME>` | same | as `TICKET_FIELD_` (for CSM, `source_company_key` may suit `account` better) |
-| `SOURCES__SERVICENOW__ALERT_FIELD_<CEM NAME>` | same | `source_number` (`number`), `source_status` (`state`), `source_severity` (`severity`), `source_tool` (`source`), `source_incident_key` (`incident`), `source_ci_key` (`cmdb_ci`), `first_event_at` (`initial_event_time`), `closed_at` (`closed_at`) |
+| `SOURCES__SERVICENOW__ALERT_FIELD_<CEM NAME>` | same | `source_number` (`number`), `source_status` (`state`), `source_severity` (`severity`), `source_tool` (`source`), `source_incident_key` (`incident`), `source_ci_key` (`cmdb_ci`), `first_event_at` (`initial_remote_time`), `closed_at` (`closed_at`) |
 
 For example, `SOURCES__SERVICENOW__TICKET_FIELD_SOURCE_SEVERITY=u_severity`.
 
@@ -195,8 +225,23 @@ them at the source (API user quota) and through the schedule.
 
 ## Register the source systems and feeds
 
-No migration seeds these rows. Run once, as a role that may write `core` and `landing`. Adjust
-names, intervals and `record_url_template` to your installation.
+No migration seeds these rows. Run it as a role that may write `core` and `landing`. Adjust names,
+intervals and `record_url_template` to your installation.
+
+**Upgrading an install that already registered feeds:** first rebuild the image and recreate every
+worker (`docker compose --profile app up -d --build worker` for the local stack), so no old worker
+picks up a new feed. Then run this SQL again. It is safe to repeat: `ON CONFLICT DO NOTHING` adds the
+missing rows and leaves existing ones as they are.
+
+New rows are enabled, so the scheduler queues them all at once. Before running it, delete the `VALUES`
+rows of the feeds you do not use (or see [Unused feeds](#unused-feeds)). A feed's run fails when the
+ServiceNow table it reads is not installed or the integration user cannot read it:
+
+| ServiceNow feed | Needs |
+|---|---|
+| `alert` | Event Management (`em_alert`) |
+| `security_incident` | Security Incident Response (`sn_si_incident`) |
+| `mss_case` | Customer Service Management (`sn_customerservice_case`), or the table in `MSS_CASE_TABLE` |
 
 ```sql
 BEGIN;
@@ -234,6 +279,19 @@ FROM (VALUES
 JOIN core.source_system s USING (code)
 ON CONFLICT (source_system_id, entity) DO NOTHING;
 
+COMMIT;
+```
+
+### Unused feeds
+
+To stop the scheduler queuing a registered feed (here two; list yours):
+
+```sql
+BEGIN;
+SET LOCAL cem.actor = 'operator:disable-unused-feeds';
+UPDATE landing.feed SET is_enabled = false
+WHERE entity IN ('alert', 'security_incident')
+  AND source_system_id = (SELECT source_system_id FROM core.source_system WHERE code = 'servicenow');
 COMMIT;
 ```
 

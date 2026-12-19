@@ -38,13 +38,16 @@ Alerts are read from `em_alert` and security incidents from `sn_si_incident`. MS
 `mss_case_table` (default `sn_customerservice_case`); `mss_case_query` is an optional encoded query
 (see ``check_filter``) ANDed to every one of their requests. ticket_field_ above has one counterpart
 per feed: alert_field_, security_incident_field_, mss_case_field_.
+
+`<entity>_initial_since` (an ISO date, or a UTC datetime; never in the future) bounds a run that has
+no watermark, which otherwise reads the whole table. A watermark, stored or given, wins.
 """
 
 from __future__ import annotations
 
 import re
 from collections.abc import Iterator
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from cem.ingestion.extract import http
@@ -78,7 +81,7 @@ ALERT_FIELDS = {
     "source": "source_tool",
     "incident": "source_incident_key",
     "cmdb_ci": "source_ci_key",
-    "initial_event_time": "first_event_at",
+    "initial_remote_time": "first_event_at",
     "closed_at": "closed_at",
     "sys_updated_on": "source_updated_at",
 }
@@ -97,6 +100,8 @@ _CONDITION = re.compile(
 
 _TS = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")
 _ID = re.compile(r"[A-Za-z0-9_-]+")
+_HEX_ID = re.compile(r"[0-9a-f]{32}")
+_INITIAL_SINCE = re.compile(r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:Z|\+00:00))?", re.ASCII)
 ORDER = "ORDERBYsys_updated_on^ORDERBYsys_id"
 
 
@@ -114,6 +119,33 @@ def check_filter(name: str, value: str) -> str:
     ):
         raise http.SourceConfigError(f"sources.{SECTION}.{name} has an invalid format")
     return value
+
+
+def _initial_since(entity: str) -> datetime | None:
+    """The `<entity>_initial_since` setting, checked even when a watermark makes it unused."""
+    name = f"{entity}_initial_since"
+    raw = http.setting(SECTION, name)
+    if raw is None:
+        return None
+    error = http.SourceConfigError(
+        f"sources.{SECTION}.{name} must be an ISO date or UTC datetime that is not in the future"
+    )
+    if not _INITIAL_SINCE.fullmatch(raw):
+        raise error
+    try:
+        value = datetime.fromisoformat(raw)
+    except ValueError:
+        raise error from None
+    value = value if value.tzinfo else value.replace(tzinfo=UTC)  # a date: midnight UTC
+    if value > datetime.now(UTC):
+        raise error
+    return value
+
+
+def _seen_key(sys_id: str) -> bytes | str:
+    """A sys_id as held until the end of an extract: the usual 32 lower-case hex characters as 16
+    bytes (millions are kept), anything else unchanged."""
+    return bytes.fromhex(sys_id) if _HEX_ID.fullmatch(sys_id) else sys_id
 
 
 def _join(*parts: str | None) -> str:
@@ -165,8 +197,9 @@ def _records(
     session: Any,
     where: str | None = None,
 ) -> Iterator[dict[str, Any]]:
-    """Rows of `table` matching `where` updated since `since` (all when None), as CEM-named dicts.
-    Settings are validated when called, not on first iteration."""
+    """Rows of `table` matching `where` updated since `since`, as CEM-named dicts; when `since` is
+    None, since `<entity>_initial_since`, or all without that setting. Settings are validated when
+    called, not on first iteration."""
     from dlt.sources.helpers.rest_client.client import RESTClient
     from dlt.sources.helpers.rest_client.paginators import SinglePagePaginator
 
@@ -179,7 +212,8 @@ def _records(
     for needed in ("sys_id", "sys_updated_on"):
         if needed not in wanted:
             raise http.SourceConfigError(f"feed allow-list must include {defaults[needed]!r}")
-    start = http.as_utc(since)
+    initial = _initial_since(cfg.entity)
+    start = initial if since is None else http.as_utc(since)
     lower0 = start.strftime("%Y-%m-%d %H:%M:%S") if start is not None else None
     client = RESTClient(
         base_url=base_url,
@@ -213,7 +247,7 @@ def _records(
         last: tuple[str, str] | None = None
         lower, inclusive = lower0, True
         group_ts: str | None = None  # set while paging through one timestamp group
-        seen: set[str] = set()
+        seen: set[bytes | str] = set()
         expected = 0  # rows matching when the extract started
         for request in range(page_cap):
             if group_ts is None or last is None:
@@ -254,7 +288,7 @@ def _records(
                 ):
                     raise http.PagingLoop("ServiceNow paging did not advance")
                 last = (ts, sid)
-                seen.add(sid)
+                seen.add(_seen_key(sid))
                 yield {cem: _value(rec.get(sn)) for sn, cem in wanted.items()}
             if last is not None:  # any page may end inside a timestamp group
                 group_ts = last[0]

@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from cem.ingestion.extract import REJECT_COLUMN, FeedConfig, http
+from cem.ingestion.extract import REJECT_COLUMN, FeedConfig, http, servicenow
 from cem.ingestion.extract.feeds import (
     SALESFORCE_OPPORTUNITY,
     SALESFORCE_OPPORTUNITY_LINE,
@@ -28,6 +28,7 @@ from cem.ingestion.extract.servicenow import (
     servicenow_alerts,
     servicenow_mss_cases,
     servicenow_security_incidents,
+    servicenow_tickets,
 )
 from cem.ingestion.extract.staging import _SOURCES
 from cem.ingestion.extract.transform import to_row
@@ -39,6 +40,8 @@ from tests.unit.extract.test_sources import (  # noqa: F401 - env_only_dlt_looku
     sf_env,
     sn_env,
 )
+from tests.unit.test_staged_loader import FakeStaging, ctx
+from tests.unit.test_staged_loader import loader as staged_loader
 
 ID18 = "001000000000001AAA"
 STAMP = "2026-12-01T10:00:00.000+0000"
@@ -104,7 +107,7 @@ SN_RECORD = {
     "source": "Monitor",
     "incident": "inc1",
     "cmdb_ci": "ci1",
-    "initial_event_time": SN_STAMP,
+    "initial_remote_time": SN_STAMP,
     "closed_at": "",
     "opened_at": SN_STAMP,
     "resolved_at": "",
@@ -237,12 +240,13 @@ def test_alert_fields(sn_env) -> None:
         "source",
         "incident",
         "cmdb_ci",
-        "initial_event_time",
+        "initial_remote_time",
         "closed_at",
         "sys_updated_on",
     }
     assert raw["source_incident_key"] == "inc1" and raw["source_ci_key"] == "ci1"
     assert raw["source_tool"] == "Monitor"
+    assert raw["first_event_at"] == SN_STAMP
 
 
 def test_a_field_the_instance_lacks_arrives_empty(sn_env) -> None:
@@ -329,3 +333,103 @@ def test_salesforce_boolean_and_number_survive_a_destination_that_returns_ints()
     record = product._item({"source_key": ID18, "is_active": 0, "row_seq": 1})  # type: ignore[attr-defined]
     assert record.payload["is_active"] is False
     assert timedelta(0) < loader.overlap  # type: ignore[attr-defined]
+
+
+# ---- <entity>_initial_since: bounds a ServiceNow feed's first run --------------------------------
+
+INITIAL_FEEDS = [(servicenow_tickets, SERVICENOW_TICKET), *((s, c) for s, c, _ in SN_FEEDS)]
+EMPTY = (200, {}, {"result": []})
+
+
+def first_query(source: Any, cfg: FeedConfig, since: datetime | None) -> str:
+    s, t = session_with(EMPTY)
+    list(source(cfg, since, session=s))
+    return qs(t.requests[0])["sysparm_query"][0]
+
+
+@pytest.mark.parametrize("source, cfg", INITIAL_FEEDS, ids=lambda v: getattr(v, "entity", ""))
+@pytest.mark.parametrize(
+    "value, bound",
+    [
+        ("2026-01-02", "2026-01-02 00:00:00"),
+        ("2026-01-02T03:04:05Z", "2026-01-02 03:04:05"),
+        ("2026-01-02 03:04:05+00:00", "2026-01-02 03:04:05"),
+    ],
+)
+def test_initial_since_bounds_only_a_run_without_a_watermark(
+    sn_env, monkeypatch, source: Any, cfg: FeedConfig, value: str, bound: str
+) -> None:
+    monkeypatch.setenv(f"SOURCES__SERVICENOW__{cfg.entity.upper()}_INITIAL_SINCE", value)
+    assert first_query(source, cfg, None).startswith(f"sys_updated_on>={bound}^ORDERBY")
+    # a watermark wins, earlier or later than the setting
+    for year in (2025, 2026):
+        query = first_query(source, cfg, datetime(year, 11, 30, tzinfo=UTC))
+        assert query.startswith(f"sys_updated_on>={year}-11-30 00:00:00^ORDERBY")
+
+
+def test_initial_since_is_per_feed(sn_env, monkeypatch) -> None:
+    monkeypatch.setenv("SOURCES__SERVICENOW__ALERT_INITIAL_SINCE", "2026-01-02")
+    query = first_query(servicenow_security_incidents, SERVICENOW_SECURITY_INCIDENT, None)
+    assert query.startswith("ORDERBY")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "yesterday",
+        "20260102",
+        "2026-1-2",
+        "2026-02-30",
+        "2026-01-02T03:04:05",
+        "2026-01-02T03:04:05+01:00",
+        "2026-01-02T03:04Z",
+        "2026-01-02^ORDERBYnumber",
+        "2999-01-01",
+        "2999-01-01T00:00:00Z",
+    ],
+)
+def test_bad_initial_since_is_refused_before_any_request(sn_env, monkeypatch, value) -> None:
+    monkeypatch.setenv("SOURCES__SERVICENOW__ALERT_INITIAL_SINCE", value)
+    for since in (None, datetime(2026, 1, 1, tzinfo=UTC)):
+        with pytest.raises(http.SourceConfigError, match="alert_initial_since") as e:
+            servicenow_alerts(SERVICENOW_ALERT, since)
+        assert value not in str(e.value)
+
+
+async def test_initial_since_applies_until_a_row_sets_the_watermark(sn_env, monkeypatch) -> None:
+    monkeypatch.setenv("SOURCES__SERVICENOW__ALERT_INITIAL_SINCE", "2026-01-02")
+    queries: list[str] = []
+
+    class SourceStaging(FakeStaging):
+        responses: tuple[Any, ...] = ()
+
+        def extract(self, cfg: FeedConfig, since: datetime | None) -> Any:
+            s, t = session_with(*self.responses)
+            self.rows = [to_row(r, cfg) for r in servicenow_alerts(cfg, since, session=s)]
+            queries.append(qs(t.requests[0])["sysparm_query"][0].split("^")[0])
+            return super().extract(cfg, since)
+
+    staging = SourceStaging()
+    load_sources()
+    ld = staged_loader(staging, type(get_loader("servicenow", "alert")()))
+    staging.responses = (EMPTY,)
+    empty = await ld.fetch_page(ctx())
+    assert empty.watermark is None and empty.records == []
+    staging.responses = one_row_pages(SN_RECORD)
+    page = await ld.fetch_page(ctx(empty.watermark))
+    assert page.watermark == "2026-12-01T10:00:00+00:00"
+    staging.responses = (EMPTY,)
+    await ld.fetch_page(ctx(page.watermark))
+    assert queries == [
+        "sys_updated_on>=2026-01-02 00:00:00",
+        "sys_updated_on>=2026-01-02 00:00:00",
+        "sys_updated_on>=2026-12-01 09:55:00",
+    ]
+
+
+def test_seen_sys_ids_are_stored_compactly_without_losing_identity() -> None:
+    hex_id = "0123456789abcdef" * 2
+    assert servicenow._seen_key(hex_id) == bytes.fromhex(hex_id)
+    # anything else stays as it is: upper case must not collapse onto the lower-case id
+    for sid in (hex_id.upper(), "a1", hex_id[:-2], hex_id + "00", "g" * 32):
+        assert servicenow._seen_key(sid) == sid
