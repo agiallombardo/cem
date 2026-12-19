@@ -5,6 +5,7 @@
 !README.md
 !alembic.ini
 !migrations
+!seeds
 !src
 !scripts
 # the agent's Cube queries

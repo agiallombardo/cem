@@ -70,7 +70,7 @@ _FIND_FEED = text(
     "WHERE ss.code = :code AND f.entity = :entity"
 )
 # started_at and finished_at both come from the database clock (clock_timestamp(), never now() or a
-# Python timestamp): load_batch_check1 (migration 0003) requires finished_at >= started_at, and a
+# Python timestamp): load_batch_check1 requires finished_at >= started_at, and a
 # long transaction's now() can precede a start another transaction set.
 _START_BATCH = text(
     "INSERT INTO landing.load_batch (source_system_id, entity, load_kind, status, started_at) "
@@ -85,9 +85,12 @@ _FINISH_BATCH = text(
     "watermark_to = :watermark_to, error = :error "
     "WHERE load_batch_id = :id AND status = 'running'"  # a closed batch is never rewritten
 )
+# last_success_at is the DATABASE clock (now(), the page transaction's start), like the other
+# timestamps of this schema, not the app host's clock (which can drift from the database's). The
+# scheduler and landing.v_feed_health read load_batch.finished_at, not this column.
 _SAVE_CURSOR = text(
     "INSERT INTO landing.source_cursor (source_system_id, entity, watermark, last_success_at) "
-    "VALUES (:ssid, :entity, :watermark, :now) "
+    "VALUES (:ssid, :entity, :watermark, now()) "
     "ON CONFLICT (source_system_id, entity) DO UPDATE SET "
     "watermark = EXCLUDED.watermark, last_success_at = EXCLUDED.last_success_at"
 )
@@ -251,12 +254,13 @@ _END_JOB = text(
     "WHERE job_id = :job_id AND lease_owner = :owner AND status = 'running'"
 )
 # Recording rejects (LandingStore.reject). An OPEN reject (resolved_at IS NULL) of a source system,
-# entity, key and reason is ONE row (migration 0007's partial unique index rejected_row_open_key_idx);
-# a bad item re-read on every run stays one row. The code is deployed BEFORE the migration, so
-# reject() asks whether a valid unique index of that name exists (once per call) and picks:
+# entity, key and reason is ONE row (the partial unique index rejected_row_open_key_idx);
+# a bad item re-read on every run stays one row. The baseline creates the index, but it can be dropped or left
+# invalid (a failed CREATE INDEX CONCURRENTLY), so reject() asks whether a valid unique index of that name exists (once
+# per call) and picks:
 #   _INSERT_PLAIN    no index (and every row without a usable key): a plain INSERT, as before this
 #                    change: no lookup, no refresh, no ON CONFLICT, so a primary-key collision raises.
-#                    If the migration commits between the check and the insert, the insert fails on
+#                    If the index is created between the check and the insert, the insert fails on
 #                    the index (a UniqueViolation naming it) and the same rows go through the upsert.
 #   _UPSERT_REJECTS  index present: rows not yet there as an unchanged open reject are inserted, in
 #                    (key, reason) order, with ON CONFLICT on the index's own columns and predicate.
@@ -489,7 +493,7 @@ class Reject:
     sqlstate: str | None = None  # set when the database refused the row (systemic-error check)
 
 
-#: The longest key (in UTF-8 bytes) migration 0007's unique index takes; a longer one is recorded as
+#: The longest key (in UTF-8 bytes) the unique index takes; a longer one is recorded as
 #: a row of its own (the runner clips keys to 512 characters, 2048 bytes, so none reaches this).
 MAX_INDEXED_KEY_BYTES = 2048
 #: Rows of one reject() call go to the database in slices of this many, in order.
@@ -616,15 +620,10 @@ class LandingStore:
         )
         return bool(result.rowcount)
 
-    async def save_cursor(self, feed: FeedInfo, watermark: str, now: datetime) -> None:
+    async def save_cursor(self, feed: FeedInfo, watermark: str) -> None:
         await self.conn.execute(
             _SAVE_CURSOR,
-            {
-                "ssid": feed.source_system_id,
-                "entity": feed.entity,
-                "watermark": watermark,
-                "now": now,
-            },
+            {"ssid": feed.source_system_id, "entity": feed.entity, "watermark": watermark},
         )
 
     async def current_state(
@@ -986,7 +985,7 @@ class LandingStore:
         a person can still deadlock with a loader that CHANGES the rows it locks; README gives the
         ordered statement.)
 
-        With migration 0007's index an OPEN reject of the same source system, entity, key and reason
+        With the unique index an OPEN reject of the same source system, entity, key and reason
         is not added again: a different, non-NULL payload refreshes it (a backfill never does: it
         only adds what is absent), the same one writes nothing and locks nothing, a NULL payload
         never overwrites. A reject without a usable key (NULL, blank, NUL or lone surrogate, which
@@ -1038,9 +1037,9 @@ class LandingStore:
                         raise RejectIndexUnusableError(
                             f"landing.{OPEN_KEY_INDEX} exists but is invalid or still being built concurrently: "
                             f"DROP INDEX landing.{OPEN_KEY_INDEX}, then run "
-                            "migrations/sql/0007_reject_dedupe.sql by hand (README, 'Deploying migrations')"
+                            f"create it again with the CREATE UNIQUE INDEX {OPEN_KEY_INDEX} statement of migrations/sql/0001_baseline.sql"
                         ) from exc
-                    # 0007 committed between the check and the insert: same rows, indexed rules
+                    # the index was created between the check and the insert: same rows, indexed rules
                     await self._record_rejects(indexed, base, pending)
         if keyless:
             await self._record_rejects(_INSERT_PLAIN, base, keyless)

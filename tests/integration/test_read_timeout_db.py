@@ -21,7 +21,7 @@ def _caller() -> Caller:
 
 
 async def test_read_conn_sets_a_transaction_local_statement_timeout(engine: AsyncEngine) -> None:
-    settings = Settings(_env_file=None, api_statement_timeout_ms=300)  # type: ignore[call-arg]
+    settings = Settings(_env_file=None, api_read_statement_timeout_ms=300)  # type: ignore[call-arg]
     gen = read_conn(_caller(), engine, settings)
     conn = await anext(gen)
     assert (await conn.execute(text("SHOW statement_timeout"))).scalar_one() == "300ms"

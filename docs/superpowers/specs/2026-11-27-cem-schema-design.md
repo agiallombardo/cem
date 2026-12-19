@@ -12,9 +12,11 @@ late or unhealthy, and a rule that nothing loads for an unregistered feed.
 Revision 6 applies the third review's data-model findings.
 Revision 7 adds the third review's scale fixes (yearly partitions, a stored ticket chain, discovery that skips hubs) and the owner's answers to the open questions (phased cut-over, splits of shared identities, add-ons and renewals as contracts).
 Revision 8 applies the findings of the pre-push review of revision 7 (section 13.1).
-Revision 9 applies the findings of the second pre-push review, which reviewed revision 8 (section 13.1): the rebuild queue now names the identity it rebuilds, the cut-over dates refresh once at commit, and migration 0003 and two more audited tables are folded in.
+Revision 9 applies the findings of the second pre-push review, which reviewed revision 8 (section 13.1): the rebuild queue now names the identity it rebuilds, the cut-over dates refresh once at commit, and the `stopped` load status and two more audited tables are folded in.
 Revision 10 applies the findings of the third pre-push review, which reviewed revision 9 (section 13.1): the cut-over dates refresh only for the account families a transaction touched, a customer lock replaces the share lock on the customer row, the rebuild queue and the refresh requests cannot be edited, and the queue now sees every change that moves a ticket, an alert or a service-target result.
 A fourth review of that work (13.1) found 11 more findings and three of the third review's fixes only partly done; this revision 10 also applies them (the "fix round" table in 13.1): one commit-time refresh per transaction, row locks instead of an advisory lock per customer, a scoped refresh that is faster than the full one, the old root of a re-parented family locked, one lock for every edit of a cut-over row (the V round, an owner decision), and the small ones.
+
+Migration `b0002` (2026-12-18, section 13.4) applies five fixes from the architecture review, with the owner's leave to change tables: a scoped `summary.claim_rebuild(text[])`, assignee audit rows without e-mail, name and user name, a finished ingest job keeps its attempt record, `stopped` in `landing.v_feed_run_daily`, and `core.source_system.key_format` in place of the `'salesforce'` code test. The draft DDL carries the same state.
 
 ## 1. Intent
 
@@ -120,10 +122,12 @@ Three were considered.
 | Snapshots versus deltas | Both, by data kind | Records are stored as changes and their history is kept permanently. Measured values get a daily snapshot. High-volume streams skip the landing layer |
 | Extensions used | `pg_trgm`, `btree_gist` | Standard contrib modules, offered on Azure |
 
-**Note, 2026-12-17.** The owner asked for TimescaleDB, Apache AGE and pgvector to be enabled; migration `0009` does
-that (`timescaledb`, `age`, `vector`; `timescaledb` and `age` need `shared_preload_libraries`). The reasoning and
-verdicts above are unchanged: **nothing uses them yet** (no hypertable, graph or vector column exists), and CEM
-stores no content for them to work on: the non-goal on ticket, alert and finding content stands.
+**Note, 2026-12-18.** The owner first asked (2026-12-17) for TimescaleDB, Apache AGE and pgvector to be enabled by a migration, and
+then decided that they are **optional**: a hub installs and runs on stock PostgreSQL 18 with only the contrib extensions above.
+`cem db extensions enable [NAME ...]` creates them on a server that has them (`timescaledb` also needs
+`shared_preload_libraries`; `age` does not, though preloading it changes how `TRUNCATE` behaves in a database without the extension, see the README); it is not a migration. The reasoning and verdicts above are unchanged: **nothing uses them**
+(no hypertable, graph or vector column exists, and the schema has no dependency on them), and CEM stores no content for
+them to work on: the non-goal on ticket, alert and finding content stands.
 
 ## 5. Design decisions
 
@@ -210,7 +214,7 @@ stores no content for them to work on: the non-goal on ticket, alert and finding
 
 **Migrations**
 
-- The database migrations are in `migrations/` in this repository (`migrations/sql/*.sql`, applied by Alembic revisions in `migrations/versions`). Migration 0001 is the reviewed baseline, which is revision 7 of this schema. Migration 0008 takes a database at 0007 to revision 10, the file as it is now; the numbers 0002 to 0007 are the ingest service's own and are not revisions of this schema (migration 0003, approved by the owner on 2026-11-28, was folded into the file at revision 9). Revision numbers and migration numbers are two separate sequences: revision 10 is not migration 0010. The schema file is the target state those migrations converge to. A database built by the migrations differs from the file in a few deliberate places only: the `load_batch` indexes of 0003, the partial unique index `rejected_row_open_key_idx` of 0007 (reject dedupe, an ingest-service index), the `COALESCE` form of `landing.v_feed_health`, the `RANGE` filter of `core.v_partition_horizon` (the LIST-partitioned `landing.shadow_record` is not listed), the position of `summary.rebuild_queue.queued_xid` (last column), the ingest tables, and the rows of `core.audit_log`: the draft's own seeds of `core.unit_conversion` pass its audit triggers and leave 2 rows there, a migrated database has none (its seeds came in before the triggers). `tests/integration/test_schema_rev10_db.py` compares the migrated catalog with the file and proves it; `tests/schema/run_migrated.sh` runs the regression scripts against a migrated database.
+- The database migrations are in `migrations/` in this repository (`migrations/sql/*.sql`, applied by Alembic revisions in `migrations/versions`). There are two (revision ids `b0001` and `b0002`, so that a database of the old chain, which used `0001` to `0010`, fails loudly): `b0001` (file `0001_baseline.sql`) is the baseline, the whole schema as one ordered SQL file (it replaced nine earlier migrations, since no hub had been deployed), and `b0002` (file `0002_review_fixes.sql`) is the review fixes of section 13.4. Revision numbers of this design and migration numbers are two separate sequences: revision 10 of the design is the state `b0001` creates, not a migration number. The schema file is the target state the migrations converge to. A database built by the migrations differs from the file in a few deliberate places only: the `load_batch` indexes for the feed-health view, the partial unique index `rejected_row_open_key_idx` (reject dedupe, an ingest-service index), the `COALESCE` form of `landing.v_feed_health`, the `RANGE` filter of `core.v_partition_horizon` (the LIST-partitioned `landing.shadow_record` is not listed), the position of `summary.rebuild_queue.queued_xid` (last column), the ingest tables, and the rows of `core.audit_log`: the draft's own seeds of `core.unit_conversion` pass its audit triggers and leave 2 rows there, a migrated database has none (its seeds came in before the triggers). `tests/integration/test_schema_rev10_db.py` compares the migrated catalog with the file and proves it; `tests/schema/run_migrated.sh` runs the regression scripts against a migrated database.
 
 ### 5.2 Calls made on your behalf — check these
 
@@ -769,7 +773,7 @@ stores no content for them to work on: the non-goal on ticket, alert and finding
 | Tickets: up to low tens of millions over the system's life | Unpartitioned ticket table |
 | Alerts: about 2 million a year (about 5,500 a day), the owner's figure. Steps per alert are unknown; 10 is assumed, which is 20 million step rows a year | Yearly partitions, few indexes. Sizing is in section 11.3 |
 | Refresh hourly, not real time | Summary tables rebuilt by job |
-| One reporting currency, some lines in others | Currency on every money row plus an exchange-rate table |
+| One reporting currency (USD), some lines in others | Currency on every money row plus an exchange-rate table to USD (`fin.fx_rate.rate_to_usd`; USD itself has no row) |
 | Infrastructure grants the app and loaders the table rights they need | Nothing in the schema runs with elevated rights. Writers of identity links and of customers with a parent need `SELECT` on `core.customer` and a column-level `GRANT UPDATE (created_at) ON core.customer`, because the link and hierarchy guards take `FOR KEY SHARE` on the customer row (5.2, item 48); without it the insert fails with "permission denied for table customer". No column is inert (an update of `created_at` fires the audit, `updated_at` and guard triggers and queues no rebuild or refresh) and the grant also allows `FOR UPDATE`, `FOR NO KEY UPDATE` and `FOR SHARE` row locks that can stall merges, links and renames: new only for writers of child customers (revision 9 already read the customer `FOR SHARE`, and PostgreSQL checks the same privilege for every row-lock strength, so link writers could already hold `FOR UPDATE`), accepted because infrastructure grants it only to trusted roles: `idle_in_transaction_session_timeout` (11.1) is user-settable and protects against accidents only (L3, M6, V5). Never grant table-level `UPDATE` for this, and revoke any wider `UPDATE` on `core.customer` from the roles whose only need is writing links or children (the callers of `core.merge_customer`, the stewards and the customer loaders keep theirs) |
 
 **Open questions (the builder cannot settle these)**
@@ -794,11 +798,10 @@ cut-over, who curates and load order. Those answers are in 5.1. Five are still o
    the newest payload and batch (its `rejected_at` stays the first-seen time; a missing payload, or JSON `null`, never replaces a
    stored one; a backfill only adds a reject that is absent), with the same payload no row version is written. A
    reject without a usable key (NULL, blank by Python's `strip()` rule, or longer than 2048 bytes) is always recorded. The counters
-   (`rows_rejected`, `reject_ratio_24h`) still count every refused row. Enforced by migration 0007 (partial unique
+   (`rows_rejected`, `reject_ratio_24h`) still count every refused row. Enforced by the partial unique
    index `rejected_row_open_key_idx`, with `md5(reason)` because reasons are unbounded) and by the loader code,
-   which asks whether the index exists and so also works before the migration runs. The migration resolves the
-   older open rows of each group (it keeps the newest, deletes nothing); for a migrated group `rejected_at` is the
-   kept row's own time, and a kept row without a payload takes the newest payload of its group.
+   which asks whether the index exists and is valid and falls back to a plain insert only when it is not (dropped, or left
+   invalid by a failed concurrent build). The index is part of the baseline, so a new database has it from the start.
 6. **Should the audit logs be locked down?** Rows in `core.audit_log` and `fin.audit_log` can be edited or
    deleted one at a time by a role that owns them; only TRUNCATE is refused. Should the schema refuse that, or
    should infrastructure withhold the grants (section 11)?
@@ -810,10 +813,12 @@ cut-over, who curates and load order. Those answers are in 5.1. Five are still o
 | Primary keys | `bigint` identity everywhere; partitioned tables use (id, partition key) | Internal hub, IDs generated in the database |
 | Public IDs | `customer.public_id` uuid only | The CEM customer ID is the one ID people quote outside the database |
 | Money | `numeric` + `char(3)` currency on the same row; all in `fin` | No floats; a figure is meaningless without its currency |
+| Reporting currency | USD (the owner, 2026-12-18). `fin.fx_rate.rate_to_usd` is the rate from a currency to USD on a date; the table refuses a USD row (`fx_rate_not_usd`): the rate of USD is 1 by definition | One currency to report in, and the column says which. No installation names another |
+| Money precision | Amounts are `numeric(18,2)` (`total_amount`, `discount_amount`, cost entries); `unit_price` is `numeric(18,4)`; `rate_to_usd` is `numeric(18,8)`; the labor `hourly_rate` is `numeric(12,2)`. The precision is deliberate, not a default (the owner kept it, 2026-12-18) | Two decimals are what an invoice and a ledger hold, so a value with more decimals (12.345) is rounded half away from zero (12.35) on the way in; a unit price keeps four because it is multiplied by a quantity |
 | Timestamps | `timestamptz`, stored UTC | Sources are in mixed zones |
 | Calendar values | `date` for product terms, cost periods, snapshot days, validity. "Today" is the UTC day | These are days, not instants |
 | Future local events | N/A | CEM records what happened; it schedules nothing |
-| Enumerations | `text` + `CHECK` for fixed sets; lookup tables for normalized vocabularies, units, journey types, cost categories | Lookups carry attributes (open, live, won, rank) and are extended by rows. "Open" is read from the lookup, never hard-coded |
+| Enumerations | `text` + `CHECK` for sets that CEM's own code branches on (job status, `load_kind`, `allocation_method`, `amount_basis`, `key_format`, rebuild scopes, ...); lookup tables (code, name, attributes, foreign key) for every list an installation extends: normalized vocabularies, units, journey types, cost categories, source-system domains, team functions | Lookups carry attributes (open, live, won, rank) and are extended by rows. "Open" is read from the lookup, never hard-coded. The baseline seeds only rows that fit any installation; sample rows are the example seed pack (section 13.5) |
 | Multi-tenancy | N/A | Single internal organization |
 | Tenant enforcement | N/A | Access control is infrastructure's, outside this scope |
 | Uniqueness | (source system, source key) on every sourced table; case-insensitive lookup index on identity keys, and an index on the lower-cased 18-character form for Salesforce IDs | Makes every load idempotent and any-ID lookup fast |
@@ -836,6 +841,7 @@ cut-over, who curates and load order. Those answers are in 5.1. Five are still o
 
 ```mermaid
 erDiagram
+  source_domain ||--o{ source_system : classifies
   source_system ||--o{ source_identity : registers
   source_system ||--o{ code_map : "translated by"
   source_system ||--o{ source_cutover : "legacy side of"
@@ -876,6 +882,7 @@ erDiagram
   ticket ||--o| ticket : "migrated from"
   ticket ||--o{ ticket_sla_result : "judged by"
   sla_policy ||--o{ ticket_sla_result : applies
+  team_function ||--o{ team : classifies
   team ||--o{ assignee : has
   assignee ||--o{ ticket : "assigned to"
 
@@ -920,9 +927,9 @@ in `pg_proc` of those schemas.
 | Layer | Tables |
 |---|---|
 | `landing` | `feed`, `load_batch`, `source_cursor`, `source_record_current`, `source_record`, `rejected_row` |
-| `core` — sources, normalization | `source_system`, `source_cutover`, `cutover_identity_window`, `cutover_refresh_request`, `cutover_refresh_xact`, `shared_key_rule`, `norm_status`, `norm_identity_status`, `norm_deal_stage`, `norm_severity`, `norm_priority`, `norm_class`, `code_map`, `audit_log` |
+| `core` — sources, normalization | `source_domain`, `source_system`, `source_cutover`, `cutover_identity_window`, `cutover_refresh_request`, `cutover_refresh_xact`, `shared_key_rule`, `norm_status`, `norm_identity_status`, `norm_deal_stage`, `norm_severity`, `norm_priority`, `norm_class`, `code_map`, `audit_log` |
 | `core` — identity | `customer`, `source_identity`, `identity_xref`, `identity_link`, `identity_allocation` |
-| `core` — people | `team`, `assignee` |
+| `core` — people | `team_function`, `team`, `assignee` |
 | `core` — catalog | `unit`, `unit_conversion`, `product_family`, `offering`, `sku`, `sku_offering_map`, `product_map` |
 | `core` — deals | `deal`, `sold_line`, `deal_offering_override` |
 | `core` — tickets | `ticket`, `sla_policy`, `ticket_sla_result` |
@@ -1026,7 +1033,7 @@ No new tables are needed unless the source brings a new *kind* of thing.
 | Has this source record changed | `landing.source_record_current` primary key (one probe) |
 | Version history of a source record | `source_record_key_idx` |
 | Loader rejects awaiting attention | `rejected_row_open_idx` |
-| Is this reject already open (one open reject per source key and reason) | `rejected_row_open_key_idx` (unique, partial: open rows with a non-blank key of at most 2048 bytes, blank as Python's `strip()` says; migration 0007) |
+| Is this reject already open (one open reject per source key and reason) | `rejected_row_open_key_idx` (unique, partial: open rows with a non-blank key of at most 2048 bytes, blank as Python's `strip()` says) |
 | Last success of a feed (feed health) | `load_batch_success_idx` |
 | Rebuild work waiting | `rebuild_queue_open_idx` |
 | Processed queue rows to purge, oldest first | `rebuild_queue_done_idx` |
@@ -1082,7 +1089,7 @@ Three notes for whoever writes the queries:
 | Access to money is restricted | Infrastructure, outside this scope. If table rights are restricted by role, the audit and cost triggers run as the caller and need insert rights on the audit tables |
 | A source URL is safe to show | Every URL column accepts only NULL or an address starting `http://` or `https://`. Loaders store NULL for any other scheme. The app URL-encodes `source_key` when it fills `source_system.record_url_template` |
 | A function cannot be hijacked through the search path | Every plpgsql and trigger function sets `search_path = pg_catalog, pg_temp` and qualifies its names; inlineable SQL functions have no SET clause and use no operator or call that needs an implicit cast (typed literals or `OPERATOR(pg_catalog.x)`), which holds when `pg_catalog` is searched first (the default); `core.deal_quantity` holds whatever the path, because every operator in it is schema-qualified. `core.sf_id18` is unpinned because it is an index expression and needs no cast. Infrastructure must not give write roles CREATE on any schema |
-| A retried load, or a re-read bad item, does not record an open rejected row twice | One open row per source system, entity, source key and reason (the owner's answer to open question 5, 2026-12-01): the unique index `rejected_row_open_key_idx` (migration 0007) and the loader's upsert on it. A reject without a usable key is always recorded. The counters still count every refused row. The loader needs `SELECT`, `INSERT` and `UPDATE (payload, load_batch_id)` on `landing.rejected_row` |
+| A retried load, or a re-read bad item, does not record an open rejected row twice | One open row per source system, entity, source key and reason (the owner's answer to open question 5, 2026-12-01): the unique index `rejected_row_open_key_idx` and the loader's upsert on it. A reject without a usable key is always recorded. The counters still count every refused row. The loader needs `SELECT`, `INSERT` and `UPDATE (payload, load_batch_id)` on `landing.rejected_row` |
 
 ### 11.1 Operations: scheduled jobs and connection settings
 
@@ -1163,14 +1170,12 @@ tested with 4,000 per-family rows). The step count per alert is still a guess. `
 
 ## 12. Migration plan
 
-The schema file is the target state. The database migrations are in `migrations/` in this repository. Migration 0001 is the
-reviewed baseline, which is revision 7 of this schema. Migration 0008 (`migrations/sql/0008_schema_rev10.sql` and its
-Alembic wrapper) takes a database at 0007 to revision 10; the migrations together converge to the file, except for the
-deliberate differences listed under "Migrations" in section 5.1 (the catalog test proves it). The numbers 0002 to 0007 are
-the ingest service's own and are not revisions of this schema. Migration 0003 (the `stopped` load status and the rule
-that a backfill is not a feed's last success) is folded into the file as of revision 9. Revision numbers and migration
-numbers are two separate sequences. How to deploy 0008 (pre-flight, locks, grants, schedules) is in the README, "Deploying
-migrations".
+The schema file is the target state. The database migrations are in `migrations/` in this repository: `b0001` creates the whole
+schema (design revision 10) in one ordered SQL file and `b0002` applies the review fixes of section 13.4. The nine migrations
+that came before them (the reviewed revision-7 baseline, the ingest service's own, the revision-10 upgrade and the extensions) were
+squashed into `0001` on 2026-12-18, because no hub had been deployed: there is no upgrade path from them and none is needed.
+The migrations converge to the file, except for the deliberate differences listed under "Migrations" in section 5.1 (the
+catalog test proves it). How to deploy them is in the README, "Deploying migrations".
 
 **What revision 10 drops or redefines, for the migration writer** (against revision 9 as pushed at `c314beb`; `CREATE OR REPLACE`
 covers the functions listed as redefined, everything else needs an explicit statement; the cut-over request tables are empty
@@ -1342,7 +1347,7 @@ of them. The rows below follow the decided changes, in the order they were made.
 | E5 | Two concurrent commits could each add a share for one identity, both pass the check and together exceed 1 | The commit-time check takes an advisory lock per identity. Shares within 0.00001 of 1 count as 1 |
 | E6 | One succeeded run with no finish time hid every later success from feed health | A run has status `running` exactly while its finish time is NULL, and the latest success is picked by finish time with NULLs last |
 | E7 | Salesforce IDs were compared with case in 18-character form, which ignores case by construction, and a key stored as 15 characters was found only in some paths | Both paths compare `lower(sf_id18(id))` on both sides, with a new index. Two 15-character IDs that differ only by case stay apart |
-| E8 | A retried loader batch could stack up duplicate proposed links, and could record a rejected row twice. **Addressed** | A unique index allows one open proposal per identity and customer. The rejected-row duplicate is addressed as well (owner's answer to open question 5, 2026-12-01): one open rejected row per source key and reason (migration 0007) |
+| E8 | A retried loader batch could stack up duplicate proposed links, and could record a rejected row twice. **Addressed** | A unique index allows one open proposal per identity and customer. The rejected-row duplicate is addressed as well (owner's answer to open question 5, 2026-12-01): one open rejected row per source key and reason |
 | E9 | The allocated daily views kept a merged-away customer's ID on the allocated part but resolved merges on the remainder | Both parts resolve through merges |
 | E10 | Three equal thirds were listed as shares that do not add to 1 and left a tiny remainder row | A total within 0.00001 of 1 counts as 1 |
 | E11 | A summary that had never been built reported no missing days | It is listed once, with no day and `never_built` true |
@@ -1722,6 +1727,44 @@ contract status for all families 0.7 s; lookup by ID 9 ms.
 | WARN: foreign key not indexed — `source_cutover.legacy_source_system_id` | False positive. It leads the unique key, which the linter does not read |
 | INFO: identity column on partitioned table needs PG17+ | Accepted; minimum version is 17 |
 | INFO: no `created_at` | Accepted. Sourced rows carry `first_seen_at`, `source_updated_at` or `loaded_at` |
+
+### 13.4 Migration b0002: review fixes (2026-12-18)
+
+Five fixes from the architecture review, in one migration (`migrations/sql/0002_review_fixes.sql`, plus the companion `migrations/sql/0002_review_fixes_key_format.sql` that runs first). The owner lifted the hold on table changes for them; no feature table and no landing-to-core mapping came with them. Forward-fix only. The migration runs in two transactions (`key_format` on `core.source_system` first and committed, then the rest) so that an `ACCESS EXCLUSIVE` lock on `core.source_system` is never held together with a lock on `landing.ingest_job`; drain the ingest workers for the whole run.
+
+| # | Decision | Why |
+|---|---|---|
+| 1 | `summary.claim_rebuild(p_scopes text[])` claims only the named scopes, oldest first, with `FOR UPDATE SKIP LOCKED`; an unknown or NULL scope raises, an empty list claims nothing. `claim_rebuild()` is unchanged | The zero-argument claim marks every unprocessed row, so two rollup workers (or a worker that handles only the ticket scopes) cannot share the queue. The scope list is a copy of `rebuild_queue_scope_check`; a test compares the two |
+| 2 | `core.audit_row()` reads a literal `--omit` argument: the arguments before it are the key columns, those after it are left out of before/after. The three `core.assignee` triggers omit `email`, `display_name` and `username` | Audit rows copied staff e-mail, names and user names (often `first.last`) into an append-only log. A misspelled omit name is ignored by jsonb, and the function must not fail an audit write, so a test checks every omit name of every trigger against its table. Existing audit rows are not rewritten (known leftover). No other trigger changes |
+| 3 | `landing.ingest_job_refuse_attempt_edit` refuses a change to `attempts` or `last_error` when the old row is `succeeded`, `failed` or `cancelled` | A finished job is history. No code writes either column on a finished row (checked in `jobs.py`, `store.py` and the baseline's own writers); the shadow purge stamps other columns, which stay open |
+| 4 | `landing.v_feed_run_daily.stopped`, the last column | `runs` counted stopped batches that were in neither `succeeded` nor `failed`. The view is not modelled in `cube/` |
+| 5 | `core.source_system.key_format` (`'plain'` or `'sf_id'`, default `'plain'`); `core.lookup_by_any_id` tests it instead of `code = 'salesforce'`. The row coded `salesforce` is set to `sf_id` by the migration | CEM is a framework: matching must not name one vendor. `key_format` is a property of the system, whatever its code: a system registered later (Salesforce is only the example) states `key_format = 'sf_id'` itself, or its ids match as `plain`. The registration snippet in `docs/ingestion-dlt.md` and the README do so |
+
+### 13.5 Lookup tables and the example seed pack (2026-12-18)
+
+The owner decided that CEM is a framework: no installation-specific mappings in the core. Installation-flavoured lists
+that were `CHECK (col IN (...))` or seed rows moved out of the baseline. The baseline was edited in place (no hub was
+deployed), so this is not a migration. Every CHECK list and every seed row was classified: a value that code branches
+on (SQL or Python), or that defines CEM's own semantics, stays a `CHECK`; a list an adopter would extend becomes a lookup
+table; a seed row that describes one organisation leaves the baseline.
+
+| # | Decision | Why |
+|---|---|---|
+| 1 | `core.source_system.domain` is a foreign key to the new lookup `core.source_domain (code, name)`; the CHECK list is gone. The baseline seeds the eight kinds (crm, ticketing, alerting, health, telemetry, marketing, finance, cem): the families of data CEM models | An adopter has other kinds of system (billing, hr, ...) and adds a row instead of altering a constraint. No SQL or Python branches on a domain value |
+| 2 | `core.team.function` is a foreign key to the new lookup `core.team_function (code, name)`; the CHECK list and the default `'support'` are gone. The default is `'other'`, the one seeded row | The functions of a team (soc, customer success, ...) are the organisation's. Only a neutral row is universal |
+| 3 | Seeded units shrink to `each`; `core.offering.default_unit_code` defaults to `'each'` (was `'endpoint'`) and the two conversions to `endpoint` are gone from the baseline | Endpoint, workstation, server and identity are the units of one business, and the conversions are its own, not physics |
+| 4 | `fin.cost_category` is empty in the baseline | Analyst, CSM and operations labor, licenses and hosting are one organisation's categories |
+| 5 | The new lookup tables follow the other curated tables: `utc_guard`, an audit trigger (`core.audit_row('code')`, so an adopter's edits are recorded), foreign keys without cascade (a code in use cannot be deleted or renamed). The referencing columns are not indexed (tiny tables whose rows no code deletes), stated in the lint suppressions | Database-architect rule: every foreign key is indexed or has a stated reason |
+| 6 | The example seed pack is `seeds/example/*.sql` (team functions, units and conversions, cost categories), idempotent (`ON CONFLICT DO NOTHING`), applied by `cem db seed example` in one transaction under the audit actor `cli/<person>`; `--print` writes the SQL and connects nowhere. The schema tests (`tests/schema/run_all.sh`) load it into the databases of the scripts whose first line is `-- needs: example-seeds` | An example to edit in a source checkout (the command reads only that directory) or copy and apply with psql, not something the schema needs, except that entering costs needs one `fin.cost_category` row. The image carries it (`.dockerignore`) |
+
+Kept as `CHECK` on purpose: everything the code or a view branches on (`alert.disposition`, `step_kind` and `outcome`,
+`deal.deal_type` expansion and amendment, `customer.lifecycle_status`, `source_identity.entity_kind` where `lead` is
+excluded from name matching, the cut-over `entity`, `code_map` kinds, the job, batch and parity vocabularies, rebuild
+scopes), and the sets that define CEM's own model: `assignee.kind`, `automation_rule` kinds and scope, `rollup`,
+`sla_policy.metric`, `amount_basis`, `allocation_method`, `key_format`, `source_system.lifecycle`, `journey_event_type.stage`. Left as
+`CHECK` for the owner to decide (no code branches on them, but they may be the framework's own): `ticket.origin`,
+`measure_definition.measure_kind`, `fin.cost_category.cost_class`, `customer_risk_daily.band`, and the seeded `norm_class`
+value `security_alert`.
 
 ## 14. Later plans (not this build)
 

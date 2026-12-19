@@ -39,13 +39,14 @@ import psycopg
 import structlog
 import typer
 from pydantic import ValidationError
+from pydantic_settings.exceptions import SettingsError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine
 from typer.core import TyperGroup
 
 from cem import __version__
 from cem.audit_actor import person_problem
-from cem.config import Settings, get_settings_or_exit
+from cem.config import Settings, get_settings, get_settings_or_exit
 from cem.db.errors import db_error_details, is_db_unavailable
 from cem.ingestion.errors import IngestError, InvalidJobRequestError, JobBusyError
 from cem.ingestion.jobs import ControlAction
@@ -54,6 +55,7 @@ from cem.schemas.pagination import InvalidCursorError
 from cem.summary.rollup import RollupFailedError
 
 EXIT_OK, EXIT_FAILED, EXIT_BAD_INPUT, EXIT_DB_UNAVAILABLE, EXIT_TRANSIENT = 0, 1, 2, 3, 4
+EXIT_TERMINATED = 143  # 128 + SIGTERM
 EXIT_BROKEN_PIPE = 141  # 128 + SIGPIPE: what a shell reports for a process killed by a closed pipe
 
 log = structlog.get_logger(__name__)
@@ -210,13 +212,30 @@ def _main(
 
 
 ingest_app = typer.Typer(no_args_is_help=True, help="Source-system loaders and the job queue.")
-db_app = typer.Typer(no_args_is_help=True, help="Database migrations.")
 summary_app = typer.Typer(no_args_is_help=True, help="Summary tables.")
+agent_app = typer.Typer(no_args_is_help=True, help="The read-only agent.")
+db_app = typer.Typer(
+    no_args_is_help=True, help="Database migrations, optional extensions and the API role."
+)
+extensions_app = typer.Typer(
+    no_args_is_help=True,
+    help="Optional extensions (TimescaleDB, pgvector, Apache AGE): the hub runs without them.",
+)
+api_role_app = typer.Typer(
+    no_args_is_help=True,
+    help="The least-privilege database role of the API (CEM_API_DATABASE_URL).",
+)
+seed_app = typer.Typer(
+    no_args_is_help=True,
+    help="Optional seed data. The baseline seeds only what fits any installation; a pack is an example to copy.",
+)
 app.add_typer(ingest_app, name="ingest")
 app.add_typer(db_app, name="db")
 app.add_typer(summary_app, name="summary")
-agent_app = typer.Typer(no_args_is_help=True, help="The read-only agent.")
 app.add_typer(agent_app, name="agent")
+db_app.add_typer(extensions_app, name="extensions")
+db_app.add_typer(api_role_app, name="api-role")
+db_app.add_typer(seed_app, name="seed")
 
 
 # Choice lists for typer; tests/unit/test_cli.py keeps them equal to cem.schemas.types.
@@ -371,9 +390,13 @@ def _configure(settings: Settings, service: str, instance: str | None = None) ->
 def _setup(service: str = SERVICE_CLI, instance: str | None = None) -> Settings:
     settings = get_settings_or_exit()
     _configure(settings, service, instance)
-    from cem.ingestion.registry import load_sources
+    from cem.ingestion.registry import SourceModuleError, load_sources
 
-    load_sources()
+    try:
+        load_sources()
+    except SourceModuleError as exc:
+        _echo_err(f"error: invalid configuration: {exc}")
+        raise typer.Exit(EXIT_BAD_INPUT) from exc
     return settings
 
 
@@ -524,7 +547,7 @@ def _stop_event() -> asyncio.Event:
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, stop.set)
+        loop.add_signal_handler(sig, stop.set)  # Unix only: the daemons run in Linux containers
     return stop
 
 
@@ -551,9 +574,19 @@ def serve(
 @ingest_app.command("list")
 def ingest_list(as_json: JsonOpt = False) -> None:
     """List registered loaders."""
-    from cem.ingestion.registry import all_loaders, load_sources
+    from cem.ingestion.registry import SourceModuleError, all_loaders, load_sources
 
-    load_sources()
+    # config-free: a missing or invalid configuration lists the built-in loaders only (never a traceback or a value)
+    try:
+        modules: list[str] | None = get_settings().source_modules()
+    except (ValidationError, SettingsError):
+        modules = []
+        _echo_err("note: adopter source modules not loaded: invalid configuration")
+    try:
+        load_sources(modules=modules)
+    except SourceModuleError as exc:
+        _echo_err(f"error: invalid configuration: {exc}")
+        raise typer.Exit(EXIT_BAD_INPUT) from exc
     loaders = all_loaders()
     if as_json:
         _echo_json(
@@ -572,15 +605,30 @@ def ingest_list(as_json: JsonOpt = False) -> None:
         typer.echo(f"{cls.source_system}\t{cls.entity}\t{cls.load_kind}\t{cls.__name__}")
 
 
+def _terminated_outcome(progress: Any) -> str:
+    """What happened to the job of an ``ingest run`` that SIGTERM stopped (value-free)."""
+    if progress.job_id is None:
+        return "before the job was started; check `cem ingest jobs` for a job it may have created"
+    if progress.released:
+        return f"job {progress.job_id} was returned to the queue"
+    if progress.not_ours:
+        return f"job {progress.job_id} is no longer held by this run (a worker has it)"
+    return f"job {progress.job_id} was left to its lease (a worker reclaims it)"
+
+
 @ingest_app.command("run")
-def ingest_run(source_system: str, entity: str) -> None:
-    """Run one loader once, directly (no job row, no pause/resume). Exits 1 if it failed."""
+def ingest_run(source_system: str, entity: str, actor: ActorOpt = None) -> None:
+    """Run one loader once, in this process, as a manual job it owns (so a worker never runs the
+    feed's lane at the same time). Refused (exit 2, naming the job, nothing done) while any job of
+    the feed's delta lane is queued, running or paused. Ends the job: failed after a failed run (exit
+    1), queued again after Ctrl-C (a worker resumes it from its checkpoint)."""
     from cem.ingestion.registry import UnknownLoaderError, get_loader
-    from cem.ingestion.runner import run_loader
+    from cem.ingestion.service import ManualProgress, run_manual_job
     from cem.ingestion.session import SessionPool
 
     _check_args(source_system=source_system, entity=entity)
     settings = _setup()
+    who = _actor(actor)
     try:
         loader_cls = get_loader(source_system, entity)
     except UnknownLoaderError as exc:
@@ -589,13 +637,48 @@ def ingest_run(source_system: str, entity: str) -> None:
 
     async def _run(engine: AsyncEngine) -> int:
         pool = SessionPool(settings)
-        try:
-            result = await run_loader(
-                loader_cls(),
+        progress = ManualProgress()
+        work = asyncio.ensure_future(
+            run_manual_job(
                 engine,
-                session=pool.session_for(loader_cls),
+                who,
+                loader_cls(),
+                pool.session_for(loader_cls),
                 batch_size=settings.ingest_batch_size,
+                progress=progress,
             )
+        )
+        terminated = False
+
+        def _terminate() -> None:
+            # SIGINT cancels this task (asyncio.run) and so the run; SIGTERM cancels the run the
+            # same way, so the job is released instead of waiting for its lease to expire. Only the
+            # run is cancelled, and only once: a repeat, or a signal after the run ended (cleanup),
+            # must not interrupt the release or the report.
+            nonlocal terminated
+            if terminated or work.done():
+                return
+            terminated = True
+            work.cancel()
+
+        try:
+            asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, _terminate)
+        except (NotImplementedError, RuntimeError):  # Windows, or not the main thread
+            log.debug("sigterm_handler_not_installed", command="ingest_run")
+        try:
+            result = await work
+        except asyncio.CancelledError:
+            if not terminated:
+                raise
+            _echo_err(f"error: terminated: {_terminated_outcome(progress)}")
+            return EXIT_TERMINATED
+        except Exception as exc:
+            if not terminated:
+                raise
+            # The release itself failed (the database went away during shutdown): say what is known.
+            log.error("manual_run_release_failed", **error_fields(exc), exc_info=exc)
+            _echo_err(f"error: terminated: {_terminated_outcome(progress)}")
+            return EXIT_TERMINATED
         finally:
             await pool.aclose()
         typer.echo(
@@ -1104,3 +1187,115 @@ def db_upgrade(revision: str = typer.Argument("head", help="Target revision.")) 
     except Exception as exc:
         # Anything else (for example a URL parse error raised inside alembic's env): class only.
         raise _unexpected(exc, None, "db_upgrade_failed") from exc
+
+
+@extensions_app.command("enable")
+def db_extensions_enable(
+    names: Annotated[
+        list[str] | None,
+        typer.Argument(
+            help="timescaledb, vector and/or age, in any case (default: all three). Already enabled ones are skipped."
+        ),
+    ] = None,
+) -> None:
+    """Create the optional extensions on a server that has them (CREATE EXTENSION IF NOT EXISTS).
+
+    Not a migration: the schema version does not change and nothing in the schema uses them. All requested
+    extensions are created in one transaction; if the server lacks one, the error names what is missing and
+    nothing is created."""
+    from cem.db import extensions
+
+    try:
+        wanted = extensions.choose(names or [])
+    except ValueError as exc:
+        _echo_err(f"error: invalid_input: {exc}")
+        raise typer.Exit(EXIT_BAD_INPUT) from exc
+    settings = _setup()
+
+    async def _go(engine: AsyncEngine) -> None:
+        try:
+            done = await extensions.enable(engine, wanted)
+        except extensions.ExtensionsUnavailableError as exc:
+            _echo_err(f"error: extension_unavailable: {exc}")
+            raise typer.Exit(EXIT_BAD_INPUT) from exc
+        for name, created in done:
+            typer.echo(f"{name}: {'enabled' if created else 'already enabled'}")
+
+    _with_engine(settings, _go)
+
+
+@api_role_app.command("grant")
+def db_api_role_grant(
+    role: Annotated[str, typer.Argument(help="An existing database role (the API's login).")],
+    print_sql: Annotated[
+        bool,
+        typer.Option(
+            "--print", help="Print the SQL instead of running it (no database connection)."
+        ),
+    ] = False,
+) -> None:
+    """Grant the API role the rights its routes need (and nothing else), in one transaction.
+
+    Run it with the OWNER's CEM_DATABASE_URL, after `cem db upgrade`. It creates no role and no password
+    (the operator does), can be repeated, and never grants DDL, TRUNCATE or anything on fin, summary or
+    the record tables. It converges: it first revokes everything the owner granted the role in core, landing,
+    fin and summary, so privileges the owner added by hand are removed (see --print). Then set CEM_API_DATABASE_URL for the
+    API to that role."""
+    from cem.db import roles
+
+    try:
+        roles.validate_role(role)
+    except roles.InvalidRoleError as exc:
+        _echo_err(f"error: invalid_input: {exc}")
+        raise typer.Exit(EXIT_BAD_INPUT) from exc
+    if print_sql:
+        typer.echo(roles.render_sql(role), nl=False)
+        return
+    settings = _setup()
+
+    async def _go(engine: AsyncEngine) -> None:
+        try:
+            revoked, granted = await roles.grant(engine, role)
+        except roles.RoleNotFoundError as exc:
+            _echo_err(f"error: role_not_found: {exc}")
+            raise typer.Exit(EXIT_BAD_INPUT) from exc
+        except roles.InvalidRoleError as exc:
+            _echo_err(f"error: invalid_input: {exc}")
+            raise typer.Exit(EXIT_BAD_INPUT) from exc
+        typer.echo(f"api role {role}: {revoked} revoke and {granted} grant statements applied")
+
+    _with_engine(settings, _go)
+
+
+@seed_app.command("example")
+def db_seed_example(
+    print_sql: Annotated[
+        bool,
+        typer.Option("--print", help="Print the SQL of the pack and exit; touches no database."),
+    ] = False,
+    actor: ActorOpt = None,
+) -> None:
+    """Apply the example seed pack (seeds/example/*.sql): sample team functions, units, cost categories.
+
+    An example to copy and edit, not something the schema needs; the baseline seeds only what fits any
+    installation. Idempotent (INSERT ... ON CONFLICT DO NOTHING), so it can be run again. All files are
+    applied in ONE transaction (all or none)."""
+    from cem.db import seeds
+
+    try:
+        if print_sql:
+            who_print = _actor(actor) if actor is not None else seeds.PSQL_ACTOR
+            typer.echo(seeds.pack_sql(actor=who_print), nl=False)
+            return
+        seeds.pack_files()  # a missing pack is refused before anything connects
+    except seeds.SeedPackNotFoundError as exc:
+        _echo_err(f"error: seed_pack_not_found: {exc}")
+        raise typer.Exit(EXIT_BAD_INPUT) from exc
+    who = _actor(actor)
+    settings = _setup()
+
+    async def _go(engine: AsyncEngine) -> None:
+        applied = await seeds.apply(engine, who)
+        typer.echo(f"example: {applied} files applied")
+
+    _with_engine(settings, _go)

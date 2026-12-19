@@ -7,6 +7,10 @@ x-app: &app
   environment:
     CEM_ENVIRONMENT: dev
     CEM_DATABASE_URL: postgresql+psycopg://cem:cem@postgres:5432/cem
+    # CEM_ENVIRONMENT is dev, so the api service falls back to the owner URL above (and logs
+    # api_db_url_fallback); outside dev that would be refused. To run it as the
+    # least-privilege role instead, see README "Database roles" (Docker Compose) and set
+    # CEM_API_DATABASE_URL on the api service.
     # From your shell or .env. Empty = every authenticated call is refused.
     CEM_API_KEYS: ${CEM_API_KEYS:-}
     CEM_OPENROUTER_API_KEY: ${CEM_OPENROUTER_API_KEY:-}

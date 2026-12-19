@@ -1,8 +1,9 @@
-"""The least-privilege writers of the hub and the statements they run, for the grants tests of migration 0008.
+"""The least-privilege writers of the hub and the statements they run, for the grants tests (README "Grants").
 
-A ``Writer`` is a role that writes some tables (and nothing else): ``base`` is what its statements need at 0007 (checked),
-``before`` and ``after`` are README groups ("Grants") made before and after the upgrade. Every statement says whether it
-needs a group at head (``new``) or nothing new. The rows the statements point at are made by ``helper_rows`` at 0007.
+A ``Writer`` is a role that writes some tables (and nothing else): ``base`` is what it holds besides the README groups (the
+schema USAGE, the rights on its own table, ...) and ``groups`` the README groups ("Grants") the README gives it. Every statement says
+whether it needs a group (``new``) or passes with the ``base`` rights alone. The rows the statements point at are made by
+``helper_rows`` on a database at head.
 """
 
 # ruff: noqa: S608  (the statements are test constants with ids of rows the test itself made)
@@ -10,32 +11,48 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any
 
-from tests.integration.test_upgrade_rev10_db import README, connect, one
+import psycopg
 
+from tests.integration.rev10_catalog import libpq_url
+
+README = Path(__file__).resolve().parents[2] / "README.md"
+SEED = Path(__file__).with_name("grants_seed.sql")
 SESSION = "SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'"
 STEP2 = "GRANT UPDATE (created_at) ON core.customer TO <role>;"
-# the README's least-privilege alternative to ticket_read: the columns the triggers of 0008 read of core.ticket
+# the README's least-privilege alternative to ticket_read: the columns the triggers read of core.ticket
 SIX_COLS = "ticket_id, migrated_from_ticket_id, chain_root_ticket_id, chain_depth, opened_at, source_identity_id"
 
 
-# the group ticket_read(_cols) carries SELECT on core.norm_status for the writers that UPDATE tickets (0010's trigger reads it);
+# the group ticket_read(_cols) carries SELECT on core.norm_status for the writers that UPDATE tickets (the update trigger reads it);
 # a writer that only inserts or deletes holds it through the same group and does not need it
 NORM_STATUS_KEEP = {
-    "SELECT ON core.norm_status": "0010 reads core.norm_status in the update trigger only; this writer does not update"
+    "SELECT ON core.norm_status": "b0003 reads core.norm_status in the update trigger only; this writer does not update"
 }
+
+
+def connect(url: str) -> psycopg.Connection[Any]:
+    return psycopg.connect(libpq_url(url))
+
+
+def one(conn: psycopg.Connection[Any], sql: str) -> Any:
+    row = conn.execute(sql).fetchone()  # type: ignore[arg-type]
+    assert row is not None
+    return row[0]
 
 
 @dataclass(frozen=True)
 class Stmt:
     sql: str
-    new: bool = (
-        True  # needs a README group at head (False: nothing new, passes with the 0007 rights)
+    new: bool = True  # needs a README group (False: passes with the writer's ``base`` rights alone)
+    no_group: bool = (
+        False  # touches no row: passes whatever the writer holds (the statement trigger only)
     )
     prep: tuple[
         str, ...
     ] = ()  # run as the admin, in the same transaction, right before the statement
-    short_ok: bool = False  # passes at head with the writer's ``short`` groups too (its path never reaches the missing read)
 
 
 @dataclass
@@ -45,24 +62,16 @@ class Writer:
         str, ...
     ]  # the tables the statements write (the derived needs are accounted per table)
     statements: list[Stmt]
-    base: list[str]  # GRANT bodies at 0007: "USAGE ON SCHEMA core", "SELECT, INSERT ON core.ticket"
-    before: list[str] = field(default_factory=list)  # README groups made before the upgrade
-    after: list[str] = field(
-        default_factory=list
-    )  # README groups made after it (objects that exist only then)
-    step2: bool = False  # runbook step 2: GRANT UPDATE (created_at) ON core.customer (made before)
-    at_0007: bool = True  # False: the statements call objects that exist only at head
+    base: list[
+        str
+    ]  # GRANT bodies besides the groups: "USAGE ON SCHEMA core", "SELECT, INSERT ON core.ticket"
+    groups: list[str] = field(default_factory=list)  # the README groups the writer holds
+    step2: bool = False  # the README's GRANT UPDATE (created_at) ON core.customer
     keep: dict[str, str] = field(
         default_factory=dict
     )  # "<priv> ON <object>" -> why revoking it changes no statement
-    short: list[str] | None = (
-        None  # README groups the OLD text named (a subset of ``before``): the statements must be refused with only these
-    )
-    variant: str = (
-        ""  # "xid" or "tsel": another way to hold the queue rights of a ``*_qcols`` twin; its 0007 rights are the twin's or
-        # more, so the tests at 0007 (which the twin runs) skip it
-    )
-    refused: bool = False  # refused at head with every group of ``before`` and ``after`` (the README says it needs ``queue``)
+    variant: str = ""  # "xid" or "tsel": another way to hold the queue rights of a ``*_qcols`` twin (the twin runs the tests of its columns)
+    refused: bool = False  # refused with every group (the README says it needs ``queue``)
 
 
 # ---- the README ------------------------------------------------------------------------------------------------
@@ -129,31 +138,21 @@ def _tables_of(cell: str) -> set[str]:
 
 
 def readme_queue_lists() -> dict[str, set[str]]:
-    """What the text says about the writers whose rights on summary.rebuild_queue may be narrower, parsed from it:
+    """What the README says about the writers whose rights on summary.rebuild_queue may be narrower, parsed from it:
 
-    ``step3``, ``header``: the lists of tables (nine) in runbook step 3 and in the SQL header; ``note``: the list of the first
-    note under the grants table (the eight tables without core.source_cutover); ``rows``: the tables of the grants-table rows
-    that say "(see the first note)"; ``cutover``: those of the row that says "(see the second note)"; ``demanding``: the
-    tables of the rows that demand the group ``queue`` outright."""
+    ``note``: the list of the first note under the grants table (the eight tables without core.source_cutover);
+    ``rows``: the tables of the grants-table rows that say "(see the first note)"; ``cutover``: those of the row that says
+    "(see the second note)"; ``demanding``: the tables of the rows that demand the group ``queue`` outright."""
     readme = README.read_text(encoding="utf-8")
-    step3 = readme.split("\n3. Make the grants that already work at 0007")[1].split("\n4. ")[0]
-    sentence = re.search(r"a writer of (.*?) that does not hold table-level", step3, re.S)
     note = re.search(r'The rows marked "see the first note" \((.*?)\)', readme, re.S)
-    sql = README.parent / "migrations" / "sql" / "0008_schema_rev10.sql"
-    header = sql.read_text(encoding="utf-8").split(
-        "SET TRANSACTION ISOLATION LEVEL READ COMMITTED;"
-    )[0]
-    in_header = re.search(
-        r"a writer of (core\..*?) that does not hold table-level SELECT", header, re.S
-    )
-    assert sentence and note and in_header, "a list of tables is missing from the text"
+    assert note, "the first note is missing from the README"
     rows: set[str] = set()
     cutover: set[str] = set()
     demanding: set[str] = set()
-    table = readme.split("| Writer of | Before the upgrade | After it |")[1].split("\n\n")[0]
+    table = readme.split("| Writer of | Groups |")[1].split("\n\n")[0]
     for line in table.splitlines():
         cells = [c.strip() for c in line.strip().strip("|").split("|")]
-        if len(cells) != 3:
+        if len(cells) != 2:
             continue
         if "(see the first note)" in cells[1]:
             rows |= _tables_of(cells[0])
@@ -162,9 +161,7 @@ def readme_queue_lists() -> dict[str, set[str]]:
         elif "`queue`" in cells[1]:
             demanding |= _tables_of(cells[0])
     return {
-        "step3": set(re.findall(r"`(core\.\w+)`", sentence.group(1))),
         "note": set(re.findall(r"`(core\.\w+)`", note.group(1))),
-        "header": set(re.findall(r"\bcore\.[a-z_]+", in_header.group(1))),
         "rows": rows,
         "cutover": cutover,
         "demanding": demanding,
@@ -175,7 +172,7 @@ def readme_queue_lists() -> dict[str, set[str]]:
 
 
 def helper_rows(url: str) -> dict[str, int]:
-    """Rows the statements point at, made as the admin and committed at 0007 (the upgrade keeps them)."""
+    """Rows the statements point at, made as the admin and committed on a database at head."""
     with connect(url) as c:
         c.execute(SESSION)  # type: ignore[arg-type]
         c.execute("SELECT set_config('cem.actor', 'g', true)")
@@ -216,7 +213,7 @@ def helper_rows(url: str) -> dict[str, int]:
             "INSERT INTO core.ticket (source_system_id, source_key, opened_at) "
             "SELECT source_system_id, 'G-DEL', '2026-05-07' FROM core.source_system WHERE code = 's_new'"
         )
-        # migration chains for the writers with column-level rights: a ticket in a chain makes the triggers of 0008 read
+        # migration chains for the writers with column-level rights: a ticket in a chain makes the triggers read
         # core.ticket (an unchained one does not): roots in s_old, hops in s_new (the hop to delete, a chain to delete whole,
         # two roots that later tickets continue)
         c.execute(
@@ -419,32 +416,33 @@ ID_KEYS = [
 ]
 
 Q = "SELECT, INSERT ON summary.rebuild_queue"
-# The rights on the queue that each ``*_qcols`` writer needs AT 0007, column by column: (SELECT columns, INSERT columns).
-# Derived by removing one column at a time, on a 0007 database, while all the writer's statements still passed (the test
-# ``test_at_0007_each_queue_column_of_a_qcols_writer_is_needed`` re-checks that removing any one more fails). Nothing here
-# is wider than 0007 needed: QCOLS (every column of the queue at 0007) once hid that core.source_cutover reads and inserts
-# source_identity_id only at head.
+# The column rights on the queue that each ``*_qcols`` writer holds, column by column: (SELECT columns, INSERT columns; found
+# by removing one column at a time while the writer holds queue_xid and all its statements still pass). The
+# README's smaller alternatives to the group queue are measured against them: with the group queue_xid added, the writers of the eight
+# tables of the first note pass; core.source_cutover also reads and inserts source_identity_id (core.queue_identity_days), so its
+# column set is not enough (see the variants at the end). The test ``test_each_queue_column_of_a_qcols_writer_is_needed`` re-checks
+# that removing any one column fails some statement (the writers whose twin is refused are left out).
 QMIN: dict[str, tuple[list[str], list[str]]] = {
     "deal_qcols": (
-        ["scope", "source_identity_id", "requested_at", "processed_at"],
+        ["scope", "source_identity_id", "processed_at"],
         ["scope", "source_identity_id", "reason"],
     ),
     "deal_offering_override_qcols": (
-        ["scope", "requested_at", "processed_at"],
+        ["scope", "processed_at"],
         ["scope", "reason"],
     ),
     "sold_line_qcols": (
-        ["scope", "source_identity_id", "requested_at", "processed_at"],
+        ["scope", "source_identity_id", "processed_at"],
         ["scope", "source_identity_id", "reason"],
     ),
-    "sku_qcols": (["scope", "requested_at", "processed_at"], ["scope", "reason"]),
-    "measure_definition_qcols": (["scope", "requested_at", "processed_at"], ["scope", "reason"]),
-    "unit_conversion_qcols": (["scope", "requested_at", "processed_at"], ["scope", "reason"]),
+    "sku_qcols": (["scope", "processed_at"], ["scope", "reason"]),
+    "measure_definition_qcols": (["scope", "processed_at"], ["scope", "reason"]),
+    "unit_conversion_qcols": (["scope", "processed_at"], ["scope", "reason"]),
     "allocation_qcols": (
-        ["scope", "source_identity_id", "requested_at", "processed_at"],
+        ["scope", "source_identity_id", "processed_at"],
         ["scope", "source_identity_id", "reason"],
     ),
-    "sku_offering_map_qcols": (["scope", "requested_at", "processed_at"], ["scope", "reason"]),
+    "sku_offering_map_qcols": (["scope", "processed_at"], ["scope", "reason"]),
     "source_cutover_qcols": (
         ["scope", "from_day", "processed_at"],
         ["scope", "from_day", "reason"],
@@ -453,7 +451,7 @@ QMIN: dict[str, tuple[list[str], list[str]]] = {
 
 
 def qmin(name: str) -> list[str]:
-    """The exact column rights on the queue of the writer ``name`` at 0007 (see ``QMIN``)."""
+    """The column rights on the queue of the writer ``name`` (see ``QMIN``)."""
     sel, ins = QMIN[name]
     return [
         f"SELECT ({', '.join(sel)}) ON summary.rebuild_queue",
@@ -493,7 +491,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
                 f"UPDATE {table} SET note = 'n' WHERE deal_id = {i['deal']} AND offering_id = {i['offering']}",
                 new,
             ),
-            Stmt(f"UPDATE {table} SET note = 'n' WHERE deal_id = -1", new),
+            Stmt(f"UPDATE {table} SET note = 'n' WHERE deal_id = -1", new, no_group=True),
             Stmt(
                 f"DELETE FROM {table} WHERE deal_id = {i['deal']} AND offering_id = {i['off2']}",
                 new,
@@ -517,13 +515,13 @@ def writers(i: dict[str, int]) -> list[Writer]:
                 Stmt(f"DELETE FROM core.ticket WHERE ticket_id = {i['tdel']}"),
                 Stmt(
                     f"UPDATE core.ticket SET source_url = 'https://new.example/g' WHERE ticket_id = {i['t300']}",
-                ),  # new since 0010: the update trigger reads core.norm_status (group ticket_read)
+                ),  # new since b0003: the update trigger reads core.norm_status (group ticket_read)
             ],
             [CORE, f"{ALL4} ON core.ticket"],
             ["queue", "ticket_read"],
         ),
         # Roles that update tickets with COLUMN-level rights. The update branch of core.queue_ticket_rebuild reads
-        # core.ticket itself (for every update, bookkeeping columns included), which 0006's trigger did not: such a role
+        # core.ticket itself (for every update, bookkeeping columns included), such a role
         # needs table-level SELECT on core.ticket (group ticket_read), or the six columns of the group ticket_read_cols (writer
         # ticket_six_cols), whatever it holds already.
         Writer(  # SELECT (ticket_id) only, to find the row
@@ -537,7 +535,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
             [CORE, "SELECT (ticket_id) ON core.ticket", "UPDATE (resolved_at) ON core.ticket"],
             ["queue", "ticket_read"],
         ),
-        Writer(  # UPDATE without any SELECT: no WHERE clause, nothing is read at 0007
+        Writer(  # UPDATE without any SELECT: no WHERE clause, nothing is read
             "ticket_col_nosel",
             ("core.ticket",),
             [Stmt("UPDATE core.ticket SET source_url = 'https://new.example/g2'")],
@@ -573,7 +571,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
             [CORE, "SELECT (ticket_id) ON core.ticket", "UPDATE (source_url) ON core.ticket"],
             ["ticket_read"],
         ),
-        Writer(  # a chained insert with table-level SELECT and the queue, which this writer held at 0007: nothing new
+        Writer(  # a chained insert with table-level SELECT and the queue, which this writer holds: nothing more is needed
             "ticket_chain",
             ("core.ticket",),
             [
@@ -676,8 +674,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
                 "SELECT, INSERT, UPDATE ON core.identity_link",
                 "SELECT ON core.customer",
             ],
-            ["queue", "cutover_read"],
-            ["cutover_new"],
+            ["queue", "cutover_read", "cutover_new"],
             step2=True,
         ),
         Writer(
@@ -701,8 +698,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
                 "SELECT, UPDATE ON core.customer",
                 "SELECT, INSERT, UPDATE ON core.identity_link",
             ],
-            ["queue", "cutover_read"],
-            ["cutover_new"],
+            ["queue", "cutover_read", "cutover_new"],
         ),
         Writer(
             "source_cutover",
@@ -741,8 +737,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
                 f"{ALL4} ON core.source_cutover",
                 "SELECT ON summary.day_state",
             ],
-            ["cutover_read"],
-            ["cutover_new"],
+            ["cutover_read", "cutover_new"],
         ),
         Writer(
             "assignee",
@@ -801,6 +796,59 @@ def writers(i: dict[str, int]) -> list[Writer]:
             [CORE, "INSERT ON core.shared_key_rule"],
             ["audit_core"],
         ),
+        Writer(  # a curated mapping table: code_kind 'severity' needs exactly norm_severity
+            "code_map",
+            ("core.code_map",),
+            [
+                ins(
+                    "core.code_map",
+                    "source_system_id, entity, code_kind, source_value, norm_severity",
+                    f"{i['sid_new']}, 'ticket', 'severity', 'g-sev', 'high'",
+                )
+            ],
+            [CORE, "INSERT ON core.code_map"],
+            ["audit_core"],
+        ),
+        Writer(
+            "source_domain",
+            ("core.source_domain",),
+            [ins("core.source_domain", "code, name", "'g_domain', 'G domain'")],
+            [CORE, "INSERT ON core.source_domain"],
+            ["audit_core"],
+        ),
+        Writer(
+            "team_function",
+            ("core.team_function",),
+            [ins("core.team_function", "code, name", "'g_function', 'G function'")],
+            [CORE, "INSERT ON core.team_function"],
+            ["audit_core"],
+        ),
+        Writer(
+            "product_map",
+            ("core.product_map",),
+            [
+                ins(
+                    "core.product_map",
+                    "source_system_id, source_product, map_status",
+                    f"{i['sid_new']}, 'g-product', 'unmapped'",
+                )
+            ],
+            [CORE, "INSERT ON core.product_map"],
+            ["audit_core"],
+        ),
+        Writer(
+            "labor_rate",
+            ("fin.labor_rate",),
+            [
+                ins(
+                    "fin.labor_rate",
+                    "team_id, currency, hourly_rate, valid_from, entered_by",
+                    f"{i['team1']}, 'USD', 50, '2026-01-01', 'g'",
+                )
+            ],
+            [FIN, "INSERT ON fin.labor_rate"],
+            ["audit_fin"],
+        ),
         Writer(
             "sla_policy",
             ("core.sla_policy",),
@@ -846,7 +894,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
             [
                 ins(
                     "fin.fx_rate",
-                    "currency, rate_date, rate_to_reporting",
+                    "currency, rate_date, rate_to_usd",
                     "'JPY', '2026-01-01', 0.007",
                 )
             ],
@@ -866,7 +914,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
             [FIN, "INSERT ON fin.sold_line_price"],
             ["audit_fin"],
         ),
-        Writer(  # nothing new: the superseding insert needs UPDATE (is_superseded) on fin.cost_entry at 0007 as well
+        Writer(  # nothing new: the superseding insert needs UPDATE (is_superseded) on fin.cost_entry as well
             "cost_entry",
             ("fin.cost_entry",),
             [
@@ -887,10 +935,10 @@ def writers(i: dict[str, int]) -> list[Writer]:
             ],
         ),
         # Inserts and deletes of tickets read core.ticket as the caller when the ticket is in a migration chain (README
-        # "Grants": ticket_read), which the 0006 triggers did not; an unchained row never reaches the read, so these roles
+        # "Grants": ticket_read), an unchained row never reaches the read, so these roles
         # pass with the queue only on unchained rows (``short_ok``) and are refused on chained ones. ``short`` is what the
         # old text named (the queue only): the tests refuse it where it is not enough.
-        Writer(  # an ordinary chained insert needs the chain columns and opened_at at 0007 already
+        Writer(  # an ordinary chained insert needs the chain columns and opened_at
             "ticket_col_ins",
             ("core.ticket",),
             [
@@ -920,7 +968,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
             ["queue", "ticket_read"],
             keep=NORM_STATUS_KEEP,
         ),
-        Writer(  # a chained insert in audit mode: the 0006 trigger skipped audit-mode rows, the head trigger does not
+        Writer(  # a chained insert in audit mode: the trigger does not skip audit-mode rows
             "ticket_col_ins_audit",
             ("core.ticket",),
             [
@@ -937,7 +985,6 @@ def writers(i: dict[str, int]) -> list[Writer]:
                 "SELECT (ticket_id, chain_root_ticket_id, chain_depth) ON core.ticket",
             ],
             ["queue", "ticket_read"],
-            short=["queue"],
             keep=NORM_STATUS_KEEP,
         ),
         Writer(  # deletes with DELETE and the key column to find the row: a chained leaf, a whole chain, an unchained row
@@ -946,14 +993,13 @@ def writers(i: dict[str, int]) -> list[Writer]:
             [
                 Stmt(f"DELETE FROM core.ticket WHERE ticket_id = {i['ha']}"),
                 Stmt(f"DELETE FROM core.ticket WHERE ticket_id IN ({i['rb']}, {i['hb']})"),
-                Stmt(f"DELETE FROM core.ticket WHERE ticket_id = {i['tdel']}", short_ok=True),
+                Stmt(f"DELETE FROM core.ticket WHERE ticket_id = {i['tdel']}"),
             ],
             [CORE, "DELETE ON core.ticket", "SELECT (ticket_id) ON core.ticket"],
             ["queue", "ticket_read"],
-            short=["queue"],
             keep=NORM_STATUS_KEEP,
         ),
-        Writer(  # DELETE and no SELECT: the shape that reads nothing at 0007
+        Writer(  # DELETE and no SELECT: the shape that reads no column
             "ticket_del_only",
             ("core.ticket",),
             [
@@ -964,11 +1010,10 @@ def writers(i: dict[str, int]) -> list[Writer]:
             ],
             [CORE, "DELETE ON core.ticket"],
             ["queue", "ticket_read"],
-            short=["queue"],
             keep=NORM_STATUS_KEEP,
         ),
         # The README's group ticket_read_cols (the six columns the triggers read, instead of ticket_read): one role for every
-        # shape, chained or not: updates, inserts (audit mode too) and deletes. It holds the queue and the columns that 0006 reads.
+        # shape, chained or not: updates, inserts (audit mode too) and deletes. It holds the queue and the columns the triggers read.
         Writer(
             "ticket_six_cols",
             ("core.ticket",),
@@ -1007,8 +1052,8 @@ def writers(i: dict[str, int]) -> list[Writer]:
             ],
             ["queue", "ticket_read_cols"],
         ),
-        # The same shapes with column-level rights for the other writers: none of them reads its own table in a way 0006
-        # did not, so each passes with the groups the README names for it (and the exclusions of the derived-needs test
+        # The same shapes with column-level rights for the other writers: none of them reads its own table in a way the
+        # README does not name, so each passes with the groups the README names for it (and the exclusions of the derived-needs test
         # rest on these roles passing).
         Writer(
             "alert_col",
@@ -1118,8 +1163,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
                 "SELECT (identity_link_id) ON core.identity_link",
                 "UPDATE (link_status, decided_by, decided_at, valid_to) ON core.identity_link",
             ],
-            ["queue", "cutover_read"],
-            ["cutover_new"],
+            ["queue", "cutover_read", "cutover_new"],
             step2=True,
         ),
         Writer(
@@ -1142,8 +1186,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
                 "SELECT (customer_id, merged_into_customer_id, parent_customer_id) ON core.customer",
                 "UPDATE (source_parent_customer_id, display_name) ON core.customer",
             ],
-            ["queue", "cutover_read"],
-            ["cutover_new"],
+            ["queue", "cutover_read", "cutover_new"],
         ),
         Writer(
             "source_cutover_col",
@@ -1185,8 +1228,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
                 "UPDATE (cutover_at, entity) ON core.source_cutover",
                 "DELETE ON core.source_cutover",
             ],
-            ["cutover_read"],
-            ["cutover_new"],
+            ["cutover_read", "cutover_new"],
         ),
         Writer(
             "allocation_col",
@@ -1250,7 +1292,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
                 "DELETE ON core.sku_offering_map",
             ],
         ),
-        Writer(  # nothing new at table-level rights on the queue: the three statements, as at 0007
+        Writer(  # nothing new at table-level rights on the queue: the three statements,
             "deal_offering_override_col",
             ("core.deal_offering_override",),
             override(new=False),
@@ -1337,10 +1379,10 @@ def writers(i: dict[str, int]) -> list[Writer]:
             ],
             [CORE, SUMMARY, "INSERT ON core.sold_line", "SELECT ON core.deal", Q],
         ),
-        # Column-level rights at 0007 where the README says "nothing new" for a table table-level: 0008 reads the queue's new
+        # Column-level rights where the README says "nothing more" for a table-level writer: the triggers read the queue's
         # column queued_xid, so a writer whose rights on summary.rebuild_queue are column-level needs the group queue as well,
         # and a role with column-level UPDATE on core.customer that merges needs merge_cols (the function now writes
-        # parent_override_origin). Found by taking each statement's minimum rights at 0007 one privilege at a time.
+        # parent_override_origin).
         Writer(
             "customer_merge_col",
             ("core.customer",),
@@ -1361,8 +1403,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
                 "decided_by, decided_at, note) ON core.identity_link",
                 "UPDATE (valid_to) ON core.identity_link",
             ],
-            ["queue", "cutover_read", "merge_cols"],
-            ["cutover_new"],
+            ["queue", "cutover_read", "merge_cols", "cutover_new"],
         ),
         Writer(
             "deal_qcols",
@@ -1522,8 +1563,7 @@ def writers(i: dict[str, int]) -> list[Writer]:
                 "UPDATE (cutover_at) ON core.source_cutover",
                 f"INSERT ({cutover_cols}) ON core.source_cutover",
             ],
-            ["cutover_read", "queue"],
-            ["cutover_new"],
+            ["cutover_read", "queue", "cutover_new"],
         ),
         # the jobs: the functions exist only at head, the groups are made for them (README "Grants")
         Writer(
@@ -1531,52 +1571,45 @@ def writers(i: dict[str, int]) -> list[Writer]:
             (),
             [Stmt("SELECT core.refresh_cutover_windows()", prep=_STALE_WINDOWS)],
             [],
-            [],
             ["job_refresh"],
-            at_0007=False,
         ),
         Writer(
             "job_purge",
             (),
             [Stmt("SELECT summary.purge_rebuild_queue()")],
             [],
-            [],
             ["job_purge"],
-            at_0007=False,
         ),
         Writer(
             "job_claim",
             (),
             [Stmt("SELECT * FROM summary.claim_rebuild()")],
             [],
-            [],
             ["job_claim"],
-            at_0007=False,
         ),
     ]
-    # The other ways to hold the queue rights, for every writer with column-level rights on the queue (``*_qcols``: the
-    # exact rights 0007 needed, ``QMIN``). Not accounted per table (``tables``); the 0007 tests run on the twin.
-    # * "xid": the columns of 0006 and, after the upgrade, the README's smaller grant instead of queue (group queue_xid);
-    # * "tsel": table-level SELECT on the queue and INSERT on the columns of 0006 only, no group queue (a writer that
-    #   holds that: the README says what it needs); the groups but queue stay.
-    # core.source_cutover is refused at head in both: its cut-over refresh at commit also inserts and reads
-    # source_identity_id (core.queue_identity_days), which its 0006 path never touched; "tsel_sid" is the same with INSERT
-    # on that column, which passes (the cause).
+    # The other ways to hold the queue rights, for every writer with column-level rights on the queue (``*_qcols``, the
+    # columns of ``QMIN``). Not accounted per table (``tables``); the twin runs the tests of the columns.
+    # * "xid": the columns and the README's smaller grant instead of queue (group queue_xid);
+    # * "tsel": table-level SELECT on the queue and INSERT on the columns only, no group queue (a writer that holds that: the
+    #   README says what it needs); the other groups stay.
+    # core.source_cutover is refused in both: its cut-over refresh at commit also inserts and reads source_identity_id
+    # (core.queue_identity_days), which the columns do not cover; "tsel_sid" is the same with INSERT on that column, which passes
+    # (the cause).
     variants: list[Writer] = []
     for w in ws:
         if not w.name.endswith("_qcols"):
             continue
         ins = QMIN[w.name][1]
         rest = [b for b in w.base if "ON summary.rebuild_queue" not in b]
-        before = [g for g in w.before if g != "queue"]
+        groups = [g for g in w.groups if g != "queue"]
         cutover = "source_cutover" in w.name
         variants.append(
             replace(
                 w,
                 name=w.name.replace("_qcols", "_xid"),
                 tables=(),
-                before=before,
-                after=[*w.after, "queue_xid"],
+                groups=[*groups, "queue_xid"],
                 variant="xid",
                 refused=cutover,
             )
@@ -1586,15 +1619,14 @@ def writers(i: dict[str, int]) -> list[Writer]:
             "SELECT ON summary.rebuild_queue",
             f"INSERT ({', '.join(ins)}) ON summary.rebuild_queue",
         ]
-        needs_group = bool(before) or bool(w.after)
         variants.append(
             replace(
                 w,
                 name=w.name.replace("_qcols", "_tsel"),
                 tables=(),
                 base=tsel_base,
-                before=before,
-                statements=[replace(st, new=needs_group) for st in w.statements],
+                groups=groups,
+                statements=[replace(st, new=bool(groups)) for st in w.statements],
                 variant="tsel",
                 refused=cutover,
             )
@@ -1610,9 +1642,37 @@ def writers(i: dict[str, int]) -> list[Writer]:
                         "SELECT ON summary.rebuild_queue",
                         f"INSERT ({', '.join([*ins, 'source_identity_id'])}) ON summary.rebuild_queue",
                     ],
-                    before=before,
+                    groups=groups,
                     variant="tsel",
                 )
             )
     ws += variants
+    # A right that a README group gives is held through the group: the writers that write an audited table hold audit_core or
+    # audit_fin, the writers of core.sold_line hold deal_read, and a base right that a group of the writer already gives is
+    # not listed twice (the test that every documented privilege is needed would skip it).
+    groups = readme_groups()
+    for w in ws:
+        before = (list(w.base), list(w.groups))
+        bodies = " ".join(w.base)
+        for marker, group in (
+            ("ON core.audit_log", "audit_core"),
+            ("ON fin.audit_log", "audit_fin"),
+        ):
+            if marker in bodies and group not in w.groups:
+                w.groups = [*w.groups, group]
+        if (
+            re.fullmatch(r"sold_line(_col|_qcols|_xid|_tsel)?", w.name)
+            and "deal_read" not in w.groups
+        ):
+            w.groups = [*w.groups, "deal_read"]
+            w.base = [b for b in w.base if b != "SELECT ON core.deal"]
+        given = {pair for g in w.groups for stmt in groups[g] for pair in privileges(stmt)}
+        w.base = [
+            b
+            for b in w.base
+            if not all(pair in given for pair in privileges(f"GRANT {b} TO <role>;"))
+        ]
+        if (w.base, w.groups) != before:
+            # a right moved from the base to a group: nothing the writer does passes without the group any more
+            w.statements = [replace(st, new=st.new or not st.no_group) for st in w.statements]
     return ws

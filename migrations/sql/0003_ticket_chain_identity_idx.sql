@@ -1,4 +1,4 @@
--- 0010, step 2 (the wrapper runs it in autocommit, after the transaction of 0010_ticket_backlog_trigger.sql committed).
+-- 0003, step 2 (the wrapper runs it in autocommit, after the transaction of 0003_ticket_backlog_trigger.sql committed).
 -- CREATE INDEX CONCURRENTLY cannot run in a transaction and takes SHARE UPDATE EXCLUSIVE only, so loaders keep
 -- writing; it waits for every transaction older than its snapshot, database-wide: run the upgrade in a quiet window.
 -- core.ticket is not partitioned. A re-run is safe: IF NOT EXISTS skips a valid index, and the wrapper drops an

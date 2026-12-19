@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import tempfile
+import threading
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -23,8 +25,19 @@ import structlog
 from cem.ingestion.errors import LoaderConfigError
 from cem.ingestion.extract import http
 from cem.ingestion.extract.feeds import REJECT_COLUMN, SEQ_COLUMN, FeedConfig
-from cem.ingestion.extract.salesforce import salesforce_accounts
-from cem.ingestion.extract.servicenow import servicenow_tickets
+from cem.ingestion.extract.salesforce import (
+    salesforce_accounts,
+    salesforce_opportunities,
+    salesforce_opportunity_lines,
+    salesforce_products,
+)
+from cem.ingestion.extract.servicenow import (
+    servicenow_alerts,
+    servicenow_mss_cases,
+    servicenow_security_incidents,
+    servicenow_tickets,
+)
+from cem.ingestion.extract.stop import ExtractStopped, accepts_stop, check_stop
 from cem.ingestion.extract.transform import to_row
 
 if TYPE_CHECKING:
@@ -40,10 +53,53 @@ _RETRYABLE_STATUSES = frozenset({408, 425, 429})
 
 RecordSource = Callable[[FeedConfig, datetime | None], Iterable[dict[str, Any]]]
 
-_SOURCES: dict[tuple[str, str], RecordSource] = {
-    ("salesforce", "account"): salesforce_accounts,
-    ("servicenow", "ticket"): servicenow_tickets,
-}
+_SOURCES: dict[tuple[str, str], RecordSource] = {}
+
+
+def register_record_source(source_system: str, entity: str, factory: RecordSource) -> None:
+    """Make ``factory`` the record source of the feed ``source_system``/``entity``.
+
+    ``factory(cfg, since)`` validates its settings when called and returns the iterable of raw
+    records (CEM-named dicts). Call it from a module named in ``CEM_INGEST_SOURCE_MODULES`` (or from
+    anywhere that runs before the first extract). A second registration of the same feed raises.
+    """
+    key = (source_system, entity)
+    if key in _SOURCES:
+        existing, new = _SOURCES[key], factory
+        raise ValueError(
+            f"record source already registered for {source_system}/{entity}: existing "
+            f"{existing.__module__}.{existing.__qualname__}, new {new.__module__}.{new.__qualname__}"
+        )
+    _SOURCES[key] = factory
+
+
+def snapshot_record_sources() -> set[tuple[str, str]]:
+    """The feeds that have a record source now (see :func:`forget_failed_record_sources`)."""
+    return set(_SOURCES)
+
+
+def forget_failed_record_sources(before: set[tuple[str, str]]) -> None:
+    """Drop the record sources a failed import registered: only entries new since ``before`` whose
+    factory's module is gone from ``sys.modules``. A submodule that imported fine stays imported and
+    is not executed again, so it keeps its registration (like its loaders)."""
+    for key in set(_SOURCES) - before:
+        if _SOURCES[key].__module__ not in sys.modules:
+            del _SOURCES[key]
+
+
+def get_record_source(source_system: str, entity: str) -> RecordSource | None:
+    """The registered record source of a feed, or None."""
+    return _SOURCES.get((source_system, entity))
+
+
+register_record_source("salesforce", "account", salesforce_accounts)
+register_record_source("salesforce", "opportunity", salesforce_opportunities)
+register_record_source("salesforce", "opportunity_line", salesforce_opportunity_lines)
+register_record_source("salesforce", "product", salesforce_products)
+register_record_source("servicenow", "ticket", servicenow_tickets)
+register_record_source("servicenow", "alert", servicenow_alerts)
+register_record_source("servicenow", "security_incident", servicenow_security_incidents)
+register_record_source("servicenow", "mss_case", servicenow_mss_cases)
 
 
 class StagingConfigError(LoaderConfigError):
@@ -79,7 +135,12 @@ class Extracted:
 
 
 class Staging(Protocol):
-    def extract(self, cfg: FeedConfig, since: datetime | None) -> Extracted: ...
+    def extract(
+        self, cfg: FeedConfig, since: datetime | None, stop: threading.Event | None = None
+    ) -> Extracted:
+        """Stage the feed. ``stop``, once set, aborts the extract with ``ExtractStopped``: a load
+        that was cut short is never returned as complete."""
+        ...
 
     def read(
         self, cfg: FeedConfig, load_id: str, after_seq: int | None, limit: int
@@ -93,9 +154,18 @@ def table_name(cfg: FeedConfig) -> str:
     return f"{cfg.source}_{cfg.entity}"
 
 
-def source_records(cfg: FeedConfig, since: datetime | None) -> Iterable[dict[str, Any]]:
-    """The raw records of a feed. Source settings are validated here, before dlt runs."""
-    return _SOURCES[(cfg.source, cfg.entity)](cfg, since)
+def source_records(
+    cfg: FeedConfig, since: datetime | None, stop: threading.Event | None = None
+) -> Iterable[dict[str, Any]]:
+    """The raw records of a feed. Source settings are validated here, before dlt runs. A record
+    source that declares a ``stop`` keyword is given the stop flag to check between pages; any
+    other is still stopped between records by the staging loop."""
+    factory = get_record_source(cfg.source, cfg.entity)
+    if factory is None:
+        raise StagingConfigError(f"no record source is registered for {cfg.source}/{cfg.entity}")
+    if stop is not None and accepts_stop(factory):
+        return factory(cfg, since, stop=stop)  # type: ignore[call-arg]
+    return factory(cfg, since)
 
 
 def _failure(exc: Exception) -> Exception:
@@ -111,7 +181,13 @@ def _failure(exc: Exception) -> Exception:
         chain.append(link)
         link = link.__cause__ or link.__context__
     for item in chain:
-        ours = (LoaderConfigError, http.SourceDataError, http.PagingLoop, http.UnexpectedNextUrl)
+        ours = (
+            LoaderConfigError,
+            http.SourceDataError,
+            http.PagingLoop,
+            http.UnexpectedNextUrl,
+            ExtractStopped,
+        )
         if isinstance(item, ours):
             return item
     for item in chain:
@@ -160,23 +236,35 @@ class DltStaging(Staging):
         _route_dlt_logs()
         return pipeline
 
+    def _call_records(
+        self, cfg: FeedConfig, since: datetime | None, stop: threading.Event | None
+    ) -> Iterable[dict[str, Any]]:
+        if stop is not None and accepts_stop(self._records):
+            return self._records(cfg, since, stop=stop)  # type: ignore[call-arg]
+        return self._records(cfg, since)
+
     def _check_feed(self, cfg: FeedConfig) -> None:
-        if (cfg.source, cfg.entity) not in _SOURCES:
-            raise StagingConfigError(f"no source is defined for feed {cfg.source}/{cfg.entity}")
+        if get_record_source(cfg.source, cfg.entity) is None:
+            raise StagingConfigError(
+                f"no record source is registered for feed {cfg.source}/{cfg.entity} "
+                "(see register_record_source in cem.ingestion.extract)"
+            )
         untyped = sorted(set(cfg.allow) - set(cfg.column_types))
         if untyped:
             raise StagingConfigError(
                 f"feed {cfg.source}/{cfg.entity} has no column type for: {', '.join(untyped)}"
             )
 
-    def extract(self, cfg: FeedConfig, since: datetime | None) -> Extracted:
+    def extract(
+        self, cfg: FeedConfig, since: datetime | None, stop: threading.Event | None = None
+    ) -> Extracted:
         _quiet_dlt_telemetry()  # the source's settings lookups are the first dlt access
         import dlt
 
         self._check_feed(cfg)
         # source settings are validated by this call, before dlt runs
         try:
-            records = self._records(cfg, since)
+            records = self._call_records(cfg, since, stop)
         except Exception as exc:
             raise _failure(exc) from None
         rows = 0
@@ -194,7 +282,10 @@ class DltStaging(Staging):
             def generate() -> Any:
                 nonlocal consumed
                 consumed = True
-                yield from records
+                for record in records:
+                    check_stop(stop)  # a source that ignores the flag is stopped per record
+                    yield record
+                check_stop(stop)  # the last page's end is not a complete load once stopped
 
             # A hint for every column so the first load creates all of them, even ones that are
             # null in it; the freeze would otherwise reject their first non-null value later.
@@ -214,6 +305,7 @@ class DltStaging(Staging):
                 info = pipeline.run(source())
             except Exception as exc:
                 raise _failure(exc) from None
+            check_stop(stop)  # stopped during the load step: not a complete load
             if not consumed:
                 raise StagingError("dlt did not consume the new records; nothing was staged")
             if info.has_failed_jobs:

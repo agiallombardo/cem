@@ -55,6 +55,17 @@ _LOGGER_NAMES = (
 
 
 @pytest.fixture(autouse=True)
+def _no_startup_role_check(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``create_app`` asks the database which role the API connects as. Unit tests have no database:
+    the check reports a plain role (the tests of the check itself replace this). Integration tests
+    run the real check."""
+    if request.node.get_closest_marker("integration") is None:
+        from cem.db.roles import RoleCheck
+
+        monkeypatch.setattr("cem.main._run_role_check", lambda _settings: RoleCheck())
+
+
+@pytest.fixture(autouse=True)
 def _restore_logging() -> Iterator[None]:
     """A test that calls ``configure_logging`` must not leave handlers writing into a dead stream."""
     saved = {}

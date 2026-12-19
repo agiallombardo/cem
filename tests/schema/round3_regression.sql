@@ -1,3 +1,4 @@
+-- needs: example-seeds
 -- Round 3 regression: run against a fresh database loaded with the current schema, session in UTC.
 --   podman exec -i dbarch-pgtest psql -U postgres -d <db> -X -q < round3_regression.sql
 -- Each item builds the same small fixture inline (source systems, offerings, SKUs, one customer and one
@@ -194,7 +195,7 @@ SELECT count(*) = 1 AS ok_unit_conversion FROM summary.rebuild_queue WHERE scope
 DELETE FROM summary.rebuild_queue; UPDATE core.measure_definition SET valid_from='2026-06-01' WHERE code='ep';
 SELECT count(*) = 1 AS ok_measure_definition FROM summary.rebuild_queue WHERE scope='all_sold';
 DELETE FROM summary.rebuild_queue; UPDATE core.ticket SET norm_status='closed' WHERE ticket_id=:tq;
--- P3 (0010): a status-only change of a ticket with no resolved or closed time queues from the day it was opened
+-- P3 (b0003): a status-only change of a ticket with no resolved or closed time queues from the day it was opened
 SELECT count(*) = 1 AS ok_ticket_status, min(from_day) = '2026-02-01'::date AS ok_from_day FROM summary.rebuild_queue WHERE scope='ticket_day';
 DELETE FROM summary.rebuild_queue; UPDATE core.ticket SET source_deleted_at=now() WHERE ticket_id=:tq;
 SELECT count(*) = 1 AS ok_ticket_deleted FROM summary.rebuild_queue WHERE scope='ticket_day';
@@ -297,7 +298,8 @@ SELECT source_system_id AS tc FROM core.source_system WHERE code='tix_c' \gset
 SELECT source_system_id AS al FROM core.source_system WHERE code='alert_a' \gset
 SELECT source_system_id AS hl FROM core.source_system WHERE code='health' \gset
 INSERT INTO core.product_family (code,name) VALUES ('fam','Fam');
-INSERT INTO core.offering (product_family_id,code,name) SELECT product_family_id,c,c FROM core.product_family, unnest(ARRAY['offA','offB','offC']) c;
+-- the unit items below are about the endpoint units of the example seed pack: the offerings say so (the default unit is 'each')
+INSERT INTO core.offering (product_family_id,code,name,default_unit_code) SELECT product_family_id,c,c,'endpoint' FROM core.product_family, unnest(ARRAY['offA','offB','offC']) c;
 SELECT offering_id AS oa FROM core.offering WHERE code='offA' \gset
 SELECT offering_id AS ob FROM core.offering WHERE code='offB' \gset
 SELECT offering_id AS oc FROM core.offering WHERE code='offC' \gset

@@ -1113,7 +1113,7 @@ async def run_job(
                         error=None,
                     )
                 if not stopped and kind in LIVE_KINDS and watermark_to is not None:
-                    await store.save_cursor(feed, watermark_to, datetime.now(UTC))
+                    await store.save_cursor(feed, watermark_to)
                 if job and owner:
                     if released:
                         await store.release_job(job.job_id, owner)  # no attempt, no honoured row
@@ -1228,7 +1228,8 @@ async def run_loader(
     batch_size: int = 500,
     unit_of_work: UnitOfWork | None = None,
 ) -> RunResult:
-    """Direct run without a job row (``cem ingest run``): in-memory checkpoint, no pause/resume."""
+    """Direct run without a job row: in-memory checkpoint, no pause/resume. Test-only now: ``cem ingest run``
+    runs as a job (``service.run_manual_job``)."""
     if unit_of_work is None:
         if engine is None:
             raise ValueError("run_loader needs an engine or a unit_of_work")

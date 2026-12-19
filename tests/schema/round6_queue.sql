@@ -257,13 +257,13 @@ INSERT INTO core.ticket (source_system_id, source_key, opened_at, source_identit
   VALUES (:ta, 'P3-T', :'today'::date - 30, :i1, 'in_progress', 'low') RETURNING ticket_id AS p3 \gset
 SELECT pg_temp.clear();
 UPDATE core.ticket SET norm_status = 'pending' WHERE ticket_id = :p3;
-\echo 'EXPECT an open to open status-only change with no times changes no backlog day: it queues today only (0010)'
+\echo 'EXPECT an open to open status-only change with no times changes no backlog day: it queues today only (b0003)'
 SELECT count(*) = 1 AS ok_status_queues, min(d) = :'today'::date AS ok_open_to_open_status_today_only FROM pg_temp.pend;
 SELECT pg_temp.clear();
 UPDATE core.ticket SET source_status = 'On Hold' WHERE ticket_id = :p3;
 SELECT min(d) = :'today'::date AS ok_source_status_only_today_only FROM pg_temp.pend;
 SELECT pg_temp.clear();
-\echo 'EXPECT a status-only change that flips whether the ticket counts in the backlog (open, or has a resolved or closed time) queues from the open day (0010); each is checked against a rebuild from scratch in the integration tests'
+\echo 'EXPECT a status-only change that flips whether the ticket counts in the backlog (open, or has a resolved or closed time) queues from the open day (b0003); each is checked against a rebuild from scratch in the integration tests'
 UPDATE core.ticket SET norm_status = 'closed' WHERE ticket_id = :p3;
 SELECT min(d) = :'today'::date - 30 AS ok_close_with_no_time_from_the_open_day FROM pg_temp.pend;
 SELECT pg_temp.clear();
@@ -533,9 +533,10 @@ FROM claimed;
 SELECT count(*) = 0 AS ok_second_claim_empty FROM summary.claim_rebuild();
 
 \echo ######## the new functions carry a pinned search_path
-SELECT bool_and(p.proconfig @> ARRAY['search_path=pg_catalog, pg_temp']) AS ok_all_new_functions_pinned, count(*) = 9 AS ok_nine_functions_checked
+SELECT bool_and(p.proconfig @> ARRAY['search_path=pg_catalog, pg_temp']) AS ok_all_new_functions_pinned, count(*) = 10 AS ok_ten_functions_checked
 FROM pg_proc p
 WHERE p.oid IN ('core.queue_ticket_rebuild'::regproc, 'core.queue_ticket_sla_rebuild'::regproc, 'core.queue_alert_rebuild'::regproc,
                 'core.queue_identity_days'::regproc, 'core.ticket_chain_identities'::regproc, 'summary.rebuild_queue_force_xid'::regproc,
-                'summary.purge_rebuild_queue'::regproc, 'summary.claim_rebuild'::regproc, 'core.row_compare_sql'::regproc);
+                'summary.purge_rebuild_queue'::regproc, 'summary.claim_rebuild()'::regprocedure, 'summary.claim_rebuild(text[])'::regprocedure,
+                'core.row_compare_sql'::regproc);
 \echo END_OF_SCRIPT

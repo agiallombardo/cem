@@ -971,3 +971,42 @@ def test_sources_refuse_a_bad_field_when_called(
     with pytest.raises(http.SourceConfigError) as e:
         source(cfg, None)  # not iterated: nothing is requested
     assert bad not in str(e.value)
+
+
+# --- stopping between pages --------------------------------------------------------------------
+
+
+def test_salesforce_stop_between_pages_requests_no_further_page(sf_env):
+    import threading
+
+    from cem.ingestion.extract.stop import ExtractStopped
+
+    def page(n, more=True):
+        body = {"done": not more, "records": [sf_record(f"00100000000000{n}AAA")]}
+        if more:
+            body["nextRecordsUrl"] = f"/services/data/v62.0/query/01g-{n}"
+        return (200, {}, body)
+
+    s, t = session_with(page(1), page(2), page(3, more=False))
+    stop = threading.Event()
+    got = []
+    with pytest.raises(ExtractStopped):
+        for rec in salesforce_accounts(SALESFORCE_ACCOUNT, None, session=s, stop=stop):
+            got.append(rec)
+            stop.set()  # stopped while page 1 is being consumed
+    assert len(got) == 1 and len(t.requests) == 1  # page 2 was never requested
+
+
+def test_servicenow_stop_between_pages_requests_no_further_page(sn_env):
+    import threading
+
+    from cem.ingestion.extract.stop import ExtractStopped
+
+    s, t = session_with(sn_page(sn_record("a1")), sn_page(sn_record("a2")), *SN_END)
+    stop = threading.Event()
+    got = []
+    with pytest.raises(ExtractStopped):
+        for rec in servicenow_tickets(SERVICENOW_TICKET, None, session=s, stop=stop):
+            got.append(rec)
+            stop.set()
+    assert len(got) == 1 and len(t.requests) == 1

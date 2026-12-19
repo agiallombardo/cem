@@ -166,7 +166,7 @@ async def _validation_error(request: Request, exc: Exception) -> JSONResponse:
     return error_response(request, 422, "validation_error", message, fields=fields)
 
 
-#: SQLSTATE of a cancelled statement (``statement_timeout``, ``CEM_API_STATEMENT_TIMEOUT_MS`` on reads).
+#: SQLSTATE of a cancelled statement (``statement_timeout``, ``CEM_API_READ_STATEMENT_TIMEOUT_MS`` on reads).
 QUERY_CANCELED = "57014"
 
 

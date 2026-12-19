@@ -1,3 +1,4 @@
+-- needs: example-seeds
 -- Round 5 guards, merges and identity matching (cold-review items S2-S6, E1, E7, E13 and the chain follow-up):
 -- run against a fresh database loaded with the schema, session in UTC. It builds its own data.
 --   podman exec -i dbarch-pgtest psql -U postgres -d <db> -X -q < round5_guards.sql
@@ -27,8 +28,8 @@ BEGIN
   RETURN t;
 END $$;
 
-INSERT INTO core.source_system (code,name,domain) VALUES
-  ('salesforce','Salesforce','crm'),('tix','Ticketing','ticketing'),('tix2','Ticketing 2','ticketing');
+INSERT INTO core.source_system (code,name,domain,key_format) VALUES
+  ('salesforce','Salesforce','crm','sf_id'),('tix','Ticketing','ticketing','plain'),('tix2','Ticketing 2','ticketing','plain');
 SELECT source_system_id AS sf FROM core.source_system WHERE code = 'salesforce' \gset
 SELECT source_system_id AS tix FROM core.source_system WHERE code = 'tix' \gset
 SELECT source_system_id AS tix2 FROM core.source_system WHERE code = 'tix2' \gset
@@ -213,7 +214,7 @@ INSERT INTO core.sla_policy (source_system_id, name, metric, target_seconds) VAL
 UPDATE core.sla_policy SET target_seconds = 7200 WHERE sla_policy_id = :s6p;
 SELECT pg_temp.audits('core.sla_policy') = 2 AS ok_sla_policy_audited;
 INSERT INTO fin.fx_rate VALUES ('EUR','2026-01-01',1.1);
-UPDATE fin.fx_rate SET rate_to_reporting = 1.2 WHERE currency = 'EUR';
+UPDATE fin.fx_rate SET rate_to_usd = 1.2 WHERE currency = 'EUR';
 SELECT pg_temp.audits('fin.fx_rate') = 2 AS ok_fx_rate_audited,
        (SELECT row_pk FROM fin.audit_log WHERE table_name = 'fin.fx_rate' ORDER BY audit_id LIMIT 1) = 'EUR|2026-01-01' AS ok_fx_composite_key;
 INSERT INTO core.source_identity (source_system_id, source_key, norm_status) VALUES (:tix,'S6-ID','active') RETURNING source_identity_id AS s6i \gset

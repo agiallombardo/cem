@@ -8,19 +8,24 @@ The page token is ``"<load_id>|<extract start>|<last row_seq>|<rows extracted>"`
 from __future__ import annotations
 
 import asyncio
+import functools
 import re
+import threading
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar
 
+from cem.config import get_settings
 from cem.ingestion.base import FetchContext, Loader, Page, SourceRecord, SourceReject
 from cem.ingestion.extract import (
     REJECT_COLUMN,
     SEQ_COLUMN,
     DltStaging,
+    Extracted,
     FeedConfig,
     Staging,
 )
+from cem.ingestion.extract.stop import accepts_stop
 
 _MISSING_KEY = "row has no source key"
 _BAD_TIMESTAMP = "row has an unusable timestamp"
@@ -28,6 +33,15 @@ _BAD_TIMESTAMP = "row has an unusable timestamp"
 
 class StagedLoadError(RuntimeError):
     """This job cannot be served from a staged load; running it again cannot fix that."""
+
+    safe_to_store = True  # our own message, no source values
+    retryable = False
+
+
+class StagedExtractTimeout(RuntimeError):
+    """The staged extract passed ``ingest_staged_extract_timeout_s``; nothing was recorded. The job
+    fails at once with no retry of its own. A scheduled feed is still enqueued again after the
+    scheduler's retry hold-off, so a source that never meets the deadline is listed again."""
 
     safe_to_store = True  # our own message, no source values
     retryable = False
@@ -79,7 +93,7 @@ class StagedLoader(Loader):
         if ctx.page_token is None:
             since = self._since(ctx.watermark)
             started = datetime.now(UTC)
-            extracted = await asyncio.to_thread(staging.extract, self.feed, since)
+            extracted = await self._extract(staging, since)
             if extracted.load_id is None or extracted.rows == 0:
                 if self.load_kind == "full_compare":
                     raise StagedLoadError(
@@ -123,6 +137,34 @@ class StagedLoader(Loader):
         watermark = max(marks).isoformat() if marks else None
         return Page(records, next_token, watermark, rejects)
 
+    async def _extract(self, staging: Staging, since: datetime | None) -> Extracted:
+        """Run the extract in a thread. However the wait ends before the thread has returned (a
+        cancel for a lost lease, a pause or a shutdown; the deadline; any error), the stop flag is
+        set so the thread aborts at its next page instead of running on against the source (and
+        holding the interpreter's exit). A stopped extract raises, so it is never taken as a load."""
+        stop = threading.Event()
+        limit = get_settings().ingest_staged_extract_timeout_s
+        done = False
+        try:
+            async with asyncio.timeout(limit) as scope:
+                if accepts_stop(staging.extract):
+                    call = functools.partial(staging.extract, self.feed, since, stop=stop)
+                else:  # an out-of-tree staging written before the stop flag
+                    call = functools.partial(staging.extract, self.feed, since)
+                result = await asyncio.to_thread(call)
+            done = True
+            return result
+        except TimeoutError:
+            if not scope.expired():
+                raise
+            raise StagedExtractTimeout(
+                "the staged extract passed CEM_INGEST_STAGED_EXTRACT_TIMEOUT_S and was stopped; "
+                "nothing was recorded (raise the setting, or unset it for no limit)"
+            ) from None
+        finally:
+            if not done:
+                stop.set()
+
     def _since(self, watermark: str | None) -> datetime | None:
         if watermark is None or self.load_kind == "full_compare":
             return None
@@ -142,8 +184,11 @@ class StagedLoader(Loader):
         updated: datetime | None = None
         try:
             for name in self.feed.allow:
-                value = payload[name]
-                if self.feed.column_types[name] == "timestamp" and value is not None:
+                value, kind = payload[name], self.feed.column_types[name]
+                if value is not None and kind in ("bool", "double"):
+                    # some destinations return 0/1 or a Decimal: the payload hash must not move
+                    payload[name] = bool(value) if kind == "bool" else float(value)
+                if kind == "timestamp" and value is not None:
                     stamp = _utc(value)
                     payload[name] = stamp.isoformat()
                     if name == self.feed.updated_at_field:

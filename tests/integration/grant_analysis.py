@@ -15,10 +15,9 @@ so a least-privilege writer needs USAGE on every schema and the table rights of 
   view's definition calls are followed, not its tables.
 
 The result is an upper bound (a name in a RAISE text counts, and a branch the statement never takes counts), kept as
-EDGES (function or table -> relation or schema), taken at 0007 and at head. A relation that a NEW edge reaches is what 0008
-can add to the needs of a writer: comparing edges, not names, keeps a relation that an unchanged name still reached at 0007
-(``core.queue_rebuild`` named ``core.ticket`` for another table's branch) from hiding a new path to it. ``tests/integration/test_upgrade_rev10_grants_db.py`` demands that every relation and
-schema of that difference is either in a documented README group of that writer or in a commented exclusion.
+EDGES (function or table -> relation or schema). ``tests/integration/test_grants_db.py`` demands that every relation and
+schema a writer's triggers reach is either in a documented README group (or the rights the writer holds) or in a commented
+exclusion.
 """
 
 from __future__ import annotations
@@ -165,18 +164,15 @@ def needs(cat: Catalog, table: str) -> Needs:
     return out
 
 
-def new_needs(old: Catalog, head: Catalog) -> dict[str, set[str]]:
-    """table -> relations and 'schema <s>' that a NEW edge reaches from the triggers of that table at head (see the module
-    text). The table's own schema is left out: a writer has USAGE on it anyway."""
+def all_needs(head: Catalog) -> dict[str, set[str]]:
+    """table -> relations and 'schema <s>' that the triggers of that table reach (see the module text). The table's own
+    schema is left out: a writer has USAGE on it anyway."""
     result: dict[str, set[str]] = {}
-    old_tables = set(old.base_tables())
     for table in head.base_tables():
-        now = needs(head, table)
-        before = needs(old, table).edges if table in old_tables else set()
         own = f"schema {table.split('.')[0]}"
-        new = {dst for _src, dst in now.edges - before if dst in now.names()} - {own}
-        if new:
-            result[table] = new
+        names = needs(head, table).names() - {own}
+        if names:
+            result[table] = names
     return result
 
 

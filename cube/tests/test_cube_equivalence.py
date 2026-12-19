@@ -232,6 +232,9 @@ def test_identity_link_correction_moves_the_numbers_without_rebuild(db, world):
 
 
 def test_current_overage_uses_only_the_latest_complete_snapshot(db, world):
+    from tests.integration.conftest import load_example_seeds
+
+    load_example_seeds(db)  # the unit `endpoint` is an example row, not a baseline row
     for day, observed, status in ((D1, 90, "complete"), (D2, 15, "complete"), (D3, 70, "building")):
         insert(
             db,

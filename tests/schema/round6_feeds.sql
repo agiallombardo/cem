@@ -1,4 +1,4 @@
--- Round 6 feeds: the two changes of migration 0003 folded into the draft. Run against a fresh database loaded
+-- Round 6 feeds: the two rules of the stopped load status folded into the draft. Run against a fresh database loaded
 -- with the current schema. It builds its own data. Every ok_* column must be t.
 \set ON_ERROR_STOP 0
 SET timezone = 'UTC';

@@ -540,7 +540,7 @@ async def test_closing_a_ticket_with_no_times_queues_its_open_day_and_the_rebuil
     eng: AsyncEngine,
 ) -> None:
     """R4-2: a ticket with neither resolved_at nor closed_at counts in the backlog on every day while its status
-    is open, so the status change must reach back to the open day (migration 0010), else the built days older
+    is open, so the status change must reach back to the open day (migration b0003), else the built days older
     than the lookback keep the old answer and a from-scratch rebuild disagrees."""
     settings = _settings(rollup_lookback_days=0)
     for stmt in _BACKLOG_TICKETS.split(";\n"):
@@ -919,7 +919,7 @@ async def test_a_lost_connection_still_aborts_the_table(
     assert len(calls) == 1  # the other target never ran
 
 
-# ---- migration 0010's ticket trigger: a status-only change is queued from the day it can first alter ----
+# ---- migration b0003's ticket trigger: a status-only change is queued from the day it can first alter ----
 
 _STATUS_CASES = [
     # (id, status, closed_at, the UPDATE, the day it is queued from: "opened", "today" or a given day)

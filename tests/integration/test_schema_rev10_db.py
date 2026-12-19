@@ -9,7 +9,7 @@ import pytest
 
 from tests.integration.conftest import throwaway_database
 from tests.integration.rev10_catalog import (
-    REFERENCE_TABLES,
+    SEEDED_TABLES,
     build_draft_database,
     compare,
     libpq_url,
@@ -29,9 +29,9 @@ def draft_expected() -> Iterator[dict[tuple[str, str], str]]:
         yield with_changed_views(url, snapshot(libpq_url(url)))
 
 
-def test_the_draft_seeds_only_the_reference_tables_we_compare(clean_head_url: str) -> None:
+def test_the_draft_seeds_only_the_lookup_tables_we_compare(clean_head_url: str) -> None:
     """The row comparison covers every seeded table: any other table is empty in a fresh database
-    (core.audit_log excepted: the draft's own seed rows pass its audit triggers, the migration's do not)."""
+    (the audit logs excepted, as a precaution: the draft's audit triggers are created after its seed rows)."""
     with psycopg.connect(libpq_url(clean_head_url)) as conn:
         tables = [
             r[0]
@@ -48,7 +48,7 @@ def test_the_draft_seeds_only_the_reference_tables_we_compare(clean_head_url: st
             if t not in ("core.audit_log", "fin.audit_log")
             and conn.execute(f"SELECT EXISTS (SELECT 1 FROM {t})").fetchone()[0]  # type: ignore[arg-type,index]  # noqa: S608
         ]
-    assert sorted(full) == sorted(REFERENCE_TABLES)
+    assert sorted(full) == sorted(SEEDED_TABLES)
 
 
 def test_head_equals_the_draft_except_for_the_listed_differences(

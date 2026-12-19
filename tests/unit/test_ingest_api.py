@@ -199,12 +199,12 @@ def test_jobs_list_is_a_page_with_a_keyset_cursor(
     body = r.json()
     assert [j["job_id"] for j in body["items"]] == [9, 8]
     assert decode_job_cursor(body["next_cursor"]) == (T0, 8)
-    sql, params = fake_engine.conn.calls[2]
+    sql, params = fake_engine.conn.calls[1]
     assert "ORDER BY j.created_at DESC, j.job_id DESC" in sql and "OFFSET" not in sql
     assert params["limit"] == 3 and "after_at" not in params
     # the cursor goes back in as a (created_at, job_id) row comparison
     client.get(JOBS, params={"limit": 2, "cursor": body["next_cursor"]}, headers=auth())
-    sql, params = fake_engine.conn.calls[5]
+    sql, params = fake_engine.conn.calls[3]
     assert "(j.created_at, j.job_id) < (:after_at, :after_id)" in sql
     assert (params["after_at"], params["after_id"]) == (T0, 8)
 
@@ -217,7 +217,7 @@ def test_jobs_last_page_has_no_cursor(client: TestClient, fake_engine: FakeEngin
 
 def test_jobs_filters_are_added_only_when_set(client: TestClient, fake_engine: FakeEngine) -> None:
     client.get(JOBS, params={"status": "paused", "source_system": "sf"}, headers=auth())
-    sql, params = fake_engine.conn.calls[2]
+    sql, params = fake_engine.conn.calls[1]
     assert "j.status = :status" in sql and "s.code = :source_system" in sql
     assert "j.kind" not in sql.split("WHERE")[1] and "IS NULL" not in sql
     assert params["status"] == "paused" and params["source_system"] == "sf"
@@ -243,7 +243,7 @@ def test_job_carries_parity_id_and_joins_parity_run(
     }
     r = client.get(f"{JOBS}/5", headers=auth())
     assert r.status_code == 200 and r.json()["parity_id"] == 77
-    assert "LEFT JOIN landing.parity_run pr ON pr.job_id = j.job_id" in fake_engine.conn.calls[2][0]
+    assert "LEFT JOIN landing.parity_run pr ON pr.job_id = j.job_id" in fake_engine.conn.calls[1][0]
 
 
 def test_read_scope_callers_get_no_requested_by_operate_callers_keep_it(
@@ -399,7 +399,7 @@ def test_job_carries_full_compare_progress_from_the_state_row(
     }  # fmt: skip
     assert (
         "LEFT JOIN landing.full_compare_state fc ON fc.job_id = j.job_id"
-        in fake_engine.conn.calls[2][0]
+        in fake_engine.conn.calls[1][0]
     )
     plain = {**{k: None for k in fc}, "fc_seen_count": None}
     fake_engine.conn.script = {"FROM landing.ingest_job j": [_job_row(6, **plain)]}

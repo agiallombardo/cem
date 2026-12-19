@@ -1,4 +1,4 @@
--- 0010: two fixes found by the cold reviews. Nothing else changes.
+-- 0003: two fixes found by the cold reviews. Nothing else changes.
 --
 -- 1. core.queue_ticket_rebuild(): a status-only change queued LEAST(today, resolved/closed day) whenever the ticket
 --    has no resolved_at and no closed_at (old or new), which is today. The daily rollup counts a ticket in
@@ -13,18 +13,18 @@
 --    (old is_open OR old resolved_at OR old closed_at) = (new ...). Any other status-only change is queued from the
 --    ticket's first day (its opened day, or the start of its chain), as every other change is. This also stops
 --    over-queuing: a source_status-only change, or an open to open norm_status move, on a long-open ticket with no
---    times changes no day and queues only today. The function body is 0008's, character for character, except for
+--    times changes no day and queues only today. The function body is the baseline's (0001, unchanged by 0002), character for character, except for
 --    the two scalar subqueries added to the select list of j and the condition of the first WHEN of the CASE that
 --    picks the day.
 --
 -- 2. ticket_chain_identity_idx (core.ticket (source_identity_id, opened_at DESC, ticket_id DESC) WHERE
---    chain_depth > 0), built by the wrapper in autocommit (CREATE INDEX CONCURRENTLY, 0010_ticket_chain_identity_idx.sql):
+--    chain_depth > 0), built by the wrapper in autocommit (CREATE INDEX CONCURRENTLY, 0003_ticket_chain_identity_idx.sql):
 --    the customer ticket page (src/cem/repositories/customers.py) reads one identity's chained tickets
 --    without reading the whole hub's chained tickets (ticket_chain_idx is keyed by chain root).
 --
 -- Grant note (no SQL here): the new function reads core.norm_status as the updating role (it is not SECURITY
 -- DEFINER), so every role that updates core.ticket needs SELECT on core.norm_status before this runs, and a
--- database already at 0010 from an earlier build needs the grant now (README "Migration 0010").
+-- database already at b0002 needs the grant before it upgrades (README, "Grants").
 --
 -- Runs in one transaction. Locks: CREATE OR REPLACE FUNCTION takes a lock on the function only; no table is
 -- locked. The lock timeout is the transaction's, so a blocked catalog update fails fast instead of queueing.

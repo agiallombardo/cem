@@ -1,10 +1,15 @@
--- Data for a database at revision 0007 (the upgrade tests of migration 0008). Run in ONE transaction.
+-- Rows for the grants tests (grant_writers.helper_rows): run in ONE transaction on a database at head.
 -- Customers with a parent / child family and a merged one, systems with a cut-over for everyone and one for a
 -- customer, identities with confirmed links and open proposals, a ticket migration chain, an alert in a partition,
--- a deal with a sold line, a superseded cost entry, revision-7 queue rows, day_state rows and load batches
+-- a deal with a sold line, a superseded cost entry, queue rows, day_state rows and load batches
 -- (a failed backfill among them).
 SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY';
 SELECT set_config('cem.actor', 'seed', true);
+-- Fixture lookup rows of its own (not seeds/example, which an operator may edit): the baseline has only the unit 'each'.
+INSERT INTO core.unit (unit_code, description) VALUES ('endpoint', 'fixture'), ('server', 'fixture');
+INSERT INTO core.unit_conversion (offering_id, from_unit_code, to_unit_code, factor, valid_from)
+VALUES (NULL, 'server', 'endpoint', 1, '1900-01-01');
+INSERT INTO fin.cost_category (code, name, cost_class) VALUES ('analyst_labor', 'fixture', 'operational');
 INSERT INTO core.source_system (code, name, domain) VALUES
   ('s_old', 'Old ticketing', 'ticketing'), ('s_new', 'New ticketing', 'ticketing'), ('s_crm', 'CRM', 'crm');
 UPDATE core.source_system SET successor_source_system_id = (SELECT source_system_id FROM core.source_system WHERE code = 's_new'),
@@ -61,18 +66,6 @@ SELECT '00000000-0000-0000-0000-000000000002', 'analyst_labor', '2026-01-01', '2
 FROM fin.cost_entry WHERE submission_id = '00000000-0000-0000-0000-000000000001';
 SELECT core.merge_customer((SELECT customer_id FROM core.customer WHERE display_name = 'Merged Co'),
                            (SELECT customer_id FROM core.customer WHERE display_name = 'Other Co'), 'seed');
--- old-style queue rows (revision 7): a day scope without an identity meant everyone
-DELETE FROM summary.rebuild_queue;
-INSERT INTO summary.rebuild_queue (scope, source_identity_id, customer_id, from_day, reason, processed_at) VALUES
-  ('ticket_day', NULL, NULL, '2026-01-01', 'seed ticket open', NULL),
-  ('ticket_day', NULL, NULL, '2026-01-02', 'seed ticket done', '2026-02-01'),
-  ('alert_day',  NULL, NULL, '2026-02-01', 'seed alert open', NULL),
-  ('all_sold',   NULL, NULL, NULL, 'seed all_sold', NULL),
-  ('customer',   NULL, (SELECT min(customer_id) FROM core.customer), NULL, 'seed customer', NULL);
-INSERT INTO summary.rebuild_queue (scope, source_identity_id, from_day, reason)
-SELECT 'ticket_day', min(source_identity_id), '2026-01-03', 'seed ticket identity' FROM core.source_identity;
-INSERT INTO summary.rebuild_queue (scope, source_identity_id, reason)
-SELECT 'identity', min(source_identity_id), 'seed identity' FROM core.source_identity;
 INSERT INTO summary.day_state (summary_table, day, status, completed_at) VALUES
   ('ticket_daily', '2026-01-03', 'complete', now()), ('ticket_daily', '2026-01-05', 'complete', now()),
   ('ticket_daily', '2026-01-02', 'building', NULL),

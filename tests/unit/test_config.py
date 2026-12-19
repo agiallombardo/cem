@@ -573,7 +573,11 @@ def test_rollup_max_target_days_defaults_to_2000_and_must_be_positive() -> None:
         Settings(_env_file=None, rollup_max_target_days=0)  # type: ignore[call-arg]
 
 
-def test_api_statement_timeout_defaults_to_15s_and_must_be_positive() -> None:
-    assert Settings(_env_file=None).api_statement_timeout_ms == 15_000  # type: ignore[call-arg]
-    with pytest.raises(ValidationError):
-        Settings(_env_file=None, api_statement_timeout_ms=0)  # type: ignore[call-arg]
+def test_api_read_statement_timeout_setting(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert Settings(_env_file=None).api_read_statement_timeout_ms == 15000  # type: ignore[call-arg]
+    monkeypatch.setenv("CEM_API_READ_STATEMENT_TIMEOUT_MS", "0")
+    assert Settings(_env_file=None).api_read_statement_timeout_ms == 0  # type: ignore[call-arg]
+    for bad in ("-1", "3600001"):
+        monkeypatch.setenv("CEM_API_READ_STATEMENT_TIMEOUT_MS", bad)
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None)  # type: ignore[call-arg]

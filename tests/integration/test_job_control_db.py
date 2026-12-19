@@ -1,4 +1,4 @@
-"""The job control log (landing.ingest_job_control) and the 0005 / load_batch checks, against a real
+"""The job control log (landing.ingest_job_control) and the load_batch checks, against a real
 PostgreSQL 17."""
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from cem.ingestion.jobs import JobStore, record_control
 from cem.ingestion.service import control_job
 from cem.ingestion.store import LandingStore
 from cem.repositories import ingest as repo
-from tests.integration.conftest import Feed, register_feed
+from tests.integration.conftest import Feed, mark_running, register_feed
 
 pytestmark = pytest.mark.integration
 
@@ -468,7 +468,7 @@ async def test_reclaim_closes_dead_batches_with_finished_at_not_before_started_a
     assert finished >= started
 
 
-# ---- migration 0005's CHECK on shadow_purge_started_at -------------------------------------------
+# ---- the CHECK on shadow_purge_started_at -------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -481,12 +481,17 @@ async def test_the_shadow_purge_started_check_rejects_a_bad_row(
 ) -> None:
     feed = await register_feed(engine)
     job = await _enqueue(engine, feed, kind)
+    if finished:  # only a running job can become succeeded: claim it first
+        async with transaction(engine, "test") as conn:
+            await mark_running(conn, job)
     with pytest.raises(IntegrityError, match="shadow_purge_started_at_check"):
         async with transaction(engine, "test") as conn:
             await conn.execute(
                 text(
                     "UPDATE landing.ingest_job SET shadow_purge_started_at = now(), "
                     "status = CASE WHEN :f THEN 'succeeded' ELSE status END, "
+                    "lease_owner = CASE WHEN :f THEN NULL ELSE lease_owner END, "
+                    "lease_until = CASE WHEN :f THEN NULL ELSE lease_until END, "
                     "finished_at = CASE WHEN :f THEN now() END WHERE job_id = :j"
                 ),
                 {"j": job, "f": finished},
@@ -499,10 +504,11 @@ async def test_the_shadow_purge_started_check_accepts_a_finished_shadow_job(
     feed = await register_feed(engine)
     job = await _enqueue(engine, feed, "shadow")
     async with transaction(engine, "test") as conn:
+        await mark_running(conn, job)
         await conn.execute(
             text(
-                "UPDATE landing.ingest_job SET status = 'succeeded', finished_at = now(), "
-                "shadow_purge_started_at = now() WHERE job_id = :j"
+                "UPDATE landing.ingest_job SET status = 'succeeded', lease_owner = NULL, lease_until = NULL, "
+                "finished_at = now(), shadow_purge_started_at = now() WHERE job_id = :j"
             ),
             {"j": job},
         )

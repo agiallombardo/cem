@@ -1,13 +1,13 @@
 """Backlog trigger and chained-ticket index (round-4 review fixes).
 
-Executes migrations/sql/0010_ticket_backlog_trigger.sql as raw SQL (replaces core.queue_ticket_rebuild), then,
-in autocommit after that transaction committed, migrations/sql/0010_ticket_chain_identity_idx.sql
+Executes migrations/sql/0003_ticket_backlog_trigger.sql as raw SQL (replaces core.queue_ticket_rebuild), then,
+in autocommit after that transaction committed, migrations/sql/0003_ticket_chain_identity_idx.sql
 (CREATE INDEX CONCURRENTLY, which cannot run in a transaction). In the transaction that stamps the version the
 index must exist and be valid, or the migration raises and a re-run repairs it. Neither step uses an extension:
-0010 applies the same whether or not 0009's extensions were enabled.
+0003 applies the same whether or not the optional extensions were enabled.
 
-Revision ID: 0010
-Revises: 0009
+Revision ID: b0003
+Revises: b0002
 """
 
 from collections.abc import Sequence
@@ -17,14 +17,14 @@ import sqlalchemy as sa
 from alembic import op
 from alembic.util import CommandError
 
-revision: str = "0010"
-down_revision: str | None = "0009"
+revision: str = "b0003"
+down_revision: str | None = "b0002"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
 SQL_DIR = Path(__file__).resolve().parent.parent / "sql"
-FUNCTION_FILE = SQL_DIR / "0010_ticket_backlog_trigger.sql"
-INDEX_FILE = SQL_DIR / "0010_ticket_chain_identity_idx.sql"
+FUNCTION_FILE = SQL_DIR / "0003_ticket_backlog_trigger.sql"
+INDEX_FILE = SQL_DIR / "0003_ticket_chain_identity_idx.sql"
 INDEX_NAME = "ticket_chain_identity_idx"
 
 # Forward-fix policy (README "Deploying migrations"): no downgrade. Take a backup / PITR point before
@@ -52,7 +52,7 @@ def upgrade() -> None:
         cur.execute(FUNCTION_FILE.read_text(encoding="utf-8"))
     with op.get_context().autocommit_block():
         # No session-level SET here: behind the transaction-mode pooler consecutive autocommit statements can
-        # land on different backends (see 0003). CREATE INDEX CONCURRENTLY takes SHARE UPDATE EXCLUSIVE only
+        # land on different backends. CREATE INDEX CONCURRENTLY takes SHARE UPDATE EXCLUSIVE only
         # and blocks no writer; it waits for every transaction older than its snapshot, database-wide: run it
         # in a quiet window. A re-run is safe.
         bind = op.get_bind()
@@ -62,8 +62,8 @@ def upgrade() -> None:
     # Back in the migration's transaction, the one that stamps the version: the index must be there.
     if op.get_bind().execute(sa.text(_VALID_INDEX_SQL), {"name": INDEX_NAME}).first() is None:
         raise CommandError(
-            f"0010 is not complete: core.{INDEX_NAME} is missing or invalid; "
-            "the version stays at 0009, run `cem db upgrade` again"
+            f"0003 is not complete: core.{INDEX_NAME} is missing or invalid; "
+            "the version stays at b0002, run `cem db upgrade` again"
         )
 
 

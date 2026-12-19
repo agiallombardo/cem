@@ -189,7 +189,7 @@ SELECT pg_temp.clear();
 UPDATE core.ticket SET time_worked_seconds = 600 WHERE ticket_id = :bt;
 SELECT count(*) = 1 AND min(from_day) = :'today'::date - 30 AS ok_time_worked_queued FROM summary.rebuild_queue WHERE processed_at IS NULL AND scope = 'ticket_day';
 SELECT pg_temp.clear();
-\echo 'EXPECT an open to open status-only change of a ticket with no resolved or closed time changes no backlog day: it queues today only (P3, 0010; the flips to and from a counted state are in round6_queue)'
+\echo 'EXPECT an open to open status-only change of a ticket with no resolved or closed time changes no backlog day: it queues today only (P3, b0003; the flips to and from a counted state are in round6_queue)'
 UPDATE core.ticket SET norm_status = 'pending' WHERE ticket_id = :bt;
 SELECT count(*) = 1 AS ok_status_queued, min(from_day) = :'today'::date AS ok_open_to_open_status_queues_today_only FROM summary.rebuild_queue WHERE processed_at IS NULL AND scope = 'ticket_day';
 SELECT pg_temp.clear();
@@ -257,6 +257,6 @@ SELECT pg_temp.clear();
 SELECT count(*) = 2 AS ok_both_alert_triggers_present FROM pg_trigger WHERE tgrelid = 'core.alert'::regclass AND tgname IN ('alert_rebuild_ins', 'alert_rebuild_upd');
 
 \echo ######## the new function carries a pinned search_path
-SELECT pg_get_functiondef('summary.claim_rebuild'::regproc) LIKE '%SET search_path TO ''pg_catalog'', ''pg_temp''%' AS ok_claim_pinned,
+SELECT pg_get_functiondef('summary.claim_rebuild()'::regprocedure) LIKE '%SET search_path TO ''pg_catalog'', ''pg_temp''%' AS ok_claim_pinned,
        pg_get_functiondef('core.queue_alert_rebuild'::regproc) LIKE '%SET search_path TO ''pg_catalog'', ''pg_temp''%' AS ok_alert_fn_pinned;
 \echo END_OF_SCRIPT

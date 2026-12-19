@@ -39,6 +39,11 @@ async def _one(conn: Any, sql: str, **params: Any) -> Any:
 
 @pytest.fixture
 async def world(engine: AsyncEngine) -> World:
+    return await seed_world(engine)
+
+
+async def seed_world(engine: AsyncEngine) -> World:
+    """The rows the read endpoints are tested on (also used by ``test_api_role_db.py``, which runs them as the API role)."""
     tag = uuid.uuid4().hex[:8]
     async with transaction(engine, "test") as conn:
         tix = await _one(
