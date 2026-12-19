@@ -17,9 +17,11 @@ def _settings(**kw: Any) -> Settings:
     return Settings(_env_file=None, **kw)
 
 
-def _result(name: str, cut: int | None = None, gaps_left: int = 0) -> TableResult:
+def _result(
+    name: str, cut: int | None = None, gaps_left: int = 0, targets_left: int = 0
+) -> TableResult:
     first_cut = date(2026, 12, cut) if cut else None
-    return TableResult(name, 1, 1, 0, 1, cut is not None, first_cut, gaps_left)
+    return TableResult(name, 1, 1, 0, 1, cut is not None, first_cut, gaps_left, 0, targets_left)
 
 
 async def test_one_failing_table_does_not_skip_the_others_and_is_reported(
@@ -90,7 +92,7 @@ async def _loop_waits(
                 stop.set()
         if isinstance(outcome, Exception):
             raise outcome
-        if isinstance(outcome, tuple):  # (first_cut day, gaps_left)
+        if isinstance(outcome, tuple):  # (first_cut day, gaps_left[, targets_left])
             return _result(spec.name, *outcome)
         return _result(spec.name, outcome)
 
@@ -155,6 +157,38 @@ async def test_equal_first_cut_and_gaps_left_is_still_stalled(
     waits = await _loop_waits(monkeypatch, [_pass(ticket_daily=(3, 50))] * 4)
     assert waits == [rollup.CAPPED_PAUSE_S, 3600, 3600, 3600]
     assert events == [("rollup_not_converging", {"table": "ticket_daily", "passes": 3})]
+
+
+async def test_targets_left_falling_is_progress_and_a_new_backlog_counts_as_news(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(rollup.log, "warning", lambda event, **kw: events.append((event, kw)))
+    plan = [_pass(ticket_daily=(None, 0, t)) for t in (5, 3, 1)] + [_pass()]
+    waits = await _loop_waits(monkeypatch, plan)
+    assert waits == [rollup.CAPPED_PAUSE_S] * 3 + [3600]
+    assert events == []
+
+
+async def test_targets_left_that_stands_still_is_stalled_and_warned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(rollup.log, "warning", lambda event, **kw: events.append((event, kw)))
+    waits = await _loop_waits(monkeypatch, [_pass(ticket_daily=(None, 0, 2))] * 4)
+    assert waits == [rollup.CAPPED_PAUSE_S, 3600, 3600, 3600]
+    assert events == [("rollup_not_converging", {"table": "ticket_daily", "passes": 3})]
+
+
+async def test_targets_left_resets_the_stall_count_when_the_work_is_done(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(rollup.log, "warning", lambda event, **kw: events.append((event, kw)))
+    still = _pass(ticket_daily=(None, 0, 2))
+    waits = await _loop_waits(monkeypatch, [still, still, still, _pass(), still, still])
+    assert waits == [rollup.CAPPED_PAUSE_S, 3600, 3600, 3600, rollup.CAPPED_PAUSE_S, 3600]
+    assert events == []  # without the reset the fifth pass would be the third stalled one
 
 
 async def test_a_failing_table_does_not_block_another_tables_short_pause(

@@ -109,8 +109,12 @@ def test_good_key_reads_and_defaults_actor_to_app_name(
     sql, params = fake_engine.conn.calls[0]
     assert sql == str(SESSION_SETTINGS_SQL)
     assert params == {"actor": "dashboards"}  # no X-CEM-Actor: the app name
-    assert "core.lookup_by_any_id" in fake_engine.conn.calls[1][0]
-    assert fake_engine.conn.calls[1][1] == {"key": "0015000000ABCDEFAA"}
+    assert (
+        "statement_timeout" in fake_engine.conn.calls[1][0]
+    )  # the read timeout, transaction-local
+    assert fake_engine.conn.calls[1][1] == {"ms": "15000"}
+    assert "core.lookup_by_any_id" in fake_engine.conn.calls[2][0]
+    assert fake_engine.conn.calls[2][1] == {"key": "0015000000ABCDEFAA"}
 
 
 def test_second_key_resolves_to_its_own_app(client: TestClient, fake_engine: FakeEngine) -> None:

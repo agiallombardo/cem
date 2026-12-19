@@ -193,12 +193,18 @@ class Settings(BaseSettings):
     # read-only and deprecated). Empty means every authenticated call is refused.
     api_keys: SecretStr = SecretStr("")
 
+    # Longest one read-API statement may run (SET LOCAL statement_timeout in each read transaction).
+    api_statement_timeout_ms: int = Field(15_000, ge=1)
+
     ingest_batch_size: int = Field(500, ge=1, le=10_000)
 
     # Daily rollups (cem summary rollup): most days built per table per pass, days re-built behind
     # yesterday for late records, seconds between passes of --loop, and the first day to build.
     rollup_max_days: int = Field(100, ge=1)
     rollup_lookback_days: int = Field(3, ge=0)
+    rollup_max_target_days: int = Field(
+        2000, ge=1
+    )  # identity-scoped days rebuilt per table per pass
     rollup_interval_s: float = Field(3600.0, gt=0)
     rollup_start_date: date | None = None  # default: the first ticket open / alert receipt day
 

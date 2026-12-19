@@ -308,3 +308,228 @@ async def test_a_bogus_queued_from_day_is_clamped_to_the_first_record(eng: Async
 
     assert results[0].days_built == 5  # the 5th .. the 9th, not fifty years
     assert (await _days(eng, "alert_daily"))[0] == "2026-12-05"
+
+
+# ---- identity-scoped rebuilds ---------------------------------------------------------------------
+
+_SECOND_IDENTITY = """
+INSERT INTO core.source_identity (source_system_id, source_key)
+SELECT source_system_id, 'ACC-B' FROM core.source_system WHERE code = 'tk';
+INSERT INTO core.ticket (source_system_id, source_key, source_identity_id, opened_at, norm_class, norm_severity,
+                         norm_status)
+SELECT s.source_system_id, 'B1', i.source_identity_id, '2026-12-05 09:00+00', 'incident', 'high', 'new'
+FROM core.source_system s JOIN core.source_identity i USING (source_system_id)
+WHERE s.code = 'tk' AND i.source_key = 'ACC-B';
+INSERT INTO core.ticket (source_system_id, source_key, source_identity_id, opened_at, norm_class, norm_severity,
+                         norm_status)
+SELECT s.source_system_id, 'N1', NULL, '2026-12-05 09:30+00', 'incident', 'high', 'new'
+FROM core.source_system s WHERE s.code = 'tk'
+"""
+
+_BY_IDENTITY = (
+    "SELECT COALESCE(i.source_key, '-'), d.activity_date::text, d.norm_severity, d.opened_count, "
+    "d.open_backlog_count FROM summary.ticket_daily d "
+    "LEFT JOIN core.source_identity i USING (source_identity_id) "
+    "WHERE d.norm_class = 'incident' ORDER BY 1, 2, 3"
+)
+
+
+async def _seed_second_identity(engine: AsyncEngine) -> None:
+    for stmt in _SECOND_IDENTITY.split(";\n"):
+        await _sql(engine, stmt)
+    await _drain_queue(engine)
+
+
+async def _queue_state(engine: AsyncEngine) -> list[tuple[object, ...]]:
+    return await _rows(
+        engine,
+        "SELECT scope, i.source_key, from_day::text, reason, processed_at IS NOT NULL "
+        "FROM summary.rebuild_queue q LEFT JOIN core.source_identity i USING (source_identity_id) "
+        "WHERE reason NOT LIKE '% insert' ORDER BY rebuild_id",
+    )
+
+
+async def test_an_edit_to_one_identitys_old_ticket_rebuilds_only_that_identity(
+    eng: AsyncEngine,
+) -> None:
+    settings = _settings(rollup_lookback_days=0)
+    await _seed_second_identity(eng)
+    await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
+    # sentinels: rows the rebuild would overwrite if it touched the identity or the no-identity target
+    await _sql(
+        eng,
+        "UPDATE summary.ticket_daily d SET sum_ack_seconds = 777 FROM core.source_identity i "
+        "WHERE i.source_identity_id = d.source_identity_id AND i.source_key = 'ACC-B'",
+    )
+    await _sql(
+        eng,
+        "UPDATE summary.ticket_daily SET sum_ack_seconds = 888 WHERE source_identity_id IS NULL",
+    )
+    await _drain_queue(eng)
+    complete_before = await _days(eng, "ticket_daily")
+
+    await _sql(eng, "UPDATE core.ticket SET norm_severity = 'low' WHERE source_key = 'T2'")
+    results = await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
+
+    sentinel = await _rows(
+        eng,
+        "SELECT COALESCE(i.source_key, '-'), count(*), min(sum_ack_seconds), max(sum_ack_seconds) "
+        "FROM summary.ticket_daily d LEFT JOIN core.source_identity i USING (source_identity_id) "
+        "WHERE d.source_identity_id IS NULL OR i.source_key = 'ACC-B' GROUP BY 1 ORDER BY 1",
+    )
+    assert sentinel == [("-", 5, 888, 888), ("ACC-B", 5, 777, 777)]  # untouched
+    a_rows = await _rows(
+        eng,
+        "SELECT activity_date::text, norm_severity, opened_count, open_backlog_count "
+        "FROM summary.ticket_daily d JOIN core.source_identity i USING (source_identity_id) "
+        "WHERE i.source_key = 'ACC-tk' AND norm_class = 'incident' AND activity_date >= '2026-12-06' "
+        "ORDER BY 1, 2",
+    )
+    assert a_rows == [  # T2 is now 'low' (T1 stays 'high': resolved on the 6th, closed on the 7th)
+        ("2026-12-06", "high", 0, 0),
+        ("2026-12-06", "low", 1, 1),
+        ("2026-12-07", "high", 0, 0),
+        ("2026-12-07", "low", 0, 1),
+        ("2026-12-08", "low", 0, 1),
+        ("2026-12-09", "low", 0, 1),
+    ]
+    assert await _days(eng, "ticket_daily") == complete_before  # day_state untouched
+    queued = await _queue_state(eng)
+    assert queued and all(q[4] for q in queued)  # every queue row of the edit is processed
+    r = results[0]
+    assert r.days_built == 0  # no full day: the gap-free history and a zero lookback
+    assert r.target_days_built == 4  # T2 opened on the 6th: the 6th .. the 9th
+    assert r.queue_claimed == 1
+    assert r.targets_left == 0
+
+
+async def test_an_edit_to_a_ticket_without_an_identity_rebuilds_only_the_no_identity_rows(
+    eng: AsyncEngine,
+) -> None:
+    settings = _settings(rollup_lookback_days=0)
+    await _seed_second_identity(eng)
+    await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
+    await _sql(
+        eng,
+        "UPDATE summary.ticket_daily SET sum_ack_seconds = 777 WHERE source_identity_id IS NOT NULL",
+    )
+    await _drain_queue(eng)
+
+    await _sql(eng, "UPDATE core.ticket SET norm_severity = 'low' WHERE source_key = 'N1'")
+    results = await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
+
+    rows = await _rows(
+        eng,
+        "SELECT activity_date::text, norm_severity, opened_count, open_backlog_count, sum_ack_seconds "
+        "FROM summary.ticket_daily WHERE source_identity_id IS NULL ORDER BY 1, 2",
+    )
+    assert rows == [
+        ("2026-12-05", "low", 1, 1, 0),
+        ("2026-12-06", "low", 0, 1, 0),
+        ("2026-12-07", "low", 0, 1, 0),
+        ("2026-12-08", "low", 0, 1, 0),
+        ("2026-12-09", "low", 0, 1, 0),
+    ]
+    other = await _rows(
+        eng,
+        "SELECT count(*) FILTER (WHERE sum_ack_seconds = 777), count(*) "
+        "FROM summary.ticket_daily WHERE source_identity_id IS NOT NULL",
+    )
+    assert other[0][0] == other[0][1] > 0  # every identity row untouched
+    assert results[0].target_days_built == 5 and results[0].days_built == 0
+    assert all(q[4] for q in await _queue_state(eng))
+
+
+async def test_the_target_budget_splits_a_rebuild_and_queues_a_continuation(
+    eng: AsyncEngine,
+) -> None:
+    settings = _settings(rollup_lookback_days=0, rollup_max_target_days=2)
+    await _seed_second_identity(eng)
+    await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
+    await _drain_queue(eng)
+    await _sql(
+        eng, "UPDATE core.ticket SET norm_severity = 'low' WHERE source_key = 'T1'"
+    )  # from the 5th
+
+    first = await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
+
+    assert (first[0].target_days_built, first[0].targets_left) == (2, 1)
+    state = await _queue_state(eng)
+    assert state == [
+        ("ticket_day", "ACC-tk", "2026-12-05", "ticket update", True),
+        ("ticket_day", "ACC-tk", "2026-12-07", "rollup_cap_continuation", False),
+    ]
+    second = await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
+    assert (second[0].target_days_built, second[0].targets_left) == (2, 1)  # the 7th, 8th
+    third = await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
+    assert (third[0].target_days_built, third[0].targets_left) == (1, 0)  # the 9th: done
+    fourth = await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
+    assert (fourth[0].target_days_built, fourth[0].targets_left) == (0, 0)
+    assert all(q[4] for q in await _queue_state(eng))
+
+
+async def test_targets_are_served_oldest_waiting_first_and_the_rest_wait_untouched(
+    eng: AsyncEngine,
+) -> None:
+    settings = _settings(rollup_lookback_days=0, rollup_max_target_days=4)
+    await _seed_second_identity(eng)
+    await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
+    await _drain_queue(eng)
+    await _sql(eng, "UPDATE core.ticket SET norm_severity = 'low' WHERE source_key = 'B1'")
+    await _sql(eng, "UPDATE core.ticket SET norm_severity = 'low' WHERE source_key = 'T2'")
+
+    results = await rollup_pass(eng, settings, only="ticket_daily", today=TODAY)
+
+    # B (queued first): the 5th .. the 9th is 5 days, the budget is 4: it continues, T's identity waits
+    assert (results[0].target_days_built, results[0].targets_left) == (4, 2)
+    state = await _queue_state(eng)
+    assert [(q[1], q[2], q[3], q[4]) for q in state] == [
+        ("ACC-B", "2026-12-05", "ticket update", True),
+        ("ACC-tk", "2026-12-06", "ticket update", False),
+        ("ACC-B", "2026-12-09", "rollup_cap_continuation", False),
+    ]
+
+
+# ---- the backlog rule -----------------------------------------------------------------------------
+
+_BACKLOG_TICKETS = """
+INSERT INTO core.source_identity (source_system_id, source_key)
+SELECT source_system_id, 'ACC-F8' FROM core.source_system WHERE code = 'tk';
+INSERT INTO core.ticket (source_system_id, source_key, source_identity_id, opened_at, norm_class, norm_severity,
+                         norm_status, closed_at)
+SELECT s.source_system_id, k.key, i.source_identity_id, '2026-12-05 10:00+00', k.cls, 'low', k.status,
+       k.closed::timestamptz
+FROM core.source_system s JOIN core.source_identity i USING (source_system_id),
+(VALUES
+  ('F-NOTIME', 'request', 'closed', NULL),                         -- not open, no end time: never backlog
+  ('F-CANCEL', 'change', 'cancelled', '2026-12-07 12:00+00'),      -- backlog until its closed_at
+  ('F-OPEN', 'task', 'in_progress', NULL)                          -- open: backlog every day
+) k(key, cls, status, closed)
+WHERE s.code = 'tk' AND i.source_key = 'ACC-F8'
+"""
+
+
+async def test_the_backlog_rule_for_closed_cancelled_and_open_tickets(eng: AsyncEngine) -> None:
+    for stmt in _BACKLOG_TICKETS.split(";\n"):
+        await _sql(eng, stmt)
+    await _drain_queue(eng)
+
+    await rollup_pass(eng, _settings(), only="ticket_daily", today=TODAY)
+
+    rows = await _rows(
+        eng,
+        "SELECT norm_class, activity_date::text, open_backlog_count, closed_count "
+        "FROM summary.ticket_daily d JOIN core.source_identity i USING (source_identity_id) "
+        "WHERE i.source_key = 'ACC-F8' ORDER BY 1, 2",
+    )
+    assert rows == [
+        ("change", "2026-12-05", 1, 0),  # cancelled, closed_at on the 7th: counted until then
+        ("change", "2026-12-06", 1, 0),
+        ("change", "2026-12-07", 0, 1),  # ended before the end of the 7th
+        ("request", "2026-12-05", 0, 0),  # closed with no end time: left out of every day
+        ("task", "2026-12-05", 1, 0),
+        ("task", "2026-12-06", 1, 0),
+        ("task", "2026-12-07", 1, 0),
+        ("task", "2026-12-08", 1, 0),
+        ("task", "2026-12-09", 1, 0),
+    ]

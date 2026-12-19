@@ -5,9 +5,11 @@ advisory lock, delete the day's rows, ``INSERT ... SELECT ... GROUP BY`` from th
 counts, mark the day ``complete`` in ``summary.day_state``. Readers see the old day or the new day,
 never half of one. Day bounds are UTC ``timestamptz`` so the partitioned alert tables prune.
 
-Which days: see :func:`select_days` (gaps, queued rebuilds, a short lookback; never today; capped).
-The unprocessed queue rows of the table's own scopes are read first and exactly those ids are marked
-processed after the days are built. A crash leaves them unprocessed and the next pass redoes the work.
+Which days: see :func:`select_days` (gaps, ``*_all_day`` queue rows, a short lookback; never today;
+capped). Queue rows that name one identity (or the records naming none) are rebuilt for that identity
+only, oldest waiting first, see :func:`plan_targets`. The unprocessed queue rows of the table's own
+scopes are read first and exactly those ids are marked processed once their work is built. A crash leaves
+them unprocessed and the next pass redoes the work.
 """
 
 from __future__ import annotations
@@ -84,6 +86,10 @@ def select_days(
 
 # ---- the SQL, one set per table ------------------------------------------------------------------
 
+# ``{ident_e}`` ``{ident_t}`` ``{ident_a}`` (aliases e, t, a) are replaced by :func:`render_insert`: nothing
+# for a full day, or one identity's predicate for an identity rebuild. The text is generated (not an OR with
+# a boolean parameter) so the planner can push the identity into the views and use the identity indexes.
+
 _TICKET_START = "SELECT (min(opened_at) AT TIME ZONE 'UTC')::date FROM core.ticket"
 _ALERT_START = "SELECT (min(received_at) AT TIME ZONE 'UTC')::date FROM core.alert"
 
@@ -107,9 +113,9 @@ FROM (
            (e.is_top_level AND e.effective_opened_at >= :d0 AND e.effective_opened_at < :d1)::int AS top_opened,
            COALESCE(e.resolved_at >= :d0 AND e.resolved_at < :d1, false)::int AS resolved,
            COALESCE(e.closed_at >= :d0 AND e.closed_at < :d1, false)::int AS closed,
-           (e.norm_status <> 'cancelled'
-            AND NOT COALESCE(e.resolved_at < :d1, false)
-            AND NOT COALESCE(e.closed_at < :d1, false))::int AS backlog,
+           (NOT COALESCE(e.resolved_at < :d1, false)
+            AND NOT COALESCE(e.closed_at < :d1, false)
+            AND (e.is_open OR e.resolved_at IS NOT NULL OR e.closed_at IS NOT NULL))::int AS backlog,
            CASE WHEN e.acknowledged_at >= :d0 AND e.acknowledged_at < :d1
                 THEN GREATEST(extract(epoch FROM e.acknowledged_at - e.effective_opened_at), 0)::bigint
                 ELSE 0 END AS ack_s,
@@ -123,13 +129,13 @@ FROM (
                 THEN COALESCE(e.chain_time_worked_seconds, 0) ELSE 0 END AS worked_s,
            0 AS audit_opened
     FROM core.v_ticket_effective e
-    WHERE e.effective_opened_at < :d1
+    WHERE e.effective_opened_at < :d1 {ident_e}
     UNION ALL
     SELECT t.source_system_id, t.source_identity_id, t.offering_id, t.norm_class, t.norm_severity,
            0, 0, 0, 0, 0, 0, 0, 0, 0, 1
     FROM core.v_ticket_audit_mode a
     JOIN core.ticket t ON t.ticket_id = a.ticket_id
-    WHERE a.opened_at >= :d0 AND a.opened_at < :d1
+    WHERE a.opened_at >= :d0 AND a.opened_at < :d1 {ident_t}
   ) x
   GROUP BY source_system_id, source_identity_id, offering_id, norm_class, norm_severity
 ) g
@@ -152,7 +158,7 @@ SELECT CAST(:day AS date), a.source_system_id, a.source_identity_id, a.offering_
        COALESCE(sum(GREATEST(extract(epoch FROM a.disposition_at - a.received_at) * 1000, 0))
                 FILTER (WHERE a.disposition_at IS NOT NULL), 0)::bigint
 FROM core.v_alert_effective a
-WHERE a.received_at >= :d0 AND a.received_at < :d1
+WHERE a.received_at >= :d0 AND a.received_at < :d1 {ident_a}
 GROUP BY a.source_system_id, a.source_identity_id, a.offering_id, a.norm_severity
 """
 
@@ -180,6 +186,8 @@ class RollupTable:
     insert_sql: str
     scopes: tuple[str, ...]  # queue scopes this table answers to
     all_day_scope: str | None  # the scope a cap continuation row is written with
+    day_scope: str | None = None  # rows naming one identity: rebuild that identity's rows
+    noid_scope: str | None = None  # rows naming no identity: rebuild the identity-less rows
 
 
 TABLES: dict[str, RollupTable] = {
@@ -192,6 +200,8 @@ TABLES: dict[str, RollupTable] = {
             _TICKET_INSERT,
             ("ticket_day", "ticket_noid_day", "ticket_all_day"),
             "ticket_all_day",
+            "ticket_day",
+            "ticket_noid_day",
         ),
         RollupTable(
             "alert_daily",
@@ -200,6 +210,8 @@ TABLES: dict[str, RollupTable] = {
             _ALERT_INSERT,
             ("alert_day", "alert_noid_day", "alert_all_day"),
             "alert_all_day",
+            "alert_day",
+            "alert_noid_day",
         ),
         RollupTable(
             "alert_step_daily",
@@ -223,6 +235,8 @@ class TableResult:
     capped: bool = False  # the cap left wanted days for the next pass
     first_cut: date | None = None  # the oldest day the cap left out (None when not capped)
     gaps_left: int = 0  # never-completed days the cap left out
+    target_days_built: int = 0  # identity-scoped days rebuilt (not in days_built)
+    targets_left: int = 0  # targets with queued work left after the pass
 
 
 class RollupFailedError(Exception):
@@ -235,34 +249,136 @@ class RollupFailedError(Exception):
         self.causes = list(causes)
 
 
-async def _read_queue(
-    engine: AsyncEngine, spec: RollupTable
-) -> tuple[list[int], list[date | None]]:
+@dataclass(frozen=True, slots=True)
+class QueueRow:
+    rebuild_id: int
+    scope: str
+    source_identity_id: int | None
+    from_day: date | None
+
+
+@dataclass(frozen=True, slots=True)
+class TargetWork:
+    """One identity's (or the no-identity target's) rebuild: ``days`` to build now, oldest first, then
+    ``row_ids`` are marked processed. ``continue_from`` is the first day the budget left out (a
+    continuation row is queued for it), else None."""
+
+    identity_id: int | None
+    scope: str
+    row_ids: tuple[int, ...]
+    days: list[date]
+    continue_from: date | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TargetPlan:
+    work: list[TargetWork]  # in the order to run them
+    left: int  # targets with queued work left after the pass: continued ones and ones not reached
+
+
+def plan_targets(
+    rows: Sequence[QueueRow],
+    *,
+    start: date | None,
+    today: date,
+    complete: Collection[date],
+    full_days: Collection[date],
+    budget: int,
+    day_scope: str,
+    noid_scope: str,
+) -> TargetPlan:
+    """The identity-scoped rebuilds of one pass, oldest waiting first, at most ``budget`` days in all.
+
+    A target is one identity (``day_scope`` rows) or the records naming no identity (``noid_scope``
+    rows). Its days run from the earliest ``from_day`` of its rows (``None`` = ``start``, clamped up to
+    ``start``) to yesterday, less the days that are not complete (the full build handles those) and the
+    days of this pass's full plan. Targets are ordered by their oldest row, so a target that keeps getting
+    new old rows does not delay one that waited longer. A target the budget runs out in builds its oldest
+    days, is finished, and gets a continuation from the first day left out; targets after it are left
+    untouched.
+    """
+    yesterday = today - timedelta(days=1)
+    groups: dict[int | None, list[QueueRow]] = {}
+    for row in rows:
+        if row.scope == day_scope or row.scope == noid_scope:
+            key = row.source_identity_id if row.scope == day_scope else None
+            groups.setdefault(key, []).append(row)
+    done = set(complete)
+    full = set(full_days)
+    order = sorted(groups.items(), key=lambda kv: min(r.rebuild_id for r in kv[1]))
+    work: list[TargetWork] = []
+    left = 0
+    remaining = budget
+    for identity, group in order:
+        days: list[date] = []
+        if start is not None and start <= yesterday:
+            first = min(start if r.from_day is None else max(r.from_day, start) for r in group)
+            days = [
+                d
+                for d in (first + timedelta(days=i) for i in range((yesterday - first).days + 1))
+                if d in done and d not in full
+            ]
+        ids = tuple(sorted(r.rebuild_id for r in group))
+        scope = day_scope if identity is not None else noid_scope
+        if days and remaining <= 0:
+            left += 1  # not reached: its rows stay as they are
+            continue
+        if len(days) > remaining:
+            work.append(TargetWork(identity, scope, ids, days[:remaining], days[remaining]))
+            remaining = 0
+            left += 1
+            continue
+        remaining -= len(days)
+        work.append(TargetWork(identity, scope, ids, days))
+    return TargetPlan(work, left)
+
+
+async def _read_queue(engine: AsyncEngine, spec: RollupTable) -> list[QueueRow]:
     if not spec.scopes:
-        return [], []
+        return []
     async with transaction(engine, ACTOR) as conn:
         rows = (
             await conn.execute(
                 text(
-                    "SELECT rebuild_id, from_day FROM summary.rebuild_queue "
+                    "SELECT rebuild_id, scope, source_identity_id, from_day FROM summary.rebuild_queue "
                     "WHERE processed_at IS NULL AND scope = ANY(CAST(:scopes AS text[])) "
                     "ORDER BY rebuild_id"
                 ),
                 {"scopes": list(spec.scopes)},
             )
         ).all()
-    return [r[0] for r in rows], [r[1] for r in rows]
+    return [QueueRow(r[0], r[1], r[2], r[3]) for r in rows]
 
 
-async def _build_day(conn: AsyncConnection, spec: RollupTable, day: date) -> int:
+def render_insert(sql: str, mode: str) -> str:
+    """``mode``: ``all`` (every identity), ``id`` (``:sid``) or ``noid`` (no identity)."""
+    for alias in ("e", "t", "a"):
+        if mode == "all":
+            pred = ""
+        else:
+            pred = f"AND {alias}.source_identity_id " + ("= :sid" if mode == "id" else "IS NULL")
+        sql = sql.replace("{ident_" + alias + "}", pred)
+    return sql
+
+
+def _day_params(day: date) -> dict[str, object]:
     d0 = datetime(day.year, day.month, day.day, tzinfo=UTC)
-    params = {"day": day, "d0": d0, "d1": d0 + timedelta(days=1)}
+    return {"day": day, "d0": d0, "d1": d0 + timedelta(days=1)}
+
+
+async def _lock_day(conn: AsyncConnection, spec: RollupTable, day: date) -> None:
     await conn.execute(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:k, 0))"),
         {"k": f"rollup:{spec.name}:{day.isoformat()}"},
     )
+
+
+async def _build_day(conn: AsyncConnection, spec: RollupTable, day: date) -> int:
+    await _lock_day(conn, spec, day)
     await conn.execute(text(spec.delete_sql), {"day": day})
-    written = (await conn.execute(text(spec.insert_sql), params)).rowcount
+    written = (
+        await conn.execute(text(render_insert(spec.insert_sql, "all")), _day_params(day))
+    ).rowcount
     await conn.execute(
         text(
             "INSERT INTO summary.day_state (summary_table, day, status, completed_at) "
@@ -273,6 +389,22 @@ async def _build_day(conn: AsyncConnection, spec: RollupTable, day: date) -> int
         {"t": spec.name, "day": day},
     )
     return written
+
+
+async def _build_target_day(
+    conn: AsyncConnection, spec: RollupTable, day: date, identity_id: int | None
+) -> int:
+    """One identity's rows of one (complete) day: same lock as the full day, ``day_state`` untouched."""
+    await _lock_day(conn, spec, day)
+    params = _day_params(day)
+    if identity_id is None:
+        await conn.execute(text(spec.delete_sql + " AND source_identity_id IS NULL"), {"day": day})
+        return (await conn.execute(text(render_insert(spec.insert_sql, "noid")), params)).rowcount
+    await conn.execute(
+        text(spec.delete_sql + " AND source_identity_id = :sid"), {"day": day, "sid": identity_id}
+    )
+    params["sid"] = identity_id
+    return (await conn.execute(text(render_insert(spec.insert_sql, "id")), params)).rowcount
 
 
 _RESOLVED = "resolved:"  # prefix of the ``starts`` entries holding a table's resolved start
@@ -323,6 +455,16 @@ async def _resolve_start(
     return start
 
 
+async def _claim(conn: AsyncConnection, ids: Sequence[int]) -> None:
+    await conn.execute(
+        text(
+            "UPDATE summary.rebuild_queue SET processed_at = now() "
+            "WHERE rebuild_id = ANY(CAST(:ids AS bigint[])) AND processed_at IS NULL"
+        ),
+        {"ids": list(ids)},
+    )
+
+
 async def rollup_table(
     engine: AsyncEngine,
     settings: Settings,
@@ -333,11 +475,12 @@ async def rollup_table(
     """``starts`` caches the table-scan start query's answer for the rest of the pass (shared by the
     two alert tables)."""
     started = time.monotonic()
-    ids, queue_from = await _read_queue(engine, spec)
+    queue = await _read_queue(engine, spec)
     async with transaction(engine, ACTOR) as conn:
         start = settings.rollup_start_date
         if start is None:
-            start = await _resolve_start(conn, spec, queue_from, starts)
+            # every scope lowers the start: a back-dated record becomes a gap and is built in full
+            start = await _resolve_start(conn, spec, [r.from_day for r in queue], starts)
             if starts is not None:
                 starts.setdefault(_RESOLVED + spec.start_sql, start)
         complete = {
@@ -352,11 +495,13 @@ async def rollup_table(
                 )
             ).all()
         }
+    all_rows = [r for r in queue if r.scope == spec.all_day_scope]
+    all_ids = [r.rebuild_id for r in all_rows]
     plan = select_days(
         start=start,
         today=today,
         complete=complete,
-        queue_from=queue_from,
+        queue_from=[r.from_day for r in all_rows],
         lookback=settings.rollup_lookback_days,
         cap=settings.rollup_max_days,
     )
@@ -364,16 +509,10 @@ async def rollup_table(
     for day in plan.days:
         async with transaction(engine, ACTOR) as conn:
             rows += await _build_day(conn, spec, day)
-    if ids or (plan.first_cut is not None and spec.all_day_scope):
+    if all_ids or (plan.first_cut is not None and spec.all_day_scope):
         async with transaction(engine, ACTOR) as conn:
-            if ids:
-                await conn.execute(
-                    text(
-                        "UPDATE summary.rebuild_queue SET processed_at = now() "
-                        "WHERE rebuild_id = ANY(CAST(:ids AS bigint[])) AND processed_at IS NULL"
-                    ),
-                    {"ids": ids},
-                )
+            if all_ids:
+                await _claim(conn, all_ids)
             if plan.first_cut is not None and spec.all_day_scope:
                 await conn.execute(
                     text(
@@ -382,20 +521,56 @@ async def rollup_table(
                     ),
                     {"scope": spec.all_day_scope, "d": plan.first_cut},
                 )
+    claimed = len(all_ids)
+    target_days = 0
+    targets_left = 0
+    if spec.day_scope and spec.noid_scope:
+        tplan = plan_targets(
+            queue,
+            start=start,
+            today=today,
+            complete=complete,
+            full_days=plan.days,
+            budget=settings.rollup_max_target_days,
+            day_scope=spec.day_scope,
+            noid_scope=spec.noid_scope,
+        )
+        targets_left = tplan.left
+        for work in tplan.work:
+            for day in work.days:
+                async with transaction(engine, ACTOR) as conn:
+                    rows += await _build_target_day(conn, spec, day, work.identity_id)
+            target_days += len(work.days)
+            async with transaction(engine, ACTOR) as conn:
+                await _claim(conn, work.row_ids)
+                if work.continue_from is not None:
+                    await conn.execute(
+                        text(
+                            "INSERT INTO summary.rebuild_queue "
+                            "(scope, source_identity_id, from_day, reason) "
+                            "VALUES (:scope, :sid, :d, 'rollup_cap_continuation')"
+                        ),
+                        {"scope": work.scope, "sid": work.identity_id, "d": work.continue_from},
+                    )
+            claimed += len(work.row_ids)
     result = TableResult(
         spec.name,
         len(plan.days),
         rows,
-        len(ids),
+        claimed,
         round((time.monotonic() - started) * 1000),
         plan.first_cut is not None,
         plan.first_cut,
         plan.gaps_left,
+        target_days,
+        targets_left,
     )
     log.info(
         "rollup_table",
         table=result.table,
         days_built=result.days_built,
+        target_days_built=result.target_days_built,
+        targets_left=result.targets_left,
         rows_written=result.rows_written,
         queue_claimed=result.queue_claimed,
         capped=plan.first_cut is not None,
@@ -451,13 +626,15 @@ async def rollup_loop(
 ) -> None:
     """Repeat the pass every ``rollup_interval_s`` until ``stop`` is set. After a pass in which a
     capped table made progress (its first left-out day moved later, fewer never-built days were left
-    out than the pass before, or it was not capped before) the
+    out than the pass before, fewer identity targets were left than the pass before, or it was not
+    capped or had no targets left before) the
     pause is at most ``CAPPED_PAUSE_S``; a capped table that stands still (old queue rows keep
     re-queuing the same days) gets the full interval and, from the third such pass, a
     ``rollup_not_converging`` warning. A failed table is ignored for the pause. A failing pass is
     logged and the loop goes on."""
     log.info("rollup_started", interval_s=settings.rollup_interval_s)
     last_cut: dict[str, tuple[date, int]] = {}  # per capped table: (first_cut, gaps_left) last pass
+    last_targets: dict[str, int] = {}  # per table with identity work left: targets_left last pass
     stalled: dict[str, int] = {}  # per capped table: consecutive capped passes without progress
     while not stop.is_set():
         pause = settings.rollup_interval_s
@@ -468,13 +645,26 @@ async def rollup_loop(
         else:
             progressed = False
             for r in results:
-                if not r.capped or r.first_cut is None:
+                cut = r.capped and r.first_cut is not None
+                if not cut and r.targets_left <= 0:
                     last_cut.pop(r.table, None)
+                    last_targets.pop(r.table, None)
                     stalled.pop(r.table, None)
                     continue
-                before = last_cut.get(r.table)
-                last_cut[r.table] = (r.first_cut, r.gaps_left)
-                if before is None or r.first_cut > before[0] or r.gaps_left < before[1]:
+                moved = False
+                if cut and r.first_cut is not None:
+                    before = last_cut.get(r.table)
+                    last_cut[r.table] = (r.first_cut, r.gaps_left)
+                    moved = before is None or r.first_cut > before[0] or r.gaps_left < before[1]
+                else:
+                    last_cut.pop(r.table, None)
+                if r.targets_left > 0:
+                    before_t = last_targets.get(r.table)
+                    last_targets[r.table] = r.targets_left
+                    moved = moved or before_t is None or r.targets_left < before_t
+                else:
+                    last_targets.pop(r.table, None)
+                if moved:
                     progressed = True
                     stalled[r.table] = 0
                 else:

@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator
 from typing import Annotated
 
 from fastapi import Depends, Request
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from cem.api.auth import Caller, read_caller
@@ -26,9 +27,16 @@ def get_engine(request: Request) -> AsyncEngine:
 async def read_conn(
     caller: Annotated[Caller, Depends(read_caller)],
     engine: Annotated[AsyncEngine, Depends(get_engine)],
+    settings: Annotated[Settings, Depends(get_settings)],
 ) -> AsyncIterator[AsyncConnection]:
-    """A transaction with UTC/ISO and the audit actor applied. Reads: actor defaults to the app."""
+    """A transaction with UTC/ISO and the audit actor applied, and a ``statement_timeout`` of
+    ``CEM_API_STATEMENT_TIMEOUT_MS`` for this transaction only (``set_config(..., true)`` is
+    transaction-local, so it holds behind a transaction-mode pooler). Reads: actor defaults to the app."""
     async with transaction(engine, caller.actor) as conn:
+        await conn.execute(
+            text("SELECT set_config('statement_timeout', :ms, true)"),
+            {"ms": str(settings.api_statement_timeout_ms)},
+        )
         yield conn
 
 

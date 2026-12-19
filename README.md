@@ -106,6 +106,8 @@ first part of 16 or more characters is accepted as part of the secret). A refusa
 `CEM_API_KEYS=dashboards:read:<secret>,steward-ui:operate:<secret>`.
 
 - `Authorization: Bearer <secret>` on every call except `/api/v1/health/*`.
+- Every read route runs its statements under `CEM_API_STATEMENT_TIMEOUT_MS` (default 15000, `SET LOCAL` in the
+  request's transaction); a slower statement is cancelled and answered as `503 database_unavailable`.
 - `X-CEM-Actor: <person>` names the signed-in person (UTF-8, no control or format characters). The audit
   actor `<app>/<person>` must fit 200 characters, so the person may use `200 - len(app) - 1`: a longer
   value is refused (400 `invalid_actor`), never clipped. It is **required on writes** (400
@@ -512,16 +514,33 @@ the `changed_fields` of a `merge` row.
 (`scripts/run/rollup.sh` runs the loop; compose service `rollup`). A day is built in one transaction (delete the day,
 `INSERT ... SELECT` from `core.v_ticket_effective`, `core.v_ticket_audit_mode`, `core.v_alert_effective` and
 `core.alert_step`, mark complete) under an advisory lock per table and day, so a reader sees the old day or the new day.
-Per table it builds the days from the start to yesterday (UTC, never today) that are not complete, the
-days from the earliest `from_day` of the table's unprocessed `summary.rebuild_queue` rows (scopes `ticket_*` for
-`ticket_daily`, `alert_*` for `alert_daily`; `alert_step_daily` has none), and the last `CEM_ROLLUP_LOOKBACK_DAYS`. Over the cap, the last days and yesterday go
-first, then never-built days, then queue-driven rebuilds oldest first. It marks exactly the queue rows it read as processed afterwards. When the cap stops a pass early it queues one
-`<entity>_all_day` row from the first day it left out. One `rollup_table` log line per table per pass (`days_built`,
-`rows_written`, `queue_claimed`, `capped`, `duration_ms`). A failing table is logged (`rollup_table_failed`) and the others
+Per table it builds in full (every identity) the days from the start to yesterday (UTC, never today) that are not
+complete, the days from the earliest `from_day` of the table's unprocessed `<entity>_all_day` queue rows, and the last
+`CEM_ROLLUP_LOOKBACK_DAYS` (`alert_step_daily` has no queue). Over `CEM_ROLLUP_MAX_DAYS`, the last days and yesterday go
+first, then never-built days, then `*_all_day` rebuilds oldest first; when the cap stops a pass early it queues one
+`<entity>_all_day` row from the first day it left out. A queue row that names one identity (`ticket_day`, `alert_day`) or
+the records naming none (`ticket_noid_day`, `alert_noid_day`) rebuilds only those rows, per target (one identity, or the
+no-identity target): from the target's earliest `from_day` to yesterday, skipping days that are not complete (the full
+build handles those) and days built in full this pass, and leaving `day_state` alone. Targets are served oldest waiting row
+first, at most `CEM_ROLLUP_MAX_TARGET_DAYS` target-days a pass; a target the budget runs out in builds its oldest days,
+is marked processed and queues one `rollup_cap_continuation` row (same scope and identity) from the first day it left out,
+which waits behind everything queued before it; targets not reached keep their rows untouched. So a steady stream of edits
+to old tickets of one identity costs that identity's rows only and cannot starve another target. Back-dated rows of any
+scope still lower the start, so a back-dated record becomes a gap and is built in full. A pass marks exactly the queue rows
+it read as processed once their work is built. One `rollup_table` log line per table per pass (`days_built`,
+`target_days_built`, `targets_left`, `rows_written`, `queue_claimed`, `capped`, `duration_ms`).
+
+*Open backlog.* A ticket counts in a day's `open_backlog_count` when it was opened before the day's end and not ended
+before it. Ended means `resolved_at` or `closed_at` before the day's end, whatever the status (a cancelled ticket with a
+`closed_at` counts until then). A ticket whose current status is not open (`core.norm_status.is_open`) and that has neither
+`resolved_at` nor `closed_at` has no usable end time and is left out of the backlog for every day. `updated_at` is not an
+end time: it moves on every re-pull.
+
+A failing table is logged (`rollup_table_failed`) and the others
 still run, and one `rollup_pass_failed` event names them; the loop keeps going (compose restarts it if it dies). A one-shot run
 exits 3 when every failed table failed because the database is unavailable (see the exit codes), else 1. After a capped pass
-in which a capped table moved on (its first left-out day is later than the last pass's, fewer never-built days were left out, or it was not capped
-before) the loop
+in which a capped table moved on (its first left-out day is later than the last pass's, fewer never-built days were left out, fewer identity
+targets were left, or it was not capped or had no targets left before) the loop
 waits at most 60 s, not the full interval; a capped table that stands still gets the full interval and, from the third such
 pass, a `rollup_not_converging` warning. Without `CEM_ROLLUP_START_DATE` the start is the earliest day already built, lowered
 by queued rebuilds (never below the first real record; a queue row with no `from_day` means the first real record); once
@@ -530,6 +549,7 @@ days exist, unsetting `CEM_ROLLUP_START_DATE` does not move the start earlier th
 | Setting | Default | Meaning |
 |---|---|---|
 | `CEM_ROLLUP_MAX_DAYS` | 100 | most days built per table per pass; must be greater than `CEM_ROLLUP_LOOKBACK_DAYS` + 1 |
+| `CEM_ROLLUP_MAX_TARGET_DAYS` | 2000 | most identity-scoped days (queue rows naming one identity or none) rebuilt per table per pass |
 | `CEM_ROLLUP_LOOKBACK_DAYS` | 3 | last days rebuilt every pass (late records the triggers do not queue) |
 | `CEM_ROLLUP_INTERVAL_S` | 3600 | seconds between passes of `--loop` |
 | `CEM_ROLLUP_START_DATE` | unset | first day to build (default: the earliest day already built, else first ticket open / alert receipt day, which scans the whole table). Setting it is recommended in production |

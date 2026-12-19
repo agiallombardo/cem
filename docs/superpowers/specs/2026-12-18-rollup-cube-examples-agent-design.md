@@ -20,12 +20,26 @@ advisory lock per (table, day) makes two runners serialize instead of colliding.
 **Which days, per table, at most `CEM_ROLLUP_MAX_DAYS` (100) a pass, never today (UTC):**
 
 1. every day from the table's start to yesterday that is not `complete` (gaps and never-built days);
-2. every day from the earliest `from_day` of the table's unprocessed queue rows (NULL = from the start);
+2. every day from the earliest `from_day` of the table's unprocessed `*_all_day` queue rows (NULL = from the start);
 3. the last `CEM_ROLLUP_LOOKBACK_DAYS` (3) days, for late-arriving records the triggers do not queue.
 
 When more are wanted than the cap, the priority is: the last-days window (and yesterday), then the never-built
-gap days, then the queue-driven rebuilds oldest first, so old queue rows cannot starve the newest days. The
-continuation row starts at the oldest day left out.
+gap days, then the `*_all_day` rebuilds oldest first, so old queue rows cannot starve the newest days. The
+continuation row starts at the oldest day left out. These are full days: every identity.
+
+**Identity rebuilds (targets).** A `ticket_day` / `alert_day` row names one identity and a `*_noid_day` row means the
+records naming none; the triggers already queue every identity a change touches (old, new, chain). They are not
+widened to full days. Per target (one identity, or the no-identity target) the pass rebuilds that target's rows
+only, from its earliest `from_day` (NULL = start, clamped up to the start) to yesterday, less the days that are not
+complete (gaps, built in full) and the days of this pass's full plan. A target-day is one transaction under the
+same advisory lock as the full day: delete `activity_date = day AND source_identity_id = :sid` (`IS NULL` for the
+no-identity target), insert with the same predicate written into the SQL text (so the planner reaches
+`ticket_identity_opened_idx` through `v_ticket_effective` instead of reading every ticket), `day_state` untouched.
+Targets run oldest waiting row first, at most `CEM_ROLLUP_MAX_TARGET_DAYS` (2000) target-days a pass. A target the
+budget runs out in builds its oldest days, is marked processed and queues one `rollup_cap_continuation` row
+(same scope and identity) from the first day left out; it joins the back of the line, so new old rows of a busy
+identity cannot starve another target, and targets not reached keep their rows untouched. Back-dated rows of any
+scope still lower the start, so a back-dated record becomes a gap and is built in full.
 
 The start is `CEM_ROLLUP_START_DATE` when set (recommended in production), else the earliest day already in
 `summary.day_state` for the table (and any older queued `from_day`), else the first ticket open / alert receipt
@@ -33,8 +47,8 @@ day (a scan of the table, once per pass, shared by the two alert tables).
 
 **Queue.** The pass reads the unprocessed `summary.rebuild_queue` rows of its own scopes
 (`ticket_day`, `ticket_noid_day`, `ticket_all_day` → `ticket_daily`; `alert_day`, `alert_noid_day`,
-`alert_all_day` → `alert_daily`), rebuilds whole days (every identity: simpler, and correct), then marks
-exactly the row ids it read as processed. A crash leaves them unprocessed and the next pass redoes the work.
+`alert_all_day` → `alert_daily`), rebuilds full days for `*_all_day` rows and per-identity days for the rest (see Identity rebuilds), then marks
+exactly the row ids it read as processed once their work is built. A crash leaves them unprocessed and the next pass redoes the work.
 When the cap stops a pass before yesterday, the same transaction that marks the rows inserts one
 `<entity>_all_day` row from the first unbuilt day, so progress is kept. `identity`, `customer` and
 `all_sold` rows are left for the sold-vs-observed job.
@@ -46,7 +60,7 @@ and cut-over shadows out), grouped by source system, identity, offering, class a
 |---|---|
 | `opened_count`, `top_level_opened_count` | `effective_opened_at` on the day (top level: `is_top_level`) |
 | `resolved_count`, `closed_count` | `resolved_at` / `closed_at` on the day |
-| `open_backlog_count` | opened by the end of the day, not resolved or closed by then, status not `cancelled`. Computed from timestamps, so a rebuild gives the same answer unless the records changed |
+| `open_backlog_count` | opened before the end of the day and not ended before it. Ended = `resolved_at` or `closed_at` before the day's end, whatever the status (a cancelled ticket with a `closed_at` counts until then). A ticket whose status is not open (`core.norm_status.is_open`) with neither timestamp has no usable end time and is in no day's backlog. `updated_at` is not an end time (it moves on every re-pull). Computed from timestamps, so a rebuild gives the same answer unless the records changed |
 | `sum_ack_seconds`, `sum_first_response_seconds` | on the day of the acknowledgement / first response, from `effective_opened_at`, never negative |
 | `sum_resolve_seconds`, `sum_time_worked_seconds` | on the resolve day; time worked is `chain_time_worked_seconds` |
 | `audit_mode_opened_count` | `core.v_ticket_audit_mode` opened on the day; in no other count |
@@ -68,11 +82,11 @@ other tables still run (one `rollup_pass_failed` event per pass); the loop carri
 one-shot run exits 3 when every failure is the database being unavailable, else 1. After a capped pass in which
 a capped table made progress (its first left-out day moved later, or fewer never-built days were left out) the loop waits at most 60 s instead of the full
 interval; a capped table that stands still gets the full interval and a `rollup_not_converging` warning from
-the third pass. `CEM_ROLLUP_MAX_DAYS` must exceed `CEM_ROLLUP_LOOKBACK_DAYS` + 1.
+the third pass (fewer identity targets left than the pass before also counts as progress). `CEM_ROLLUP_MAX_DAYS` must exceed `CEM_ROLLUP_LOOKBACK_DAYS` + 1.
 
 **Known limits.** A disposition that lands more than the lookback after receipt is not reflected until that
-day is rebuilt. Ticket days read the whole effective view (about 2 s at 2 million tickets), so a 100-day
-backfill is minutes, not seconds.
+day is rebuilt. Full ticket days read the whole effective view (about 2 s at 2 million tickets), so a 100-day
+backfill is minutes, not seconds; an identity rebuild reads that identity's tickets only.
 
 ## 2. Cube examples (`cube/examples/`)
 

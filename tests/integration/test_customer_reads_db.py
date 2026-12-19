@@ -358,3 +358,96 @@ async def test_the_reads_need_a_key(client: httpx.AsyncClient, world: World) -> 
     ):
         r = await client.get(path, headers={"Authorization": "Bearer wrong-key-000000000000"})
         assert r.status_code == 401, path
+
+
+_OLD_ORDER = (
+    "SELECT t.ticket_id FROM core.v_ticket_effective t WHERE t.source_identity_id IN "
+    "(SELECT lc.source_identity_id FROM core.v_identity_last_customer lc WHERE lc.customer_id = :c) "
+    "ORDER BY t.effective_opened_at DESC, t.ticket_id DESC"
+)
+
+
+async def test_tickets_of_a_customer_with_many_identities_page_like_one_sorted_query(
+    engine: AsyncEngine, client: httpx.AsyncClient
+) -> None:
+    """Several identities, many tickets, repeated open times (the id breaks ties), one migration chain
+    whose hops sit on different identities: the pages concatenate to the single-query order."""
+    tag = uuid.uuid4().hex[:8]
+    async with transaction(engine, "test") as conn:
+        system = await _one(
+            conn,
+            "INSERT INTO core.source_system (code, name, domain) VALUES (:c, :c, 'ticketing') "
+            "RETURNING source_system_id",
+            c=f"it_pg_{tag}",
+        )
+        customer = await _one(
+            conn,
+            "INSERT INTO core.customer (display_name) VALUES (:n) RETURNING customer_id",
+            n=f"Paged {tag}",
+        )
+        idents = []
+        for n in range(3):
+            ident = await _one(
+                conn,
+                "INSERT INTO core.source_identity (source_system_id, source_key, source_name, norm_status) "
+                "VALUES (:s, :k, :k, 'active') RETURNING source_identity_id",
+                s=system,
+                k=f"pg{n}-{tag}",
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO core.identity_link (source_identity_id, customer_id, match_method, "
+                    "confidence, link_status, decided_by) VALUES (:i, :c, 'manual', 1, 'confirmed', 't')"
+                ),
+                {"i": ident, "c": customer},
+            )
+            idents.append(ident)
+        await conn.execute(
+            text(
+                "INSERT INTO core.ticket (source_system_id, source_key, source_identity_id, opened_at, norm_status) "
+                "SELECT :s, 'P' || g || '-' || :tag, (ARRAY[:a, :b, :c])[1 + g % 3], "
+                "timestamptz '2026-01-01 00:00+00' + (g / 4) * interval '1 hour', 'in_progress' "
+                "FROM generate_series(0, 59) g"
+            ),
+            {"s": system, "tag": tag, "a": idents[0], "b": idents[1], "c": idents[2]},
+        )
+        # a migration chain: the legacy hop on identity 0, the counted hop on identity 1; opened_at is the
+        # chain's start, so it sorts away from the counted row's own opened_at
+        legacy = await _one(
+            conn,
+            "INSERT INTO core.ticket (source_system_id, source_key, source_identity_id, opened_at, norm_status) "
+            "VALUES (:s, :k, :i, '2025-12-01 00:00+00', 'closed') RETURNING ticket_id",
+            s=system,
+            k=f"L-{tag}",
+            i=idents[0],
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO core.ticket (source_system_id, source_key, source_identity_id, opened_at, norm_status, "
+                "migrated_from_ticket_id, chain_depth) VALUES (:s, :k, :i, '2026-01-01 00:30+00', 'in_progress', :l, 1)"
+            ),
+            {"s": system, "k": f"H-{tag}", "i": idents[1], "l": legacy},
+        )
+        # a second chain whose effective time (the legacy hop's 07:30) falls in the middle of the plain tickets,
+        # the head itself sitting later (13:00) on another identity: it must surface mid-paging
+        legacy2 = await _one(
+            conn,
+            "INSERT INTO core.ticket (source_system_id, source_key, source_identity_id, opened_at, norm_status) "
+            "VALUES (:s, :k, :i, '2026-01-01 07:30+00', 'closed') RETURNING ticket_id",
+            s=system,
+            k=f"L2-{tag}",
+            i=idents[0],
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO core.ticket (source_system_id, source_key, source_identity_id, opened_at, norm_status, "
+                "migrated_from_ticket_id, chain_depth) VALUES (:s, :k, :i, '2026-01-01 13:00+00', 'in_progress', :l, 1)"
+            ),
+            {"s": system, "k": f"H2-{tag}", "i": idents[2], "l": legacy2},
+        )
+        expected = [r[0] for r in (await conn.execute(text(_OLD_ORDER), {"c": customer})).all()]
+    assert len(expected) == 62  # 60 plain tickets + the two chains' counted hops
+
+    for limit in (4, 7, 200):
+        items = await _ticket_pages(client, customer, limit=limit)
+        assert [i["ticket_id"] for i in items] == expected
