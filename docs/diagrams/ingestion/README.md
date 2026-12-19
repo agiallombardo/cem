@@ -8,7 +8,7 @@ How the eight dlt feeds run (configuration in [docs/ingestion-dlt.md](../../inge
 | ServiceNow | `ticket` (`incident`, configurable), `alert` (`em_alert`), `security_incident` (`sn_si_incident`), `mss_case` (`sn_customerservice_case`, configurable) | `delta` |
 
 Drawn with [Archify](https://github.com/tt-a1i/archify) from the code, mainly
-`src/cem/ingestion/staged.py`, `extract/` and `runner.py` (data flow at commit `e4c6f5b`, run sequence
+`src/cem/ingestion/staged.py`, `extract/` and `runner.py` (data flow at commit `382e1e0`, run sequence
 at `98931c6`).
 
 **All eight land in `landing` only, so no [Cube](../../../cube/README.md) business cube shows their records yet.**

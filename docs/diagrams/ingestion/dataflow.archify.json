@@ -9,7 +9,7 @@
   "repository": {
    "url": "https://github.com/agiallombardo/cem.git",
    "provider": "github",
-   "revision": "e4c6f5bc05675d3e58d490b59e8cb57c7e5f7870"
+   "revision": "382e1e0f5f0eef9d13df37342e75e6cb4019f490"
   },
   "feedback_links": false
  },
@@ -56,8 +56,8 @@
    "sources": [
     {
      "path": "src/cem/ingestion/extract/servicenow.py",
-     "line": 160,
-     "end_line": 306
+     "line": 192,
+     "end_line": 340
     }
    ]
   },
@@ -76,8 +76,8 @@
     },
     {
      "path": "src/cem/ingestion/extract/transform.py",
-     "line": 107,
-     "end_line": 155
+     "line": 109,
+     "end_line": 157
     }
    ]
   },
