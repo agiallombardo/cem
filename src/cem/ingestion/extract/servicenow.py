@@ -1,4 +1,4 @@
-"""ServiceNow ticket source: Table API (`/api/now/table/<table>`), keyset-paged, via dlt's
+"""ServiceNow sources (tickets, alerts, security incidents, MSS cases): Table API (`/api/now/table/<table>`), keyset-paged, via dlt's
 RESTClient.
 
 Records are emitted with CEM names, only for fields the feed allow-lists; `sysparm_fields` lists
@@ -33,6 +33,11 @@ and either access_token or username + password; ticket_field_<CEM name> reads a 
 another task field (see ``http.field_map``). The integration user's time zone MUST be UTC: the
 `sys_updated_on` filter is interpreted in it. The filter is `>=` (the boundary row is re-read; the
 payload hash makes that free).
+
+Alerts are read from `em_alert` and security incidents from `sn_si_incident`. MSS cases are read from
+`mss_case_table` (default `sn_customerservice_case`); `mss_case_query` is an optional encoded query
+(see ``check_filter``) ANDed to every one of their requests. ticket_field_ above has one counterpart
+per feed: alert_field_, security_incident_field_, mss_case_field_.
 """
 
 from __future__ import annotations
@@ -64,21 +69,67 @@ TICKET_FIELDS = {
     "sys_updated_on": "source_updated_at",
 }
 
+# em_alert field -> CEM name. No node, resource or message: host names and free text.
+ALERT_FIELDS = {
+    "sys_id": "source_key",
+    "number": "source_number",
+    "state": "source_status",
+    "severity": "source_severity",
+    "source": "source_tool",
+    "incident": "source_incident_key",
+    "cmdb_ci": "source_ci_key",
+    "initial_event_time": "first_event_at",
+    "closed_at": "closed_at",
+    "sys_updated_on": "source_updated_at",
+}
+
+ALERT_TABLE = "em_alert"
+SECURITY_INCIDENT_TABLE = "sn_si_incident"
+DEFAULT_MSS_CASE_TABLE = "sn_customerservice_case"
+_TABLE = r"[a-z0-9_]+"
+MAX_FILTER_LENGTH = 2000
+# One condition of an encoded query. Field names are lower case, so the upper-case keywords that
+# would break keyset paging (NQ, ORDERBY, GROUPBY, EQ) cannot be read as a condition.
+_CONDITION = re.compile(
+    r"(?:OR)?[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*"
+    r"(?:(?:!=|>=|<=|=|>|<|IN|NOT IN|LIKE|NOT LIKE|STARTSWITH|ENDSWITH)[^^]*|ISEMPTY|ISNOTEMPTY)"
+)
+
 _TS = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")
 _ID = re.compile(r"[A-Za-z0-9_-]+")
 ORDER = "ORDERBYsys_updated_on^ORDERBYsys_id"
 
 
-def build_query(lower: str | None, inclusive: bool = True) -> str:
-    """Encoded query: rows at (inclusive) or after `lower` ('YYYY-MM-DD HH:MM:SS', validated)."""
-    if lower is None:
-        return ORDER
-    return f"sys_updated_on{'>=' if inclusive else '>'}{lower}^{ORDER}"
+def check_filter(name: str, value: str) -> str:
+    """An operator's encoded query: conditions joined by ``^`` (AND) or ``^OR``, nothing else.
+    ``^OR`` binds to the condition before it, so the paging conditions ANDed after it still apply to
+    every row. Script values (``javascript:``) are refused."""
+    conditions = value.split("^")
+    if (
+        len(value) > MAX_FILTER_LENGTH
+        or not value.isprintable()
+        or "javascript:" in value.lower()
+        or conditions[0].startswith("OR")
+        or not all(_CONDITION.fullmatch(c) for c in conditions)
+    ):
+        raise http.SourceConfigError(f"sources.{SECTION}.{name} has an invalid format")
+    return value
 
 
-def build_group_query(ts: str, after_sys_id: str) -> str:
+def _join(*parts: str | None) -> str:
+    return "^".join(part for part in parts if part)
+
+
+def build_query(lower: str | None, inclusive: bool = True, where: str | None = None) -> str:
+    """Encoded query: rows at (inclusive) or after `lower` ('YYYY-MM-DD HH:MM:SS', validated),
+    matching `where` (checked by ``check_filter``)."""
+    bound = None if lower is None else f"sys_updated_on{'>=' if inclusive else '>'}{lower}"
+    return _join(where, bound, ORDER)
+
+
+def build_group_query(ts: str, after_sys_id: str, where: str | None = None) -> str:
     """Rest of one timestamp group: same second, sys_id after the last one read (both validated)."""
-    return f"sys_updated_on={ts}^sys_id>{after_sys_id}^ORDERBYsys_id"
+    return _join(where, f"sys_updated_on={ts}", f"sys_id>{after_sys_id}", "ORDERBYsys_id")
 
 
 def _auth() -> Any:
@@ -106,26 +157,28 @@ def _value(v: Any) -> Any:
     return None if v == "" else v
 
 
-def servicenow_tickets(
-    cfg: FeedConfig, since: datetime | None, *, session: Any = None
+def _records(
+    cfg: FeedConfig,
+    since: datetime | None,
+    table: str,
+    defaults: dict[str, str],
+    session: Any,
+    where: str | None = None,
 ) -> Iterator[dict[str, Any]]:
-    """Tickets updated since `since` (all when None), as CEM-named dicts. `session` is a test
-    seam. Settings are validated when called, not on first iteration."""
+    """Rows of `table` matching `where` updated since `since` (all when None), as CEM-named dicts.
+    Settings are validated when called, not on first iteration."""
     from dlt.sources.helpers.rest_client.client import RESTClient
     from dlt.sources.helpers.rest_client.paginators import SinglePagePaginator
 
     base_url = http.require_base_url(SECTION)
     auth = _auth()
-    table = http.require_pattern(
-        SECTION, "table", http.setting(SECTION, "table") or DEFAULT_TABLE, r"[a-z0-9_]+"
-    )
     page_size = http.int_setting(SECTION, "page_size", DEFAULT_PAGE_SIZE, 1, http.MAX_PAGE_SIZE)
     page_cap = http.max_pages(SECTION)
-    fields = http.field_map(SECTION, "ticket", TICKET_FIELDS, r"[a-z0-9_]+")
+    fields = http.field_map(SECTION, cfg.entity, defaults, r"[a-z0-9_]+")
     wanted = {sn: cem for sn, cem in fields.items() if cem in cfg.allow}
     for needed in ("sys_id", "sys_updated_on"):
         if needed not in wanted:
-            raise http.SourceConfigError(f"feed allow-list must include {TICKET_FIELDS[needed]!r}")
+            raise http.SourceConfigError(f"feed allow-list must include {defaults[needed]!r}")
     start = http.as_utc(since)
     lower0 = start.strftime("%Y-%m-%d %H:%M:%S") if start is not None else None
     client = RESTClient(
@@ -164,9 +217,9 @@ def servicenow_tickets(
         expected = 0  # rows matching when the extract started
         for request in range(page_cap):
             if group_ts is None or last is None:
-                query = build_query(lower, inclusive)
+                query = build_query(lower, inclusive, where)
             else:
-                query = build_group_query(group_ts, last[1])
+                query = build_group_query(group_ts, last[1], where)
             first = request == 0
             rows, total = fetch(query, count=first)
             if first:
@@ -214,3 +267,40 @@ def servicenow_tickets(
             )
 
     return records()
+
+
+def servicenow_tickets(
+    cfg: FeedConfig, since: datetime | None, *, session: Any = None
+) -> Iterator[dict[str, Any]]:
+    """Tickets from the `table` setting. `session` is a test seam (here and below)."""
+    table = http.require_pattern(
+        SECTION, "table", http.setting(SECTION, "table") or DEFAULT_TABLE, _TABLE
+    )
+    return _records(cfg, since, table, TICKET_FIELDS, session)
+
+
+def servicenow_alerts(
+    cfg: FeedConfig, since: datetime | None, *, session: Any = None
+) -> Iterator[dict[str, Any]]:
+    return _records(cfg, since, ALERT_TABLE, ALERT_FIELDS, session)
+
+
+def servicenow_security_incidents(
+    cfg: FeedConfig, since: datetime | None, *, session: Any = None
+) -> Iterator[dict[str, Any]]:
+    return _records(cfg, since, SECURITY_INCIDENT_TABLE, TICKET_FIELDS, session)
+
+
+def servicenow_mss_cases(
+    cfg: FeedConfig, since: datetime | None, *, session: Any = None
+) -> Iterator[dict[str, Any]]:
+    table = http.require_pattern(
+        SECTION,
+        "mss_case_table",
+        http.setting(SECTION, "mss_case_table") or DEFAULT_MSS_CASE_TABLE,
+        _TABLE,
+    )
+    where = http.setting(SECTION, "mss_case_query")
+    if where is not None:
+        where = check_filter("mss_case_query", where)
+    return _records(cfg, since, table, TICKET_FIELDS, session, where)

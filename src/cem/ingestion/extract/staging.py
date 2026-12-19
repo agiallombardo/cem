@@ -23,8 +23,18 @@ import structlog
 from cem.ingestion.errors import LoaderConfigError
 from cem.ingestion.extract import http
 from cem.ingestion.extract.feeds import REJECT_COLUMN, SEQ_COLUMN, FeedConfig
-from cem.ingestion.extract.salesforce import salesforce_accounts
-from cem.ingestion.extract.servicenow import servicenow_tickets
+from cem.ingestion.extract.salesforce import (
+    salesforce_accounts,
+    salesforce_opportunities,
+    salesforce_opportunity_lines,
+    salesforce_products,
+)
+from cem.ingestion.extract.servicenow import (
+    servicenow_alerts,
+    servicenow_mss_cases,
+    servicenow_security_incidents,
+    servicenow_tickets,
+)
 from cem.ingestion.extract.transform import to_row
 
 if TYPE_CHECKING:
@@ -42,7 +52,13 @@ RecordSource = Callable[[FeedConfig, datetime | None], Iterable[dict[str, Any]]]
 
 _SOURCES: dict[tuple[str, str], RecordSource] = {
     ("salesforce", "account"): salesforce_accounts,
+    ("salesforce", "opportunity"): salesforce_opportunities,
+    ("salesforce", "opportunity_line"): salesforce_opportunity_lines,
+    ("salesforce", "product"): salesforce_products,
     ("servicenow", "ticket"): servicenow_tickets,
+    ("servicenow", "alert"): servicenow_alerts,
+    ("servicenow", "security_incident"): servicenow_security_incidents,
+    ("servicenow", "mss_case"): servicenow_mss_cases,
 }
 
 

@@ -142,8 +142,11 @@ class StagedLoader(Loader):
         updated: datetime | None = None
         try:
             for name in self.feed.allow:
-                value = payload[name]
-                if self.feed.column_types[name] == "timestamp" and value is not None:
+                value, kind = payload[name], self.feed.column_types[name]
+                if value is not None and kind in ("bool", "double"):
+                    # some destinations return 0/1 or a Decimal: the payload hash must not move
+                    payload[name] = bool(value) if kind == "bool" else float(value)
+                if kind == "timestamp" and value is not None:
                     stamp = _utc(value)
                     payload[name] = stamp.isoformat()
                     if name == self.feed.updated_at_field:

@@ -6,7 +6,7 @@ No error raised or stored here quotes a source value.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -89,6 +89,21 @@ def to_utc(value: str, zone: str) -> str:
         raise ValueError("not a usable ISO-8601 timestamp") from None
 
 
+def _check_type(name: str, value: object, cfg: FeedConfig) -> None:
+    """A boolean, number or date field must hold one: anything else (a field setting pointing at
+    text) rejects its row, and cannot reach the typed staging column or put text in a date."""
+    kind = cfg.column_types.get(name)
+    ok = True
+    if kind == "bool":
+        ok = isinstance(value, bool)
+    elif kind == "double":
+        ok = isinstance(value, int | float) and not isinstance(value, bool)
+    elif name in cfg.date_fields:
+        ok = isinstance(value, str) and date.fromisoformat(value).isoformat() == value
+    if not ok:
+        raise ValueError(f"field {name!r} does not hold its type")
+
+
 def strip(record: Mapping[str, Any], cfg: FeedConfig) -> dict[str, Any]:
     """Keep only allow-listed fields; apply ID and local-time conversions.
 
@@ -102,6 +117,9 @@ def strip(record: Mapping[str, Any], cfg: FeedConfig) -> dict[str, Any]:
     for k in cfg.sf_id_fields:
         if out.get(k) is not None:
             out[k] = sf_id_15_to_18(out[k])
+    for k, v in out.items():
+        if v is not None:
+            _check_type(k, v, cfg)
     for k, zone in cfg.local_time_fields.items():
         if out.get(k) is not None:
             out[k] = to_utc(out[k], zone)

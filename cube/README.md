@@ -3,7 +3,8 @@
 YAML data models (`model/cubes/`) over the summary tables and question views the migrations create
 (`migrations/sql/0001` to `0008`).
 
-**The dlt feeds are not in these cubes yet.** The `salesforce` / `account` and `servicenow` / `ticket`
+**The dlt feeds are not in these cubes yet.** The `salesforce` (`account`, `opportunity`,
+`opportunity_line`, `product`) and `servicenow` (`ticket`, `alert`, `security_incident`, `mss_case`)
 feeds ([docs/ingestion-dlt.md](../docs/ingestion-dlt.md)) land in `landing` only. Nothing promotes
 them into `core` or `summary`, so `tickets`, `alerts`, `contracts` and `current_overage` show no data
 for them. Only `feed_health` and `late_feed` report on their runs, once the feeds are registered.

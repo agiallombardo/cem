@@ -1,7 +1,7 @@
 # dlt ingestion diagrams
 
-How the two dlt feeds run: `salesforce` / `account` and `servicenow` / `ticket`
-(configuration in [docs/ingestion-dlt.md](../../ingestion-dlt.md)). Drawn with
+How the dlt feeds run, drawn for `salesforce` / `account` and `servicenow` / `ticket` (the other
+Salesforce and ServiceNow feeds run the same way; configuration in [docs/ingestion-dlt.md](../../ingestion-dlt.md)). Drawn with
 [Archify](https://github.com/tt-a1i/archify) from the code at commit `98931c6`, mainly
 `src/cem/ingestion/staged.py`, `extract/staging.py` and `runner.py`.
 
