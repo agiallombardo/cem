@@ -142,6 +142,8 @@ health view calls it stuck. Raise it if the first load takes longer:
 
 ```sql
 BEGIN;
+SET LOCAL TimeZone = 'UTC';
+SET LOCAL DateStyle = 'ISO, MDY';
 SET LOCAL cem.actor = 'operator:first-load';
 UPDATE landing.feed SET max_run_time = interval '12 hours'
 WHERE entity = 'alert'
@@ -288,6 +290,8 @@ To stop the scheduler queuing a registered feed (here two; list yours):
 
 ```sql
 BEGIN;
+SET LOCAL TimeZone = 'UTC';
+SET LOCAL DateStyle = 'ISO, MDY';
 SET LOCAL cem.actor = 'operator:disable-unused-feeds';
 UPDATE landing.feed SET is_enabled = false
 WHERE entity IN ('alert', 'security_incident')
