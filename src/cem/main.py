@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import sys
 from collections.abc import AsyncIterator
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from contextlib import asynccontextmanager
 from typing import Any, NoReturn
 
@@ -18,7 +20,12 @@ from cem.api.errors import register_exception_handlers
 from cem.api.middleware import RequestContextMiddleware
 from cem.api.router import api_router
 from cem.config import Settings, api_fallback_reason, get_settings_or_exit
-from cem.db.engine import api_url_is_set, create_api_check_engine, create_api_engine
+from cem.db.engine import (
+    ROLE_CHECK_DEADLINE_S,
+    api_url_is_set,
+    create_api_check_engine,
+    create_api_engine,
+)
 from cem.db.roles import ROLE_CHECK_FAILED, RoleCheck, RoleGuard, startup_role_check
 from cem.ingestion.registry import load_sources
 from cem.logging import configure_logging, error_fields
@@ -61,13 +68,27 @@ def _refuse(log: Any, setting: str, reason: str, line: str, **fields: object) ->
     raise SystemExit(2)
 
 
-def _run_role_check(settings: Settings) -> RoleCheck:
-    """One bounded query as the API's role on a throwaway sync engine (5 s connect and statement)."""
+def _role_check_work(settings: Settings) -> RoleCheck:
     engine = create_api_check_engine(settings)
     try:
         return startup_role_check(engine)
     finally:
         engine.dispose()
+
+
+def _run_role_check(settings: Settings) -> RoleCheck:
+    """The startup check on a throwaway sync engine, under ONE overall deadline
+    (``ROLE_CHECK_DEADLINE_S``): DNS, connect and both queries run in a worker thread, because libpq
+    bounds none of them as a whole. On timeout the check counts as unreachable (skipped) and the
+    thread is left to finish and dispose its engine on its own."""
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cem-role-check")
+    future = pool.submit(_role_check_work, settings)
+    try:
+        return future.result(timeout=ROLE_CHECK_DEADLINE_S)
+    except FuturesTimeoutError as exc:
+        return RoleCheck(skipped=True, error=TimeoutError(type(exc).__name__))
+    finally:
+        pool.shutdown(wait=False)
 
 
 def _handle_role_check(log: Any, check: RoleCheck, enforce: bool) -> None:
@@ -95,6 +116,7 @@ def _handle_role_check(log: Any, check: RoleCheck, enforce: bool) -> None:
         log.warning(
             "api_db_url_fallback",
             reason="owner_rights",
+            right=check.reason,
             hint="the API connects as a role with owner rights; set CEM_API_DATABASE_URL "
             "to a role granted by `cem db api-role grant`",
         )

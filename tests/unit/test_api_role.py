@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 from collections.abc import Callable, Iterator
+from types import SimpleNamespace
 from typing import Any
 
 import psycopg
@@ -19,6 +20,7 @@ from cem.config import Settings, api_fallback_reason, describe_config_error, get
 from cem.db import engine as engines
 from cem.db import roles
 from cem.db.errors import is_db_unavailable
+from cem.main import _run_role_check as _REAL_RUN_ROLE_CHECK  # the autouse fixture patches the name
 from cem.main import create_app
 from tests.conftest import LogCapture
 
@@ -237,8 +239,18 @@ def _psycopg_error(cls: type[psycopg.Error], sqlstate: str | None) -> psycopg.Er
         (OperationalError("s", {}, _psycopg_error(psycopg.OperationalError, "08006")), True),
         (OperationalError("s", {}, psycopg.errors.QueryCanceled("x")), True),  # statement timeout
         (InterfaceError("s", {}, _psycopg_error(psycopg.InterfaceError, None)), True),
-        (OperationalError("s", {}, _psycopg_error(psycopg.OperationalError, "28P01")), False),
-        (OperationalError("s", {}, _psycopg_error(psycopg.OperationalError, "57P03")), False),
+        # after connect: shutdown, recovery and connection-limit errors are transient
+        (OperationalError("s", {}, _psycopg_error(psycopg.OperationalError, "57P01")), True),
+        (OperationalError("s", {}, _psycopg_error(psycopg.OperationalError, "57P03")), True),
+        (OperationalError("s", {}, _psycopg_error(psycopg.OperationalError, "53300")), True),
+        (OperationalError("s", {}, _psycopg_error(psycopg.OperationalError, "53200")), True),
+        (ProgrammingError("s", {}, _psycopg_error(psycopg.errors.UndefinedTable, "42P01")), False),
+        (
+            ProgrammingError(
+                "s", {}, _psycopg_error(psycopg.errors.InsufficientPrivilege, "42501")
+            ),
+            False,
+        ),
         (ProgrammingError("s", {}, psycopg.errors.UndefinedTable("x")), False),
         (ProgrammingError("s", {}, psycopg.errors.InsufficientPrivilege("x")), False),
         (ValueError("x"), False),
@@ -271,7 +283,7 @@ def test_the_startup_check_reports_a_database_error_as_a_failure_not_a_skip() ->
     assert roles.startup_role_check(_Engine()).skipped  # type: ignore[arg-type]
 
 
-def test_the_check_engine_is_sync_and_bounded() -> None:
+def test_the_check_engine_is_sync_and_adds_no_options(monkeypatch: pytest.MonkeyPatch) -> None:
     from sqlalchemy.pool import NullPool
 
     eng = engines.create_api_check_engine(
@@ -282,50 +294,115 @@ def test_the_check_engine_is_sync_and_bounded() -> None:
         assert eng.url.render_as_string(hide_password=False) == API_URL
     finally:
         eng.dispose()
-    # the engine's own connect args (read from the source, no database needed)
-    import inspect
+    seen: dict[str, Any] = {}
 
-    src = inspect.getsource(engines.create_api_check_engine)
-    assert "connect_timeout" in src and "statement_timeout" in src
+    def fake(url: str, **kw: Any) -> object:
+        seen.update(kw, url=url)
+        return object()
+
+    monkeypatch.setattr(engines, "create_sync_engine", fake)
+    opts = "?options=-c%20role%3Dx"
+    engines.create_api_check_engine(
+        _settings(database_url=OWNER_URL, api_database_url=API_URL + opts)
+    )
+    assert seen["url"].endswith(opts)  # the URL query is passed through untouched
+    assert "options" not in seen["connect_args"]  # nothing of ours replaces it
+    assert seen["connect_args"]["connect_timeout"] == engines.ROLE_CHECK_TIMEOUT_S
+    engines.create_api_check_engine(
+        _settings(database_url=OWNER_URL, api_database_url=API_URL + "?connect_timeout=2")
+    )
+    assert "connect_timeout" not in seen["connect_args"]  # the URL's own value wins
+
+
+def test_the_whole_startup_check_has_one_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    import time
+
+    import cem.main as main
+
+    release, disposed = threading.Event(), threading.Event()
+
+    class _Eng:
+        def dispose(self) -> None:
+            disposed.set()
+
+    monkeypatch.setattr(main, "create_api_check_engine", lambda _s: _Eng())
+    monkeypatch.setattr(
+        main, "startup_role_check", lambda _e: release.wait(10) and roles.RoleCheck()
+    )
+    monkeypatch.setattr(main, "ROLE_CHECK_DEADLINE_S", 0.2)
+    started = time.monotonic()
+    check = _REAL_RUN_ROLE_CHECK(_settings(database_url=OWNER_URL, api_database_url=API_URL))
+    assert time.monotonic() - started < 3
+    assert check.skipped and isinstance(check.error, TimeoutError) and check.reason is None
+    release.set()  # the worker finishes later and still disposes its own engine
+    assert disposed.wait(5)
 
 
 # ---- the first connection after a skipped check ------------------------------------------------
 
 
 class _Cur:
-    def __init__(self, rows: list[dict[str, Any]], fail: Exception | None) -> None:
-        self.rows, self.fail = rows, fail
+    def __init__(self, db: _DbApi) -> None:
+        self.db = db
         self.description: list[tuple[str]] = []
-        self._row: tuple[Any, ...] | None = None
+        self._rows: list[tuple[Any, ...]] = []
 
     def execute(self, sql: str) -> None:
-        if self.fail:
-            raise self.fail
-        row = self.rows.pop(0)
-        self.description = [(k,) for k in row]
-        self._row = tuple(row.values())
+        self.db.statements.append(sql)
+        if self.db.fail:
+            raise self.db.fail
+        if sql.startswith("SET LOCAL"):
+            return
+        rows = self.db.rows.pop(0)
+        self.description = [(k,) for k in rows[0]]
+        self._rows = [tuple(r.values()) for r in rows]
 
-    def fetchone(self) -> tuple[Any, ...] | None:
-        return self._row
+    def fetchall(self) -> list[tuple[Any, ...]]:
+        return self._rows
 
     def close(self) -> None:
         return None
 
 
+_FLAGS = [
+    "owns_object",
+    "owns_db",
+    "rolsuper",
+    "rolbypassrls",
+    "rolreplication",
+    "owner_member",
+    "member_super",
+    "member_bypassrls",
+    "member_replication",
+    "exec_program",
+    "read_files",
+    "write_files",
+    "write_all",
+    "read_all",
+    "maintain",
+]
+
+
+def _row(*held: str, current: bool = True, session: bool = True) -> dict[str, Any]:
+    return {
+        "is_current": current,
+        "is_session": session,
+        **dict.fromkeys(_FLAGS, False),
+        **dict.fromkeys(held, True),
+    }
+
+
 class _DbApi:
+    """A DBAPI connection answering the check's ONE query (both identities in one result)."""
+
     def __init__(self, held: str | None = None, fail: Exception | None = None) -> None:
-        plain = dict.fromkeys(
-            ("rolsuper", "rolbypassrls", "owner_member", "owns_schema", "write_all", "read_all"),
-            False,
-        )
-        plain["maintain"] = False
-        plain["is_current"] = True
-        plain["schema_missing"] = False
-        self.rows = [{**plain, **({held: True} if held else {})}, dict(plain)]
+        self.rows = [[_row(held) if held else _row()]]
         self.fail, self.rollbacks = fail, 0
+        self.statements: list[str] = []
 
     def cursor(self) -> _Cur:
-        return _Cur(self.rows, self.fail)
+        return _Cur(self)
 
     def rollback(self) -> None:
         self.rollbacks += 1
@@ -335,7 +412,9 @@ def test_the_first_connection_of_a_plain_role_ends_the_checking() -> None:
     guard = roles.RoleGuard(enforce=True)
     first = _DbApi()
     guard(first)
-    assert first.rollbacks == 1 and not first.rows  # both identities were queried
+    assert first.rollbacks == 1 and not first.rows  # one query, both identities
+    assert first.statements[0] == "SET LOCAL statement_timeout = '5s'"
+    assert sum(q.startswith("WITH owners") for q in first.statements) == 1
     guard(_DbApi(held="rolsuper"))  # never looked at again: the role was shown to be plain
 
 
@@ -369,10 +448,10 @@ def test_the_guard_keeps_checking_while_the_database_is_unreachable() -> None:
     with pytest.raises(OSError):
         guard(_DbApi(fail=ConnectionResetError()))
     with pytest.raises(psycopg.OperationalError):  # the next connection is checked
-        guard(_DbApi(held="owns_schema"))
+        guard(_DbApi(held="owns_object"))
 
 
-def test_a_guard_check_that_fails_for_another_reason_refuses_outside_dev(
+def test_a_guard_check_that_fails_for_another_reason_refuses_that_connection_only(
     log_capture: Callable[..., LogCapture],
 ) -> None:
     cap = log_capture("INFO")
@@ -381,6 +460,59 @@ def test_a_guard_check_that_fails_for_another_reason_refuses_outside_dev(
         guard(_DbApi(fail=psycopg.errors.InsufficientPrivilege("x")))
     (event,) = cap.named("startup_failed")
     assert event["reason"] == "role_check_failed"
+    guard(_DbApi())  # the next connection is checked afresh: clean, so allowed, and checking ends
+    assert guard._done
+    # and a transient post-connect error (recovery, connection limit) is not latched either
+    guard = roles.RoleGuard(enforce=True)
+    err = psycopg.errors.CannotConnectNow("x")
+    with pytest.raises(psycopg.errors.CannotConnectNow):
+        guard(_DbApi(fail=err))
+    guard(_DbApi())
+    assert guard._done
+
+
+def test_the_guard_latches_a_refusal_only_for_a_positive_owner_like_result() -> None:
+    guard = roles.RoleGuard(enforce=True)
+    with pytest.raises(psycopg.OperationalError):
+        guard(_DbApi(held="owns_db"))
+    with pytest.raises(psycopg.OperationalError, match="owner-rights check") as caught:
+        guard(_DbApi())  # latched: the next connection fails unexamined
+    assert "has owner rights" not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("held", "expected"),
+    [
+        (("owns_object",), "owner"),
+        (("owns_db",), "owner of the database"),
+        # a superuser is a member of everything: the superuser reason comes first
+        (("rolsuper", "owner_member", "member_super", "read_all"), "superuser"),
+        (("member_super",), "member of a superuser role"),
+        (("member_bypassrls",), "member of a BYPASSRLS role"),
+        (("member_replication",), "member of a REPLICATION role"),
+        (("rolreplication",), "REPLICATION"),
+        (("exec_program",), "member of pg_execute_server_program"),
+        (("read_files",), "member of pg_read_server_files"),
+        (("write_files",), "member of pg_write_server_files"),
+        ((), None),
+    ],
+)
+def test_the_reason_phrase_for_each_right(held: tuple[str, ...], expected: str | None) -> None:
+    assert roles.reason_from_row(SimpleNamespace(**_row(*held))) == expected
+
+
+def test_the_login_role_is_reported_when_only_the_session_user_holds_the_right() -> None:
+    db = _DbApi()
+    db.rows = [[_row(current=True, session=False), _row("rolsuper", current=False, session=True)]]
+    assert roles.owner_like_reason_dbapi(db) == "superuser (login role)"
+
+
+def test_the_check_query_is_schema_qualified() -> None:
+    import re
+
+    sql = roles._rights_sql(roles._CHECK_WHERE)
+    assert not re.search(r"(?<![.\w])pg_(roles|class|namespace|database|has_role)\b", sql)
+    assert "pg_catalog.current_database()" in sql
 
 
 def test_the_guard_is_installed_on_the_api_engine_only_after_a_skipped_check(
@@ -573,19 +705,9 @@ def test_grant_runs_every_statement_in_one_transaction() -> None:
         seen.append(str(statement))
         if "pg_roles" in str(statement):
 
-            class _Row:
-                is_current = False
-                rolsuper = False
-                rolbypassrls = False
-                owner_member = False
-                owns_schema = False
-                write_all = False
-                read_all = False
-                maintain = False
-
             class _Res:
                 def first(self) -> Any:
-                    return _Row()
+                    return SimpleNamespace(**{**_row(), "is_current": False})
 
             return _Res()
         return await real(statement, params)
@@ -608,7 +730,10 @@ def test_grant_runs_every_statement_in_one_transaction() -> None:
         ("rolbypassrls", "BYPASSRLS"),
         ("owner_member", "member of the role that owns the schema"),
         ("is_current", "the owner"),
-        ("owns_schema", "owner-like rights .owner."),
+        ("owns_object", "owner-like rights .owner."),
+        ("owns_db", "owner-like rights .owner of the database."),
+        ("member_super", "owner-like rights .member of a superuser role."),
+        ("exec_program", "owner-like rights .member of pg_execute_server_program."),
         ("write_all", "owner-like rights .member of pg_write_all_data."),
         ("read_all", "owner-like rights .member of pg_read_all_data."),
         ("maintain", "owner-like rights .member of pg_maintain."),
@@ -622,23 +747,7 @@ def test_grant_refuses_an_owner_like_role(flag: str, message: str) -> None:
 
     async def spy(statement: Any, params: Any = None) -> Any:
         seen.append(str(statement))
-        row = type(
-            "Row",
-            (),
-            dict.fromkeys(
-                (
-                    "is_current",
-                    "rolsuper",
-                    "rolbypassrls",
-                    "owner_member",
-                    "owns_schema",
-                    "write_all",
-                    "read_all",
-                    "maintain",
-                ),
-                False,
-            ),
-        )()
+        row = SimpleNamespace(**{**_row(), "is_current": False})
         setattr(row, flag, True)
         return type("Res", (), {"first": lambda self: row})()
 

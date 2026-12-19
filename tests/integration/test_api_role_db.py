@@ -853,12 +853,7 @@ async def test_a_database_before_the_migrations_still_reports_its_owner_as_owner
     with throwaway_database() as url:
         eng = create_async_engine(url, connect_args={"prepare_threshold": None})
         try:
-            assert await owner_like_reason(eng) == "owner"
-            async with eng.connect() as conn:
-                from cem.db.roles import _rights_sql
-
-                row = (await conn.execute(text(_rights_sql("current_user")))).one()
-            assert row.schema_missing is True and row.owns_schema is True
+            assert await owner_like_reason(eng) == "owner of the database"
         finally:
             await eng.dispose()
 
@@ -1017,5 +1012,141 @@ async def test_the_first_connection_is_checked_after_a_skipped_startup_check(
         async with eng.connect() as conn:
             assert (await conn.execute(text("SELECT 1"))).scalar_one() == 1
         assert guard._done
+    finally:
+        await eng.dispose()
+
+
+async def test_a_role_that_owns_the_database_is_refused_after_the_migrations(
+    role_env: RoleEnv, owner: AsyncEngine, make_role: Any
+) -> None:
+    """The database's owner counts whether or not ``landing.ingest_job`` exists, and so does a
+    member of it (the verdict used to flip with the migration state)."""
+    from cem.db import roles
+
+    name, url = make_role()
+    member, member_url = make_role("", name)
+    db = make_url(role_env.owner_url).database
+    async with owner.connect() as conn:
+        original = (
+            await conn.execute(
+                text("SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = :d"),
+                {"d": db},
+            )
+        ).scalar_one()
+        await conn.execute(text("ROLLBACK"))
+        await conn.execute(text(f'ALTER DATABASE "{db}" OWNER TO "{name}"'))
+        await conn.commit()
+    try:
+        for who, expected in (
+            (url, "owner of the database"),
+            (member_url, "member of the owner role"),
+        ):
+            eng = create_async_engine(who, connect_args={"prepare_threshold": None})
+            try:
+                assert await roles.owner_like_reason(eng) == expected
+            finally:
+                await eng.dispose()
+        with pytest.raises(roles.InvalidRoleError, match="owner of the database"):
+            await roles.grant(owner, name)
+        with pytest.raises(roles.InvalidRoleError, match="member of the role that owns the schema"):
+            await roles.grant(owner, member)
+    finally:
+        async with owner.connect() as conn:
+            await conn.execute(text(f'ALTER DATABASE "{db}" OWNER TO "{original}"'))
+            await conn.commit()
+
+
+async def test_a_member_of_a_privileged_role_or_an_owner_role_is_refused(
+    owner: AsyncEngine, make_role: Any
+) -> None:
+    from cem.db import roles
+
+    cases = [
+        (make_role("SUPERUSER"), "member of a superuser role"),
+        (make_role("BYPASSRLS"), "member of a BYPASSRLS role"),
+        (make_role("REPLICATION"), "member of a REPLICATION role"),
+        (("pg_execute_server_program",), "member of pg_execute_server_program"),
+        (("pg_read_server_files",), "member of pg_read_server_files"),
+        (("pg_write_server_files",), "member of pg_write_server_files"),
+    ]
+    for source, expected in cases:
+        group = source[0]
+        name, url = make_role("", group)
+        eng = create_async_engine(url, connect_args={"prepare_threshold": None})
+        try:
+            assert await roles.owner_like_reason(eng) == expected
+        finally:
+            await eng.dispose()
+        with pytest.raises(roles.InvalidRoleError, match="owner-like rights"):
+            await roles.grant(owner, name)
+    # a member of the role that owns ANY relation in a CEM schema
+    holder, _ = make_role()
+    async with owner.begin() as conn:
+        await conn.execute(text(f"CREATE TABLE summary.cem_it_rel_{holder[-6:]} (a int)"))
+        await conn.execute(
+            text(f'ALTER TABLE summary.cem_it_rel_{holder[-6:]} OWNER TO "{holder}"')
+        )
+    try:
+        name, url = make_role("", holder)
+        eng = create_async_engine(url, connect_args={"prepare_threshold": None})
+        try:
+            assert await roles.owner_like_reason(eng) == "member of the owner role"
+        finally:
+            await eng.dispose()
+    finally:
+        async with owner.begin() as conn:
+            await conn.execute(text(f"DROP TABLE summary.cem_it_rel_{holder[-6:]}"))
+
+
+def test_startup_options_in_the_url_are_kept_so_a_role_it_switches_to_is_checked(
+    make_role: Any,
+) -> None:
+    """``options=-c role=<superuser>``: the login role is plain, the session the API would serve
+    from is a superuser's. The check must run in that same session (it used to replace ``options``)."""
+    from urllib.parse import quote
+
+    from cem.db.engine import create_api_check_engine
+    from cem.main import _run_role_check
+
+    su, _ = make_role("SUPERUSER")
+    _, url = make_role("", su)
+    s = Settings(  # type: ignore[call-arg]
+        _env_file=None,
+        environment="dev",
+        database_url=url + "?options=" + quote(f"-c role={su}"),
+    )
+    assert create_api_check_engine(s).url.query["options"] == f"-c role={su}"
+    got = _run_role_check(s)
+    assert got.reason == "superuser" and not got.skipped
+
+
+def test_a_wrong_password_is_unreachable_not_a_refusal(role_env: RoleEnv) -> None:
+    """Every connect-time failure, authentication included, carries no SQLSTATE: the check is
+    skipped (the guard re-checks), not refused."""
+    from cem.main import _run_role_check
+
+    bad = (
+        make_url(role_env.api_url)
+        .set(password="not-the-password")
+        .render_as_string(hide_password=False)
+    )
+    s = Settings(_env_file=None, environment="dev", database_url=bad)  # type: ignore[call-arg]
+    got = _run_role_check(s)
+    assert got.skipped and got.reason is None
+
+
+async def test_an_owner_like_first_pooled_connection_is_refused_when_the_check_was_skipped(
+    role_env: RoleEnv,
+) -> None:
+    from cem.db.roles import RoleGuard
+
+    guard = RoleGuard(enforce=True)
+    eng = create_async_engine(role_env.owner_url, connect_args={"prepare_threshold": None})
+    guard.install(eng)
+    try:
+        with pytest.raises(DBAPIError):
+            async with eng.connect() as conn:
+                await conn.execute(text("SELECT 1"))
+        assert guard._refused == "owner"
     finally:
         await eng.dispose()
