@@ -7,14 +7,18 @@ import re
 from collections.abc import Callable, Iterator
 from typing import Any
 
+import psycopg
 import pytest
+from fastapi import FastAPI
 from pydantic import ValidationError
+from sqlalchemy.exc import InterfaceError, OperationalError, ProgrammingError
 from typer.testing import CliRunner
 
 from cem import cli
 from cem.config import Settings, api_fallback_reason, describe_config_error, get_settings
 from cem.db import engine as engines
 from cem.db import roles
+from cem.db.errors import is_db_unavailable
 from cem.main import create_app
 from tests.conftest import LogCapture
 
@@ -112,29 +116,18 @@ def test_the_host_is_compared_case_insensitively() -> None:
     assert api_fallback_reason(b) == "same_role"
 
 
-def _startup(monkeypatch: pytest.MonkeyPatch, outcome: str | Exception | None, **kw: Any) -> None:
-    async def fake(_engine: object) -> str | None:
-        if isinstance(outcome, Exception):
-            raise outcome
-        return outcome
-
-    monkeypatch.setattr("cem.main.owner_like_reason", fake)
+def _startup(
+    monkeypatch: pytest.MonkeyPatch, outcome: roles.RoleCheck, **kw: Any
+) -> tuple[FastAPI, Settings]:
+    monkeypatch.setattr("cem.main._run_role_check", lambda _settings: outcome)
     tls = "" if kw.get("environment", "dev") == "dev" else TLS
-    app = create_app(
-        Settings(  # type: ignore[call-arg]
-            _env_file=None,
-            **{"environment": "dev", **kw},
-            database_url=OWNER_URL + tls,
-            api_database_url=API_URL + tls,
-        ),
-        configure_logs=False,
+    settings = Settings(  # type: ignore[call-arg]
+        _env_file=None,
+        **{"environment": "dev", **kw},
+        database_url=OWNER_URL + tls,
+        api_database_url=API_URL + tls,
     )
-
-    async def run() -> None:
-        async with app.router.lifespan_context(app):
-            pass
-
-    asyncio.run(run())
+    return create_app(settings, configure_logs=False), settings
 
 
 REASONS = [
@@ -144,6 +137,8 @@ REASONS = [
     "BYPASSRLS",
     "member of pg_write_all_data",
     "member of pg_read_all_data",
+    "member of pg_maintain",
+    "superuser (login role)",
 ]
 
 
@@ -155,8 +150,8 @@ def test_outside_dev_an_api_role_with_owner_rights_refuses_to_start(
     why: str,
 ) -> None:
     cap = log_capture("INFO")
-    with pytest.raises(SystemExit) as stop:
-        _startup(monkeypatch, why, environment="prod")
+    with pytest.raises(SystemExit) as stop:  # raised by create_app itself, not by the lifespan
+        _startup(monkeypatch, roles.RoleCheck(reason=why), environment="prod")
     assert stop.value.code == 2
     err = capsys.readouterr().err
     assert err.startswith("error: invalid configuration\n") and f"({why})" in err
@@ -169,11 +164,16 @@ def test_in_dev_or_with_fallback_allow_owner_rights_only_warn(
     monkeypatch: pytest.MonkeyPatch, log_capture: Callable[..., LogCapture]
 ) -> None:
     cap = log_capture("INFO")
-    _startup(monkeypatch, "superuser")
+    _startup(monkeypatch, roles.RoleCheck(reason="superuser"))
     (event,) = cap.named("api_db_url_fallback")
     assert event["level"] == "warning" and event["reason"] == "owner_rights"
     cap = log_capture("INFO")
-    _startup(monkeypatch, "owner", environment="staging", api_database_url_fallback="allow")
+    _startup(
+        monkeypatch,
+        roles.RoleCheck(reason="owner"),
+        environment="staging",
+        api_database_url_fallback="allow",
+    )
     assert len(cap.named("api_db_url_fallback")) == 1
 
 
@@ -181,17 +181,221 @@ def test_a_plain_api_role_starts_quietly(
     monkeypatch: pytest.MonkeyPatch, log_capture: Callable[..., LogCapture]
 ) -> None:
     cap = log_capture("INFO")
-    _startup(monkeypatch, None, environment="prod")
+    _startup(monkeypatch, roles.RoleCheck(), environment="prod")
     assert cap.named("api_db_url_fallback") == [] and cap.named("api_role_check_skipped") == []
 
 
-def test_a_failing_role_check_does_not_block_startup(
+def test_an_unreachable_database_skips_the_check_with_a_value_free_warning(
     monkeypatch: pytest.MonkeyPatch, log_capture: Callable[..., LogCapture]
 ) -> None:
     cap = log_capture("INFO")
-    _startup(monkeypatch, ConnectionError("password=api-pw refused"), environment="prod")
+    _startup(
+        monkeypatch,
+        roles.RoleCheck(skipped=True, error=ConnectionError("password=api-pw refused")),
+        environment="prod",
+    )
     (event,) = cap.named("api_role_check_skipped")
     assert event["level"] == "warning" and "api-pw" not in cap.text
+
+
+def test_outside_dev_a_check_that_fails_for_another_reason_refuses_to_start(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    log_capture: Callable[..., LogCapture],
+) -> None:
+    boom = roles.RoleCheck(
+        reason=roles.ROLE_CHECK_FAILED, error=ProgrammingError("SELECT 1", {}, Exception("api-pw"))
+    )
+    cap = log_capture("INFO")
+    with pytest.raises(SystemExit) as stop:
+        _startup(monkeypatch, boom, environment="prod")
+    assert stop.value.code == 2
+    err = capsys.readouterr().err
+    assert "the check of the role the API connects as failed" in err
+    assert "api-pw" not in err + cap.text
+    (event,) = cap.named("startup_failed")
+    assert event["reason"] == "role_check_failed"
+    cap = log_capture("INFO")  # dev: a warning, the API starts
+    _startup(monkeypatch, boom)
+    (warned,) = cap.named("api_role_check_skipped")
+    assert warned["level"] == "warning" and "api-pw" not in cap.text
+
+
+def _psycopg_error(cls: type[psycopg.Error], sqlstate: str | None) -> psycopg.Error:
+    err = cls("x")
+    if sqlstate is not None:
+        err.sqlstate = sqlstate  # type: ignore[misc,assignment]
+    return err
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected"),
+    [
+        (ConnectionRefusedError(), True),
+        (TimeoutError(), True),
+        (OperationalError("s", {}, _psycopg_error(psycopg.OperationalError, None)), True),
+        (OperationalError("s", {}, _psycopg_error(psycopg.OperationalError, "08006")), True),
+        (OperationalError("s", {}, psycopg.errors.QueryCanceled("x")), True),  # statement timeout
+        (InterfaceError("s", {}, _psycopg_error(psycopg.InterfaceError, None)), True),
+        (OperationalError("s", {}, _psycopg_error(psycopg.OperationalError, "28P01")), False),
+        (OperationalError("s", {}, _psycopg_error(psycopg.OperationalError, "57P03")), False),
+        (ProgrammingError("s", {}, psycopg.errors.UndefinedTable("x")), False),
+        (ProgrammingError("s", {}, psycopg.errors.InsufficientPrivilege("x")), False),
+        (ValueError("x"), False),
+    ],
+)
+def test_only_connection_failures_count_as_connectivity(exc: BaseException, expected: bool) -> None:
+    assert roles.is_connectivity_error(exc) is expected
+
+
+def test_the_startup_check_reports_a_database_error_as_a_failure_not_a_skip() -> None:
+    class _Conn:
+        def __enter__(self) -> Any:
+            raise ProgrammingError("s", {}, psycopg.errors.InsufficientPrivilege("x"))
+
+        def __exit__(self, *a: object) -> None:
+            return None
+
+    class _Engine:
+        def connect(self) -> _Conn:
+            return _Conn()
+
+    check = roles.startup_role_check(_Engine())  # type: ignore[arg-type]
+    assert check.reason == roles.ROLE_CHECK_FAILED and not check.skipped
+
+    class _Down(_Conn):
+        def __enter__(self) -> Any:
+            raise OperationalError("s", {}, _psycopg_error(psycopg.OperationalError, None))
+
+    _Engine.connect = lambda self: _Down()  # type: ignore[method-assign]
+    assert roles.startup_role_check(_Engine()).skipped  # type: ignore[arg-type]
+
+
+def test_the_check_engine_is_sync_and_bounded() -> None:
+    from sqlalchemy.pool import NullPool
+
+    eng = engines.create_api_check_engine(
+        _settings(database_url=OWNER_URL, api_database_url=API_URL)
+    )
+    try:
+        assert not eng.dialect.is_async and isinstance(eng.pool, NullPool)
+        assert eng.url.render_as_string(hide_password=False) == API_URL
+    finally:
+        eng.dispose()
+    # the engine's own connect args (read from the source, no database needed)
+    import inspect
+
+    src = inspect.getsource(engines.create_api_check_engine)
+    assert "connect_timeout" in src and "statement_timeout" in src
+
+
+# ---- the first connection after a skipped check ------------------------------------------------
+
+
+class _Cur:
+    def __init__(self, rows: list[dict[str, Any]], fail: Exception | None) -> None:
+        self.rows, self.fail = rows, fail
+        self.description: list[tuple[str]] = []
+        self._row: tuple[Any, ...] | None = None
+
+    def execute(self, sql: str) -> None:
+        if self.fail:
+            raise self.fail
+        row = self.rows.pop(0)
+        self.description = [(k,) for k in row]
+        self._row = tuple(row.values())
+
+    def fetchone(self) -> tuple[Any, ...] | None:
+        return self._row
+
+    def close(self) -> None:
+        return None
+
+
+class _DbApi:
+    def __init__(self, held: str | None = None, fail: Exception | None = None) -> None:
+        plain = dict.fromkeys(
+            ("rolsuper", "rolbypassrls", "owner_member", "owns_schema", "write_all", "read_all"),
+            False,
+        )
+        plain["maintain"] = False
+        plain["is_current"] = True
+        plain["schema_missing"] = False
+        self.rows = [{**plain, **({held: True} if held else {})}, dict(plain)]
+        self.fail, self.rollbacks = fail, 0
+
+    def cursor(self) -> _Cur:
+        return _Cur(self.rows, self.fail)
+
+    def rollback(self) -> None:
+        self.rollbacks += 1
+
+
+def test_the_first_connection_of_a_plain_role_ends_the_checking() -> None:
+    guard = roles.RoleGuard(enforce=True)
+    first = _DbApi()
+    guard(first)
+    assert first.rollbacks == 1 and not first.rows  # both identities were queried
+    guard(_DbApi(held="rolsuper"))  # never looked at again: the role was shown to be plain
+
+
+def test_an_owner_like_first_connection_refuses_it_and_every_later_one_outside_dev(
+    log_capture: Callable[..., LogCapture],
+) -> None:
+    cap = log_capture("INFO")
+    guard = roles.RoleGuard(enforce=True)
+    with pytest.raises(psycopg.OperationalError) as caught:
+        guard(_DbApi(held="rolsuper"))
+    assert is_db_unavailable(caught.value)  # the API answers 503 database_unavailable
+    with pytest.raises(psycopg.OperationalError):
+        guard(_DbApi())  # a later connection fails without being looked at again
+    (event,) = cap.named("startup_failed")  # logged once
+    assert event["level"] == "critical" and event["reason"] == "owner_rights"
+
+
+def test_an_owner_like_first_connection_only_warns_in_dev_or_with_allow(
+    log_capture: Callable[..., LogCapture],
+) -> None:
+    cap = log_capture("INFO")
+    guard = roles.RoleGuard(enforce=False)
+    guard(_DbApi(held="maintain"))
+    guard(_DbApi(held="rolsuper"))  # allowed and not checked again
+    (event,) = cap.named("api_db_url_fallback")
+    assert event["level"] == "warning" and event["reason"] == "owner_rights"
+
+
+def test_the_guard_keeps_checking_while_the_database_is_unreachable() -> None:
+    guard = roles.RoleGuard(enforce=True)
+    with pytest.raises(OSError):
+        guard(_DbApi(fail=ConnectionResetError()))
+    with pytest.raises(psycopg.OperationalError):  # the next connection is checked
+        guard(_DbApi(held="owns_schema"))
+
+
+def test_a_guard_check_that_fails_for_another_reason_refuses_outside_dev(
+    log_capture: Callable[..., LogCapture],
+) -> None:
+    cap = log_capture("INFO")
+    guard = roles.RoleGuard(enforce=True)
+    with pytest.raises(psycopg.OperationalError):
+        guard(_DbApi(fail=psycopg.errors.InsufficientPrivilege("x")))
+    (event,) = cap.named("startup_failed")
+    assert event["reason"] == "role_check_failed"
+
+
+def test_the_guard_is_installed_on_the_api_engine_only_after_a_skipped_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi.testclient import TestClient
+
+    installed: list[bool] = []
+    monkeypatch.setattr(roles.RoleGuard, "install", lambda self, engine: installed.append(True))
+    for outcome, expect in ((roles.RoleCheck(), []), (roles.RoleCheck(skipped=True), [True])):
+        installed.clear()
+        app, _ = _startup(monkeypatch, outcome)
+        with TestClient(app):
+            pass
+        assert installed == expect
 
 
 # ---- engine selection --------------------------------------------------------------------------
@@ -370,10 +574,14 @@ def test_grant_runs_every_statement_in_one_transaction() -> None:
         if "pg_roles" in str(statement):
 
             class _Row:
-                is_owner = False
+                is_current = False
                 rolsuper = False
                 rolbypassrls = False
                 owner_member = False
+                owns_schema = False
+                write_all = False
+                read_all = False
+                maintain = False
 
             class _Res:
                 def first(self) -> Any:
@@ -399,7 +607,11 @@ def test_grant_runs_every_statement_in_one_transaction() -> None:
         ("rolsuper", "superuser"),
         ("rolbypassrls", "BYPASSRLS"),
         ("owner_member", "member of the role that owns the schema"),
-        ("is_owner", "the owner"),
+        ("is_current", "the owner"),
+        ("owns_schema", "owner-like rights .owner."),
+        ("write_all", "owner-like rights .member of pg_write_all_data."),
+        ("read_all", "owner-like rights .member of pg_read_all_data."),
+        ("maintain", "owner-like rights .member of pg_maintain."),
     ],
 )
 def test_grant_refuses_an_owner_like_role(flag: str, message: str) -> None:
@@ -413,7 +625,19 @@ def test_grant_refuses_an_owner_like_role(flag: str, message: str) -> None:
         row = type(
             "Row",
             (),
-            {"is_owner": False, "rolsuper": False, "rolbypassrls": False, "owner_member": False},
+            dict.fromkeys(
+                (
+                    "is_current",
+                    "rolsuper",
+                    "rolbypassrls",
+                    "owner_member",
+                    "owns_schema",
+                    "write_all",
+                    "read_all",
+                    "maintain",
+                ),
+                False,
+            ),
         )()
         setattr(row, flag, True)
         return type("Res", (), {"first": lambda self: row})()
@@ -524,3 +748,36 @@ def test_the_app_loads_the_source_modules_of_the_settings_it_was_given(
     with TestClient(app):
         pass
     assert seen == [["acme_a", "acme_b"]]
+
+
+def test_the_real_uvicorn_factory_path_refuses_with_exit_2_and_no_traceback(tmp_path: Any) -> None:
+    """``create_app`` runs inside uvicorn's event loop: a refusal there is a clean exit, not a
+    traceback (a check in the lifespan escaped as a startup traceback)."""
+    import os
+    import subprocess
+    import sys
+
+    ca = tmp_path / "ca.pem"
+    ca.write_text("x")
+    tls = f"?sslmode=verify-full&sslrootcert={ca}"
+    env = {
+        **os.environ,
+        "CEM_ENVIRONMENT": "prod",
+        "CEM_DATABASE_URL": OWNER_URL + tls,
+        "CEM_API_DATABASE_URL": API_URL + tls,
+        "CEM_API_KEYS": f"a:read:{'z' * 20}",
+        "REFUSE_WITH": "member of pg_maintain",
+    }
+    env.pop("CEM_API_DATABASE_URL_FALLBACK", None)
+    done = subprocess.run(
+        [sys.executable, "-m", "tests.unit._refusing_server"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert done.returncode == 2, done.stderr
+    assert "Traceback" not in done.stderr and "Traceback" not in done.stdout
+    assert "error: invalid configuration" in done.stderr
+    assert "(member of pg_maintain)" in done.stderr and "api-pw" not in done.stderr

@@ -25,10 +25,20 @@ Not granted, on purpose:
 from __future__ import annotations
 
 import re
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass
+from types import SimpleNamespace
+from typing import Any
 
-from sqlalchemy import text
+import psycopg
+import structlog
+from sqlalchemy import Connection, Engine, event, text
+from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncEngine
+
+from cem.logging import error_fields
 
 #: ``(why, statement)``; ``{role}`` is the quoted role. The last statement is the README group
 #: ``audit_core``, unchanged.
@@ -175,39 +185,38 @@ def render_sql(role: str) -> str:
     return "\n".join(out) + "\n"
 
 
-# The owner of ``landing.ingest_job``, read from the catalogs (a ``'landing.ingest_job'::regclass``
-# cast needs USAGE on the schema, which a plain role may not hold).
-_INGEST_JOB_OWNER = (
-    "(SELECT c.relowner FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
-    "WHERE n.nspname = 'landing' AND c.relname = 'ingest_job')"
+# The owner, read from the catalogs (a ``'landing.ingest_job'::regclass`` cast needs USAGE on the
+# schema, which a plain role may not hold): the owner of ``landing.ingest_job`` once the migrations
+# ran, else the owner of the current database (the role that will run them). Never NULL, so a
+# database before the migrations is not a pass.
+_OWNER_ID = (
+    "COALESCE((SELECT c.relowner FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+    "WHERE n.nspname = 'landing' AND c.relname = 'ingest_job'), "
+    "(SELECT d.datdba FROM pg_database d WHERE d.datname = current_database()))"
 )
-
-# Owner-like rights of the role in ``pg_roles`` (shared by ``grant`` and the API's startup check).
-_RIGHTS_COLUMNS = (
-    "rolsuper, rolbypassrls, "
-    f"pg_has_role(rolname, {_INGEST_JOB_OWNER}, 'MEMBER') AS owner_member, "
-    f"pg_roles.oid = {_INGEST_JOB_OWNER} AS owns_schema, "
-    "pg_has_role(rolname, 'pg_write_all_data', 'MEMBER') AS write_all, "
-    "pg_has_role(rolname, 'pg_read_all_data', 'MEMBER') AS read_all"
-)
+_SCHEMA_LIST = ", ".join(f"'{s}'" for s in _SCHEMAS)
 
 
-async def owner_like_reason(engine: AsyncEngine) -> str | None:
-    """Which owner-like right the role this engine connects as holds, or None for a plain role.
+def _rights_sql(role_expr: str) -> str:
+    """One catalog query: the owner-like rights of the role ``role_expr`` (``current_user``,
+    ``session_user`` or a bind such as ``:r``). Shared by ``grant`` and the API's startup check."""
+    return (
+        "SELECT rolname = current_user AS is_current, rolsuper, rolbypassrls, "  # noqa: S608
+        f"pg_has_role(rolname, {_OWNER_ID}, 'MEMBER') AS owner_member, "
+        f"(pg_roles.oid = {_OWNER_ID} OR EXISTS (SELECT 1 FROM pg_namespace ns "
+        f"WHERE ns.nspname IN ({_SCHEMA_LIST}) AND ns.nspowner = pg_roles.oid)) AS owns_schema, "
+        "pg_has_role(rolname, 'pg_write_all_data', 'MEMBER') AS write_all, "
+        "pg_has_role(rolname, 'pg_read_all_data', 'MEMBER') AS read_all, "
+        "COALESCE(pg_has_role(pg_roles.oid, (SELECT m.oid FROM pg_roles m "
+        "WHERE m.rolname = 'pg_maintain'), 'MEMBER'), false) AS maintain, "
+        "NOT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = 'landing' AND c.relname = 'ingest_job') AS schema_missing "
+        f"FROM pg_roles WHERE rolname = {role_expr}"
+    )
 
-    One value-free query. The answer is one of ``owner``, ``member of the owner role``,
-    ``superuser``, ``BYPASSRLS``, ``member of pg_write_all_data``, ``member of pg_read_all_data``.
-    Raises on a connection failure (the caller decides what that means)."""
-    async with engine.connect() as conn:
-        row = (
-            await conn.execute(
-                text(
-                    f"SELECT {_RIGHTS_COLUMNS} FROM pg_roles WHERE rolname = current_user"  # noqa: S608
-                )
-            )
-        ).first()
-    if row is None:
-        return None
+
+def reason_from_row(row: Any) -> str | None:
+    """The first owner-like right a ``_rights_sql`` row shows, as a fixed value-free phrase."""
     for held, why in (
         (row.owns_schema, "owner"),
         (row.rolsuper, "superuser"),  # before membership: pg_has_role is true for a superuser
@@ -215,10 +224,175 @@ async def owner_like_reason(engine: AsyncEngine) -> str | None:
         (row.rolbypassrls, "BYPASSRLS"),
         (row.write_all, "member of pg_write_all_data"),
         (row.read_all, "member of pg_read_all_data"),
+        (row.maintain, "member of pg_maintain"),
     ):
         if held:
             return why
     return None
+
+
+def _first_reason(fetch: Callable[[str], Any]) -> str | None:
+    """Check ``current_user``, then ``session_user`` (a login role that ``SET ROLE``d down to a plain
+    role is still the owner's login)."""
+    for role_expr, suffix in (("current_user", ""), ("session_user", " (login role)")):
+        row = fetch(_rights_sql(role_expr))
+        if row is None:
+            continue
+        reason = reason_from_row(row)
+        if reason is not None:
+            return reason + suffix
+    return None
+
+
+def owner_like_reason_sync(conn: Connection) -> str | None:
+    """Which owner-like right the role this connection runs as holds, or None for a plain role.
+
+    One value-free query per identity. The answer is a fixed phrase: ``owner``, ``member of the
+    owner role``, ``superuser``, ``BYPASSRLS``, ``member of pg_write_all_data``, ``member of
+    pg_read_all_data`` or ``member of pg_maintain`` (``(login role)`` is appended when it is the
+    session user). Raises on a database failure (the caller decides what that means)."""
+    return _first_reason(lambda sql: conn.execute(text(sql)).first())
+
+
+async def owner_like_reason(engine: AsyncEngine) -> str | None:
+    """:func:`owner_like_reason_sync` on an async engine."""
+    async with engine.connect() as conn:
+        return await conn.run_sync(owner_like_reason_sync)
+
+
+def owner_like_reason_dbapi(dbapi_conn: Any) -> str | None:
+    """:func:`owner_like_reason_sync` on a DBAPI connection (the pool's ``connect`` event)."""
+
+    def fetch(sql: str) -> Any:
+        cur = dbapi_conn.cursor()
+        try:
+            cur.execute(sql)
+            values = cur.fetchone()
+            if values is None:
+                return None
+            return SimpleNamespace(
+                **dict(zip((d[0] for d in cur.description), values, strict=True))
+            )
+        finally:
+            cur.close()
+
+    try:
+        return _first_reason(fetch)
+    finally:
+        dbapi_conn.rollback()  # leave no transaction open on a connection about to be pooled
+
+
+def is_connectivity_error(exc: BaseException) -> bool:
+    """True when ``exc`` says the database could not be reached or answered too slowly: an OS or
+    timeout error, a pool timeout, or a psycopg connection failure (no SQLSTATE, class ``08``, or
+    the statement timeout's ``QueryCanceled``). Any other database error is not connectivity."""
+    if isinstance(exc, OSError | PoolTimeoutError):  # TimeoutError is an OSError
+        return True
+    orig = exc.orig if isinstance(exc, DBAPIError) else exc
+    if isinstance(exc, DBAPIError) and not isinstance(exc, OperationalError | InterfaceError):
+        return False
+    if isinstance(orig, psycopg.errors.QueryCanceled):
+        return True
+    if isinstance(orig, psycopg.OperationalError | psycopg.InterfaceError):
+        state = orig.sqlstate
+        return state is None or state.startswith("08")
+    return False
+
+
+@dataclass(frozen=True, slots=True)
+class RoleCheck:
+    """The startup check's outcome: ``reason`` (an owner-like right, or ``role_check_failed``),
+    ``skipped`` (the database was unreachable: nothing is known), or neither (a plain role)."""
+
+    reason: str | None = None
+    skipped: bool = False
+    error: BaseException | None = None
+
+
+def startup_role_check(engine: Engine) -> RoleCheck:
+    """Run the owner-like check on a short-lived SYNC engine (see ``create_api_check_engine``)."""
+    try:
+        with engine.connect() as conn:
+            return RoleCheck(reason=owner_like_reason_sync(conn))
+    except Exception as exc:
+        if is_connectivity_error(exc):
+            return RoleCheck(skipped=True, error=exc)
+        return RoleCheck(reason=ROLE_CHECK_FAILED, error=exc)
+
+
+ROLE_CHECK_FAILED = "role_check_failed"
+
+
+class RoleGuard:
+    """Re-check the role on the first connection the API's pool opens, after a startup check that
+    was skipped for connectivity. A plain role ends the checking. An owner-like role (or a check that
+    fails for a reason other than connectivity) outside dev and without the fallback ``allow`` is
+    logged once (``startup_failed``, critical) and makes that and every later connection fail, so
+    requests answer the database-unavailable error instead of running with owner rights."""
+
+    def __init__(self, *, enforce: bool) -> None:
+        self._enforce = enforce
+        self._lock = threading.Lock()
+        self._done = False
+        self._refused: str | None = None
+        self._log = structlog.get_logger(__name__)
+
+    def install(self, engine: AsyncEngine) -> None:
+        event.listen(engine.sync_engine, "connect", self)
+
+    def _finished(self) -> bool:
+        return self._done
+
+    def __call__(self, dbapi_conn: Any, _record: Any = None) -> None:
+        if self._done:
+            return
+        with self._lock:
+            if self._finished():  # another connection finished the check while this one waited
+                return
+            if self._refused is not None:
+                raise self._unavailable()
+            try:
+                reason: str | None = owner_like_reason_dbapi(dbapi_conn)
+                error: BaseException | None = None
+            except Exception as exc:
+                if is_connectivity_error(exc):
+                    raise  # still unreachable: nothing learned, check the next connection
+                reason, error = ROLE_CHECK_FAILED, exc
+            if reason is None:
+                self._done = True
+                return
+            if self._enforce:
+                self._refused = reason
+                self._log.critical(
+                    "startup_failed",
+                    setting="CEM_API_DATABASE_URL",
+                    reason="role_check_failed" if error else "owner_rights",
+                    **({} if error is None else error_fields(error, error_code=ROLE_CHECK_FAILED)),
+                )
+                raise self._unavailable()
+            self._done = True
+            if error is None:
+                self._log.warning("api_db_url_fallback", reason="owner_rights")
+            else:
+                self._log.warning(
+                    "api_role_check_skipped", **error_fields(error, error_code=ROLE_CHECK_FAILED)
+                )
+
+    @staticmethod
+    def _unavailable() -> psycopg.OperationalError:
+        return psycopg.OperationalError(
+            "the API's database role has owner rights; connection refused"
+        )
+
+
+#: What ``grant`` says for the reasons it always refused; any other reason gets the generic text.
+_GRANT_MESSAGES = {
+    "superuser": "the role is a superuser; give the API a plain role",
+    "BYPASSRLS": "the role has BYPASSRLS; give the API a plain role",
+    "member of the owner role": (
+        "the role is a member of the role that owns the schema; give the API a plain role"
+    ),
+}
 
 
 async def grant(engine: AsyncEngine, role: str) -> tuple[int, int]:
@@ -229,29 +403,19 @@ async def grant(engine: AsyncEngine, role: str) -> tuple[int, int]:
     owner: the API must not hold owner rights) or ``RoleNotFoundError``."""
     p = plan(role)  # validates the name
     async with engine.begin() as conn:
-        row = (
-            await conn.execute(
-                text(
-                    "SELECT rolname = current_user AS is_owner, "  # noqa: S608
-                    + _RIGHTS_COLUMNS
-                    + " FROM pg_roles WHERE rolname = :r"
-                ),
-                {"r": role},
-            )
-        ).first()
+        row = (await conn.execute(text(_rights_sql(":r")), {"r": role})).first()
         if row is None:
             raise RoleNotFoundError("no such role; create it (and its password) first")
-        if row.is_owner:
+        if row.is_current:
             raise InvalidRoleError(
                 "the role is the one this command connects as (the owner); give the API its own role"
             )
-        if row.rolsuper:
-            raise InvalidRoleError("the role is a superuser; give the API a plain role")
-        if row.rolbypassrls:
-            raise InvalidRoleError("the role has BYPASSRLS; give the API a plain role")
-        if row.owner_member:
+        reason = reason_from_row(row)
+        if reason is not None:
             raise InvalidRoleError(
-                "the role is a member of the role that owns the schema; give the API a plain role"
+                _GRANT_MESSAGES.get(
+                    reason, f"the role has owner-like rights ({reason}); give the API a plain role"
+                )
             )
         for sql in (*p.revokes, *p.statements):
             await conn.execute(text(sql))
